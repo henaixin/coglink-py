@@ -453,3 +453,78 @@
 `ping` 不 `touch` → R1-04 红；`client` 禁用键置空 → R1-05 红（4 条）；路由改回 `{submission_id}`
 → R1-06 红；事务内不看在线的 → R1-07 红；`start()` 不迁移 knowledge → R1-08 红。
 备份仍放仓库内 `.mut-backup/`，逐文件 sha256 复核还原后删除。
+
+## 十四、R1 第二轮代码审核问题单（`specs/.review-impl-R1-2.md`）整改
+
+2 条全改（1 必须修 + 1 建议修）。这一轮的问题不再出在「状态算得对不对」，而出在
+**「谁被允许自己决定重新入网」**和**「判定的时刻与生效的时刻是不是同一个」**。
+
+1. **R2-01 管理员禁用的设备能自己绕过禁用重新入网**（`enroll.py`）。缺陷：`_needs_rotate`
+   把裸 `enabled=0` 当成「该换码」，于是 `state=disabled`（`enabled=0`、`purged_at IS NULL`、
+   `reenroll_required_at IS NULL`）的记录在 enroll 时走 `_rotate` 拿到新的 `enabled=1` 身份，
+   旧记录被 `superseded_by` 指向新 id——设备可以自己绕过管理员的禁用重新入网，
+   违反 `04` §7.5「禁用 → `E_DEVICE_EVICTED`、客户端停在 blocked、**不得自动 enroll**」。
+   根因：三种语义被混成了一个布尔判据。`enabled=0` 既可能是「被 center 作废、该换码」
+   （`reenroll_required_at` 非空），也可能是「被管理员禁用、不得自动入网」，
+   只有 `reenroll_required_at` 能区分（`11` §6.6 的 state 推导顺序）。
+   修法：`_purged_state` 改名 `_blocked_state` 并按 `11` §6.6 的顺序分三层判定——
+   `purged_at` 非空（`manual` 永久拒绝，`quota` 过冷却期后放行带新身份回来）→
+   `reenroll_required_at` 非空（**不是**阻断态，走强制换码）→ 两者都空而 `enabled=0`
+   （管理员禁用，返回 `E_DEVICE_EVICTED`）。同时从 `_needs_rotate` 移除裸 `enabled=0`，
+   只留三条明确判据（`rotate_identity` / `reenroll_required_at` / `purged_at`）。
+   补两条用例：禁用设备带不带 `rotate_identity` 都拿不到新身份（且原记录
+   `enabled`/`superseded_by`/`install_id` 不变、同一 `install_id` 持有人数仍为 1）；
+   `restore` 之后可以正常登记、拿到同一 `device_id`。
+2. **R2-02 上一轮的在线快照用例抓不住原始缺陷**（测试 + 实现）。
+   上一轮补的 `test_online_device_is_never_evicted` 在 enroll **之前**就把 victim 挂上 WS，
+   于是「快照在事务外取一次」和「快照在事务内取」两种实现**都能**看见它在线——
+   那条用例只抓得住「把在线检查整个删掉」，抓不住「把快照移回事务外」，
+   而后者才是 R1-07 的原始缺陷。
+   修法分两半。
+   **守护侧**补三条用例：
+   - `test_online_snapshot_is_taken_inside_the_write_transaction`：用**写锁探针**分辨
+     「快照在事务内」与「事务外」。`BEGIN IMMEDIATE` 会持有库级写锁，别的连接此时
+     `BEGIN IMMEDIATE`（`timeout=0`）立刻抛 `database is locked`；在 `registry.online()`
+     被调用的那一刻用另一条连接探一次写锁，就知道 center 此刻是否处在写事务里。
+   - `test_device_connected_after_the_snapshot_is_not_evicted`：把连接**插进快照与
+     UPDATE 之间的窗口**（打桩 `registry.online`，第一次返回 `{early}`、第二次起返回
+     `{early, late}`），断言这期间连上来的设备不被淘汰。
+     池子里特意留了第三台 `spare` 当**判别器**：只写「late 不许被淘汰」一条断言是不够的，
+     「按快照淘汰」「把 late 从已选中行里剔掉」两种错修法都能满足它；加上「spare 应当
+     被淘汰」才把「用新集合重选候选」这一条钉死。
+   - `test_quota_rolls_back_when_the_only_candidate_came_online`：唯一够老的候选恰好在
+     窗口里连上 → 只能整笔回滚报 `E_EDGE_QUOTA`，在线的设备一台都不许动。
+   **实现侧**：`_enforce_quota` 在淘汰 `UPDATE` 之前**再取一次在线集合**，
+   集合变了就**用新集合重选候选**（而不是把新在线的设备从已选中的行里剔掉——
+   剔掉会让「本来能淘汰一台」变成「一台都淘汰不了」）；重选后仍不足则整笔回滚。
+   这条实现改动是必要的，因为 `registry.add()` 在**事件循环线程**执行、**不经过写队列**，
+   快照即使取在写事务内，它与淘汰 `UPDATE` 之间仍可能有新连接建立。
+
+**变异自检（7 项 / 7 抓）**：
+- 把裸 `enabled=0` 放回 `_needs_rotate` → 用例**仍绿**（`disabled` 记录在 `_continue` 里
+  先被 `_blocked_state` 拦下，`_needs_rotate` 轮不到）。这说明 `_blocked_state` 才是
+  第一道闸，单独恢复 `_needs_rotate` 的裸判据不构成缺陷复现——真正的原始缺陷要
+  **两处同时**回退；
+- 删掉 `_blocked_state` 的 `disabled` 分支 → R2-01 用例红（设备拿到 201 + 新身份，
+  绕过禁用）；
+- 把在线快照移到事务外（`online_snapshot` 在事务外取、带进写事务）→ 写锁探针用例红，
+  `observed == [False, True]`；
+- 删掉淘汰前的在线复核（只取一次快照）→ 「在线设备被误淘汰」语义断言红；
+- 把「用新集合重选」改成「把新在线的设备从已选中行里剔掉」→ 变成 `E_EDGE_QUOTA`
+  一台都淘汰不了，用例红；
+- 复核后候选不足时**回退用旧快照继续淘汰** → 回滚用例红（201 而非 409）。
+备份仍放仓库内 `.mut-backup/`，逐文件 `diff` + `grep MUTANT` 复核还原后删除。
+
+**新增的可复用手法**：
+- **SQLite 写锁探针**（`tests/integration/test_identity_lifecycle.py` 的 `_write_lock_held`）：
+  用第二条连接 `BEGIN IMMEDIATE` + `timeout=0` 探测 center 此刻是否持有写锁，
+  用来断言「某个读取确实发生在写事务内」。这是本机 `fs.copyFileSync` 报 EPERM 之外的
+  又一个「沙箱里也能验证事务边界」的手段，值得在后续轮次复用。
+- **类级 monkeypatch `ConnectionRegistry.online`** 作为注入点：`quota_center` 夹具不暴露
+  registry 实例，但 `ConnectionRegistry` 由 `CenterRuntime` 持有、`create_app` 装配，
+  打桩类方法即可在「快照与 UPDATE 之间」注入一个假连接。
+- **语义断言优先于结构断言**：像「至少取两次在线集合」这种结构性断言放在最后，
+  否则实现一旦退化，先红的是「调用次数不对」这种实现细节，而不是「在线设备被踢了」
+  这个真实后果。R2-02 的用例按「`late` 不被淘汰 → `early` 不被淘汰 → `spare` 被淘汰
+  → 调用次数」排序。
+

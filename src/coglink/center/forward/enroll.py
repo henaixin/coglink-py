@@ -6,10 +6,9 @@
    （区分等于给攻击者一个批次枚举器）；
 2. 限流：IP 与批次双维度（`04` §一「必须在接入层限流」）；
 3. 按 `install_id` 找现行记录（分流全在 `_continue`，两种入口共用）：
-   - 命中 + 已被清理 → `E_DEVICE_EVICTED`（管理员明确做的决定，只能由 `restore` 撤回）；
+   - 命中 + 已被管理员清理/禁用 → `E_DEVICE_EVICTED`（只能由 `restore` 撤回）；
    - 命中 + 已被配额淘汰且仍在冷却期 → `E_DEVICE_EVICTED`；过了冷却期 → 换码；
-   - 命中 + 要求换码（`rotate_identity` / `reenroll_required_at` / `purged_at` / `enabled=0`）
-     → 换码；
+   - 命中 + 被 center 要求重登（`reenroll_required_at` 非空）→ 换码；
    - 命中 + 正常 → 幂等（轮换密码，不新增记录、`used_count` 不重复计数）；
    - 未命中 → 新建（生成 `device_id` + 候选码，单事务 INSERT，撞码重生 ≤8 次）；
 4. 每次请求都写 `edge_enroll_event`（`05` §3.1「登记事件全量留痕…冲突与被拒也记」）。
@@ -318,7 +317,7 @@ class EnrollService:
         `purged_at` 非空，设备拿去 register 照样 `E_DEVICE_EVICTED`，反复来回却永远自愈不了
         （R1-01 的配额冷却期外重登、R1-02 的并发换码都栽在这里）。
         """
-        blocked = self._purged_state(row)
+        blocked = self._blocked_state(row)
         if blocked is not None:
             await self._record_event(
                 batch.enroll_id,
@@ -339,40 +338,57 @@ class EnrollService:
 
         - 请求带 `rotate_identity`（现场 `--force-new`）；
         - `reenroll_required_at` 非空（center 已作废，第 5 步「强制换码」）；
-        - `purged_at` 非空（配额淘汰且已过冷却期，`_purged_state` 已放行）；
-        - `enabled=0`（被移出活跃集，例如管理员禁用）。
+        - `purged_at` 非空（配额淘汰且已过冷却期，`_blocked_state` 已放行）。
 
-        后两条不是「可选优化」：它们对应的记录拿旧 `device_secret` 注册必然被拒，
-        走幂等就是返回一个用不上的码。
+        **裸 `enabled=0` 不在这里**：它既可能是「被 center 作废、该换码」，
+        也可能是「被管理员禁用、不得自动入网」——只有 `reenroll_required_at` 能区分两者
+        （`11` §6.6 的 state 推导）。把 `enabled=0` 一律当换码，设备就能自己绕过管理员
+        的禁用重新入网（`04` §7.5：禁用 → `E_DEVICE_EVICTED`，客户端停在 blocked，
+        **不得自动 enroll**）。所以这里只留三条明确判据。
         """
         return (
             request.rotate_identity
             or row["reenroll_required_at"] is not None
             or row["purged_at"] is not None
-            or not int(row["enabled"])
         )
 
-    def _purged_state(self, row: sqlite3.Row) -> CogLinkError | None:
-        """清理/淘汰后的终态判定（`05` §3.1.2）。
+    def _blocked_state(self, row: sqlite3.Row) -> CogLinkError | None:
+        """终态判定：这条记录现在还能不能被 enroll 接回来（`05` §3.1.2、`04` §7.5）。
 
-        两种原因的差别只有一条：配额淘汰是自动发生的，冷却期过后允许它带**新身份**回来
-        （不然 `eviction_cooldown_hours` 这个键等于无限期封禁）；手工清理是管理员明确做的
-        决定，只能由管理员 `restore` 撤回。冷却期内一律拒绝，避免「一重启就挤掉另一台」的活锁。
+        三个终态互斥，判据按 `11` §6.6 的 state 推导顺序取：
+
+        1. `purged_at` 非空 → 已被清理/淘汰。`manual` 是管理员明确做的决定，只能由
+           `restore` 撤回；`quota` 是自动发生的，冷却期过后允许它带**新身份**回来
+           （不然 `eviction_cooldown_hours` 等于无限期封禁）。
+        2. `reenroll_required_at` 非空 → center 要求重登（`reset`）。这**不是**阻断态：
+           `05` §3.1.2(1) 第 5 步要求设备带同一 `install_id` 回来时**强制换码**。
+        3. 上面两个都空而 `enabled=0` → 管理员禁用。`04` §7.5 明确「禁用 → 客户端停在
+           blocked，**不得自动 enroll**」，只有 `restore` 能撤回。
+
+        第 3 条是 R2-01 修的缺陷：原先 `enabled=0` 被当成「该换码」，设备于是能自己
+        绕过禁用重新入网——管理员的禁用形同虚设。
         """
         purged_at = row["purged_at"]
-        if purged_at is None:
+        if purged_at is not None:
+            reason = str(row["purge_reason"] or "")
+            if reason != "quota":
+                return evicted_error(
+                    hint="该设备已被管理员清理：请管理员在管理页面 restore 或放宽配额后重新登记，"
+                    "本机不得自动重新申领"
+                )
+            released = parse_rfc3339(str(purged_at)) + timedelta(hours=self._quota.cooldown_hours)
+            if utc_now() < released:
+                return evicted_error(
+                    hint=f"设备因配额被淘汰，冷却期 {self._quota.cooldown_hours} 小时内"
+                    "不接受重新登记；请管理员 restore 或放宽配额"
+                )
             return None
-        reason = str(row["purge_reason"] or "")
-        if reason != "quota":
+        if row["reenroll_required_at"] is not None:
+            return None
+        if not int(row["enabled"]):
             return evicted_error(
-                hint="该设备已被管理员清理：请管理员在管理页面 restore 或放宽配额后重新登记，"
+                hint="该设备已被管理员禁用：请管理员在管理页面 restore 后再重新登记，"
                 "本机不得自动重新申领"
-            )
-        released = parse_rfc3339(str(purged_at)) + timedelta(hours=self._quota.cooldown_hours)
-        if utc_now() < released:
-            return evicted_error(
-                hint=f"设备因配额被淘汰，冷却期 {self._quota.cooldown_hours} 小时内不接受重新登记；"
-                "请管理员 restore 或放宽配额"
             )
         return None
 
@@ -543,8 +559,9 @@ class EnrollService:
     ) -> EnrollOutcome:
         """幂等命中：不新增记录、`used_count` 不重复计数，只轮换 `device_secret`。
 
-        只有「正常记录 + 未要求换码」会走到这里（分流见 `_needs_rotate`）；任何
-        `purged_at` / `enabled=0` 的行都不该由本函数回 200，否则设备拿到的是个用不上的码。
+        只有「正常记录 + 未要求换码」会走到这里（分流见 `_needs_rotate` 与 `_blocked_state`）；
+        任何 `purged_at` / `reenroll_required_at` / `enabled=0` 的行都不该由本函数回 200，
+        否则设备拿到的是个用不上的码。
         """
         secret = generate_secret()
         sealed = hash_secret(secret)
@@ -710,6 +727,10 @@ class EnrollService:
 
         在线快照在这里取，而不是在调用方事务外取一次再带进来：快照与 UPDATE 之间若又有
         设备连上来，那条新连接就会被当成「不在线」淘汰掉（S23「当前在线的一律不参与」）。
+
+        取快照的时机也决定了这个函数必须待在写事务里——判据是「快照那一刻在线的设备
+        一律不参与淘汰」，所以判定与淘汰必须落在同一个临界区，中间不能有别的读看到
+        过期的在线集合。
         """
         policy = self._quota
         if not policy.enabled:
@@ -726,9 +747,9 @@ class EnrollService:
         if policy.mode != "evict_oldest":
             raise _QuotaExceeded(current=current, evictable=0)
 
-        where, params = self._candidate_filter(
-            install_id, policy.cutoff(utc_now()), online=self._online()
-        )
+        cutoff = policy.cutoff(utc_now())
+        online = self._online()
+        where, params = self._candidate_filter(install_id, cutoff, online=online)
         if need > policy.batch_limit:
             total = int(
                 conn.execute(f"SELECT COUNT(*) FROM principal{where}", params).fetchone()[0]
@@ -742,6 +763,21 @@ class EnrollService:
         ).fetchall()
         if len(rows) < need:
             raise _QuotaExceeded(current=current, evictable=len(rows))
+
+        # 快照与 UPDATE 之间仍可能有连接建立：`registry.add` 走的是事件循环线程，
+        # 不经过写队列，不必等这个事务。所以临淘汰前再取一次在线集合；这期间连上来的
+        # 设备一律不参与淘汰（`05` §3.1.2(2)），因此改用新集合重选候选，而不是把
+        # 它从已选中的行里剔掉——剔掉会让「本来能淘汰一台」变成「一台都淘汰不了」。
+        live = self._online()
+        if live != online:
+            where, params = self._candidate_filter(install_id, cutoff, online=live)
+            rows = conn.execute(
+                f"SELECT principal_id, entity_id FROM principal{where}"
+                " ORDER BY IFNULL(last_seen_at, created_at) ASC, created_at ASC LIMIT ?",
+                (*params, need),
+            ).fetchall()
+            if len(rows) < need:
+                raise _QuotaExceeded(current=current, evictable=len(rows))
 
         stamped = utc_now_rfc3339()
         for row in rows:

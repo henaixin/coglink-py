@@ -24,6 +24,7 @@ import pytest
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from coglink.center.forward.registry import ConnectionRegistry
 from coglink.common.time import to_rfc3339, utc_now
 
 #: 逐字使用外部契约里的路径，不从实现常量 import——路径漂移必须让测试红。
@@ -106,6 +107,23 @@ def _rows(forward_db: Path, sql: str, params: tuple[object, ...] = ()) -> list[t
         return [tuple(row) for row in conn.execute(sql, params).fetchall()]
     finally:
         conn.close()
+
+
+def _write_lock_held(forward_db: Path) -> bool:
+    """探针：此刻 forward 库是否被一个写事务占着。
+
+    `BEGIN IMMEDIATE` 会立刻要写锁；被占着时立刻抛 `database is locked`（不等待），
+    没被占着时能拿到锁、说明此刻不在写事务里。用来断言「在线快照取在写事务内」——
+    这是 R1-07 的原始缺陷点（快照在事务外取），也是 R2-02 要求守住的那一条。
+    """
+    conn = sqlite3.connect(forward_db, isolation_level=None, timeout=0)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        return True
+    else:
+        conn.execute("ROLLBACK")
+        return False
 
 
 # ---------------------------------------------------------------- TOK-019 / DB-010
@@ -517,6 +535,201 @@ def test_online_device_is_never_evicted(
     )[0] == (1, None)
 
 
+# ---------------------------------- R2-02 在线判定与淘汰必须落在同一个临界区
+
+
+def test_online_snapshot_is_taken_inside_the_write_transaction(
+    quota_center: TestClient,
+    forward_db: Path,
+    seed_devices: Callable[..., list[object]],
+    enroll_batch: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1-07 的原始缺陷是「快照移回事务外」，这条用例把它钉死。
+
+    `test_online_device_is_never_evicted` 在 enroll **之前**就把 victim 挂上 WS，
+    于是无论快照取在事务内还是事务外都看得到它在线——它只抓得住「删掉在线检查」，
+    抓不住「把快照移回事务外」。这里改用**写锁探针**来分辨二者：
+
+    SQLite 的 `BEGIN IMMEDIATE` 会持有库级写锁，别的连接此时 `BEGIN IMMEDIATE`
+    立刻报 `database is locked`。所以在 `registry.online()` 被调用的那一刻，
+    用另一条连接探一次写锁，就知道 center 此刻是否正处在写事务里。
+    """
+    seed_devices(count=QUOTA - 2, last_seen_days_ago=1 / 24, created_days_ago=10)
+    seed_devices(count=1, last_seen_days_ago=30, created_days_ago=100)
+
+    token = "batch-token-r2-02-lock"
+    enroll_batch(raw_token=token)
+
+    observed: list[bool] = []
+    original_online = ConnectionRegistry.online
+
+    def probing_online(self: ConnectionRegistry) -> frozenset[str]:
+        observed.append(_write_lock_held(forward_db))
+        return original_online(self)
+
+    monkeypatch.setattr(ConnectionRegistry, "online", probing_online)
+
+    response = quota_center.post(
+        ENROLL_PATH,
+        json={"edge_token": token, "install_id": _install_id(), "client_version": "1.0.0"},
+    )
+
+    assert response.status_code in (200, 201), response.text
+    assert observed, "配额淘汰路径必须真的取过在线快照，否则这条用例什么都没验"
+    assert all(observed), "在线快照必须在写事务内取：快照在事务外取的话，探针不会看到写锁"
+    # `_online()` 只在 `_enforce_quota` 里、且过了 `need <= 0` 提前返回之后才被调用，
+    # 所以 `observed` 非空本身已说明走到了淘汰分支；这里再钉一条「确实淘汰了一台」，
+    # 免得将来 `_online()` 被挪到别的调用点，这条用例还傻乎乎地绿着。
+    purged = _rows(forward_db, "SELECT COUNT(*) FROM principal WHERE purge_reason = 'quota'")
+    assert purged[0][0] == 1, "本用例必须真的触发一次配额淘汰，否则验的不是淘汰路径"
+
+
+def test_device_connected_after_the_snapshot_is_not_evicted(
+    quota_center: TestClient,
+    forward_db: Path,
+    seed_devices: Callable[..., list[object]],
+    enroll_batch: Callable[..., str],
+    creds: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """快照与淘汰 UPDATE 之间连上来的设备，一律不参与淘汰（S23、`05` §3.1.2(2)）。
+
+    这是 `test_online_device_is_never_evicted` 抓不到的另一半：那条用例的 victim
+    在 enroll 之前就挂上了 WS，实现无论在快照前还是快照后取都能看见它在线。这里把
+    连接**插进快照与 UPDATE 之间的窗口**里——第一台 victim 先在线（快照时看得到），
+    第二台 victim 在快照之后才连上来（快照看不到它，但淘汰那一刻它已经在线）。
+
+    池子里留了第三台 `spare`：它离线、又确实够老，本来就该被淘汰。这台是这条用例的
+    **判别器**——
+
+    * 只按快照淘汰 → `late` 被踢（在线设备被误淘汰，红）
+    * 快照后把 `late` 从已选中行里剔掉 → 候选不足 → 整笔回滚报 `E_EDGE_QUOTA`（红）
+    * 快照后**用新的在线集合重选候选** → 淘汰 `spare`，`late` 安然无恙（绿）
+
+    只写「`late` 不许被淘汰」一条断言是不够的：那两种错修法都能满足它。
+    """
+    seed_devices(count=QUOTA - 4, last_seen_days_ago=1 / 24, created_days_ago=10)
+    early = seed_devices(count=1, last_seen_days_ago=30, created_days_ago=100)[0]
+    late = seed_devices(count=1, last_seen_days_ago=30, created_days_ago=100)[0]
+    spare = seed_devices(count=1, last_seen_days_ago=20, created_days_ago=90)[0]
+
+    token = "batch-token-r2-02-window"
+    enroll_batch(raw_token=token)
+
+    # 第一台先连上：快照那一刻它确实在线，必须被排除在候选之外。
+    with quota_center.websocket_connect(WS_EDGE_PATH) as ws:
+        ws.send_json(_frame(early.device_id, creds["device_secret"]))
+        assert ws.receive_json()["ok"] is True
+
+        # 第二台在「快照之后、UPDATE 之前」连上来：把 `registry.online` 打桩成
+        # 「第一次调用返回只有 early 的集合，第二次起返回 early + late」，
+        # 等价于 late 在快照与淘汰之间连上。
+        calls = {"n": 0}
+
+        def racing_online(self: ConnectionRegistry) -> frozenset[str]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return frozenset({early.device_id})
+            return frozenset({early.device_id, late.device_id})
+
+        monkeypatch.setattr(ConnectionRegistry, "online", racing_online)
+
+        response = quota_center.post(
+            ENROLL_PATH,
+            json={"edge_token": token, "install_id": _install_id(), "client_version": "1.0.0"},
+        )
+
+    assert response.status_code in (200, 201), (
+        "新集合里已有设备在线时，应当改用新集合重选候选（淘汰 spare），而不是把已选中的行"
+        f"剔掉导致一台都淘汰不了：{response.text}"
+    )
+
+    purged = {
+        str(row[0])
+        for row in _rows(forward_db, "SELECT entity_id FROM principal WHERE purge_reason = 'quota'")
+    }
+    # 语义断言放在结构断言之前：一旦实现退化成「只取一次快照」，先红的是
+    # 「在线设备被误淘汰」这个真实后果，而不是「调用次数不对」这种实现细节。
+    assert late.device_id not in purged, (
+        "快照之后连上来的设备不得被淘汰：在线设备被踢是现场事故，宁可让新设备装不上也不踢在线的"
+    )
+    assert early.device_id not in purged, "快照时已在线的设备不得被淘汰"
+    assert spare.device_id in purged, (
+        "唯一真正可淘汰的候选应当被淘汰：把在线设备排除掉不等于一台都不能淘汰"
+    )
+    assert calls["n"] >= 2, "实现必须至少取两次在线集合，才能覆盖快照与 UPDATE 之间的窗口"
+    assert _rows(
+        forward_db,
+        "SELECT enabled, purged_at FROM principal WHERE entity_id = ?",
+        (late.device_id,),
+    )[0] == (1, None)
+
+
+def test_quota_rolls_back_when_the_only_candidate_came_online(
+    quota_center: TestClient,
+    forward_db: Path,
+    seed_devices: Callable[..., list[object]],
+    enroll_batch: Callable[..., str],
+    creds: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """复核后候选不足 → 整笔回滚、一条都不淘汰（`05` §3.1.2(2)）。
+
+    上一条用例里池子里还有一台 `spare`，所以复核后仍然够淘汰一台。这里把
+    `spare` 去掉：**唯一**够老的候选恰好在快照与 UPDATE 之间连上了。
+
+    这时候只有两条路可选：
+
+    * 淘汰那台在线的设备 → 现场事故（在线设备被踢）；
+    * 整笔回滚、报 `E_EDGE_QUOTA` → 新设备装不上，但在线设备一台没动。
+
+    选后者。这条用例钉的就是这个取舍，以及「一条都不淘汰」——
+    `05` §3.1.2(2) 要求候选不足时整笔回滚，而不是退而求其次踢一台在线的。
+    """
+    seed_devices(count=QUOTA - 3, last_seen_days_ago=1 / 24, created_days_ago=10)
+    early = seed_devices(count=1, last_seen_days_ago=30, created_days_ago=100)[0]
+    late = seed_devices(count=1, last_seen_days_ago=30, created_days_ago=100)[0]
+
+    token = "batch-token-r2-02-rollback"
+    enroll_batch(raw_token=token)
+
+    with quota_center.websocket_connect(WS_EDGE_PATH) as ws:
+        ws.send_json(_frame(early.device_id, creds["device_secret"]))
+        assert ws.receive_json()["ok"] is True
+
+        calls = {"n": 0}
+
+        def racing_online(self: ConnectionRegistry) -> frozenset[str]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return frozenset({early.device_id})
+            return frozenset({early.device_id, late.device_id})
+
+        monkeypatch.setattr(ConnectionRegistry, "online", racing_online)
+
+        response = quota_center.post(
+            ENROLL_PATH,
+            json={"edge_token": token, "install_id": _install_id(), "client_version": "1.0.0"},
+        )
+
+    assert calls["n"] >= 2, "实现必须至少取两次在线集合，才能覆盖快照与 UPDATE 之间的窗口"
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert error["code"] == "E_EDGE_QUOTA"
+    assert error["details"]["evictable"] == 0, "复核后没有任何不在线的候选可淘汰"
+
+    # 一条都不许淘汰：在线的两台都必须原封不动。
+    purged_count = _rows(forward_db, "SELECT COUNT(*) FROM principal WHERE purge_reason = 'quota'")
+    assert purged_count[0][0] == 0
+    for device_id in (early.device_id, late.device_id):
+        assert _rows(
+            forward_db,
+            "SELECT enabled, purged_at FROM principal WHERE entity_id = ?",
+            (device_id,),
+        )[0] == (1, None), f"{device_id} 不该被淘汰"
+
+
 # --------------------------------------- R1-03 restore 不得复活已被取代的身份
 
 
@@ -651,3 +864,109 @@ def test_manual_purge_blocks_enroll(
     )
     assert response.status_code == 401, response.text
     assert response.json()["error"]["code"] == "E_DEVICE_EVICTED"
+
+
+# ----------------------------------------- R2-01 disabled 态设备不得自行重新入网
+
+
+def test_disabled_device_cannot_self_reenroll(
+    center: TestClient,
+    forward_db: Path,
+    seed_devices: Callable[..., list[object]],
+    enroll_batch: Callable[..., str],
+) -> None:
+    """`04` §7.5：被管理员禁用的设备**不得自动 enroll**，只有 `restore` 能撤回（R2-01）。
+
+    缺陷形态：`_needs_rotate` 把裸 `enabled=0` 当成「该换码」，于是 `state=disabled`
+    （`enabled=0`、`purged_at IS NULL`、`reenroll_required_at IS NULL`，`11` §6.6 的合法
+    推导值）的记录在 enroll 时走换码分支，设备**自己**就绕过了管理员的禁用重新入网——
+    还拿到一台全新的 `enabled=1` 身份。管理员的禁用形同虚设。
+
+    这条用例的判别点：禁用是**管理员**的决定，设备端无论带不带 `rotate_identity`
+    都换不来新身份（`04` §7.5 表格里「禁用 / 清理 / 配额淘汰」共用同一行：
+    `E_DEVICE_EVICTED`、停在 blocked、不得自动 enroll）。
+    """
+    victim = seed_devices(count=1, enabled=0, with_install_id=True)[0]
+    assert victim.install_id is not None
+
+    token = "batch-token-r2-01"
+    enroll_batch(raw_token=token)
+
+    for rotate in (False, True):
+        response = center.post(
+            ENROLL_PATH,
+            json={
+                "edge_token": token,
+                "install_id": victim.install_id,
+                "client_version": "1.0.0",
+                "rotate_identity": rotate,
+            },
+        )
+        assert response.status_code == 401, f"rotate={rotate}: {response.text}"
+        error = response.json()["error"]
+        assert error["code"] == "E_DEVICE_EVICTED", error
+        assert error["retryable"] is False
+        details = error["details"]
+        assert isinstance(details, dict)
+        assert details["next_action"] == "contact_vendor"
+
+    # 被拒的 enroll 不得留下半截状态：旧记录既没被作废、也没被取代，install_id 还在自己身上。
+    row = _rows(
+        forward_db,
+        "SELECT enabled, superseded_by, install_id FROM principal WHERE entity_id = ?",
+        (victim.device_id,),
+    )[0]
+    assert row == (0, None, victim.install_id), "被拒的 enroll 不得改动原记录"
+
+    # 一条新身份都不许造出来（`install_id` 仍只指向原来那台）。
+    holders = _rows(
+        forward_db, "SELECT COUNT(*) FROM principal WHERE install_id = ?", (victim.install_id,)
+    )[0][0]
+    assert holders == 1
+
+
+def test_restore_brings_a_disabled_device_back(
+    center: TestClient,
+    forward_db: Path,
+    seed_devices: Callable[..., list[object]],
+    enroll_batch: Callable[..., str],
+    admin_headers: dict[str, str],
+) -> None:
+    """`04` §7.5「恢复」行：禁用是管理员的决定，那么撤回也只能由管理员做（R2-01 的反向守护）。
+
+    R2-01 把 `enabled=0` 从换码判据里摘掉后，必须确认**管理员仍然救得回来**——
+    否则修法就从「设备绕过禁用」变成「谁也救不回来」。
+    """
+    victim = seed_devices(count=1, enabled=0, with_install_id=True)[0]
+    assert victim.install_id is not None
+
+    token = "batch-token-r2-01-restore"
+    enroll_batch(raw_token=token)
+
+    restored = center.post(
+        RESTORE_PATH.format(device_id=victim.device_id), headers=admin_headers, json={}
+    )
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["state"] == "active"
+
+    row = _rows(
+        forward_db,
+        "SELECT enabled, purged_at, purge_reason, reenroll_required_at FROM principal"
+        " WHERE entity_id = ?",
+        (victim.device_id,),
+    )[0]
+    assert row == (1, None, None, None), "restore 必须清空四个状态字段"
+
+    # 恢复之后，设备可以正常重新登记（幂等命中同一条记录）。
+    response = center.post(
+        ENROLL_PATH,
+        json={
+            "edge_token": token,
+            "install_id": victim.install_id,
+            "client_version": "1.0.0",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "already_registered"
+    assert body["device_id"] == victim.device_id
