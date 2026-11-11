@@ -1,0 +1,159 @@
+"""管理操作审计与写接口幂等（`04` §7.4/§7.5、`06` §「所有写接口支持 `Idempotency-Key`」）。
+
+两张表都在 `admin.db`（`11` §3.1）：`admin_audit` 留痕、`admin_idempotency` 缓存重放结果。
+两件都只碰 admin 库，不跨库——`04` §八.1「admin 只能调用两面的应用服务，不直接读对方的表」
+在我们这里的落法是：身份表的写由 forward 面负责，审计与幂等落在 admin 面。
+
+审计要点（`04` §7.5 末段）：操作者、目标 `device_code`、原因、影响条数、来源 IP。
+`detail_json` 只放这些字段与 `older_than_days`/`dry_run` 之类的判定输入，
+**不放** `device_secret`、不放请求体原文（S20 只允许 `device_code` 出现在对外输出里）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import timedelta
+
+from coglink.center.admin.auth import AdminPrincipal
+from coglink.common.credentials import fingerprint_secret
+from coglink.common.db import SingleWriter
+from coglink.common.errors import CogLinkError
+from coglink.common.ids import new_ulid
+from coglink.common.log import get_logger
+from coglink.common.time import parse_rfc3339, to_rfc3339, utc_now, utc_now_rfc3339
+from coglink.protocol.errors import ErrorCode
+
+logger = get_logger(__name__)
+
+__all__ = [
+    "ACTION_PURGE",
+    "ACTION_RESET",
+    "ACTION_RESTORE",
+    "AdminAudit",
+    "IdempotencyStore",
+    "REQUEST_HASH_LENGTH",
+]
+
+#: 审计 `action` 的取值。`04` 只给了中文动作名，没有给编码；这里取 `<resource>.<verb>` 形式，
+#: 与页面上的「设备重置 / 清理 / 恢复」一一对应（口径记在 `IMPLEMENTATION-NOTES.md`）。
+ACTION_RESET = "edge.device.reset"
+ACTION_RESTORE = "edge.device.restore"
+ACTION_PURGE = "edge.device.purge"
+
+RESOURCE_EDGE_DEVICE = "edge_device"
+
+#: 幂等记录的存活时间。`04` 没给 TTL，取 24 小时：足够覆盖客户端的重试窗口，
+#: 又不至于让键永久占着表（`admin_idempotency.expires_at` 就是为这件事而存在）。
+IDEMPOTENCY_TTL_HOURS = 24
+
+REQUEST_HASH_LENGTH = 64
+
+
+def request_fingerprint(body: object) -> str:
+    """请求体的指纹：同一个 `Idempotency-Key` 配不同请求体必须被识别出来（否则会返回错的缓存）。"""
+    canonical = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class AdminAudit:
+    """写 `admin_audit`。失败一律上抛——审计写不进去时，这个写操作不能当成功。"""
+
+    def __init__(self, writer: SingleWriter) -> None:
+        self._writer = writer
+
+    async def record(
+        self,
+        *,
+        action: str,
+        actor: AdminPrincipal,
+        request_id: str,
+        ip: str | None,
+        result: str,
+        resource_id: str | None,
+        detail: dict[str, object],
+        error_code: str | None = None,
+    ) -> None:
+        await self._writer.execute(
+            "INSERT INTO admin_audit (audit_id, actor_type, actor_id, action, resource_type,"
+            " resource_id, request_id, ip, result, error_code, detail_json, created_at)"
+            " VALUES (?, 'token', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_ulid(),
+                actor.token_id,
+                action,
+                RESOURCE_EDGE_DEVICE,
+                resource_id,
+                request_id,
+                ip,
+                result,
+                error_code,
+                json.dumps(detail, ensure_ascii=False, sort_keys=True),
+                utc_now_rfc3339(),
+            ),
+        )
+        # 审计表是给「事后追责」用的，日志是给「当场排障」用的：两处都要有。
+        # 成功与失败共用这一个出口（失败路径同样调 `record`，只是 `result='error'`）。
+        logger.info(
+            "管理操作已留痕",
+            request_id=request_id,
+            code=error_code,
+            action=action,
+            result=result,
+            resource_id=resource_id,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IdempotentResult:
+    status_code: int
+    body: dict[str, object]
+
+
+class IdempotencyStore:
+    """`admin_idempotency` 的读写。键只存指纹，明文键不进库（与令牌同口径）。"""
+
+    def __init__(self, writer: SingleWriter, *, ttl_hours: int = IDEMPOTENCY_TTL_HOURS) -> None:
+        self._writer = writer
+        self._ttl_hours = ttl_hours
+
+    async def lookup(self, key: str, *, scope: str, request_hash: str) -> IdempotentResult | None:
+        """命中未过期记录则返回缓存结果；同键不同请求体抛 `E_IDEMPOTENCY_CONFLICT`。"""
+        row = await self._writer.fetch_one(
+            "SELECT scope, request_hash, status_code, response_json, expires_at"
+            " FROM admin_idempotency WHERE key_hash = ?",
+            (fingerprint_secret(key),),
+        )
+        if row is None:
+            return None
+        if parse_rfc3339(str(row["expires_at"])) <= utc_now():
+            return None
+        if str(row["scope"]) != scope or str(row["request_hash"]) != request_hash:
+            raise CogLinkError(
+                ErrorCode.E_IDEMPOTENCY_CONFLICT,
+                "该 Idempotency-Key 已用于不同的请求",
+                hint="重放必须使用与首次完全相同的请求体；要换参数请换一个键",
+            )
+        body = json.loads(str(row["response_json"]))
+        if not isinstance(body, dict):  # pragma: no cover - 只可能由人为改库造成
+            return None
+        return IdempotentResult(status_code=int(row["status_code"]), body=body)
+
+    async def save(
+        self, key: str, *, scope: str, request_hash: str, status_code: int, body: dict[str, object]
+    ) -> None:
+        now = utc_now()
+        await self._writer.execute(
+            "INSERT OR REPLACE INTO admin_idempotency (key_hash, scope, request_hash,"
+            " status_code, response_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                fingerprint_secret(key),
+                scope,
+                request_hash,
+                status_code,
+                json.dumps(body, ensure_ascii=False, sort_keys=True),
+                to_rfc3339(now),
+                to_rfc3339(now + timedelta(hours=self._ttl_hours)),
+            ),
+        )

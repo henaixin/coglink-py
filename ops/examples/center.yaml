@@ -1,0 +1,56 @@
+# CogLink center 配置样例（`11` §2.2 原文）
+# 安装位置：/etc/coglink/center.yaml
+version: 1
+server:
+  host: "127.0.0.1"
+  port: 8080
+  public_url: "https://coglink.example.com"
+  trust_proxy: true
+  max_body_mb: 32
+
+storage:
+  admin_db: "/var/lib/coglink/admin.db"
+  forward_db: "/var/lib/coglink/forward.db"
+  knowledge_db: "/var/lib/coglink/knowledge.db"
+  blob_dir: "/var/lib/coglink/blobs"
+
+security:
+  session_hours: 12
+  admin_token_ttl_days: 90
+  csrf_header: "X-CSRF-Token"
+  max_login_attempts: 5
+  login_window_seconds: 300
+
+edge:
+  # 被控端身份总量上限。0 = 不限制（默认）。默认 0 是刻意的：
+  # 不该让一段出厂配置在无人察觉时开始删设备记录。要启用配额就把这里改成正数。
+  max_devices: 0
+  # 超限时的动作：evict_oldest 按「最后活动时间」从最久未用的开始腾位；
+  # reject 直接拒绝登记（返回 E_EDGE_QUOTA），适合「宁可装不上也不许动存量」的场景。
+  eviction: "evict_oldest"
+  # 宽限期：最后一次活动在这么多小时内的一律不参与淘汰。
+  # 可淘汰数量不足时宁可让 enroll 失败，也不挤掉活跃设备（S23）。
+  eviction_grace_hours: 24
+  # 冷却期：被淘汰的设备在这段时间内重新 enroll 会被直接拒绝，
+  # 避免「A 挤掉 B、B 重启又挤掉 A」的活锁。
+  eviction_cooldown_hours: 24
+  # 单次批量清理（purge）最多处理的设备条数，与列表分页上限保持一致。
+  purge_batch_limit: 200
+
+tasks:
+  watchdog_interval_seconds: 5
+  output_head_bytes: 32768
+  output_tail_bytes: 32768
+  output_retention_hours: 72
+  task_metadata_retention_days: 30
+
+knowledge:
+  max_file_mb: 5
+  max_files: 20000
+  max_bundle_mb: 200
+  max_submission_files: 200
+  allow_markdown_only: true
+
+logging:
+  level: "info"
+  dir: "/var/log/coglink"

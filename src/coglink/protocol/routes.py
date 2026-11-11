@@ -1,0 +1,124 @@
+"""HTTP 与 WS 路由常量（`04` §五、§七，`05` §3.1）。
+
+**只是常量表**：本轮不注册任何路由、不建 router。路径与参数名逐字取自 `04` 原文，
+包括 `{path:path}` 与 `{id}` 的原始写法，避免实现期出现两份不一致的路径。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+
+class HttpMethod(StrEnum):
+    GET = "GET"
+    POST = "POST"
+    PUT = "PUT"
+    DELETE = "DELETE"
+
+
+@dataclass(frozen=True, slots=True)
+class Route:
+    """一条路由的唯一标识。方法 + 路径相同即视为同一条。"""
+
+    method: HttpMethod
+    path: str
+
+
+#: `04` §五 local-client 同步 HTTP API（7 条）
+_KB_ROUTES: tuple[Route, ...] = (
+    Route(HttpMethod.GET, "/api/v1/kb/releases/current"),
+    Route(HttpMethod.GET, "/api/v1/kb/releases/{version}/manifest"),
+    Route(HttpMethod.GET, "/api/v1/kb/releases/{version}/bundle"),
+    Route(HttpMethod.POST, "/api/v1/kb/submissions"),
+    Route(HttpMethod.GET, "/api/v1/kb/submissions/{id}"),
+    Route(HttpMethod.GET, "/api/v1/kb/nodes/{node_id}/status"),
+    Route(HttpMethod.POST, "/api/v1/kb/nodes/{node_id}/applied"),
+)
+
+#: `05` §3.1.1 设备登记（不经过 MCP，只认内置 edge_token）
+ENROLL_PATH = "/api/v1/edge/enroll"
+_EDGE_ROUTES: tuple[Route, ...] = (Route(HttpMethod.POST, ENROLL_PATH),)
+
+#: `04` §7.1 认证与令牌（签发链路属 R4，这里只有路径常量）
+_ADMIN_AUTH_ROUTES: tuple[Route, ...] = (
+    Route(HttpMethod.POST, "/api/v1/admin/session"),
+    Route(HttpMethod.DELETE, "/api/v1/admin/session"),
+    Route(HttpMethod.GET, "/api/v1/admin/me"),
+    Route(HttpMethod.GET, "/api/v1/admin/tokens"),
+    Route(HttpMethod.POST, "/api/v1/admin/tokens"),
+    Route(HttpMethod.DELETE, "/api/v1/admin/tokens/{token_id}"),
+)
+
+#: `04` §7.2 任务与连接
+_ADMIN_TASK_ROUTES: tuple[Route, ...] = (
+    Route(HttpMethod.GET, "/api/v1/admin/overview"),
+    Route(HttpMethod.GET, "/api/v1/admin/tasks"),
+    Route(HttpMethod.GET, "/api/v1/admin/tasks/{task_id}"),
+    Route(HttpMethod.POST, "/api/v1/admin/tasks/{task_id}/cancel"),
+    Route(HttpMethod.GET, "/api/v1/admin/devices"),
+    Route(HttpMethod.GET, "/api/v1/admin/connections"),
+)
+
+#: `04` §7.3 知识库维护与分布
+_ADMIN_KB_ROUTES: tuple[Route, ...] = (
+    Route(HttpMethod.GET, "/api/v1/admin/kb/releases"),
+    Route(HttpMethod.GET, "/api/v1/admin/kb/releases/{version}"),
+    Route(HttpMethod.GET, "/api/v1/admin/kb/releases/{version}/diff"),
+    Route(HttpMethod.GET, "/api/v1/admin/kb/documents"),
+    Route(HttpMethod.GET, "/api/v1/admin/kb/documents/{path:path}"),
+    Route(HttpMethod.GET, "/api/v1/admin/kb/search"),
+    Route(HttpMethod.GET, "/api/v1/admin/kb/draft"),
+    Route(HttpMethod.GET, "/api/v1/admin/kb/draft/files/{path:path}"),
+    Route(HttpMethod.PUT, "/api/v1/admin/kb/draft/files/{path:path}"),
+    Route(HttpMethod.DELETE, "/api/v1/admin/kb/draft/files/{path:path}"),
+    Route(HttpMethod.POST, "/api/v1/admin/kb/releases"),
+    Route(HttpMethod.GET, "/api/v1/admin/kb/submissions"),
+    Route(HttpMethod.GET, "/api/v1/admin/kb/submissions/{id}"),
+    Route(HttpMethod.POST, "/api/v1/admin/kb/submissions/{id}/review"),
+    Route(HttpMethod.POST, "/api/v1/admin/kb/submissions/{id}/apply-to-draft"),
+    Route(HttpMethod.GET, "/api/v1/admin/kb/nodes"),
+    Route(HttpMethod.POST, "/api/v1/admin/kb/nodes"),
+    Route(HttpMethod.GET, "/api/v1/admin/kb/nodes/{node_id}"),
+    Route(HttpMethod.DELETE, "/api/v1/admin/kb/nodes/{node_id}"),
+)
+
+#: `04` §7.3 / §7.5 被控端设备与登记令牌批次
+#: 三个身份写端点的路径单独命名：实现里引用常量，避免「路由表」与「路由注册」两份字面量漂移。
+ADMIN_DEVICE_RESET_PATH = "/api/v1/admin/edge/devices/{device_id}/reset"
+ADMIN_DEVICE_RESTORE_PATH = "/api/v1/admin/edge/devices/{device_id}/restore"
+ADMIN_DEVICE_PURGE_PATH = "/api/v1/admin/edge/devices/purge"
+_ADMIN_EDGE_ROUTES: tuple[Route, ...] = (
+    Route(HttpMethod.GET, "/api/v1/admin/edge/devices"),
+    Route(HttpMethod.POST, ADMIN_DEVICE_RESET_PATH),
+    Route(HttpMethod.POST, ADMIN_DEVICE_RESTORE_PATH),
+    Route(HttpMethod.POST, ADMIN_DEVICE_PURGE_PATH),
+    Route(HttpMethod.GET, "/api/v1/admin/edge/enroll-tokens"),
+    Route(HttpMethod.POST, "/api/v1/admin/edge/enroll-tokens"),
+    Route(HttpMethod.DELETE, "/api/v1/admin/edge/enroll-tokens/{enroll_id}"),
+    Route(HttpMethod.GET, "/api/v1/admin/edge/enroll-events"),
+    Route(HttpMethod.DELETE, "/api/v1/admin/edge/devices/{device_id}"),
+)
+
+#: `04` §7.3 管理操作审计
+_ADMIN_AUDIT_ROUTES: tuple[Route, ...] = (Route(HttpMethod.GET, "/api/v1/admin/audit"),)
+
+#: 全部 HTTP 路由。注册实现在 R2 之后按轮次逐步加，本表先冻结路径。
+HTTP_ROUTES: tuple[Route, ...] = (
+    _KB_ROUTES
+    + _EDGE_ROUTES
+    + _ADMIN_AUTH_ROUTES
+    + _ADMIN_TASK_ROUTES
+    + _ADMIN_KB_ROUTES
+    + _ADMIN_EDGE_ROUTES
+    + _ADMIN_AUDIT_ROUTES
+)
+
+#: `05` §3.1 两个 WS 端点；角色由凭据决定，不由路径参数决定。
+WS_CLIENT_PATH = "/ws/v1/client"
+WS_EDGE_PATH = "/ws/v1/edge"
+
+WS_ROUTES: tuple[Route, ...] = (
+    Route(HttpMethod.GET, WS_CLIENT_PATH),
+    Route(HttpMethod.GET, WS_EDGE_PATH),
+)

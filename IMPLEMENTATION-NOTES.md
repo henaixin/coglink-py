@@ -1,0 +1,455 @@
+# IMPLEMENTATION-NOTES
+
+> 记录 `09` §九 要求的实现假设，以及 `09` §3.2「可自行决定」项的具体选择。
+> 落点说明：`09` §九.2 写作 `docs/refactor/IMPLEMENTATION-NOTES.md`，但 `docs/refactor/` 在本轮是只读规格，
+> 故按本轮约定落在仓库根。本文件不改变任何外部契约。
+
+---
+
+## 一、依赖（`09` §四 白名单外，已获批准）
+
+| 依赖 | 用途 | 为什么不能不加 | 替代方案 | 维护风险 |
+|---|---|---|---|---|
+| `pyyaml` | 解析 `11` §2 的三份 YAML 配置样例 | 配置格式是 YAML（`client.yaml` / center / edge），换 TOML/JSON 等于改外部契约 | 手写 YAML 子集解析器 | 低：PyYAML 长期维护，`safe_load` 即可 |
+| `keyring` | `11` §2.1 的 `token_store=keyring` 模式 | 三模式是契约值，缺 keyring 只能降级为内存，等于改契约 | 无安全存储时降级为内存 + `warnings`（仅作为运行时回退，不作为模式缺失的替代） | 低：无桌面会话时后端不可用，由 P1-03 的探测与回退覆盖 |
+
+构建期依赖（非运行期，不进入 `uv.lock` 的运行依赖集）：`hatchling`，用于产出可安装包。
+`09` §四 未列构建后端；选 `hatchling` 而非 `setuptools` 的理由：纯 Python、无需 `setup.py`、与 `src/` 布局直接对应。
+
+本轮**未**引入：`mcp`（R2）、`jinja2`/htmx/`playwright`（R4）、`asyncssh`/`PyInstaller`（R5）。
+
+## 二、P0-01 仓库骨架
+
+1. **`migrations/` 建三个目录**（`center_admin` / `center_forward` / `center_knowledge`）。
+   `07` §2.1 的目录树只画了后两个，但 `04` §三 与 `10` DB-001 都要求三个库，DB-001 还点名
+   `edge_enroll_token` / `edge_enroll_event`（在 `forward.db`）。按 `07` §一.1「契约优先于目录树示意」取三个。
+2. **CLEAN-001~005 的扫描范围**：`src/`、`migrations/`、`ops/`、`pyproject.toml`。
+   `docs/` 与 `specs/` 是规格原文（其中 `legacy` / `v1_compat` 命中 11 个文件、旧产品名命中 5 个），
+   属规格叙述而非实现残留。扫描实现还会拒绝「扫描根缺失」，避免目录不在时静默通过。
+3. **`tests/` 不放 `__init__.py`**，靠 `testpaths` + 唯一文件名避免模块名冲突；夹具统一进 `tests/conftest.py`。
+4. **mypy 关闭 `Any`**：`disallow_any_explicit = true` + `strict = true`，对应 `07` §2.3「公共接口不得 `Any`」。
+5. **`pytest-asyncio` 的 `asyncio_default_fixture_loop_scope` 显式设为 `function`**，消除默认值变更告警。
+
+## 三、P0-02 协议骨架
+
+1. **`common/ids.py` 与 `common/time.py` 落在 P0-02**，虽然 `07` P0-02 只写 `protocol/`。
+   理由：它们被 `07` §2.3 强制（ULID / UTC RFC 3339），而 P0-04 一旦建表就要落 `*_id` 与 `created_at`；
+   等到那时再补会让 P0-04 反向依赖 P0-02 之外的东西。
+   ULID 用标准库实现（Crockford Base32，48 位毫秒 + 80 位随机），**不引第三方 ULID 库**。
+2. **WS 消息类型是 14 个取值**：`05` §二 是 13 行，其中 `ping` / `pong` 同行。
+   表里写「13 类、14 个 type 值」，测试按 14 个取值断言。
+3. **`ErrorObject.to_wire()` 统一 `exclude_none=True`。** `03` §1.2 把 `hint` / `details` 标为可选字段，
+   可选的含义是「缺省时不出现」，而不是出现 `null`。MCP / WS / HTTP 三种包装都必须走这个方法，
+   避免同一对象出现两种形状；`model_dump()` 仍可直接调用（P1-01 的映射逻辑会复用它）。
+4. **`retryable` 由码表决定**：`ErrorObject` 在构造期校验 `retryable == RETRYABLE[code]`，
+   传错值直接报错，不允许「同一个 code 两种 retryable」。
+5. **路由常量保留原文写法**：`{path:path}` 与 `{id}` 按 `04` 原样保留（前者是 FastAPI 的路径转换器，
+   后者是 `04` 表格里的原始参数名），不在常量层做统一改名。
+6. **`protocol/` 无 handler 的守卫**：`tests/contract/test_tools_exist.py::test_no_handler_in_protocol_package`
+   用 AST 断言 `protocol/` 内不存在 `handle_*` / `on_*` / `dispatch_*` 函数，也不 import
+   `fastapi` / `starlette` / `uvicorn`。这是把 `specs/R1-P0P1.md` §3 的越界条款变成可执行断言。
+
+## 四、P0-03 配置模型与启动校验
+
+1. **必填 vs 默认**：`11` §2 的三份样例逐字段建模，**只有部署相关、猜错代价高的字段无默认值**
+   （`client.id/name`、`center.ws_url/api_url`、`knowledge.node_id`、`server.public_url`、
+   `storage` 四个路径、`logging.file` 或 `logging.dir`）；其余超时/上限/开关全部按样例值给默认值。
+   依据 `09` §七.7「所有配置有默认值和启动校验；生产缺少必填项时拒绝启动」。
+2. **`credentials` 段是必填**，且 `token_store` 必须与实际来源匹配（`keyring` → 需 `client_token_ref`，
+   `inline` → 需 `token`）。理由：`09` §3.1「全系统只有两个 token」，控制端没有 token 无法注册 WS、
+   也无法访问 `/api/v1/kb/*`，静默启动只会把错误推到第一次调用。
+   `file` 模式的 `client.token` 读取与 `keyring` 探测属 P1-03，不在此处。
+3. **`ConfigError` 不是 `CogLinkError`**：配置失败发生在进程启动期，此时还没有 `request_id`，
+   也没有可回传的 MCP/WS/HTTP 调用方，因此不套用 `03` §1.2 的错误对象（该对象只描述工具调用结果）。
+   它携带 `errors: tuple[(字段路径, 原因)]`，`str()` 直接给出 `字段 — 原因` 列表。
+   码表里没有配置类错误码（`03` §五 只有 `E_INTERNAL` 兜底），故不新增码。
+4. **校验先于一切副作用**：`load_*_config` 只读文件、不建目录、不碰数据库，因此 CFG-001 的
+   「不产生半初始化数据库」由调用顺序保证（测试断言目标目录仍为空）。
+5. **禁用键扫描在 pydantic 之前**：`device_id` / `device_secret` / `secret_ref` 若交给 `extra=forbid`，
+   报错会是「未知字段」，无法满足 CFG-005「提示身份只在 `<state_dir>/device.json`」。
+   故先对原始 mapping 递归扫描（含列表内的元素，报完整路径），命中即定向报错。
+   `11` §2.1 的**控制端**旧字段（`client_secret_ref` / `node_token_ref` / `manage_token_ref` /
+   `management_token` / `auto_sync` / `negative_cache_seconds`）按 `specs/R1-P0P1.md` §1 归 P1-03，
+   复用同一张 `_FORBIDDEN_KEYS` 表追加即可。
+6. **环境变量覆盖**：`COGLINK__SECTION__KEY` 只支持两段（段名 + 键名），段名与键名大小写不敏感
+   （`WS_URL` → `ws_url`）。覆盖值先注入原始 mapping 再交给 pydantic，因此未知段/未知键会走
+   `extra=forbid` 报错而不是被忽略；格式不合法的变量名（如 `COGLINK__LOG_LEVEL`）直接报错。
+   分层优先级（默认值 < 文件 < env < 显式入参）与 `config show` 归 P1-05。
+7. **`public_view()` 按字段名掩码**（`token` / `secret` / `device_secret` / `secret_hash` / `password` …），
+   `client_token_ref` **不掩码**——它是 keyring 条目名，不是 secret 本体。
+   加载成功时以 INFO 打印 `public_view()`，即 CFG-002 的「日志不回显 secret」。
+   P1-02 做结构化日志时若需要统一的脱敏键集，应复用 `common/config.py::SENSITIVE_KEYS` 而不是再建一份。
+8. **mypy 对 `yaml` 开 `ignore_missing_imports`**（`pyproject.toml` 的 overrides），
+   因为 `types-PyYAML` 不在 `09` §四 白名单内，按硬约束 #3 不新增依赖。
+   `yaml.safe_load` 的返回值在 `_read_raw()` 内立即用 `isinstance` 收窄为 `dict[str, object]`，
+   不流向任何公共接口（无 `Any`）。
+9. **样例文件落在 `ops/examples/`**：`client.yaml`、`center.yaml`、`agent.yaml`。
+   `agent.yaml` 这个名字取自 `08` §六 的安装命令（`sudo install -m 0600 ops/examples/agent.yaml …`），
+   `12` 的 `install.json` 示例里写的是 `/etc/coglink-edge/edge.yaml`，两者冲突；
+   两份文档都只是示意路径，真正落点由部署文档决定，本轮只固定文件名并与 `08` 保持一致。
+
+## 五、P0-04 三库 schema 与 DB 访问层
+
+1. **DDL 逐字来自 `11` §3.1/3.2/3.3**，范围 = 这三节的**全量**表与索引；不含 §3.4（本地知识库库，P3 的
+   client 侧）与 §3.5（edge outbox，本轮规格明确排除）。已用一次性脚本把三份 `.sql` 与文档代码块
+   逐条比对（去注释、折叠空白后完全相同）：admin 8 条、forward 16 条、knowledge 13 条。
+2. **`schema_meta` 由迁移器建立并维护**，迁移文件里不重复写。`11` §三 给的
+   `CREATE TABLE schema_meta` + `INSERT ... '1'` 是「每个库最终包含这两样」的描述；
+   若把 `INSERT` 放进迁移脚本，重复执行与版本回退都靠 `INSERT OR IGNORE` 兜着，反而容易写出
+   既不幂等也说不清当前版本的东西。迁移器的做法是：同一事务内 `CREATE TABLE IF NOT EXISTS` +
+   `INSERT OR IGNORE ... '0'` + 逐条应用 `version > current` 的脚本 + `UPDATE value`。
+3. **迁移必须单事务，故不用 `executescript()`**：它会在执行前隐式 `COMMIT` 掉挂起事务，
+   `ROLLBACK` 就落空，DB-003 直接失效。改用 `split_statements()` 按
+   `sqlite3.complete_statement` 切分后逐条 `execute`——注释与字符串里的分号都不会切错
+   （`test_split_statements_handles_comments_and_strings` 盯着这一点，含一个未闭合语句的负向用例）。
+   变异自检：换回 `executescript` 后 14 个用例变红。
+4. **`SingleWriter` 的读也走同一条队列**：`busy_timeout` 只是兜底，R1 规模（单团队、低并发）
+   不需要为读再开第二条连接，而走队列能保证「读到自己刚写的行」。
+   作业扔进默认线程池执行（`asyncio.to_thread`）以免长事务卡住事件循环；连接以
+   `check_same_thread=False` 打开，串行化由队列而不是 SQLite 的锁保证。
+5. **迁移不走 `SingleWriter`**：迁移发生在启动期、服务还没接客，用独立连接同步跑；
+   把它塞进队列只会引入「谁来 start 消费者」的先后依赖。
+6. **`busy_timeout = 5000` 与标准库默认值同值**：`sqlite3.connect()` 的 `timeout` 默认就是 5.0 秒，
+   所以「删掉这条 PRAGMA」在观测上无差别（变异自检时确认了这点）。保留 PRAGMA 是防御性的
+   （防止将来有人显式传 `timeout=0`），测试断言的是**连接上的实际值**，不是「PRAGMA 语句存在」。
+7. **迁移目录按仓库布局解析**：`default_migrations_dir()` 取 `Path(__file__).parents[3]/migrations/<db>`。
+   `07` §2.1 把 `migrations/` 放在仓库根，而 hatchling 只打 `src/coglink`，所以**发行包里
+   迁移脚本的位置必须由 P6 的打包配置解决**。在解决之前，找不到目录时 `migrate()` 抛
+   `ValueError`（带路径），不静默跳过——跳过迁移比起不来更危险。
+8. **表集合用等值断言**（不是包含），索引集合用包含断言：`09` §3.2 允许自定索引，
+   但不允许自行增删表。
+
+## 六、P1-01 统一错误对象、错误映射、request_id
+
+1. **分层**：`protocol/errors.py`（P0-02）仍是唯一契约面（码表、`retryable`、`ErrorObject`）。
+   P1-01 只加落地层 `common/errors.py` 与 `common/request_id.py`，**没有**第二份码表或第二套模型。
+2. **`CogLinkError` 不带 `source` / `request_id`**。这两个字段只有边界（HTTP 请求头、WS 帧）才知道，
+   由 `to_object(source=..., request_id=...)` 补上。理由：抛错点上拿不到 `request_id`，
+   若设为必填，实现者只能编一个假值——那正是「占位 token」。
+3. **HTTP 状态码不是逐码发明的**：`03` §1.2 只给「十类 ↔ 十码」，
+   因此先建 `CATEGORY: Mapping[ErrorCode, ErrorCategory]`（46 条全覆盖），再由 `HTTP_STATUS` 查表。
+   归类依据是 `03` §五 每码的「含义」列。按 09 §九.2 记下语义不唯一的那些（HTTP 上多数不会出现）：
+   - `E_CAPABILITY`→403（「对端能力不支持」归为不允许，而非参数错）、`E_SESSION_FOREIGN`→403；
+   - `E_DEVICE_RESET` / `E_DEVICE_EVICTED` / `E_EDGE_TOKEN`→401（凭据已失效，不是「无权限」）；
+   - `E_DEVICE_OFFLINE` / `E_BUSY` / `E_KB_SYNC_UNAVAILABLE` / `E_EDGE_NET`→503（依赖侧暂时不可用）；
+   - `E_TASK_NOT_STARTED` / `E_KB_SYNC_TIMEOUT`→504（依赖超时）；
+   - `E_TASK_UNKNOWN` / `E_TASK_FAILED` / `E_KB_HASH_MISMATCH` / `E_KB_INDEX_CORRUPT` /
+     `E_EXTRACT_FAILED`→500（无更贴切类别，且这些码主要走 WS，HTTP 状态码仅作提示）。
+   测试断言：每个用到的状态码都必须来自这十个，且 46 个码不能与状态码一一对应（防止「状态码 = 业务码」）。
+4. **`from_http_body` 读侧宽容、写侧严格**：对端字段缺失、类型错、码不认识一律合成 `E_INTERNAL`
+   并把原因放 `details.reason`（未知码另存 `details.original_code`，截断 64 字符），解析器本身不抛错。
+   两条不宽容：`retryable` 一律取本地码表（不信任传输值）；`details` 非对象即丢弃
+   （`ERR-003` 的过滤由 P1-02 的脱敏统一做，这里只挡类型）。
+5. **`request_id` 格式**：`req-` + 26 位 Crockford Base32 ULID，与 `03` §1.2 示例的 `req-01J...` 一致。
+   合法值**原样透传**（`05` §七.2「center 不得改写」）；缺失或格式非法按「未带」处理并生成新的
+   （`05` §六），**不回显原值**，避免把调用方可控字符串带进错误对象与日志。这条文档没写校验规则，
+   属 09 §九.2 的最简实现。
+6. `common/ids.py` 里的 `new_request_id()` 保持唯一实现，`common/request_id.py` 复用它，不重复生成逻辑。
+
+## 七、P1-03 凭据存储与 secret 哈希
+
+1. **包顺序调整**：`P1-03` 提到 `P1-04` 之前做。原因：P1-04 的 WS 鉴权要用
+   `verify_secret` 做恒定时间比对，若先做 P1-04 就得在 WS 层写一份临时哈希校验，
+   P1-03 落地后再推翻——属重复实现。两包都只依赖 `P1-01` / `P0-02`，调换不影响 spec 的前置约束。
+2. **`Secret` 打码是强制的**：`__repr__` / `__str__` / `__format__` 全部返回 `***`，
+   取明文必须显式 `reveal()`——这样 `grep reveal(` 就能审计出所有使用点。
+   `__eq__` 用 `hmac.compare_digest` 比较 UTF-8 字节（`compare_digest` 对非 ASCII `str` 会抛
+   `TypeError`，不能直接比）。定义了 `__eq__` 后显式把 `__hash__` 置 `None`，禁止拿 Secret 当 dict 键。
+3. **argon2id 参数写死**（`t=3, m=64MiB, p=4, hash_len=32, salt_len=16`）：参数会存进哈希串，
+   老哈希照样能校验；写死是为了新哈希的强度不随依赖升级漂移。
+4. **`verify_secret` 只返回 bool**，不抛异常：哈希串写坏、算法不认识都归 `False`。
+   若这里抛异常，登录路径会变成 500，等于把「库里有脏数据」暴露成「服务不可用」。
+5. **`keyring` 条目名映射文档未定义**：`11` §2.1 给的是一个整体 `coglink/client-token`，
+   而 `keyring` 需要 `(service, user)`。按第一个 `/` 切分，无 `/` 时整串当 service、
+   user 用固定值 `client-token`。属 09 §九.2 最简实现。
+6. **钥匙串不可用时降级为进程内存储并 `warnings.warn`**（`11` §2.1「内存回退」）；
+   `token_store=inline` 启动时同样告警（明文风险）。两者都是告警，不是错误——
+   无桌面会话的机器不能因为没钥匙串就起不来。
+7. `file` 模式固定读 `<config_dir>/client.token`（`11` §2.1），与 `client_token_ref` 无关；
+   读取前检查权限必须是 `0600`（`stat` 走软链，检查的是目标文件），写入后用 `chmod` 再确权一次
+   （umask 会削位）。
+8. 旧字段（`client_secret_ref` / `node_token_ref` / `manage_token_ref` / `management_token`）
+   的启动门禁归 P0-03 的 `_FORBIDDEN_KEYS`，本包未重复实现，验收命令把
+   `tests/unit/test_config.py` 一并跑。
+   *（R1 审核更正：P0-03 起初只为 `edge` 登记了禁用键，这四个只在 `extra=forbid` 下以
+   「未知字段」报错；`client` 条目与 `11` §2.1 的定向提示见 §十三.5。）*
+
+## 八、P1-04 WS 注册、心跳与错误帧
+
+1. **「401」在 WS 上的落法**：`10` 的 TOK-001~003 判据写的是 401，但 WS 的凭据在首帧
+   `register` 里，握手阶段没有可判的东西；`05` §3.2 自己的失败样例也是
+   `{"type":"registered","ok":false,"error":{...}}`。因此拒绝口径定为
+   `registered(ok=false, error.code=E_AUTH_UNAUTHORIZED)` + `close(1008)`，
+   测试按这三点判定。没有为了凑 HTTP 401 去改协议（那才是改外部契约）。
+2. **入口角色是硬约束**：`register.role` 必须等于端点角色（`/ws/v1/client` ↔ client，
+   `/ws/v1/edge` ↔ edge），且 `principal` 查询用的是**端点角色**而不是消息里的 `role`。
+   只做后者会被「自称 client、拿的却是 edge 凭据」绕过——`test_tok_001` 的第三个变体专治这一点。
+3. **状态判定留给 P1-04c**：`reenroll_required_at` → `enabled`/`purge_reason` → `secret`
+   的顺序（`05` §3.3 S22）不在本包实现，避免与那一包的 TOK-019/024a 判据互相覆盖。
+   本包的 `authenticate()` 只做「版本 → 角色绑定 → 查表 → 恒定时间比对」，P1-04c 在这条链上插入状态检查。
+4. **恒定时间与不枚举**：查不到身份时用 `_placeholder_hash()`（懒生成的一次性 argon2id 哈希）
+   参与比对，而不是提前 return，避免靠响应时间区分「没这台设备」与「密码不对」；
+   对外文案与 `hint` 两种情况完全一致（`test_unknown_entity_is_rejected_without_enumeration` 断言之）。
+5. **帧级错误分类**（`_FrameError.close_code`）：坏 JSON / 非对象 → 回错误帧但**保留连接**
+   （帧边界没丢，掐线只会让客户端更难排查）；超 1 MiB → `E_PAYLOAD_TOO_LARGE` + `1009`；
+   二进制帧 → `E_INVALID_PARAMS` + `1003`；未注册就发别的类型 / 重复注册 → `1008`。
+6. **`request_id` 必填**（`05` §一.4）：缺失时回 `E_INVALID_PARAMS`，**不替客户端编一个**
+   再照常处理。错误对象自身仍需一个 `request_id`（`03` §1.2 必填），那是新生成的，不是回写。
+7. **`heartbeat_interval_ms` 没有配置项**：`11` §2.2 的 center 配置里没有这个字段，
+   `09` §3.3 又不许改默认超时，因此按 `05` §3.2 样例固定为常量 30000，**不新增配置键**。
+   服务端主动发 ping 与超时判死不在本轮（无判据、无配置依据）。
+8. **`last_seen_at` 在回执前落库**：注册成功时更新 `last_seen_at` / `capabilities_json` /
+   `client_version`（`11` §3.2 列注释），走 `SingleWriter`；测试断言回执收到时库里已可见。
+   **心跳也刷新这一列**（`11` §3.2 原文「每次 WS 注册与心跳刷新」）：`ping` 先落库再回 `pong`，
+   否则一条挂过宽限期的长连接会停在注册时刻，被配额淘汰当成「最久未连」的那台误伤（§十三.4）。
+9. **三库都在启动时建**：`CenterRuntime.start` 迁移 forward / admin / knowledge 三个库
+   （`04` §8.6「空库首次启动执行 schema v1」）。knowledge 面本身属 P3，本轮只建库、
+   不建写队列、不注册路由。*（本包当初只接 forward；R1 审核补齐第三库，见 §十三.8。）*
+10. **`/openapi.json`、`/docs` 显式关闭**：FastAPI 默认会暴露它们，而 `specs` §3 把
+    `/openapi.json` 划给 R4，故构造时 `openapi_url=None`。
+
+## 九、P1-04b 设备登记 `POST /api/v1/edge/enroll`
+
+`05` §3.1.1 的判定链在本包的落法，以及文档没写清、必须自己定口径的地方：
+
+1. **`edge_enroll_token.token_hash` 用无盐 SHA-256，不是 argon2id。**
+   `principal.secret_hash` 是先按 `(role, entity_id)` 定位行再校验，所以可以用带盐的 argon2id；
+   enroll 相反——请求只带令牌明文，**必须先用哈希查到批次行**。带盐哈希每次结果都不同，
+   在这条路径上根本定位不到行。令牌是 32 字节随机数（不是人选口令），无盐不构成暴力破解面。
+   实现落在 `common.credentials.fingerprint_secret()`，与 `hash_secret()` 的分工写在函数文档里。
+2. **凭据位置：body 里的 `edge_token`，不是 `Authorization: Bearer`。**
+   `05` §六 的通用约定写「认证：`Authorization: Bearer <token>`」，而 §3.1.1 的 enroll 请求样例
+   把 `edge_token` 放在 body。两者冲突，取**具体样例**（§3.1.1 是该端点自己的契约）。
+   按 §九.2 记在这里，不自行扩展成「两种都收」。
+3. **限流放在令牌校验之后**（顺序：令牌 → 限流 → 幂等/换码/新建）。
+   `edge_enroll_event.enroll_id` 是 `NOT NULL REFERENCES edge_enroll_token`（`11` §3.2），
+   没有批次行就写不了留痕；先校验令牌才能保证「被拒也记」。代价是无效令牌不会进限流计数，
+   但无效令牌本来就换不出设备，风险面是「批量刷设备」，那条路径必然带着有效令牌。
+4. **`TOK-010` 的「写审计」= `edge_enroll_event(result='rejected')`，不写 `admin_audit`。**
+   原先计划两条都写，实施时改判：`05` §3.1「登记事件全量留痕…冲突与被拒也记」与
+    `04` §7.5「`GET /api/v1/admin/edge/enroll-events`：登记留痕」指向的是 enroll 自己的
+   审计表；`admin_audit` 的 `actor_type` 只有 `user/token/system`，记的是**管理操作**。
+   enroll 的每次尝试都写一行 `edge_enroll_event`，`result` 取 `registered` /
+   `already_registered` / `rejected`（限流、批次用尽）/ `conflict`（8 次撞码）。
+5. **被拒事件的 `device_id` 是「本次生成的候选 id」，从未写入 `principal`。**
+   该列 `NOT NULL`，而限流/用尽发生在插入之前；用空串或占位符会污染审计，故为本次请求
+   生成一个合法 `dev-…` 值。这一点在表里无法与真实设备区分，排查时按 `result != 'registered'`
+   过滤即可。
+6. **`max_uses` 只约束「新建」，不约束幂等重试与换码。**
+   幂等重试是「响应丢了」的唯一自愈路径，卡住它等于让设备永久失联；
+   换码是同一台机器换身份，不新增设备，也不该烧额度（否则 `--force-new` 几次就把批次用光）。
+   `used_count` 在写事务里**带条件自增**（`AND (max_uses IS NULL OR used_count < max_uses)`），
+   条件不满足即整体回滚，避免并发下超额。
+7. **`used_count` 的「只加 1」口径**：TOK-007 的判据是「重复 enroll 不新增记录、
+   `used_count` 只加 1」——即首次 +1、重试 +0，总数仍为 1。
+8. **配额淘汰（`max_devices` / `eviction` / `eviction_grace_hours`）不在本包**，属 P1-04c，
+   配置项已在 P0-03 就位但本轮不读。默认 `max_devices: 0`（不限制），故当前行为与判据一致。
+9. **换码分支提前落在本包。** 本包只管「`rotate_identity=true` 不得被幂等吃掉」这条底线
+   （否则就是「空成功」，硬约束 #3 明令禁止）；旧记录 `enabled=0` / `superseded_by` /
+   `install_id=NULL` 的完整生命周期断言仍归 P1-04c 的 TOK-020/021，届时先写测试再复验。
+10. **`install_id` 只做长度校验，不强制 UUID 格式。** `05` §3.1.1 说客户端生成 UUIDv4，
+    但 center 不该因为客户端换了合法生成方式就判死；长度上限 64 只防超长写入。
+11. **`X-Request-ID` 回写**：响应头必带（`05` §六），错误体里的 `request_id` 与之相同。
+12. **进程内限流窗口**：`04` §8.4 的默认部署是单进程，进程内滑动窗口够用；多进程或反代之后
+    必须在网关层做同一件事（按 IP），否则每个进程各放行 100 次/分钟。
+13. **测试里把 argon2id 换成加盐 SHA-256**（`tests/conftest.py::fast_secret_hash`），只用于
+    TOK-010（100 次）与 TOK-016（50 并发）：argon2id 在本机约 95 ms、64 MiB 一次，
+    50 并发会到 3 GB 峰值。这两条用例判的是限流与撞码重生，不是 KDF 强度；
+    被它写进 `secret_hash` 的值不会被任何用例拿去 `verify_secret`。
+14. **开发机 `TMPDIR` 必须挪出 `/tmp`**：本机 `/tmp` 是 10 MB 的 tmpfs，而全量套件的
+    `tmp_path`（含 SQLite WAL）约 19 MB，会在跑到一半时以 `OSError` 批量失败（不在 104 个用例里，
+    是环境问题，不是代码问题）。复现稳定通过的命令：
+    `TMPDIR=$PWD/.pytest-tmp uv run pytest -q`（`.pytest-tmp/` 已进 `.gitignore`）。
+    CI 上磁盘充足，不需要这条。
+
+## 十、P1-04c 身份作废、配额淘汰与 Admin 身份端点
+
+判据：TOK-019~026、DB-010。文档写到「怎么做」的地方照抄，没写清的地方在这里定口径：
+
+1. **`reset` 的「断开现有 WS」用 close(1008, reason)。** `05` §3.1.2 第 2 步写的
+   `conn_close(reason=identity_reset)` 是**会话层**消息（`ConnCloseMessage` 必须带 `conn_id`），
+   而 R1 没有会话概念（会话/任务属 R2）。本轮落成
+   `WS close(code=1008, reason="identity_reset")`；设备侧看到的仍是「连接被关闭 → 退避重连 →
+   注册拿到 `E_DEVICE_RESET`」这条文档写明的链路。R2 有 `conn_id` 后再补帧。
+   连接登记表在 `center/forward/registry.py`（`entity_id → WebSocket 集合`），
+   注册成功即登记、连接结束即注销（含异常路径）。
+2. **`restore` 的响应体是我定的。** `11` 给了 `reset`（§6.5）和 `purge`（§6.6）的样例，
+   没给 `restore`。取最小实现：`{device_id, device_code, state, note}`，
+   `state` 复用 §6.6 的推导值（恢复后必为 `active`）。不返回 `device_secret`——它与 `reset` 无关。
+   `restore` 只撤回 `reset` / `purge`：`superseded_by` 非空的记录（换码后的旧身份）直接
+   `E_CONFLICT` 拒绝，否则旧 `device_secret` 会复活、同一台机器在活跃集里出现两条（§十三.3）。
+3. **`purge.dry_run` 默认 `true`。** 文档要求「先 `dry_run` 看清单再确认执行」，
+   却没给缺省值；缺省落在安全一侧（漏传只会多看一次清单，不会误清一批设备）。
+4. **`purge` 的 `next_cursor` 回传位置是我定的。** `11` §6.6 的响应给了 `next_cursor`，
+   但没说它从哪进来。本轮作为**可选请求字段** `cursor` 接收（值就是上一页最后一台的
+   `device_id`，行值比较 `(activity_at, entity_id) >`）；不存在的游标返回 `E_INVALID_PARAMS`，
+   不静默给空页。
+5. **审计的 `action` 编码是我定的。** `04` §7.5 只给了中文动作名，`admin_audit.action` 却要一个
+   字符串。本轮取 `edge.device.reset` / `edge.device.restore` / `edge.device.purge`，
+   `resource_type='edge_device'`，`resource_id=device_id`（`purge` 为 NULL，影响的是多条）。
+   `detail_json` 只放 `device_code` / `reason` / `affected` / `matched` / `skipped_online` /
+   `older_than_days` / `dry_run` / `purged`，**不放**任何凭据与请求体原文。
+6. **失败也写审计**（`result='error'` + `error_code`）。文档只说「全部写审计」，
+   没区分成功与失败；只记成功会让「谁在什么时候试图越权重置」查不到。
+7. **幂等键：无盐 SHA-256 存 `key_hash`，TTL 24 小时。** 与 enroll 批次、admin token 同口径
+   （必须能按值查找）。TTL 文档未给，取 24 小时覆盖客户端重试窗口。
+   同一键配不同请求体返回 `E_IDEMPOTENCY_CONFLICT`，不按旧结果糊过去。
+8. **`admin_token.token_hash` 仍是 SHA-256。** DB-006 说的「只有 `principal.secret_hash` 一处」
+   指的是**设备/控制端口令哈希**；`admin_token` 与 `edge_enroll_token` 都是「按值查找」的高熵令牌，
+   带盐就查不到了。这条与 §九.1 是同一理由。
+9. **本轮的 admin 鉴权只做「读 `admin_token` 校验角色」。** 没有登录、没有会话、没有签发，
+   测试用夹具直接落库造 token（`specs/R1-P0P1.md` §1 的冻结口径）。`operator`/`viewer`
+   调三个写端点一律 403，不是 401——凭据有效但角色不够，这两件事不能混。
+10. **purge 淘汰的原因固定 `manual`，配额淘汰固定 `quota`**（`11` §3.2 的 CHECK 只有这两个值）。
+11. **`E_EDGE_QUOTA` 有两种触发**：① 配额已满且没有「宽限期外、不在线、非本次」的候选；
+    ② 需要淘汰的条数超过 `purge_batch_limit`（配额被大幅下调时会出现）。
+    两者 `details` 都是 `{max_devices, current, evictable}`——`evictable` 在 ② 里给的是候选总数。
+12. **配额的「当前台数」只数 `enabled=1 AND purged_at IS NULL`**（`05` §3.1.2(2) 的伪代码原样），
+    所以 `reset` 过（`enabled=0`）与 `purge` 过的记录都不占名额。
+13. **换码时先作废旧记录再查配额**：顺序反了的话，满配额下换码会把自己算进「已用」，
+    于是「换一个身份」变成「挤掉一台别人」。
+14. **淘汰与登记在同一事务**：候选不足即整体回滚（TOK-023 要求「`enabled=1` 仍为 100、
+    没有一条 `purge_reason='quota'`」）。断连放在**提交之后**——回滚时不能留下
+    「人已经被踢下线、库里什么都没改」的中间态。
+15. **已淘汰设备重新 enroll 的口径**（文档只写了「冷却期内直接拒绝」）：
+    `purge_reason='quota'` 且过了 `eviction_cooldown_hours` → 允许走**换码**分支（新设备码、
+    重新参与配额）；`purge_reason='manual'` 一律拒绝，只能管理员 `restore`。
+    前者若也永久拒绝，`eviction_cooldown_hours` 这个配置键就成了死键；后者是管理员明确做的
+    决定，不该被设备自己撤销。`rotate_identity=true` 也不能救回已清理的记录（终态优先）。
+    *这条必须有代码兜住*：只放行 `_purged_state` 而不强制换码，就会落进幂等分支返回
+    「200 + 旧码」的空成功（§十三.1）。
+16. **`state` 是推导值，SQL 里就是四行条件**（`11` §6.6）：`purged_at` → `reenroll_required_at`
+    → `enabled`。没有新增列，也没有第二个真相来源。
+17. **`skipped_online` 用「在线且命中筛选」统计**，页面清单用「不在线且命中筛选」——
+    同一个在线集合要能从两个方向过滤，只写一个方向会让统计数永远等于另一半。
+18. **purge 响应不按 `exclude_none` 输出**：`11` §6.6 的样例里 `last_seen_at` 与 `next_cursor`
+    都显式给 `null`，抹掉会让页面分不清「没有下一页」与「字段缺失」；只有 `purged`
+    是 `dry_run=false` 才出现的键。
+19. **`tests/conftest.py` 增加 `admin_db` / `admin_headers` / `quota_center` / `seed_devices` /
+    `query_db` 五个夹具**，`center` 夹具改为依赖 `admin_db`（app 启动时会迁移 admin 库，
+    令牌必须在那之前落库）。
+20. **TOK-019 的判别点**：判据原文是「用**正确的**旧 `device_secret` 注册 100 次」。密码正确时，
+    「状态在前」与「密码在前」都会返回 `E_DEVICE_RESET`——这 100 次并不足以证明顺序。
+    用例因此补了一条**错误**密码的注册：它也必须拿到 `E_DEVICE_RESET`，这一条才是 S22 的判别点
+    （变异自检里交换顺序时，红的正是这一条）。
+21. **本包的变异自检**（4 项，全部先红后还原）：删掉状态判定 → TOK-019 红；交换状态判定与
+    密码比对顺序 → TOK-019 红（错密码那条）；配额候选改按 `created_at` 排序 → TOK-022 红
+    （淘汰了 30 天前还连过的那台，而不是从未连过的僵尸）；候选不足时不回滚 → TOK-023 红。
+    备份这次放在仓库内 `.mut-backup/`（上一包放 `/tmp` 跨会话被清空导致变异残留），
+    还原后逐文件 `diff` + 关键行 `grep` 复核，随即删除备份目录。
+
+## 十一、P1-02 结构化日志与脱敏（SEC-001）
+
+`08` §八 只给了一张约定表，明细口径在这里：
+
+1. **日志字段固定四恒有、四按需**。`ts`/`level`/`component`/`message` 恒有；
+   `request_id`/`task_id`/`device_id`/`code` **有才写，没有就整键省略**，不写 `null`——
+   `task_id` 只在任务链路存在，塞 `null` 会让「按字段存在与否」的检索失效。
+2. **`ts` 用项目统一的 RFC3339 + `Z`**（`common.time.to_rfc3339`），不另造格式。
+3. **级别名只认 `debug/info/warning/error`**，其余直接 `ValueError`，不做别名。
+4. **上下文用 `ContextVar`**（`bind_context`）。HTTP 侧在最外层中间件按 `X-Request-ID`
+   绑一次，WS 侧在注册成功后按 `device_id`/`role` 绑一次。用全局变量会在并发下串线。
+5. **脱敏只有一份实现**（`common/redact.py`）：日志 formatter、`ErrorObject.details`、
+   未来的 `config show` 都调它。两层判定——按字段名（`token`/`secret`/`password`/
+   `authorization`/`set-cookie`/`*_secret`/`*_token`…）+ 按文本形态（`Bearer xxx`、
+   `token=xxx`、`scheme://user:pw@host`）。反向坑也堵了：`token_store`、`client_token_ref`
+   是「凭据的位置」，掩掉它们排障就瞎了，故列在 `_SAFE_KEYS`。
+6. **错误 `details` 的过滤放在 `ErrorObject` 的 before-validator**，不放调用点：
+   MCP/WS/HTTP/页面四条出口都从这里建对象，只加一条等于没加。**过滤而非拒绝**——
+   拒绝会把「某个字段忘脱敏」这种实现疏漏升级成 500，比掩码更糟（`10` ERR-003 允许两者）。
+7. **`configure_logging` 幂等**：只替换自己装的 handler（打 `_coglink_owned` 标记），
+   重复调用不叠加；`propagate=True` 保留，否则 `caplog`/journald 之外的宿主 handler 收不到。
+8. **文件出口按 `{component}.log` 命名**，轮转 20 MiB × 5（`08` §八 原文）。`log_dir` 为空
+   表示只走 stderr / journald。
+9. **日志与配置加载的先后**：`configure_logging` 在 `CenterRuntime.start()` 里、迁移之前调，
+   因此「迁移到哪一版」这条能落文件；但 `load_center_config` 发生在 `start()` 之前，
+   那条「配置已加载」只会到 stderr。要让它也进文件，需要先读一次 `logging.*`——
+   那等于读两遍配置，本轮不做。
+10. **新增的日志点**：配置加载、迁移完成、enroll 成功/被拒、WS 注册成功/被拒、
+    管理操作留痕（成功与失败同一出口 `AdminAudit.record`）。登记成功那条**不含**
+    `device_secret`——它是设备此后的唯一凭据。
+11. **日志样例是本轮交付物**（`07` P1-02「日志样例与测试」），放 `ops/examples/logs/`
+    的 `center.jsonl` / `client.jsonl`；两条用例校验它仍可解析、字段合规、凭据位置只有掩码。
+12. **`mypy` 报过的坑**：`logging.Logger.log(exc_info=False)` 会把 `False` 原样写进
+    `LogRecord.exc_info`，formatter 再 `formatException(record.exc_info)` 就
+    `TypeError: 'bool' object is not subscriptable`。不记录堆栈时必须传 `None`。
+13. **SEC-001 的判定方式**：让真实端点跑一遍（enroll / WS 注册 / reset / 被拒注册），
+    再把 `logging.dir` 下所有文件按字节扫一遍，逐枚凭据断言 0 命中；同时断言日志非空、
+    含 `code`/`device_id`/`request_id`，避免「日志是空的所以没泄漏」这种假绿。
+14. **本包的变异自检**（5 项，全部先红后还原）：formatter 不脱敏 → 字段掩码用例红；
+    删掉 `details` 过滤 → ERR-003 用例红；formatter 不读上下文 → 上下文用例红；
+    中间件不绑 `request_id` → SEC-001 红；轮转阈值改 10 MiB → 轮转用例红。
+
+## 十二、P1-05 配置分层（默认值 < 文件 < env）
+
+1. **三层就是三层**：`ConfigSource.DEFAULT/FILE/ENV`，`LAYER_ORDER` 是**行为常量**而不是注释
+   ——`_stronger()` 用它裁决「两层都给同一字段赋值时谁生效」，改层序会同时改值与来源记录。
+2. **`LoadedConfig` 带 `origins`**：`load_*_layers()` 返回 `config + path + origins`，
+   `origins.origin("edge.max_devices")` 直接答「这个值是谁给的」。这是给 `config show --origins`
+   （P4）预留的，本轮只做数据面。
+3. **`origin()` 校验路径存在**：未知路径抛 `KeyError`，不静默返回 `default`。
+   实现靠 `field_paths(model)` 递归枚举模型叶子字段（`lru_cache`）。
+4. **环境变量不做手工类型转换**：一律交给 pydantic 的 lax 模式按注解转 `int`/`bool`/`Literal`，
+   转不过去就是启动失败。手写 `bool("false")` 那套只会让「false 变 True」重新出场。
+5. **`extra=forbid` 不变**：分层不放宽校验，`COGLINK__EDGE__NOSUCH=1` 仍然启动失败（CFG-003 同理）。
+6. **`load_*_config` 变成 `load_*_layers().config` 的薄壳**：两条入口不可能给出不同结果
+   （有用例直接比对），P0-03 的既有用例全部原样通过。
+7. **来源与值的一致性有用例兜底**：`test_origins_agree_with_the_effective_value` 断言
+   「标成 env 的字段，值必须真的是 env 给的那个」。防的是「来源记录与合并逻辑各写一遍」——
+   两边分叉比没有来源更糟。
+8. **`MASK` 常量改由 `common/redact.py` 提供**（config 里 `MASK = _REDACT_MASK` 保持导出名），
+   避免「配置掩码」与「日志掩码」两套字符串。
+9. **本包的变异自检**（4 项，全部先红后还原）：`setdefault` 代替覆盖 → env 覆盖用例 +
+   来源一致性用例红；`field_paths` 不递归 → 13 条红；`origin()` 不校验路径 → 未知路径用例红；
+   反转 `LAYER_ORDER` → 层序/覆盖/来源一致性 3 条红。
+
+## 十三、R1 代码审核问题单（`specs/.review-impl-R1-1.md`）整改
+
+9 条全改（4 必须修 + 5 建议修）。共性是同一类错误：**把「状态看起来对」当成「设备能用」**。
+每条都先补能红的用例，再改实现，最后做变异自检（9 项，全部被抓，见文末）。
+
+1. **R1-01 配额淘汰后冷却期外重登**（`enroll.py`）。缺陷：`_purged_state` 放行后仍按
+   `rotate_identity`/`reenroll_required_at` 决定分支，于是不带 `rotate_identity` 的重登落进
+   `_refresh` → 200 `already_registered` + 旧码，库里仍 `enabled=0`、`purged_at` 非空
+   （`09` §3.3 明令禁止的「空成功」）。
+   修法：分流收敛到 `_continue` + `_needs_rotate`，判据加两条——`purged_at` 非空、`enabled=0`
+   一律换码。`_find_by_install` 多取一列 `enabled`。
+2. **R1-02 `install_id` 唯一冲突吞掉换码**。缺陷：并发兜底无条件 `_refresh`，
+   `--force-new` 在并发窗口里拿回旧码、`superseded_by` 仍为 NULL。
+   修法：兜底改调 `_continue`，与预查命中走完全相同的分流——「按重试处理」（`05` §3.1.1）
+   指的是不报错，不是当幂等处理。
+3. **R1-03 `restore` 复活已取代身份**。缺陷：`restore` 无条件 `enabled=1`，换码后的旧记录
+   `install_id=NULL`、`superseded_by` 非空，被恢复后旧 `device_secret` 又能连 WS，
+   违反 `05` §3.1.2(1) 第 6 步「永久 `enabled=0`」。
+   修法：`superseded_by` 非空 → `E_CONFLICT`（`03` §五 没有更贴切的码，`E_DEVICE_NOT_FOUND`
+   语义是「没有这台」且 `retryable=true`，不合适；不新增码）。失败照样写 `result=error` 审计。
+4. **R1-04 `ping` 不刷新 `last_seen_at`**。缺陷：长连接挂过宽限期后该列停在注册时刻，
+   下一次配额淘汰会把它当「最久未连」误踢（S23）。
+   修法：`WsSession` 持有 `Principal`，`ping` 先 `Authenticator.touch()` 落库再回 `pong`
+   （收到 pong 即意味着这一跳已记账）。
+5. **R1-05 旧凭据字段没有定向提示**。缺陷：只靠 `extra=forbid` 报「未知字段」，与 `11` §2.1
+   要求的「已合并为单一 `client_token`，请重新执行 `coglink-client init --token-file`」不符；
+   §七.8 的表述与代码不一致，已一并更正。
+   修法：`_FORBIDDEN_KEYS` 增 `client` 条目（四个旧字段），沿用同一张表、同一段扫描逻辑
+   （顶层与任意嵌套都拦）；补 8 条参数化用例（顶层 4 + `credentials:` 段内 4）。
+6. **R1-06 路由参数名漂移**。`/api/v1/kb/submissions/{submission_id}` 改回 `04` §五原文
+   `{id}`，契约测试同步——原来测试跟着实现改名，反而成了漂移的挡箭牌。
+7. **R1-07 配额淘汰的在线快照在事务外**。缺陷：`_online()` 在写事务前取一次，
+   快照之后建立的连接会被当「不在线」淘汰，违反 S23「当前在线的一律不参与」。
+   修法：快照移进 `_enforce_quota`（即写事务内）取；`ConnectionRegistry` 加 `threading.Lock`
+   （临界区只有几次 dict 操作、不含 `await`），使写线程调用安全。
+8. **R1-08 启动不建 knowledge 库**。缺陷：`CenterRuntime.start` 只迁移 forward/admin，
+   `04` §8.6「空库首次启动执行 schema v1」对第三库不成立；`test_db_001` 逐库直调迁移器，
+   产品启动少接一个库它照样绿。
+   修法：启动建三库（knowledge 只建库、不建写队列，P3 接入）；补**启动级**用例，
+   走真实 lifespan 断言三个文件都在、`schema_version=1`、表集合一致。
+9. **R1-09 并发兜底未被覆盖**。补两条：带 `rotate_identity` 时兜底必须换码；不带时兜底仍是
+   幂等（反向守护，防止「一律换码」修过头）。复现方式是把**下一次**预查打成未命中——
+   第一版夹具把「第一次」预查打成未命中，结果跳过的是前置请求，兜底分支根本没跑到，
+   变异自检当场发现该用例抓不住 R1-02，已改为按需武装。
+
+**变异自检（9 项 / 9 抓）**：`purged_at` 不参与换码判定 → R1-01 用例红；兜底无条件 `_refresh`
+→ R1-02 红；兜底一律 `_rotate` → R1-09 反向用例红；`restore` 不查 `superseded_by` → R1-03 红；
+`ping` 不 `touch` → R1-04 红；`client` 禁用键置空 → R1-05 红（4 条）；路由改回 `{submission_id}`
+→ R1-06 红；事务内不看在线的 → R1-07 红；`start()` 不迁移 knowledge → R1-08 红。
+备份仍放仓库内 `.mut-backup/`，逐文件 sha256 复核还原后删除。

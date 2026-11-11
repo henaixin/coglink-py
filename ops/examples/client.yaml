@@ -1,0 +1,38 @@
+# CogLink 控制端配置样例（`11` §2.1 原文）
+# 安装位置：~/.config/coglink/client.yaml（0600）
+version: 1
+client:
+  id: "client-home"
+  name: "corerain-laptop"
+
+center:
+  ws_url: "wss://coglink.example.com/ws/v1/client"
+  api_url: "https://coglink.example.com/api/v1"
+  tls_verify: true
+  connect_timeout_ms: 10000
+  reconnect_min_ms: 1000
+  reconnect_max_ms: 60000
+
+credentials:
+  # 控制端只有这一个凭据：WS 注册（role=client）与 /api/v1/kb/* 共用同一个值
+  client_token_ref: "keyring:coglink/client-token"   # 或直接写 token: "<值>"，见下方说明
+  token_store: "keyring"        # keyring | file | inline
+
+knowledge:
+  node_id: "node-home"          # 必须等于 center 侧 principal(role=client).entity_id；不一致则启动失败
+  workspace: "~/.local/state/coglink/workspace"
+  state_dir: "~/.local/state/coglink"
+  ignore_file: ".coglinkignore"        # 快照忽略规则，只影响「未提交增量」判定
+  version_check_timeout_ms: 5000
+  download_timeout_ms: 60000
+  max_bundle_mb: 200
+  max_file_mb: 5
+
+tasks:
+  heartbeat_interval_ms: 30000
+  deadline_ms: 1800000
+  stale_ttl_ms: 65000
+
+logging:
+  level: "info"
+  file: "~/.local/state/coglink/logs/client.log"

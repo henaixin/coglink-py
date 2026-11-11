@@ -1,0 +1,91 @@
+"""center 进程装配：一个 FastAPI app + 一个运行时（`04` §8.4 同进程默认部署）。
+
+本轮挂两个 WS 端点、`POST /api/v1/edge/enroll` 与三个 Admin 设备身份端点
+（`reset`/`restore`/`purge`）。其余 `/api/v1/*` 与 `/admin` 按轮次逐步接入；
+`/openapi.json`、`/docs` 属 R4（`specs/R1-P0P1.md` §3），这里显式关掉，避免多出契约外的路由。
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, Response
+
+from coglink import __version__
+from coglink.center.admin.audit import AdminAudit, IdempotencyStore
+from coglink.center.admin.auth import AdminAuthenticator
+from coglink.center.admin.identity import DeviceAdminService, build_identity_router
+from coglink.center.forward.auth import Authenticator
+from coglink.center.forward.enroll import EnrollService, QuotaPolicy, build_enroll_router
+from coglink.center.forward.ws import build_router
+from coglink.center.http import request_id_of
+from coglink.center.runtime import CenterRuntime
+from coglink.common.config import CenterConfig
+from coglink.common.log import bind_context
+
+
+def _quota_policy(config: CenterConfig) -> QuotaPolicy:
+    """`11` §2.2 的 `edge.*` 五个键原样投影——不在实现里另立默认值。"""
+    edge = config.edge
+    return QuotaPolicy(
+        max_devices=edge.max_devices,
+        mode=edge.eviction,
+        grace_hours=edge.eviction_grace_hours,
+        cooldown_hours=edge.eviction_cooldown_hours,
+        batch_limit=edge.purge_batch_limit,
+    )
+
+
+def create_app(config: CenterConfig) -> FastAPI:
+    """按配置装配 app。库的打开与迁移发生在 lifespan 里，不在构造期。"""
+    runtime = CenterRuntime(config)
+    enroll = EnrollService(
+        runtime.forward_writer,
+        quota=_quota_policy(config),
+        registry=runtime.registry,
+    )
+    audit = AdminAudit(runtime.admin_writer)
+    idempotency = IdempotencyStore(runtime.admin_writer)
+    device_admin = DeviceAdminService(
+        forward=runtime.forward_writer,
+        audit=audit,
+        registry=runtime.registry,
+        purge_batch_limit=config.edge.purge_batch_limit,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        await runtime.start()
+        try:
+            yield
+        finally:
+            await runtime.close()
+
+    app = FastAPI(
+        title="coglink-center",
+        version=__version__,
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
+
+    @app.middleware("http")
+    async def _bind_request_id(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """`08` §八「排障优先按 `request_id` 串联」：把入口 ID 绑进日志上下文。
+
+        绑定放在最外层中间件，业务代码里任何一条日志都自动带 `request_id`——
+        要求 17 个工具、48 条路由各自记得传，是不现实的。
+        """
+        with bind_context(request_id=request_id_of(request)):
+            return await call_next(request)
+
+    app.include_router(build_router(Authenticator(runtime.forward_writer), runtime.registry))
+    app.include_router(build_enroll_router(enroll))
+    app.include_router(
+        build_identity_router(AdminAuthenticator(runtime.admin_writer), device_admin, idempotency)
+    )
+    return app

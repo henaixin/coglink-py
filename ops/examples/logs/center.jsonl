@@ -1,0 +1,6 @@
+{"ts":"2026-11-11T09:15:22.418Z","level":"info","component":"center","message":"数据库迁移完成","path":"/var/lib/coglink/forward.db","versions":[1]}
+{"ts":"2026-11-11T09:15:22.690Z","level":"info","component":"center","request_id":"req-01JC9Z3M8Q7V6K5T4R3S2P1N0M","message":"设备登记完成","device_id":"dev-8f14e45fceea167a5a36dedd4bea2543","device_code":"edge-7K3M9Q2V","status":"registered"}
+{"ts":"2026-11-11T09:15:41.002Z","level":"info","component":"center","message":"WS 注册成功","request_id":"req-01JC9Z4A1B2C3D4E5F6G7H8J9K","device_id":"dev-8f14e45fceea167a5a36dedd4bea2543","entity_id":"dev-8f14e45fceea167a5a36dedd4bea2543","client_version":"1.0.0"}
+{"ts":"2026-11-11T09:16:03.517Z","level":"info","component":"center","request_id":"req-01JC9Z5C7D8E9F0G1H2J3K4L5M","message":"管理操作已留痕","action":"edge.device.reset","result":"ok","resource_id":"dev-8f14e45fceea167a5a36dedd4bea2543"}
+{"ts":"2026-11-11T09:16:03.941Z","level":"warning","component":"center","request_id":"req-01JC9Z5N6P7Q8R9S0T1V2W3X4Y","code":"E_DEVICE_RESET","message":"WS 注册被拒","role":"edge","entity_id":"dev-8f14e45fceea167a5a36dedd4bea2543"}
+{"ts":"2026-11-11T09:16:20.176Z","level":"warning","component":"center","request_id":"req-01JC9Z6Z8A9B0C1D2E3F4G5H6J","code":"E_EDGE_TOKEN","message":"设备登记被拒","install_id":"6f1c8f0e-9a1c-4bd4-9a55-3f2f2b7c1a10","client_version":"1.0.0"}

@@ -1,0 +1,147 @@
+"""Admin 设备身份端点的线上模型（`04` §7.3/§7.5，`11` §6.5/§6.6）。
+
+纯模型、无处理逻辑：入参校验在这里（`older_than_days >= 1`、`reason` 必填），
+落库与判定在 `center.admin.identity`。
+
+`state` 是**推导值，不是列**（`11` §6.6）：`purged_at` → `reenroll_required_at` → `enabled`
+的先后顺序就是 `05` §3.3 的判定顺序，实现里不得新增第四个字段来表达它。
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+__all__ = [
+    "AdminRole",
+    "DeviceResetRequest",
+    "DeviceResetResponse",
+    "DeviceRestoreResponse",
+    "DeviceState",
+    "PurgeAffected",
+    "PurgeRequest",
+    "PurgeResponse",
+    "RESET_NOTE",
+]
+
+#: 原因字段的长度上限：审计要留得住一句话，又不能让 detail 撑爆审计表。
+MAX_REASON_LENGTH = 500
+
+
+#: `04` §7.4 的三个角色；`11` §3.1 的 `admin_user.role` / `admin_token.role` 同值域。
+class AdminRole(StrEnum):
+    VIEWER = "viewer"
+    OPERATOR = "operator"
+    ADMIN = "admin"
+
+
+#: `11` §6.5 的响应里那句 note 逐字照抄——现场靠它理解「下次注册会怎样」。
+RESET_NOTE = "该设备下次注册将收到 E_DEVICE_RESET；重新申领后生成新设备码，本记录标记 superseded_by"
+
+#: `05` §3.1.2(3)：restore 保留原 `device_secret`，所以设备不需要重装。
+RESTORE_NOTE = (
+    "已清空 enabled/purged_at/purge_reason/reenroll_required_at；原 device_secret 仍然有效"
+)
+
+
+class DeviceState(StrEnum):
+    """`11` §6.6：`state` 的四个取值，按文档给出的推导顺序排列。"""
+
+    ACTIVE = "active"
+    RESET_REQUIRED = "reset_required"
+    DISABLED = "disabled"
+    PURGED = "purged"
+
+
+class DeviceResetRequest(BaseModel):
+    """`11` §6.5：`{"reason": "..."}`。空原因按 `E_INVALID_PARAMS` 拒绝（`04` §7.5 第 3 条）。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    reason: str = Field(min_length=1, max_length=MAX_REASON_LENGTH)
+
+
+class DeviceResetResponse(BaseModel):
+    """`11` §6.5 的回执，字段与顺序照抄。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    device_id: str
+    device_code: str
+    reenroll_required_at: str
+    ws_disconnected: bool
+    note: str = RESET_NOTE
+
+    def to_wire(self) -> dict[str, object]:
+        return self.model_dump(mode="json", exclude_none=True)
+
+
+class DeviceRestoreResponse(BaseModel):
+    """`restore` 的回执。
+
+    `11` 只给了 `reset` 与 `purge` 的样例，没有 `restore` 的形状；这里取最小实现
+    （`device_id` + `device_code` + 恢复后的 `state` + note），记在 `IMPLEMENTATION-NOTES.md`。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    device_id: str
+    device_code: str
+    state: DeviceState
+    note: str = RESTORE_NOTE
+
+    def to_wire(self) -> dict[str, object]:
+        return self.model_dump(mode="json", exclude_none=True)
+
+
+class PurgeRequest(BaseModel):
+    """`11` §6.6 的清理请求。
+
+    四个取值不是随便定的：
+    - `older_than_days >= 1`：不接受「清全部」，没有时间条件就不给执行；
+    - `state` 默认只清 `active`：想清 `disabled`/`reset_required` 必须显式传；
+    - `dry_run` 默认 `true`：文档要求「先看清单再执行」，缺省值只能落在安全的一侧；
+    - `cursor`：`11` §6.6 的响应给了 `next_cursor`，但没写它从哪里传回来。这里作为可选请求
+      字段接收（口径记在 `IMPLEMENTATION-NOTES.md`），值就是上一页最后一台的 `device_id`。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    older_than_days: int = Field(ge=1)
+    state: list[DeviceState] = Field(default_factory=lambda: [DeviceState.ACTIVE], min_length=1)
+    reason: str = Field(min_length=1, max_length=MAX_REASON_LENGTH)
+    dry_run: bool = True
+    cursor: str | None = Field(default=None, max_length=64)
+
+
+class PurgeAffected(BaseModel):
+    """`11` §6.6 的 `affected` 项：页面直接显示 `days_since_seen`，不让人自己减日期。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    device_code: str
+    last_seen_at: str | None
+    days_since_seen: int
+
+
+class PurgeResponse(BaseModel):
+    """清理回执。`purged` 只在 `dry_run=false` 时出现，`matched` 无论是否 dry_run 都给。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    dry_run: bool
+    matched: int
+    affected: list[PurgeAffected] = Field(default_factory=list)
+    skipped_online: int = 0
+    purged: int | None = None
+    truncated: bool = False
+    next_cursor: str | None = None
+
+    def to_wire(self) -> dict[str, object]:
+        """`11` §6.6 的样例里 `last_seen_at` 与 `next_cursor` 都显式给 `null`，不能按 `exclude_none`
+        抹掉；只有 `purged` 是「`dry_run=false` 才出现」的字段，未执行时整键不出现。"""
+        payload = self.model_dump(mode="json")
+        if self.purged is None:
+            payload.pop("purged", None)
+        return payload
