@@ -15,6 +15,10 @@
 
 **不做的**：不自动重连（`reconnect` 由调用方决定要不要重连一条**新**连接）、
 不补传、不重试任务。
+
+**TLS**：`tls_verify=false` 时只在 `wss://` 下构造关闭校验的 `SSLContext`。
+`websockets` 对 `ws://` 传 `ssl=` 会直接抛 `ValueError: ssl argument is incompatible
+with a ws:// URI`——本机联调用的就是 `ws://`，这条组合必须有兜底（G-1）。
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import ssl
 from collections.abc import Mapping
 from typing import Final
 
@@ -332,9 +337,29 @@ def _client_version() -> str:
     return __version__
 
 
+def ssl_context_for(ws_url: str, tls_verify: bool) -> ssl.SSLContext | None:
+    """按 `ws_url` 的 scheme 决定要不要自带 `SSLContext`（G-1）。
+
+    - `ws://`：**永远**返回 `None`。`websockets` 收到 `ws://` + `ssl=` 会抛
+      `ValueError: ssl argument is incompatible with a ws:// URI`——本机联调就是
+      `ws://`，以前无条件传 `ssl=` 会让任何 `tls_verify: false` 的配置直接崩在启动。
+    - `wss://` + `tls_verify: true`：`None`，用库默认校验（`05` §二 末条：默认不允许
+      关闭校验）。
+    - `wss://` + `tls_verify: false`：返回关掉校验的上下文，并记一条告警。
+    """
+    if not ws_url.lower().startswith("wss://"):
+        return None
+    if tls_verify:
+        return None
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    logger.warning("已按配置关闭 center TLS 证书校验（center.tls_verify=false）")
+    return context
+
+
 async def connect(config: ClientConfig) -> tuple[ClientRuntime, SingleWriter]:
     """建一条已注册的连接，返回运行时与写者（调用方负责关）。"""
-    import ssl as _ssl
     from pathlib import Path
 
     from coglink.common.db import Database
@@ -346,20 +371,17 @@ async def connect(config: ClientConfig) -> tuple[ClientRuntime, SingleWriter]:
     writer = SingleWriter(database, name="coglink-client-tasks")
     await writer.start()
 
-    ssl_context: _ssl.SSLContext | None = None
-    if not config.center.tls_verify:
-        # `05` §二 末条：默认不允许关闭证书校验。给一个明确的出口，但记为告警。
-        ssl_context = _ssl.create_default_context()
-        ssl_context.check_hostname = False
-        ssl_context.verify_mode = _ssl.CERT_NONE
-        logger.warning("已按配置关闭 center TLS 证书校验（center.tls_verify=false）")
-
-    connection = await websockets.connect(
-        config.center.ws_url,
-        ssl=ssl_context,
-        open_timeout=config.center.connect_timeout_ms / 1000,
-        ping_interval=None,
-    )
+    ssl_context = ssl_context_for(config.center.ws_url, config.center.tls_verify)
+    url = config.center.ws_url
+    timeout = config.center.connect_timeout_ms / 1000
+    # `ssl` 只在 wss:// + tls_verify=false 时才出现：ws:// 传这个关键字是 websockets
+    # 的非法组合（G-1）。
+    if ssl_context is None:
+        connection = await websockets.connect(url, open_timeout=timeout, ping_interval=None)
+    else:
+        connection = await websockets.connect(
+            url, ssl=ssl_context, open_timeout=timeout, ping_interval=None
+        )
     # `websockets` 的连接收发 str/bytes，不是 `FrameSocket`；适配在这一层做，
     # 让 `ClientWs` 只认协议、不认库（与 edge 入口同构）。
     runtime = ClientRuntime(config, socket=WebsocketsAdapter(connection), writer=writer)
@@ -382,4 +404,5 @@ __all__ = [
     "ClientRuntimeError",
     "connect",
     "dump",
+    "ssl_context_for",
 ]
