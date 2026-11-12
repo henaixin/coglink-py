@@ -134,7 +134,31 @@ class LocalTaskStore:
 
         return await self._writer.transaction(work)
 
-    # ---------------------------------------------------------------- 读
+    async def revise_timeout_unknown(
+        self, task_id: str, status: str, *, now: datetime | None = None
+    ) -> bool:
+        """把盘上的 `timeout_unknown` 修正为真实终态（D-2，断线重连后对齐）。
+
+        `mark_status()` 恪守「终态只写一次」，因此**修正不了**任何已终态的行——这正是
+        断线重连场景的死结：本地先写 unknown，center 后来跑完了，真实结论写不回去。
+
+        这里开一个**唯一且极窄**的口子：只允许 `timeout_unknown → 非 unknown 的终态`。
+        理由是这个状态本身就表示「当时的结论不完整」，它不是 edge 给出的结果，
+        而是本地在断线时被迫下的推断；一旦有真实结果到达，推断就该让位。
+        别的终态（`succeeded` / `failed` / `cancelled`）**依旧一律不可覆盖**，
+        `WHERE status = 'timeout_unknown'` 就是这条边界的实现。
+        """
+        moment = to_rfc3339(now or utc_now())
+
+        def work(conn: sqlite3.Connection) -> bool:
+            updated = conn.execute(
+                "UPDATE local_task SET status = ?, updated_at = ?"
+                " WHERE task_id = ? AND status = 'timeout_unknown'",
+                (status, moment, task_id),
+            ).rowcount
+            return updated > 0
+
+        return await self._writer.transaction(work)
 
     async def get(self, task_id: str) -> LocalTask | None:
         row = await self._writer.fetch_one("SELECT * FROM local_task WHERE task_id = ?", (task_id,))
