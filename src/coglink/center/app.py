@@ -20,6 +20,7 @@ from coglink.center.forward.auth import Authenticator
 from coglink.center.forward.enroll import EnrollService, QuotaPolicy, build_enroll_router
 from coglink.center.forward.hub import ForwardHub
 from coglink.center.forward.tasks import TaskManager
+from coglink.center.forward.watchdog import Watchdog
 from coglink.center.forward.ws import build_router
 from coglink.center.http import request_id_of
 from coglink.center.runtime import CenterRuntime
@@ -51,6 +52,11 @@ def create_app(config: CenterConfig) -> FastAPI:
     idempotency = IdempotencyStore(runtime.admin_writer)
     task_manager = TaskManager(runtime.forward_writer, runtime.registry)
     forward_hub = ForwardHub(runtime.forward_writer, runtime.registry, task_manager)
+    watchdog = Watchdog(
+        runtime.forward_writer,
+        runtime.registry,
+        interval_seconds=config.tasks.watchdog_interval_seconds,
+    )
     device_admin = DeviceAdminService(
         forward=runtime.forward_writer,
         audit=audit,
@@ -62,8 +68,13 @@ def create_app(config: CenterConfig) -> FastAPI:
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await runtime.start()
         try:
+            # 重启恢复先于扫描循环：上一进程留下的在飞任务必须先收敛成 unknown，
+            # 否则第一轮 sweep 会把它们当成「刚静默」的任务重新计时。
+            await watchdog.recover_after_restart()
+            watchdog.start()
             yield
         finally:
+            await watchdog.stop()
             await runtime.close()
 
     app = FastAPI(

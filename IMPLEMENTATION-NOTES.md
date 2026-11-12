@@ -630,3 +630,51 @@
   `last_progress_at` 判定，本包不提前引入判死逻辑；④ 真实 MCP 工具面与 `local_task` 分别
   在 P2-07 / P2-04；⑤ 会话完全不存在时 `task.device_id` 为空串（无法解析）。
 
+
+## 十七、R2-P2 / P2-03：判死 watchdog 与重启恢复
+
+- **不新增表、不新增列、不新增迁移**（关键，写在这里防回归）。`11` §3.2 的 `task` 表
+  没有 `stale_ttl_ms` 列，也没有独立监察表——在飞状态本身就是监察行。第一版实现曾引入
+  `JOIN task_meta` 取 `stale_ttl_ms`，属于偷偷加 schema，已整体重写。
+- **判死阈值与扫描间隔是两个东西**，分开写：
+  - `WATCHDOG_INTERVAL_SECONDS = 5`（`04` §2.1「每 5 秒」）只是**扫的节奏**，来自配置
+    `center.tasks.watchdog_interval_seconds`（默认 5），循环读配置，不硬编码；
+  - `REVIEW_WINDOW = timedelta(seconds=10)`（§5 第 7 条裁定）是**判死阈值**，是常量。
+    旧系统的 `ttl / 6 × 2` 明确不复刻。
+- **「最后一次活跃时刻」三列择一**：`last_progress_at` → `dispatched_at` → `created_at`。
+  这就是「长任务有心跳不被误杀」的实现面（TASK-007）：判据是「距最后一次活跃多久」，
+  不是「任务跑了多久」。`expires_at` 只表达 `created_at + deadline_ms` 的绝对上限，
+  **不是判死判据**，本轮也未参与召回过滤。
+- **S6 召回与复核分离**：`recall()` 只查「哪些还在飞」（`status IN (...)`），不在 SQL 里
+  做时间过滤——三列择一是 `COALESCE`，放进 SQL 既走不了索引也表达不了「各自阈值」。
+  判据留给 `review()`。**没有**为通过测试在 SQL 里加 `expires_at < now` 之类的粗筛。
+- **S5 条件更新**：`UPDATE ... WHERE task_id = ? AND status IN (在飞三态)`，`rowcount == 0`
+  就直接走开，不重复下发取消、不重复写审计（TASK-006 用同刻两次 `condemn()` 证明）。
+- **四步顺序**（`01` §五/§13、`06` S4）：条件更新 → `control(cancel)` 下发 → 写审计 →
+  收尾。`_audit()` 返回 `False` 时任务**不进** `sweep()` 的返回值，等于「本轮没算收尾」，
+  行保留、下一轮重来（TASK-005）。
+- **「删监察行」本轮的落法**：`task` 行本身是审计资产（`tasks.task_metadata_retention_days`
+  默认 30 天），所以第 4 步**不物理删行**，而是把「审计已落」这件事记成
+  `task_event(watchdog_audit)`；下一轮 `recall()` 天然查不到终态行，等于监察行已摘除。
+  与 `04` §2.1 的字面「删监察行」语义对齐、实现上不删审计资产。`has_audit()` 提供幂等判据。
+- **判死只由 watchdog 与测试夹具触发**（§5 第 2 条）：watchdog 不暴露任何 HTTP/MCP 入口；
+  `sweep(now=...)` 的时间由调用方传入，测试因此断言的是「哪个时刻判死」而不是「等了多久」。
+- **重启恢复走另一条事件名**：`recover_after_restart()` 写 `restart_unknown`，**不写**
+  `verdict` / `watchdog_audit`、**不下发**取消。这样事后看审计能分清「被重启收敛」与
+  「被 watchdog 判死」。收敛只认 `timeout_unknown + E_TASK_UNKNOWN`，**不标 failed、
+  不自动重试**（`E_TASK_UNKNOWN` 的 `retryable` 恒为 `false`）。
+- **接线位置（本轮裁定）**：接在 `center/app.py` 的 lifespan 里，顺序固定为
+  `runtime.start()` → `recover_after_restart()` → `watchdog.start()` → `yield` →
+  `watchdog.stop()` → `runtime.close()`。恢复必须早于扫描循环：否则第一轮 sweep 会把
+  上一进程留下的行按「刚静默」重新计时。`run()` 不包含恢复逻辑，就为了不让两条路径混在一起。
+- **循环的失败语义**：单个 `asyncio.Task`，`start()` 幂等（重复调用只有一个循环）；
+  单轮 `sweep()` 抛任何异常只记日志、下一轮继续（否则一次库抖动会让整个进程再也不判死，
+  所有在飞任务永久滞留、`unknown` 永远不会出现）；`stop()` 取消并 `contextlib.suppress`
+  掉 `CancelledError`。一个任务一个 `transaction()`，不在写队列里 `await` 别的任务。
+- **本包没有新增**：WS 消息类型、错误码、配置键（`watchdog_interval_seconds` 早已存在）、
+  HTTP 路由、迁移、依赖。取消不下发给 Agent 侧，也不加 `notifications/cancelled`。
+- **已知限制（登记，不抢跑）**：① 判死后「设备侧进程是否真的停了」只能靠 `control(cancel)`
+  请求，进程树终止属 P5-02；② 会话已不在时判死照常进行、只是无处下发取消；
+  ③ 召回一次取全部在飞任务，未加分页/批量上限——在飞任务量级由 `tasks` 与 watchdog
+  间隔共同约束，R2 不做；④ 进程崩溃前的 `running` 任务在重启后无法区分「已执行完成但
+  回包丢失」与「未执行」，统一按 unknown 处理正是规格要求，不做推测性降级。
