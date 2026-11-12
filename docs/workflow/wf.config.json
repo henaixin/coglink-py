@@ -20,7 +20,7 @@
         "bash",
         "docs/workflow/seat-dsh.sh"
       ],
-      "timeoutMs": 1800000
+      "timeoutMs": 3600000
     },
     "accept": {
       "adapter": "cli",
@@ -28,7 +28,7 @@
         "bash",
         "docs/workflow/seat-pi.sh"
       ],
-      "timeoutMs": 1800000
+      "timeoutMs": 3600000
     },
     "docs": {
       "adapter": "human"
