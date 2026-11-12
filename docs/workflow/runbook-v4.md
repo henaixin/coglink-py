@@ -566,6 +566,14 @@ C 级（需人判断）—— 标「待人工」，写清人该看哪里、看�
 【本轮专项，逐项给结论，一条不许省】
 <把 §2.2 表里本轮 P7 栏抄进来>
 
+【本仓库的测试命令，先照着跑】
+所有 pytest 都必须带 TMPDIR，且目录要先建出来：
+  mkdir -p .review-tmp/acc
+  TMPDIR=$PWD/.review-tmp/acc .venv/bin/python -m pytest -q <nodeid>
+默认 /tmp 是 10M 的 tmpfs，会让 TOK-026 这类用例以
+「sqlite3.OperationalError: unable to open database file / database or disk is full」假失败。
+那是环境问题，不是产品缺陷；换 TMPDIR 重跑即可，不要因此判某条用例失败。
+
 【固定题】
 从零按 07 §2.2 的命令跑一遍，第一个卡住新人的地方是什么？贴原文报错。
 
