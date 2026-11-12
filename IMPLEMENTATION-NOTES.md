@@ -760,3 +760,44 @@
   （`tcp_probe` 在 P2-06，`http_request` / `exec` / `ssh_exec` 属后续轮次）；
   ② 不重连、不补传（P5-03）；③ `control` 帧不执行取消（P5-02）；④ edge 侧不判
   `env` 分句（§5：`ljb_connect` 的 `env` 本轮不分句）。
+
+## 二十、R2-P2 / P2-06：`tcp_probe` 动作
+
+- **「连不上」是成功执行的动作结果，不是动作失败。** `11` §8.4 末句是这一包的总纲：
+  「连接失败是成功执行的动作结果，不是 MCP 工具错误；除非参数非法或设备不可用」。
+  因此分三类，判据写在 `outcome` 上而不是只看 `connected`：
+  | 情形 | outcome | data / error |
+  |---|---|---|
+  | 握手成功 | `succeeded` | `{host, port, connected: true, latency_ms}` |
+  | 握手失败（拒绝 / 不可达 / 名字解析失败 / 超时） | `succeeded` | `{…, connected: false, latency_ms, error_code}` |
+  | 参数非法 | `failed` | `error.code = E_INVALID_PARAMS` |
+  「只看 `connected`」的测试会漏掉把失败抛成异常的那类错误，每个分支都同时断言两者。
+- **输出键只有三个（+host/port）**，`11` §8.4 写死，不夹带。`host`/`port` 是回显，
+  让上层不用自己拼回去；`test_success_payload_has_exactly_the_three_keys` 钉住键集。
+- **`timeout_ms` 与 `deadline_ms` 是两个不同的预算，没有混用。** 前者是我们给这一次
+  握手的时间（默认 3000，上限 `MAX_TIMEOUT_MS = 60000`），超了结果是「不通」；
+  后者是 center 给整个任务的期限，超了任务变 unknown（P2-03 watchdog 管）。
+  handler **不读** `deadline_ms`——替它解释会把两层超时搅在一起。
+- **`error_code` 复用已有码，不新增**（§3 越界清单）：超时 → `E_TTL_EXCEED`；
+  名字解析失败 → `E_DEVICE_NOT_FOUND`；拒绝/不可达/其它 → `E_UNAVAILABLE`。
+  这三条都只描述**原因类别**，连通与否由 `connected` 表达，两者不冲突。
+- **超时必须有独立证据。** 最初只用黑洞地址判 `E_TTL_EXCEED`，但「快速不可达」
+  和「真超时」会得到同一个码——等于没测到超时。实测本机两种地址的行为后
+  （`192.0.2.1:80` / `10.255.255.1:80` 均 `TimeoutError` ≈150ms；
+  `127.0.0.1:9` 为 `ConnectionRefusedError` ≈0.25ms），补了两条对照：
+  `test_timeout_path_is_a_real_timeout_not_a_fast_refusal`（耗时下界 ≥190ms）与
+  `test_refusal_path_is_fast_and_carries_a_different_code`（毫秒级 + 不同码）。
+- **收尾失败不改结论**：`writer.wait_closed()` 在对端 RST 时抛 `OSError`，此时握手
+  已成功，只记 debug 日志。`CancelledError` 不在 `OSError` 里，取消照常上抛
+  （`test_cancellation_propagates`）。
+- **只测握手**：连上就立刻 close，不发应用层数据、不做 TLS。`test_probe_closes_the_connection_immediately`
+  用真实 server 从对端读到 EOF 来证明，而不是断言我们自己调了 `close()`。
+- **handler 从不抛异常**（与 `Runner.handle()` 契约一致）；唯一例外是
+  `CancelledError`，它属于取消语义，得让车道/runner 收尾。
+- **覆盖率**：`actions/tcp_probe.py` 98%（门槛 85%；`protocol` / `knowledge` / `runner`
+  才是 90%）。唯一未覆盖行 160 是 `_classify` 的 `return` 兜底分支（未知异常类型），
+  由 `assert` 语义保证不可达时也有返回值，未为凑数造一个假异常类型。
+- **本包没有新增**：错误码、WS 消息类型、配置键、依赖、HTTP 路由、车道表项
+  （`tcp_probe` 在 P2-05 已登记 FAST）。**未实现** `http_request` / `exec` / `ssh_exec`
+  ——`ActionRegistry` 里没有它们，调用会明确回 `E_TASK_NOT_STARTED`（TASK-017），
+  不挂空壳。
