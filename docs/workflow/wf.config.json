@@ -1,10 +1,10 @@
 {
   "roles": {
     "spec":        { "adapter": "human" },
-    "spec_review": { "adapter": "human" },
+    "spec_review": { "adapter": "cli", "cmd": ["bash", "docs/workflow/seat-pi.sh"], "timeoutMs": 900000 },
     "implement":   { "adapter": "human" },
     "code_review": { "adapter": "human" },
-    "accept":      { "adapter": "human" },
+    "accept":      { "adapter": "cli", "cmd": ["bash", "docs/workflow/seat-pi.sh"], "timeoutMs": 1800000 },
     "docs":        { "adapter": "human" }
   }
 }
