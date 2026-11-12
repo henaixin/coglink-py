@@ -18,6 +18,8 @@ from coglink.center.admin.auth import AdminAuthenticator
 from coglink.center.admin.identity import DeviceAdminService, build_identity_router
 from coglink.center.forward.auth import Authenticator
 from coglink.center.forward.enroll import EnrollService, QuotaPolicy, build_enroll_router
+from coglink.center.forward.hub import ForwardHub
+from coglink.center.forward.tasks import TaskManager
 from coglink.center.forward.ws import build_router
 from coglink.center.http import request_id_of
 from coglink.center.runtime import CenterRuntime
@@ -47,6 +49,8 @@ def create_app(config: CenterConfig) -> FastAPI:
     )
     audit = AdminAudit(runtime.admin_writer)
     idempotency = IdempotencyStore(runtime.admin_writer)
+    task_manager = TaskManager(runtime.forward_writer, runtime.registry)
+    forward_hub = ForwardHub(runtime.forward_writer, runtime.registry, task_manager)
     device_admin = DeviceAdminService(
         forward=runtime.forward_writer,
         audit=audit,
@@ -83,7 +87,9 @@ def create_app(config: CenterConfig) -> FastAPI:
         with bind_context(request_id=request_id_of(request)):
             return await call_next(request)
 
-    app.include_router(build_router(Authenticator(runtime.forward_writer), runtime.registry))
+    app.include_router(
+        build_router(Authenticator(runtime.forward_writer), runtime.registry, forward_hub)
+    )
     app.include_router(build_enroll_router(enroll))
     app.include_router(
         build_identity_router(AdminAuthenticator(runtime.admin_writer), device_admin, idempotency)

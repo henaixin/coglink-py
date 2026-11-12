@@ -28,6 +28,18 @@ def _register(ws: WebSocketTestSession, frame: dict[str, object]) -> dict[str, o
     ws.send_json(frame)
     reply = ws.receive_json()
     assert isinstance(reply, dict)
+    # R2 起 `role=client` 注册成功后，center 会紧接着下发一帧全量 `peers`（`05` §二）。
+    # 这组 R1 用例只验 register / ping / 错误帧，把新帧读掉并断言形状，避免它被误当成
+    # 后续那一帧。这是新增断言，不是放宽任何一条既有断言。
+    if (
+        frame.get("role") == "client"
+        and reply.get("type") == "registered"
+        and reply.get("ok") is True
+    ):
+        peers = ws.receive_json()
+        assert isinstance(peers, dict)
+        assert peers["type"] == "peers"
+        assert isinstance(peers["devices"], list)
     return reply
 
 

@@ -1,7 +1,8 @@
-"""两个 WS 端点的注册、心跳与错误帧（`05` §一~§三；P1-04）。
+"""两个 WS 端点的注册、心跳、错误帧与业务分派（`05` §一~§三；P1-04 + R2）。
 
-本轮只处理两类入站消息：`register` 与 `ping`。其余类型（包括 `task` 等已知业务类型）
-一律回 `error` 帧，**不静默忽略**（`05` §一.5）；业务处理属 R2。
+`register` / `ping` 的处理链路保持 R1 原样；其余入站帧统一交给 `ForwardHub.dispatch`
+分派（`05` §一.5 的「不能静默忽略」仍然成立：分派不了就回 `error` 帧）。
+注册成功后中心端按角色下发 `peers` / `peers_update`，连接结束时回调 `on_offline`。
 
 拒绝口径：WS 的凭据在首帧 `register` 里，握手阶段没有可判的东西，因此「401」表达为
 `registered(ok=false, error.code=E_AUTH_UNAUTHORIZED)` + `close(1008)`，与 `05` §3.2 的
@@ -18,6 +19,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ValidationError
 
 from coglink.center.forward.auth import Authenticator, Principal
+from coglink.center.forward.hub import ForwardHub
 from coglink.center.forward.registry import ConnectionRegistry
 from coglink.center.http import params_error
 from coglink.common.errors import CogLinkError
@@ -85,30 +87,39 @@ class WsSession:
         endpoint_role: WsRole,
         authenticator: Authenticator,
         registry: ConnectionRegistry,
+        hub: ForwardHub,
     ) -> None:
         self._websocket = websocket
         self._endpoint_role = endpoint_role
         self._authenticator = authenticator
         self._registry = registry
+        self._hub = hub
 
     async def run(self) -> None:
         await self._websocket.accept()
         entity_id: str | None = None
+        principal: Principal | None = None
         try:
             principal = await self._register()
             if principal is None:
                 return
             entity_id = principal.entity_id
-            self._registry.add(entity_id, self._websocket)
+            # `role` 一并登记：`peers_update` 广播与 `connect_request` 转发都按角色找连接。
+            self._registry.add(entity_id, self._websocket, role=principal.role)
             # 会话期间的每一条日志都带 `device_id` / `entity_id`：`08` §八 要按它把
             # 「哪台设备的哪次重连」串起来，事后补是补不出来的。
             with bind_context(device_id=entity_id, role=str(principal.role)):
+                await self._hub.on_online(principal, self._websocket)
                 await self._serve(principal)
         except WebSocketDisconnect:
             return
         finally:
+            # 先把连接从表里摘掉，再回调 on_offline：这样 `_device_rows()` 算出来的
+            # `online` 已经是掉线后的值，`peers_update` 不会把刚断开的设备报成在线。
             if entity_id is not None:
                 self._registry.remove(entity_id, self._websocket)
+            if principal is not None and entity_id is not None:
+                await self._hub.on_offline(principal, self._websocket)
 
     # ---------------------------------------------------------------- 注册
 
@@ -235,13 +246,14 @@ class WsSession:
                 await self._close(CLOSE_POLICY_VIOLATION)
                 return
 
-            label = message_type if isinstance(message_type, str) else ""
-            await self._send_error(
-                ErrorCode.E_INVALID_PARAMS,
-                request_id,
-                f"当前不接受的消息类型：{label or '<missing>'}",
-                details={"type": label},
-            )
+            # 业务帧统一交给 hub：它按「角色 + type」决定转发/落库/回执，或抛出
+            # CogLinkError 让我们回 `error` 帧。分派逻辑不放在 WsSession 里，帧边界
+            # 与业务状态机才不会缠在一起（P2-02 也只改 hub，不动这条链路）。
+            try:
+                await self._hub.dispatch(self._websocket, principal, payload, request_id)
+            except CogLinkError as exc:
+                error = exc.to_object(source=ErrorSource.CENTER, request_id=request_id)
+                await self._send(ErrorMessage(request_id=request_id, error=error))
 
     # ---------------------------------------------------------------- 收发
 
@@ -300,7 +312,9 @@ class WsSession:
         await self._websocket.close(code=code)
 
 
-def build_router(authenticator: Authenticator, registry: ConnectionRegistry) -> APIRouter:
+def build_router(
+    authenticator: Authenticator, registry: ConnectionRegistry, hub: ForwardHub
+) -> APIRouter:
     """把两个端点挂到一个 router 上。路径常量取自 `protocol.routes`，不在这里重写字符串。"""
     router = APIRouter()
 
@@ -311,6 +325,7 @@ def build_router(authenticator: Authenticator, registry: ConnectionRegistry) -> 
             endpoint_role=WsRole.CLIENT,
             authenticator=authenticator,
             registry=registry,
+            hub=hub,
         ).run()
 
     @router.websocket(WS_EDGE_PATH)
@@ -320,6 +335,7 @@ def build_router(authenticator: Authenticator, registry: ConnectionRegistry) -> 
             endpoint_role=WsRole.EDGE,
             authenticator=authenticator,
             registry=registry,
+            hub=hub,
         ).run()
 
     return router
