@@ -44,7 +44,7 @@ from coglink.client.sessions import (
     SessionState,
     SessionTable,
 )
-from coglink.common.ids import new_request_id
+from coglink.common.ids import new_conn_id, new_request_id
 from coglink.common.log import get_logger
 from coglink.common.time import utc_now
 from coglink.protocol.errors import RETRYABLE, ErrorCode, ErrorObject, ErrorSource
@@ -187,11 +187,16 @@ class DeviceSnapshot:
         ]
 
 
-# --------------------------------------------------------------------- 工具表面
+# --------------------------------------------------------------------- 传输接线
+
+#: `ljb_connect` 的执行出口：`(conn_id, device_id, password, purpose) -> 响应体`。
+#: 返回 `{"conn_id":…, "ok": true}` 成功体，或 `{"error":{…}}` 失败体。
+#: 真实实现由 `client/runtime.py` 的 `ClientRuntime` 注入（发 `connect_request` 帧、
+#: 等 `connect_response`）。不给就明确失败，**不假装连上了**。
+ConnectExecutor = Callable[[str, str, str, str], Awaitable[dict[str, object]]]
 
 #: `ljb_call` 的执行出口：`(conn_id, action, args, timeouts) -> 响应体`。
 #: 返回 `{"task_id":…, "outcome":…, "data":…}` 成功体，或 `{"error":{…}}` 失败体。
-#: 真实实现由 P2-04 的 `ClientWs` + `TaskWaiter` 接线（本文件不重复实现传输）。
 CallExecutor = Callable[
     [str, str, dict[str, object], dict[str, object]], Awaitable[dict[str, object]]
 ]
@@ -200,8 +205,9 @@ CallExecutor = Callable[
 class LjbTools:
     """5 个 `ljb_*` 的实现。与 MCP 框架解耦：测试可以直接调方法，不必起传输层。
 
-    `executor` 是 `ljb_call` 的执行出口（见 `CallExecutor`）。不给就明确失败，
-    **不返回假的成功**——`TASK-017` 判的就是「不落库为成功」。
+    `connect_executor` / `executor` 是两个执行出口（见上）。**不给就明确失败**，
+    不返回假的成功——`TASK-017` 判的就是「不落库为成功」；D-1 判的是「center 明确
+    拒绝必须原样带回那个码」，而不是降级成 `E_TASK_UNKNOWN`。
     """
 
     def __init__(
@@ -212,6 +218,7 @@ class LjbTools:
         credential: Credential | None = None,
         identity: str = "local-client",
         executor: CallExecutor | None = None,
+        connect_executor: ConnectExecutor | None = None,
     ) -> None:
         self.sessions = sessions or SessionTable()
         self.snapshot = snapshot or DeviceSnapshot()
@@ -220,7 +227,7 @@ class LjbTools:
         self.credential = credential or Credential(source=CredentialSource.MEMORY, persistent=False)
         self.identity = identity
         self.executor = executor
-        self._counter = 0
+        self.connect_executor = connect_executor
 
     # ---------------------------------------------------------------- connect
 
@@ -229,36 +236,42 @@ class LjbTools:
     ) -> dict[str, object]:
         """`03` §2.2：建立会话；密码错误不自动重试。
 
-        密码只在本方法内存在：不做哈希比对（比对在 center），不进会话对象，
-        不进返回。`persistent=false` 时返回带 `warnings`。
+        密码只在本方法内存在：不进会话对象、不进日志、不进返回。
+        `persistent=false` 时返回带 `warnings`。
+
+        **设备在不在线由 center 说了算**（D-3 裁定）：本地 `peers` 快照是陈旧副本，
+        用它做否定判断会误杀刚上线的设备。快照只用来补一句更友好的 `hint`。
         """
         if not isinstance(device_id, str) or not device_id.strip():
             return _invalid("device_id 必须是非空字符串")
         if not isinstance(password, str) or password == "":
             return _invalid("password 必须是非空字符串")
+        if self.connect_executor is None:
+            return tool_error(
+                ErrorCode.E_INTERNAL,
+                "本版本未接入连接通道，无法建立会话",
+                hint="缺少本地 WS 运行时；请用 coglink-client 启动，不要直接实例化工具面",
+            )
+
+        # `05` §4.1：`conn_id` 由 local-client 生成，格式 `conn-<ULID>`。
+        conn_id = new_conn_id()
+        answer = await self.connect_executor(conn_id, device_id, password, purpose or "")
+        if "error" in answer:
+            return answer
+        if answer.get("ok") is not True:
+            # center 回了 `ok=false` 却没带错误对象：按协议错误处理，不静默当成功。
+            return tool_error(
+                ErrorCode.E_INTERNAL,
+                "center 返回了不带错误对象的失败应答",
+                hint="检查 center 版本与协议版本是否一致",
+            )
 
         device = self.snapshot.find(device_id)
-        if device is None:
-            # 快照里没有 = 这台设备没注册过（或从未收到快照）。
-            return tool_error(
-                ErrorCode.E_DEVICE_NOT_FOUND,
-                f"设备 {device_id} 不存在",
-                hint="用 ljb_devices 查看可用设备",
-            )
-        if device.get("online") is not True:
-            # 离线是**可重试**的：设备可能正在重连（`03` §五 E_DEVICE_OFFLINE）。
-            return tool_error(
-                ErrorCode.E_DEVICE_OFFLINE,
-                f"设备 {device_id} 当前离线",
-                hint="设备重新上线后再试",
-            )
-
-        conn_id = self._next_conn_id()
         try:
             session = self.sessions.open(
                 conn_id=conn_id,
                 device_id=device_id,
-                device_name=str(device.get("name") or device_id),
+                device_name=str((device or {}).get("name") or device_id),
                 purpose=purpose or "",
             )
             session = self.sessions.mark_ready(conn_id)
@@ -496,14 +509,6 @@ class LjbTools:
         """注入执行出口（P2-04 的接线点）。返回自身，便于链式构造。"""
         self.executor = executor
         return self
-
-    # ---------------------------------------------------------------- 内部
-
-    def _next_conn_id(self) -> str:
-        """会话号在**本进程内**生成。不用全局序列：进程重启后从 1 开始不会撞上旧值，
-        因为旧会话已经不在了。"""
-        self._counter += 1
-        return f"conn-{self._counter:04d}"
 
 
 def _as_list(value: object) -> list[object]:

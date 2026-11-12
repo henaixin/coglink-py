@@ -45,11 +45,17 @@ DEFAULT_HEARTBEAT_MS: Final = 30000
 
 
 class FrameSocket(Protocol):
-    """收发 JSON 帧的最小接口；同步（测试会话）与异步（生产）都接受。"""
+    """收发 JSON 帧的最小接口；同步（测试会话）与异步（生产）都接受。
+
+    返回类型写成 `object` 是**故意的**：`WebSocketTestSession` 的方法直接返回结果，
+    `websockets` 的方法返回协程。两种都要能塞进来，所以由 `_send` / `_recv` 用
+    `inspect.isawaitable` 统一处理，而不是在协议里假定一种形态——假定一种的结果就是
+    生产代码和测试代码要用两套 socket 包装。
+    """
 
     def send_json(self, payload: object) -> object: ...
 
-    def receive_json(self) -> Mapping[str, object]: ...
+    def receive_json(self) -> object: ...
 
 
 class EdgeConnectionError(Exception):
@@ -99,10 +105,18 @@ class EdgeWs:
             await result
 
     async def _recv(self) -> dict[str, object]:
+        """读一帧。
+
+        同步 socket 直接调用、不包 `to_thread`：`WebSocketTestSession` 自带转发线程，
+        再包一层只是把调用搬到第三个线程，测试里依赖主线程的超时保护会失效。
+        """
         if inspect.iscoroutinefunction(self._socket.receive_json):
-            return dict(await self._socket.receive_json())
-        # 同步 socket 直接调用：它自带转发线程，再包 to_thread 会让测试的超时保护失效。
-        return dict(self._socket.receive_json())
+            raw = await self._socket.receive_json()
+        else:
+            raw = self._socket.receive_json()
+        if not isinstance(raw, Mapping):
+            raise EdgeConnectionError(_local_error("对端发送的不是 JSON 对象"))
+        return dict(raw)
 
     # ---------------------------------------------------------------- 注册
 
@@ -198,6 +212,19 @@ class EdgeWs:
     async def respond_connect(self, *, conn_id: str, request_id: str, ok: bool) -> None:
         """回 `connect_response`。`05` §4.1：`conn_id` 原样带回，不新造。"""
         await self._send(ConnectResponseMessage(request_id=request_id, conn_id=conn_id, ok=ok))
+
+    def set_connect_handler(
+        self, handler: Callable[[dict[str, object]], Awaitable[None]] | None
+    ) -> None:
+        """后置注入 `connect_request` 回调。
+
+        存在理由是一个**真实的构造环**：回调要用 `self` 发 `connect_response`，
+        而 `EdgeWs` 的构造需要 `runner`、`runner` 又需要 `ws.send_progress` 作进度出口。
+        回调只在收到帧时才被调用（不是构造期），所以晚一步注入是安全的；
+        给它一个公开方法，是为了不让入口模块去碰 `_on_connect_request` 私有字段——
+        那会把「构造环」变成「实现细节泄漏」。
+        """
+        self._on_connect_request = handler
 
 
 def _local_error(text: str) -> ErrorObject:

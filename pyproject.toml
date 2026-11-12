@@ -24,6 +24,14 @@ dependencies = [
     "mcp>=1.2",
 ]
 
+# `08` §5 / §六 冻结了 local-client 与 edge-agent 的可执行文件名（`coglink-client` /
+# `coglink-agent`）；center 侧文档只写「装成 systemd 服务」，这里按同一命名系列补
+# `coglink-center`。三者都只是 `__main__.main` 的薄壳，`python -m coglink.<端>` 等价。
+[project.scripts]
+coglink-center = "coglink.center.__main__:main"
+coglink-agent = "coglink.edge.__main__:main"
+coglink-client = "coglink.client.__main__:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.2",

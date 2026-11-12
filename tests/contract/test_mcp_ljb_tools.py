@@ -68,12 +68,33 @@ def _tools(
     *,
     fetched_at: object = "now",
     credential: Credential | None = None,
+    center_answers: dict[str, dict[str, object]] | None = None,
+    connect_executor: object = None,
 ) -> LjbTools:
-    """造一套工具。默认快照是「刚收到」的，避免每条用例都要处理 `stale`。"""
+    """造一套工具。默认快照是「刚收到」的，避免每条用例都要处理 `stale`。
+
+    **连接出口默认是真的在跑**：`ljb_connect` 现在必须发 `connect_request` 并等
+    `connect_response`（D-3），所以夹具默认实现一个按 `05` §4.1 语义应答的 center。
+    `center_answers` 用来给特定 `device_id` 安排拒绝（例如离线、不存在），
+    值是 {"error": …} 形状的应答体。想测「没有连接通道」时显式传 `connect_executor=None`。
+    """
     snapshot = DeviceSnapshot()
     moment = utc_now() if fetched_at == "now" else fetched_at
     snapshot.replace(devices or [], now=moment)  # type: ignore[arg-type]
-    return LjbTools(snapshot=snapshot, credential=credential)
+    if connect_executor is not None:
+        return LjbTools(snapshot=snapshot, credential=credential, connect_executor=connect_executor)  # type: ignore[arg-type]
+    answers = center_answers or {}
+
+    async def fake_center(
+        conn_id: str, device_id: str, password: str, purpose: str
+    ) -> dict[str, object]:
+        del password, purpose
+        scripted = answers.get(device_id)
+        if scripted is not None:
+            return scripted
+        return {"conn_id": conn_id, "ok": True}
+
+    return LjbTools(snapshot=snapshot, credential=credential, connect_executor=fake_center)
 
 
 @pytest.fixture
@@ -182,8 +203,25 @@ async def test_ljb_connect_with_persistent_credential_has_no_warning(
 
 
 async def test_ljb_connect_unknown_device(two_devices: list[dict[str, object]]) -> None:
-    """资源不存在：`E_DEVICE_NOT_FOUND`，可重试（码表如此）。"""
-    tools = _tools(two_devices)
+    """资源不存在：`E_DEVICE_NOT_FOUND`，可重试（码表如此）。
+
+    **判定权在 center**（D-3 裁定）：本地快照里没有这台设备也不再自己拒绝——
+    快照是陈旧副本，用它做否定判断会误杀刚上线的设备。这里让假 center 回该码。
+    """
+    tools = _tools(
+        two_devices,
+        center_answers={
+            "dev-missing": {
+                "error": {
+                    "code": ErrorCode.E_DEVICE_NOT_FOUND.value,
+                    "message": "设备不存在或未登记",
+                    "retryable": RETRYABLE[ErrorCode.E_DEVICE_NOT_FOUND],
+                    "source": "center",
+                    "request_id": "req-01JABCDEFGHJKMNPQRSTVWXYZ0",
+                }
+            }
+        },
+    )
 
     result = await tools.ljb_connect("dev-missing", "s3cret")
 
@@ -193,15 +231,47 @@ async def test_ljb_connect_unknown_device(two_devices: list[dict[str, object]]) 
 
 
 async def test_ljb_connect_offline_device(two_devices: list[dict[str, object]]) -> None:
-    """设备离线：`E_DEVICE_OFFLINE`，可重试（设备可能正在重连）。"""
+    """设备离线：`E_DEVICE_OFFLINE`，可重试（设备可能正在重连）。
+
+    快照里这台是 `online=false`，但**不由快照定罪**：中间变元来自 center 的应答。
+    """
     devices = [*two_devices, _device("dev-off", online=False)]
-    tools = _tools(devices)
+    tools = _tools(
+        devices,
+        center_answers={
+            "dev-off": {
+                "error": {
+                    "code": ErrorCode.E_DEVICE_OFFLINE.value,
+                    "message": "设备当前不在线",
+                    "retryable": True,
+                    "source": "center",
+                    "request_id": "req-01JABCDEFGHJKMNPQRSTVWXYZ1",
+                }
+            }
+        },
+    )
 
     result = await tools.ljb_connect("dev-off", "s3cret")
 
     error = result["error"]
     assert error["code"] == ErrorCode.E_DEVICE_OFFLINE.value  # type: ignore[index]
     assert error["retryable"] is True  # type: ignore[index]
+
+
+async def test_ljb_connect_uses_center_verdict_not_the_stale_snapshot(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """快照说离线、center 说能连：**以 center 为准**，本地必须建会话成功。
+
+    这正是 D-3 裁定要防的误杀：快照 5 分钟前抓的，设备刚上线。
+    """
+    devices = [*two_devices, _device("dev-revived", online=False)]
+    tools = _tools(devices)
+
+    result = await tools.ljb_connect("dev-revived", "s3cret")
+
+    assert "error" not in result, f"快照不该否掉 center 认可的连接：{result}"
+    assert result["device_id"] == "dev-revived"
 
 
 @pytest.mark.parametrize(
@@ -896,13 +966,14 @@ async def test_mcp_003_error_path_sets_is_error_true(
     """MCP-003：**任一 `ljb_*` 的错误路径必须 `isError=true`**，text 是统一错误对象。
 
     判据原文（`specs/R2-P2.md` §2）：「`isError=true`，text JSON 为统一错误对象」。
-    这里用 `ljb_connect` 的「设备不存在」做代表——它是纯本地校验失败，
-    不依赖传输层，最稳定的一条错误路径。
+    这里用 `device_id=""` 做代表——它是纯本地校验失败，在**发帧之前**就返回，
+    不依赖传输层，最稳定的一条错误路径。（「设备不存在」自 D-3 起由 center 判定，
+    本地快照不再自己拒绝，因此不能再拿它当本地错误路径的代表。）
     """
     from coglink.client.mcp_server import build_server
 
     server = build_server(_tools(two_devices))
-    result = await server.call_tool("ljb_connect", {"device_id": "dev-nope", "password": "pw"})
+    result = await server.call_tool("ljb_connect", {"device_id": "", "password": "pw"})
 
     assert result.is_error is True, "错误路径必须置 isError=true（MCP-003）"
     assert result.content, "错误也必须带内容，不能是空 content"
@@ -916,8 +987,8 @@ async def test_mcp_003_error_path_sets_is_error_true(
     assert not missing, f"错误对象缺必填字段：{sorted(missing)}"
     extra = set(error) - ALLOWED_ERROR_FIELDS
     assert not extra, f"出现表外字段：{sorted(extra)}"
-    assert error["code"] == "E_DEVICE_NOT_FOUND"
-    assert error["retryable"] is True, "E_DEVICE_NOT_FOUND 按码表可重试"
+    assert error["code"] == "E_INVALID_PARAMS"
+    assert error["retryable"] is False, "E_INVALID_PARAMS 按码表不可重试"
     assert error["source"] == "local-client", "工具面产生的错误 source 恒为 local-client"
     assert error["request_id"].startswith("req-"), "ERR-002 要求带 request_id"
 
@@ -1033,14 +1104,43 @@ def test_transition_on_unknown_session_raises() -> None:
 
 
 async def test_connect_reports_a_conflicting_conn_id(two_devices: list[dict[str, object]]) -> None:
-    """会话号冲突时不静默覆盖，按 `E_SESSION_FOREIGN` 返回。
+    """会话号冲突：center 回 `E_CONFLICT`，本地原样带回，不静默覆盖。
 
-    `_next_conn_id()` 自增，正常路径撞不上；但会话表是共享的——若外部（例如未来的
-    重连逻辑）先占了这个号，`open()` 会抛，这里必须把它折成错误对象而不是 500。
+    `conn_id` 现在是 `conn-<ULID>`（`05` §4.1），碰撞概率极低；但真撞上时 center
+    会拒（同一 `conn_id` 只能绑一个 edge），本地必须把那个码原样交出去，
+    而不是当成「连上了」——否则会话表会指向一条 center 根本不认的会话。
     """
-    tools = _tools(two_devices)
-    tools.sessions.open(conn_id="conn-0001", device_id="dev-x", device_name="占位")
+
+    async def conflicting(
+        conn_id: str, device_id: str, password: str, purpose: str
+    ) -> dict[str, object]:
+        del conn_id, device_id, password, purpose
+        return {
+            "error": {
+                "code": ErrorCode.E_CONFLICT.value,
+                "message": "conn_id 已被占用",
+                "retryable": False,
+                "source": "center",
+                "request_id": "req-01JABCDEFGHJKMNPQRSTVWXYZ2",
+            }
+        }
+
+    tools = _tools(two_devices, connect_executor=conflicting)
 
     result = await tools.ljb_connect("dev-a", "pw")
 
-    assert result["error"]["code"] == ErrorCode.E_SESSION_FOREIGN.value
+    assert result["error"]["code"] == ErrorCode.E_CONFLICT.value
+    assert tools.sessions.all() == [], "center 拒绝了就不能在本地留下会话"
+
+
+async def test_ljb_connect_without_a_transport_fails_explicitly(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """没有连接通道时明确失败，**不假装连上了**（D-3 前的行为要彻底消失）。"""
+    tools = LjbTools(snapshot=DeviceSnapshot())
+    tools.snapshot.replace(two_devices)
+
+    result = await tools.ljb_connect("dev-a", "pw")
+
+    assert result["error"]["code"] == ErrorCode.E_INTERNAL.value  # type: ignore[index]
+    assert tools.sessions.all() == []

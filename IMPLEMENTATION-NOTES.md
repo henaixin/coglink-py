@@ -1039,3 +1039,130 @@
 - 幂等只覆盖「手上没有任何会话」；点名一个不存在的 `conn_id` 仍报 `E_SESSION_FOREIGN`
   ——静默成功会把传错 `conn_id` 掩盖掉，两者语义不同。
 - `close()` 的唯一调用点是 `mcp_server.py:289`，改动不波及别的路径。
+
+## 二十五、R2 盲验收第二轮整改：D-1 明确拒绝不降级、D-2 断线不丢结论、D-3 三端接线
+
+对应 `specs/.test-report-R2.md` §3 的 D-1 / D-2 / D-3。**D-4（`env` 分句）与 D-5
+（SIGSTOP 下的 `E_TASK_NOT_STARTED`）经验收方裁定不是缺陷，未改动**；`uv` 不在 `PATH`
+是环境问题，已写进 `README.md` 的「前置条件」。
+
+### D-1 = F-1：本地把「center 明确拒绝」降级成 unknown
+
+**原证据**：center 回 `E_INVALID_PARAMS`、`task` 表一行都没有，而本地落成
+`timeout_unknown` + `E_TASK_UNKNOWN` + `retryable=false`。这抹掉了 `01` §五 的核心
+不变式——「明确拒绝」和「不知道执没执行」是两件完全不同的事，后者要求人工去现场确认，
+前者只要求改参数重发。
+
+**根因**：`ClientWs.on_frame` 收到 `error` 帧只记一行 warning 就返回，等待者不知道
+发生了明确失败，只能一直等到超时，超时路径的结论又只能是 unknown。
+
+**对齐键**：`ErrorObject` 冻结的字段是 `code`/`message`/`retryable`/`source`/`request_id`
++ 可选 `hint`/`details`（`03` §1.2），**没有 `task_id`**——`task_id` 是 client 入口造的。
+所以唯一双方都有的键是 `request_id`。为此在 `TaskWaiter` 里加了一张反向索引
+`_by_request: request_id → task_id`，`prepare()` 时登记、`release()` 时清掉。
+
+**实现**：
+- `TaskWaiter.fail(task_id, error)`：查 `_STATUS_BY_ERROR_CODE` 得到本地终态 →
+  `mark_status()` → 给等待者 `set_exception(_TaskFailed(error))`。`_TaskFailed` 是内部
+  信号，**不把 error 帧伪装成 `ResultMessage`**——两者的字段集不同，硬套会丢失 `code`。
+- `ClientWs._on_error_frame()`：解析 `ErrorObject` → `task_id_for_request()` 反查 →
+  `waiter.fail()`。对不上任何在途任务时只记日志（可能是已收尾任务的迟到错误帧）。
+- `_STATUS_BY_ERROR_CODE` 的映射按语义分两类：`E_TASK_NOT_STARTED`/`E_DEVICE_OFFLINE`/
+  `E_SESSION_EXPIRED`/`E_SESSION_PEER_GONE` → `timeout_not_started`（确定没执行）；
+  `E_INVALID_PARAMS`/`E_TTL_EXCEED`/`E_SESSION_FOREIGN`/`E_CONFLICT`/`E_BUSY` →
+  `failed`。**没有任何一条映射到 `timeout_unknown`**——那正是要消除的降级。
+- `retryable` 原样带回 center 的值，不在本地重算：同一个码在不同上下文可以有不同
+  重试语义，center 比 client 更清楚。
+
+### D-2 = F-2：断线重连后进度与最终结果永久丢失
+
+**原证据**：center `succeeded`（断线后仍在写进度），local `timeout_unknown`，重连后
+不补取、永久分裂。
+
+**根因有两层**：
+1. `wait()` 的 `finally` 里 `pop` 掉槽，槽一没了，迟到的 `result` 就找不到归属。
+2. `local_task` 的 `timeout_unknown` 是**终态**（`TERMINAL_STATUSES`），`mark_status()`
+   的 `WHERE status NOT IN (...)` 让它不可覆盖——这是契约层的设计，不能靠改它来绕过。
+
+**实现（不新增任何 WS 帧）**：
+- 槽生命周期拆开：`wait()` **不再** pop 槽，新增 `release(task_id)` 由调用方在拿到终态后
+  显式收尾。`wait()` 用 `asyncio.shield(future)`，避免调用方超时把 future 一起取消
+  （被取消的 future 再也收不到迟到结果）。
+- `abandon_all()` 置 `slot.abandoned = True`，**不 pop 槽、不删 `_by_request` 索引**。
+- `LocalTaskStore.revise_timeout_unknown()`：**唯一且极窄**的修正口子，`WHERE` 里写死
+  `status = 'timeout_unknown'`。它修正不了任何其他终态——「终态只写一次」这条不变式
+  对 `succeeded`/`failed` 依然成立，被修订的只可能是「本来就没结论」的那一格。
+- `deliver()` 的顺序：先 `mark_status()`，写不进去**且**槽已 abandoned 时才走
+  `revise_timeout_unknown()`。这样正常路径（槽活着）仍然恪守终态不可覆盖。
+
+**为什么不需要新帧**：`result` 帧本来就带 `task_id`，重连后 center 按正常路径重投即可；
+本地只要保留槽和 `local_task` 行就能接住。D-2 的缺口全在本地生命周期管理，不在协议。
+
+### D-3 = F-3：三端没接线，也没有入口
+
+四处缺口逐一补上：
+
+1. **`ljb_connect` 真的发 `connect_request`**：`LjbTools` 新增 `connect_executor` 参数
+   （`Callable[[conn_id, device_id, password, purpose], Awaitable[dict]]`），由
+   `ClientRuntime._connect_over_ws` 实现：发帧 → 等 `connect_response` →
+   校验 `conn_id` 一致 → `error` 原样带回 / `ok` 才成功。`connect_executor is None` 时
+   明确失败（`E_INTERNAL`），**不再假装成功**。删除 `_counter` 与 `_next_conn_id()`。
+2. **`ljb_call` 的 executor 不为 `None`**：`ClientRuntime._call_over_ws` 走
+   `prepare()`（发送前持久化）→ `send_task()` → `wait()` → `release()`。
+3. **edge 的 `on_connect_request` 实现**：`make_connect_handler(ws)` 解析
+   `ConnectRequestMessage` → `ws.respond_connect(conn_id=原值, ok=True)`。
+   `conn_id` **原样带回、不新造**（center 靠它配对）。
+4. **可执行入口**：`08` §六 的 systemd 单元写的是 `coglink-agent run`，据此定名：
+   `coglink-center` / `coglink-agent run` / `coglink-client {mcp,run,doctor}`，
+   同时提供 `python -m coglink.center` / `.edge` / `.client`。命名依据记在
+   `pyproject.toml` 的 `[project.scripts]` 注释里。
+
+**`conn_id` 归属**（问答裁定）：由 local-client 生成，格式 `conn-<ULID>`（`05` §4.1
+第 237 行），不是裸 ULID、不是 center 生成；`11` §7.2 的 `ljb_connect` 入参里没有它是
+设计如此；`connect_response` 必须回同一个 `conn_id`，对不上按协议错误处理。
+
+**设备在线判定**（问答裁定）：以 center 的 `connect_response` 为准，本地 `peers` 快照
+**只作 hint**，不许用它做否定判断——快照是陈旧副本，会误杀刚上线的设备。
+
+### 过程中修掉的三个真实产品缺陷
+
+这三个都是「跑了真链路才暴露」的问题，单测和契约测试都盖不住：
+
+1. **`ClientRuntime.connect()` 把裸 `websockets` 连接当 `FrameSocket` 用**。第一帧就炸
+   `'ClientConnection' object has no attribute 'send_json'`。以前被 `# type: ignore[arg-type]`
+   压住了，类型的错被忽略、运行时才现形。→ 新增 `client/ws.py` 的 `WebsocketsAdapter`
+   + `JsonTransport` 协议，`socket` 参数收紧为 `FrameSocket`，去掉 `type: ignore`。
+2. **读循环认不出 `connect_response`**。`start()` 起的是 `ws.receive_loop()`，只有
+   `pump()` 认识 `connect_response`。于是 `connect_request` 发出去了、edge 也回了，
+   应答却在本地被当成未知帧丢掉，`ljb_connect` 只能干等超时。→ `start()` 改起 `pump()`；
+   `pump()` 的退出语义与 `receive_loop` 对齐（异常即断线，走 `mark_disconnected()`）。
+3. **`_call_over_ws` 丢掉了 `ResultMessage.error`**。`abandon_all()` 明明把
+   `local_timeout_error()` 塞进了 `error` 字段，调用方却只取 `task_id`/`outcome`/`data`，
+   于是「结果未知」被当成一条成功返回：`outcome=unknown`、`data=None`、连 `error`
+   都没有。→ 结果带 `error` 时按错误返回。这是 D-2 链路上的真漏点。
+
+另有一处入口缺陷：`edge/__main__.py` **缺 `if __name__ == "__main__":` 守卫**，
+`python -m coglink.edge` 静默什么都不做、退出码 0——entry point 最隐蔽的一种坏法。
+
+### E2E 覆盖（问答裁定 5 条）
+
+`tests/integration/test_e2e_three_tier.py`，真 center + 真 edge + 真 client，
+不 mock transport、不用 `TestClient`、不替换 `tcp_probe`：
+
+| 用例 | 内容 |
+|---|---|
+| E2E-1 | `tcp_probe` 成功，双库 `succeeded` |
+| E2E-2 | `tcp_probe` 连不上 → `outcome=succeeded` + `connected=false` + `error_code`（`11` §8.4） |
+| E2E-3（2 参） | center 入口拒绝，本地拿到同一个码、落 `failed`、center 无 task 行 |
+| E2E-4 | 断线 → center 跑完 → 重连 → `timeout_unknown` 修正为 `succeeded` |
+| E2E-5 | connect 到不存在的设备 → `E_DEVICE_NOT_FOUND`、`source=center` |
+
+E2E-3 的参数用例必须挑**只有 center 才能判**的：`ljb_exec` 那种非法 action 在本地
+`CALL_ACTIONS` 白名单就被挡掉了，`source` 会是 `local-client`，测不到 D-1。改用
+`http_request`（本地放行、center 的 `SUPPORTED_ACTIONS` 拒绝）与 `port=0`（本地放行、
+center 的 `_validate_probe_params` 拒绝）。
+
+E2E-4 的任务要**够慢**：探本地监听端口会瞬间成功，断线时任务早已终态、
+`abandon_all()` 收敛的是空集。改用 RFC 5737 的 TEST-NET-1（`192.0.2.1`）——保证
+不可路由，SYN 石沉大海，一直挂到 `timeout_ms`。并用 `_await_inflight()` 等
+「本地已落盘 **且** center 已收下」再断线，替代不可靠的固定 `sleep`。
