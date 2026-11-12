@@ -16,3 +16,4 @@ specs/.raw-*
 specs/.prompt-*
 specs/.handoff-*
 .review-tmp/
+.opencode/
