@@ -95,14 +95,29 @@ def test_admin_014_rejects_out_of_range_limit(
 
 
 @pytest.mark.parametrize("limit", ["abc", "1.5", "", " "])
-def test_admin_014_non_integer_limit_never_500s(
+def test_admin_014_non_integer_limit_is_a_unified_400(
     center: TestClient, admin_headers: dict[str, str], limit: str
 ) -> None:
-    """非整数的 `limit`：框架 422 或 `E_INVALID_PARAMS` 都算安全，**绝不能 500**。"""
+    """非整数的 `limit`：**400 + 统一错误对象**，不是 FastAPI 裸 422。
+
+    这条原来写的是「框架 422 或 `E_INVALID_PARAMS` 都算安全」——那个「或」正是漏洞：
+    真 center 上它一直走 422 分支，返回 `{"detail": [...]}` 且**不带 `X-Request-ID`**，
+    违反 `03` §1「所有错误都是统一错误对象」与 ERR-002。盲验收实测到这一点
+    （`specs/.test-report-R2.md` ADMIN-014），本用例随之收紧，不再接受 422。
+    """
     response = _get(center, admin_headers, limit=limit)
 
-    assert response.status_code in (400, 422), f"实际 {response.status_code}"
-    assert response.status_code != 500
+    assert response.status_code == 400, f"参数错误必须是 400，实际 {response.status_code}"
+    assert response.text, "不能是空响应"
+    body = response.json()  # type: ignore[union-attr]
+    assert "detail" not in body, "不得是 FastAPI 默认错误体 {'detail': [...]}"
+    assert list(body) == ["error"], "顶层只能有 error 一个键"
+    assert body["error"]["code"] == "E_INVALID_PARAMS"
+    assert body["error"]["retryable"] is False
+    assert body["error"]["source"] == "center"
+    assert body["error"]["request_id"] == response.headers.get("x-request-id"), (
+        "ERR-002：响应体里的 request_id 必须与响应头一致"
+    )
 
 
 def test_admin_014_boolean_limit_is_not_silently_coerced() -> None:
@@ -247,3 +262,111 @@ def test_admin_014_error_response_carries_request_id_header(
     header = response.headers.get("X-Request-ID")  # type: ignore[union-attr]
     assert header
     assert response.json()["error"]["request_id"] == header  # type: ignore[union-attr]
+
+
+# ------------------------------------------ 参数解析失败走统一错误对象（区域全覆盖）
+#
+# 覆盖范围说明：`RequestValidationError` 是**框架层**在进入业务代码之前抛出的，
+# 与 `limit=0` / `limit=201` 这类「进了业务代码、由 `normalize_limit` 报错」不是同一条路径。
+# 处理器注册在 app 上，因此对所有带类型声明的参数生效，不止 admin/tasks 这一条路由。
+
+
+def test_param_error_keeps_the_entry_request_id(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """ERR-002：入口带了合法 `X-Request-ID`，参数错误的响应必须沿用它，不得另生成。
+
+    值取合法 ULID 形态：非法值按「未带」处理是既定行为（见
+    `test_err_002_illegal_request_id_is_replaced_not_echoed`），拿非法值测这条
+    会测不出「是否沿用」。
+    """
+    trace = "req-01JABCDEFGHJKMNPQRSTVWXYZ3"
+    response = center.get(
+        TASKS_PATH,
+        headers={**admin_headers, "X-Request-ID": trace},
+        params={"limit": "abc"},
+    )
+
+    assert response.status_code == 400
+    assert response.headers.get("X-Request-ID") == trace
+    assert response.json()["error"]["request_id"] == trace  # type: ignore[index]
+
+
+def test_param_error_detail_names_the_offending_field(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """错误要指出是哪个字段错了，不能只说「参数不合法」。"""
+    response = _get(center, admin_headers, limit="abc")
+
+    error = response.json()["error"]  # type: ignore[index]
+    assert "limit" in error["message"], f"消息里应带字段名，实际 {error['message']!r}"
+    assert error["details"]["field"] == "query.limit", (
+        f"details.field 应给完整路径，实际 {error['details']!r}"
+    )
+
+
+def test_param_error_never_echoes_the_raw_input(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """错误体不得回显原始输入值。
+
+    FastAPI 默认的 422 会带 `"input": "abc"`。回显本身对 query 参数无害，
+    但对 body 参数（可能含密码）就是泄漏面——统一入口一律不回显，
+    比「按参数位置判断要不要回显」可靠。
+    """
+    secret_looking = "s3cr3t-must-not-echo"
+    response = _get(center, admin_headers, limit=secret_looking)
+
+    assert response.status_code == 400
+    assert secret_looking not in response.text, "错误体回显了原始输入"
+    assert "input" not in response.text, "错误体里不应出现 FastAPI 的 input 字段"
+
+
+def test_missing_required_body_field_is_a_unified_400(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """缺必填 body 字段同样走统一错误体，证明口径不是只对 tasks 特判。
+
+    **为什么不是「缺必填 query」**：本轮所有 body 路由都走 `read_json_object()` +
+    `model_validate()` 手工校验（`http.py` 里写明了原因：要用统一错误体而不是框架的
+    422），因此 `RequestValidationError` 目前只在 `list_tasks` 的 `limit` 这类
+    **声明了类型**的 query 上触发。当前路由集里没有「必填 query」参数，
+    硬编一条只会测到 404。
+
+    这里覆盖另一条路由（`POST /api/v1/admin/edge/devices/{id}/reset`）的缺参路径，
+    它与 tasks 路由共用 `error_response()`，因此必须同样给出 `{"error": {...}}`。
+    """
+    response = center.post(
+        "/api/v1/admin/edge/devices/dev-x/reset",
+        headers=admin_headers,
+        json={},
+    )
+
+    assert response.status_code == 400, f"实际 {response.status_code}：{response.text[:200]}"
+    body = response.json()  # type: ignore[union-attr]
+    assert "detail" not in body, f"不得是框架默认错误体：{body}"
+    assert body["error"]["code"] == "E_INVALID_PARAMS"
+    assert body["error"]["request_id"] == response.headers.get("X-Request-ID")
+
+
+def test_param_error_covers_a_second_typed_query_route(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """处理器挂在 app 上，不是挂在 `limit` 这单个参数上——换一种坏输入也必须统一。
+
+    顺带钉住一个真实语义：重复 query 键时框架取**最后一个**值
+    （`?limit=50&limit=abc` 会解析 `abc` 并报错；反过来则成功）。
+    这不是我们在实现里挑的，是 Starlette 的既定行为，写进用例免得后人以为
+    「重复键取第一个」而写出错误断言。
+    """
+    response = center.get(
+        TASKS_PATH,
+        headers=admin_headers,
+        params=[("limit", "50"), ("limit", "abc")],
+    )
+
+    assert response.status_code == 400, f"实际 {response.status_code}：{response.text[:200]}"
+    body = response.json()  # type: ignore[union-attr]
+    assert list(body) == ["error"]
+    assert body["error"]["code"] == "E_INVALID_PARAMS"
+    assert body["error"]["details"]["field"] == "query.limit"

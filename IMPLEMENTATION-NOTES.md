@@ -944,3 +944,89 @@
   不是「写完就绿、从未证明能捕获回归」的测试。
 - **未改动**：`LjbTools` 各方法仍返回 `dict`（解耦不变，测试可以直接调方法），
   口径转换只在 MCP 声明层做一次。错误码、WS 消息类型、配置键、依赖均未新增。
+
+## 二十四、R2 盲验收整改：WS 运行依赖、参数错误统一错误体、disconnect 无会话待裁
+
+来源：`specs/.test-report-R2.md`（R2 盲验收，20 通过 / 0 失败 / 9 待人工）。
+本节只记两条「必须修」的处置，以及一条「核对」的结论。
+
+### 24.1 必须修 A：真 center 起不来 WebSocket
+
+**故障**：真进程启动后 `/ws/v1/client`、`/ws/v1/edge` 全部 404，uvicorn 日志
+`No supported WebSocket library detected`。`pyproject.toml` 只声明裸 `uvicorn>=0.30`，
+`uv.lock` 里 `websockets` 出现 0 次。
+
+**为什么 929 条测试全绿却没发现**：它们全部走 `starlette.testclient` 的进程内传输，
+那层不经过 uvicorn 的协议栈，「缺 WS 库」对它完全不可见。**测试通过不能代表三端能连上。**
+
+**处置**：
+- `pyproject.toml`：`uvicorn>=0.30` → `uvicorn[standard]>=0.30`，并显式加 `websockets>=12`。
+  两条并列是**故意的冗余**：`[standard]` 是 extras，将来若被谁改回裸 `uvicorn`，
+  显式的 `websockets` 仍在；反过来 `websockets` 单独装也能让 uvicorn 的 auto 探测成功。
+  `uv.lock` 随之新增 `websockets 17.4` + `httptools` / `uvloop` / `watchfiles` / `python-dotenv`。
+- **不是新增技术栈**：`09` §四 的技术栈表写的是「HTTP/WS 服务 | fastapi、uvicorn」，
+  WS 本就是 uvicorn 的职责范围，`[standard]` 是这个依赖项自带的 extras。
+- 新增 `tests/integration/test_real_ws.py`（3 条）：`uvicorn.Server` 在随机空闲端口起真服务，
+  `websockets` 异步客户端连 `/ws/v1/client` 与 `/ws/v1/edge` 各做一次 register，
+  断言 `registered` 且 `ok=true`；第三条直查 `AutoWebSocketsProtocol` 非空。
+  不 mock transport、不用 `TestClient`，单条约 1.6s（预算 15s）。
+- **失败信息分两类**：`InvalidStatus` → 「WS 升级被 HTTP 拒绝，若 404 先查 pyproject」；
+  `OSError` / `WebSocketException` / `TimeoutError` → 「握手失败，不是 404」。
+  两者排查方向不同，混在一起会把人引错。
+- **先红后绿已验证**：屏蔽 uvicorn 的 ws 协议模块后，3 条全红；还原后全绿。
+
+### 24.2 必须修 B：参数错误绕过统一错误对象
+
+**故障**：真 center 上 `GET /api/v1/admin/tasks?limit=abc` 返回 FastAPI 裸 422
+`{"detail":[...]}`，且**不带 `X-Request-ID`**。违反 `03` §1（参数错误 400 + 统一错误对象）
+与 ERR-002。
+
+**根因**：`limit` 声明为 `int | None`，类型解析在**进入业务代码之前**由框架完成，
+失败时抛 `RequestValidationError`，而 app 上没有任何 handler 接管它。
+与 `limit=0` / `limit=201` 完全不同——那两条进了业务代码，由 `normalize_limit()` 报错，
+所以一直是统一错误体。**同一条判据下两条路径，只测了一条。**
+
+**处置**：
+- `center/app.py` 注册 `@app.exception_handler(RequestValidationError)`，
+  转成 `error_response(params_error(exc), request_id=request_id_of(request))`：
+  status 400、body `{"error": {...}}`、`code=E_INVALID_PARAMS`、`details.field` 给完整路径。
+- `request_id` 用 `request_id_of(request)` 而非 `new_request_id()`：与中间件绑定进日志的
+  是同一个函数、同一份入参，因此值相同（ERR-002）；重新生成会让日志与响应体对不上。
+- **不回显原始输入**：FastAPI 默认 422 带 `"input": "abc"`；对 query 无害，但对 body 参数
+  就是泄漏面。统一入口一律不回显，比「按参数位置判断」可靠。
+- `center/http.py` 的 `params_error()` 形参放宽为 `ValidationError | RequestValidationError`：
+  FastAPI 那个在 mypy 眼里是独立声明，但两者都用 `.errors()` 给出同样的 `loc` 结构，
+  没必要复制一份实现。
+- **收紧了一条旧用例**：`test_admin_014_non_integer_limit_never_500s` 原来断言
+  `status_code in (400, 422)`——那个「或」正是漏洞，它让裸 422 一路绿灯。
+  改名为 `test_admin_014_non_integer_limit_is_a_unified_400`，只接受 400 + 统一错误体。
+  这不是「放宽断言」，是**收紧**。
+- 新增 4 条：入口 `request_id` 沿用、`details.field` 指出字段、不回显原始输入、
+  另一条路由（`/admin/edge/devices/{id}/reset`）的缺参路径同样统一。
+- **先红后绿已验证**：移除 handler 后 8 条全红，还原后全绿。
+
+### 24.3 核对：`ljb_disconnect` 无会话返回 `E_TASK_NOT_STARTED`
+
+**结论：`03` 与 `11` 都没有规定，停下来交裁，代码未改。**
+
+实测三个场景：
+
+| 场景 | 返回 |
+|---|---|
+| 无会话 + 未指定 `conn_id` | `E_TASK_NOT_STARTED`（retryable=true） |
+| 指定一个不存在的 `conn_id` | `E_SESSION_FOREIGN`（retryable=false） |
+| 有会话，关闭后再断 | `E_TASK_NOT_STARTED` |
+
+依据核查：
+- `03` §2.2 对该工具只有一句行为描述「断开指定会话，缺省为当前活跃会话；清除自动重连状态」，
+  **没有**规定无会话时的错误码。
+- `11` §7.1 / §7.2 只给入参 `conn_id?: str` 与成功返回 `{"conn_id":…, "closed":true}`，
+  同样没有错误码。
+- `03` §5.2 的码表里 `E_TASK_NOT_STARTED` 的含义是「超时但确定未执行」，属**任务**层面；
+  用它回答「没有会话可断」在语义上不贴切。
+- 现有实现是 `SessionTable.close(None)` 复用 `resolve(None)` 的结果，不是为 disconnect 单独选的码。
+
+**不擅自改的理由**：`specs/R2-P2.md` §5 第 9 条只裁了「TASK-011 被占用用 `E_SESSION_FOREIGN`」，
+没有覆盖本场景；改码等于实现方单方面定口径，与上一轮 M-1 的教训相反。
+**需要裁的是**：无会话时 disconnect 应返回 `E_TASK_NOT_STARTED`（现状），
+还是 `E_SESSION_FOREIGN` / 新增语义码，或者干脆视为幂等成功返回 `closed:false`。

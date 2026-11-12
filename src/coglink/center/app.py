@@ -11,6 +11,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from coglink import __version__
 from coglink.center.admin.audit import AdminAudit, IdempotencyStore
@@ -24,7 +26,7 @@ from coglink.center.forward.hub import ForwardHub
 from coglink.center.forward.tasks import TaskManager
 from coglink.center.forward.watchdog import Watchdog
 from coglink.center.forward.ws import build_router
-from coglink.center.http import request_id_of
+from coglink.center.http import error_response, params_error, request_id_of
 from coglink.center.runtime import CenterRuntime
 from coglink.common.config import CenterConfig
 from coglink.common.log import bind_context
@@ -100,6 +102,23 @@ def create_app(config: CenterConfig) -> FastAPI:
         """
         with bind_context(request_id=request_id_of(request)):
             return await call_next(request)
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_failure(request: Request, exc: RequestValidationError) -> JSONResponse:
+        """参数解析失败统一走 `{"error": {...}}` + 400（`03` §1、`09` §3.1 冻结）。
+
+        不注册这个处理器时，FastAPI 会返回自己的 422 `{"detail": [...]}`——
+        与「所有错误都是统一错误对象」直接冲突，而且**连 `X-Request-ID` 响应头都没有**
+        （盲验收在真 center 上实测到，见 `specs/.test-report-R2.md` ADMIN-014）。
+
+        状态码取 400 而不是沿用 422：`03` §1 把「参数错误」定为 400，
+        调用方按 body 的 `code` 分派（ERR-005），但状态码也不该自相矛盾。
+
+        `request_id` 来自 `request_id_of(request)`，与中间件里绑定进日志的**同一个值**
+        （同一个函数、同一份入参，因此确定性相同，ERR-002）——
+        这里若改调 `new_request_id()`，日志与响应体就会是两个 ID。
+        """
+        return error_response(params_error(exc), request_id=request_id_of(request))
 
     app.include_router(
         build_router(Authenticator(runtime.forward_writer), runtime.registry, forward_hub)

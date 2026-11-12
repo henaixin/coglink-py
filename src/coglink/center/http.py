@@ -15,6 +15,7 @@ import json
 from collections.abc import Mapping
 
 from fastapi import Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
@@ -61,10 +62,16 @@ def _invalid_params(message: str, *, field: str | None = None) -> CogLinkError:
     return CogLinkError(ErrorCode.E_INVALID_PARAMS, message, details=details)
 
 
-def params_error(exc: ValidationError, *, fallback: str = "<body>") -> CogLinkError:
+def params_error(
+    exc: ValidationError | RequestValidationError, *, fallback: str = "<body>"
+) -> CogLinkError:
     """把 pydantic 的校验错误压成一条 `E_INVALID_PARAMS`，只带字段路径，不带原值。
 
     `fallback` 用于「整个对象都不合法」的情形（HTTP 请求体 / WS 帧），此时没有字段路径可言。
+
+    同时接受 `RequestValidationError`：FastAPI 的查询/路径参数校验走的是它（它是
+    `ValidationError` 的子类，但 mypy 认的是两个独立声明），两者都用 `.errors()`
+    给出同样的 `loc` 结构，没必要复制一份实现。
     """
     first = exc.errors()[0]
     field = ".".join(str(part) for part in first.get("loc", ())) or fallback
