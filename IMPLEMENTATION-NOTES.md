@@ -856,3 +856,47 @@
   由 edge 回 `E_TASK_NOT_STARTED`；③ `query` 不匹配「备注」（无列可落，§5 第 2 条）；
   ④ 会话纯内存，进程重启后 `ljb_session` 返回空数组，需重新 `connect`；
   ⑤ 未接入真实 `ClientWs` / `TaskWaiter`（P2-07 只交工具面与会话层，接线在后续轮次）。
+
+## 二十二、R2-P2 / P2-08：任务审计与两条只读查询
+
+- **只有两条路由，一条写端点都没有。** `GET /api/v1/admin/tasks` 与
+  `GET /api/v1/admin/tasks/{task_id}`（`04` §7.3）。取消端点属 P4-02，
+  `test_cancel_route_is_not_registered` 把「**不注册**」钉成断言：
+  请求 `POST .../tasks/{id}/cancel` 必须落 404/405，防止后续轮次被顺手提前挂上。
+- **不新增迁移、不加列、不加索引。** `TaskAudit` 只在 P2-02 / P2-03 已经写好的
+  `task` 与 `task_event` 两张表上做**只读**查询。P2-08 是唯一一个「零 schema 变更」
+  的工作包。
+- **分页是 keyset，不是 `OFFSET`。** 排序键 `created_at DESC, task_id DESC`，
+  游标是 `(created_at, task_id)` 的 JSON→base64url（去 `=` 填充）。
+  带 `task_id` 是必须的：`created_at` 来自时钟，同一毫秒批量落库会撞车，
+  只按时间翻页会**整段漏行**。`test_identical_timestamps_do_not_lose_rows`
+  用 4 条同时间戳记录翻 2 页验证，断言收齐 `t-0..t-3`。
+- **`limit` 不夹边界。** `normalize_limit()` 对 `0` / 负数 / `>200` 一律
+  `E_INVALID_PARAMS`，只有缺省才取 50。夹到 200 会让调用方以为「我要了 1000 就拿到
+  1000」，而实际只拿到 200 还当是全集。`bool` 单独的守卫（`True == 1`）也一并保留——
+  HTTP 层因为声明 `limit: int | None` 在框架层就被拦成 422，走不到这里，
+  所以那条守卫是给**内部调用方**的，用直连单测覆盖，不是死代码。
+- **游标坏了一律报错，不猜。** 非 base64 / 非法字符 / 非 ASCII / 非 JSON /
+  缺 `t` / 缺 `i` / 字段非字符串 / 空串，12 种形状全部 `E_INVALID_PARAMS`。
+  「尽力而为地猜」猜歪会静默返回**另一段**数据，比报错难查得多（ADMIN-014）。
+- **过滤参数只认 `status` / `device_id` 两个等值收窄**，九维过滤不在本轮（§5 第 11 条）。
+  两个都**不静默降级**：空串 `device_id` 视为参数写错回 400（若当过滤条件会变成
+  `device_id = ''` 返回 0 条，调用方会误判「这台设备没任务」）；未知 `status` 同样 400，
+  不当作「不过滤」——静默降级会把拼写错误吞掉。
+- **坏 `data_json` 不让端点 500。** `task_event.data` 反序列化失败时降级成
+  `{"raw": 原文}` 继续返回，审计视图宁可字段难看也不能整页挂掉。
+- **错误对象统一形状** `{"error": {...}}`（ERR-001a/002/003/005/006），
+  鉴权复用同一个 `AdminAuthenticator`，**错误响应同样回写 `X-Request-ID`**——
+  排障时出错的请求 ID 不能比成功的那条更难找。
+- **`request_id` 非法值按「未带」处理且不回显原值**（`coerce_request_id`）。
+  测试里最初写 `req-trace-0001` 被判为新生成，**那是产品行为正确、测试数据错了**：
+  合法形态是 `req-` + 26 位 Crockford Base32 ULID，已改用
+  `req-01JABCDEFGHJKMNPQRSTVWXYZ0` 一类值。
+- **覆盖率**：`center/admin/tasks.py` 100%、`center/admin/tasks_api.py` 100%
+  （门槛 85%）。
+- **本包没有新增**：WS 消息类型、错误码、配置键、依赖、数据表。
+  `protocol/routes.py` 只加两个**路径常量**（`ADMIN_TASKS_PATH` /
+  `ADMIN_TASK_DETAIL_PATH`），路由总数从 R1 的既有集合 +2。
+- **已知限制（登记，不抢跑）**：① 无取消、无重试、无导出（P4-02 / P4-03）；
+  ② 无九维过滤与全文搜索（§5 第 11 条）；③ `next_cursor` 只在**恰好取满**时返回，
+  最后一页不给（避免调用方多翻一次空页）；④ 审计只读，不校验任务归属设备是否仍在线。

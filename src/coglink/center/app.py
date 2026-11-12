@@ -16,6 +16,8 @@ from coglink import __version__
 from coglink.center.admin.audit import AdminAudit, IdempotencyStore
 from coglink.center.admin.auth import AdminAuthenticator
 from coglink.center.admin.identity import DeviceAdminService, build_identity_router
+from coglink.center.admin.tasks import TaskAudit
+from coglink.center.admin.tasks_api import build_tasks_router
 from coglink.center.forward.auth import Authenticator
 from coglink.center.forward.enroll import EnrollService, QuotaPolicy, build_enroll_router
 from coglink.center.forward.hub import ForwardHub
@@ -57,6 +59,7 @@ def create_app(config: CenterConfig) -> FastAPI:
         runtime.registry,
         interval_seconds=config.tasks.watchdog_interval_seconds,
     )
+    task_audit = TaskAudit(runtime.forward_writer)
     device_admin = DeviceAdminService(
         forward=runtime.forward_writer,
         audit=audit,
@@ -105,4 +108,6 @@ def create_app(config: CenterConfig) -> FastAPI:
     app.include_router(
         build_identity_router(AdminAuthenticator(runtime.admin_writer), device_admin, idempotency)
     )
+    # P2-08：两条只读任务查询。鉴权复用同一个 AdminAuthenticator。
+    app.include_router(build_tasks_router(AdminAuthenticator(runtime.admin_writer), task_audit))
     return app

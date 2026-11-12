@@ -100,6 +100,10 @@ _ADMIN_EDGE_ROUTES: tuple[Route, ...] = (
     Route(HttpMethod.DELETE, "/api/v1/admin/edge/devices/{device_id}"),
 )
 
+#: `04` §7.3 任务查询（P2-08 的两条只读端点）。取消端点属 P4-02，不在此登记。
+ADMIN_TASKS_PATH = "/api/v1/admin/tasks"
+ADMIN_TASK_DETAIL_PATH = "/api/v1/admin/tasks/{task_id}"
+
 #: `04` §7.3 管理操作审计
 _ADMIN_AUDIT_ROUTES: tuple[Route, ...] = (Route(HttpMethod.GET, "/api/v1/admin/audit"),)
 

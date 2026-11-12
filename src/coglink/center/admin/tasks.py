@@ -1,0 +1,326 @@
+"""任务审计与管理员只读查询（P2-08；`04` §7、`11` §3.2、`05` §六）。
+
+两件事，都在**已有**三张表上做，不新增迁移、不加列、不加索引：
+
+1. **审计查询**：把一个任务的 `task` 行 + `task_event` 时间线拼成一份可判读的记录。
+   `task_event` 是 P2-02 / P2-03 已经在写的，本模块**只读**。
+2. **统一分页**（`05` §六）：`limit` 默认 50、最大 200，`cursor` 不透明、`next_cursor`
+   回传。**九维过滤不在本轮**（§5 第 11 条），只给 `status` / `device_id` 两个等值收窄。
+
+三条边界：
+
+- **游标是不透明的**，但绝不接受任意串：格式解析失败一律 `E_INVALID_PARAMS`，
+  不「尽力而为地猜」——猜错会静默返回另一段数据，比报错糟得多（ADMIN-014）。
+- **`limit=0` 与 `limit>200` 都是参数错误**，不静默夹到边界值。夹边界会让调用方
+  以为自己拿到了 0 条 / 200 条，而实际语义被改写了。
+- **只读**：`POST .../cancel` 属 P4-02（§3 越界清单），这里一条写路由都不挂。
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import sqlite3
+from dataclasses import dataclass
+from typing import Final
+
+from coglink.common.db import SingleWriter
+from coglink.common.errors import CogLinkError
+from coglink.protocol.errors import ErrorCode
+
+#: `05` §六：分页默认 50、最大 200。
+DEFAULT_LIMIT: Final = 50
+MAX_LIMIT: Final = 200
+
+#: 允许的过滤维度。九维过滤属 `04` 的愿景，本轮只这两条（§5 第 11 条）。
+ALLOWED_FILTERS: Final[frozenset[str]] = frozenset({"status", "device_id"})
+
+#: `11` §4.1 的 8 个终态/在飞状态，供 `status` 过滤与输出校验用。
+TASK_STATUSES: Final[tuple[str, ...]] = (
+    "pending",
+    "dispatched",
+    "running",
+    "succeeded",
+    "failed",
+    "timeout_not_started",
+    "timeout_unknown",
+    "cancelled",
+)
+
+
+# --------------------------------------------------------------------- 分页
+
+
+class CursorError(ValueError):
+    """游标不可解析。消息直接进 `E_INVALID_PARAMS`。"""
+
+
+def encode_cursor(created_at: str, task_id: str) -> str:
+    """游标 = `(created_at, task_id)` 的 base64。
+
+    带 `task_id` 是因为 `created_at` 可能重复（同一毫秒两笔任务），
+    单靠时间会漏页或重页。这是 keyset 分页，不是 `OFFSET`——后者在翻页期间
+    有新任务写入时会漂移。
+    """
+    raw = json.dumps({"t": created_at, "i": task_id}, separators=(",", ":"), sort_keys=True)
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def decode_cursor(cursor: str) -> tuple[str, str]:
+    """解析游标。任何不合规都抛 `CursorError`，不猜。"""
+    if not cursor:
+        raise CursorError("cursor 不能为空")
+    padded = cursor + "=" * (-len(cursor) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+        raise CursorError("cursor 不是合法的 base64url") from exc
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CursorError("cursor 内容不是合法 JSON") from exc
+    if not isinstance(payload, dict):
+        raise CursorError("cursor 内容必须是对象")
+    created_at = payload.get("t")
+    task_id = payload.get("i")
+    if not isinstance(created_at, str) or not created_at:
+        raise CursorError("cursor 缺少 t")
+    if not isinstance(task_id, str) or not task_id:
+        raise CursorError("cursor 缺少 i")
+    return created_at, task_id
+
+
+def normalize_limit(limit: int | None) -> int:
+    """`limit` 校验：缺省 50；`0`、负数、`>200` 一律 `E_INVALID_PARAMS`。
+
+    **不夹边界**。夹到 200 会让调用方以为「我要 1000 你给了我 1000」，
+    而实际只拿到 200，还以为是全部。
+    """
+    if limit is None:
+        return DEFAULT_LIMIT
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise CogLinkError(ErrorCode.E_INVALID_PARAMS, "limit 必须是整数")
+    if limit < 1:
+        raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"limit 必须 ≥ 1，实际 {limit}")
+    if limit > MAX_LIMIT:
+        raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"limit 最大 {MAX_LIMIT}，实际 {limit}")
+    return limit
+
+
+# --------------------------------------------------------------------- 记录
+
+
+@dataclass(frozen=True, slots=True)
+class TaskRecord:
+    """一个任务的完整审计视图。字段名与 `11` §3.2 的列一一对应，不另起别名。"""
+
+    task_id: str
+    request_id: str
+    client_id: str
+    device_id: str
+    conn_id: str
+    action: str
+    status: str
+    outcome: str | None
+    error_code: str | None
+    exit_code: int | None
+    duration_ms: int | None
+    cancel_requested_at: str | None
+    created_at: str
+    dispatched_at: str | None
+    started_at: str | None
+    last_progress_at: str | None
+    expires_at: str
+    finished_at: str | None
+    events: tuple[dict[str, object], ...] = ()
+
+    def to_wire(self) -> dict[str, object]:
+        """列表视图：**不含** `params_redacted_json` 与事件（列表要小，够判断就行）。"""
+        return {
+            "task_id": self.task_id,
+            "request_id": self.request_id,
+            "device_id": self.device_id,
+            "conn_id": self.conn_id,
+            "action": self.action,
+            "status": self.status,
+            "outcome": self.outcome,
+            "error_code": self.error_code,
+            "exit_code": self.exit_code,
+            "duration_ms": self.duration_ms,
+            "created_at": self.created_at,
+            "dispatched_at": self.dispatched_at,
+            "finished_at": self.finished_at,
+        }
+
+    def to_detail_wire(self) -> dict[str, object]:
+        """详情视图：补 `params_redacted_json`、`cancel_requested_at`、事件时间线。
+
+        `params` 用的是**库里已脱敏**的那份（`params_redacted_json`），不是原文——
+        原件从来没落过库，这里也没有办法"顺便"给出来。
+        """
+        payload = self.to_wire()
+        payload.update(
+            {
+                "client_id": self.client_id,
+                "started_at": self.started_at,
+                "last_progress_at": self.last_progress_at,
+                "expires_at": self.expires_at,
+                "cancel_requested_at": self.cancel_requested_at,
+                "events": list(self.events),
+            }
+        )
+        return payload
+
+
+# --------------------------------------------------------------------- 查询
+
+
+class TaskAudit:
+    """任务查询与审计。**只读**，只有 `SELECT`。"""
+
+    def __init__(self, writer: SingleWriter) -> None:
+        self._writer = writer
+
+    async def list_tasks(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        status: str | None = None,
+        device_id: str | None = None,
+    ) -> dict[str, object]:
+        """`GET /api/v1/admin/tasks` 的返回体。
+
+        排序固定 `created_at DESC, task_id DESC`——与索引 `idx_task_device_time`
+        的方向一致，且**稳定**：没有稳定排序的 keyset 分页会漏页。
+        """
+        size = normalize_limit(limit)
+        where: list[str] = []
+        params: list[object] = []
+
+        if status is not None:
+            if status not in TASK_STATUSES:
+                raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"未知 status：{status}")
+            where.append("status = ?")
+            params.append(status)
+        if device_id is not None:
+            if not device_id:
+                raise CogLinkError(ErrorCode.E_INVALID_PARAMS, "device_id 不能为空")
+            where.append("device_id = ?")
+            params.append(device_id)
+
+        if cursor is not None:
+            try:
+                bound_at, bound_id = decode_cursor(cursor)
+            except CursorError as exc:
+                raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"cursor 非法：{exc}") from exc
+            # keyset：严格小于上一个 (created_at, task_id) 的那一段。
+            where.append("(created_at < ? OR (created_at = ? AND task_id < ?))")
+            params.extend([bound_at, bound_at, bound_id])
+
+        clause = f" WHERE {' AND '.join(where)}" if where else ""
+        # 多取一行用来判断还有没有下一页，避免额外 COUNT。
+        rows = await self._writer.fetch_all(
+            "SELECT task_id, request_id, client_id, device_id, conn_id, action, status, outcome,"
+            " error_code, exit_code, duration_ms, cancel_requested_at, created_at, dispatched_at,"
+            " started_at, last_progress_at, expires_at, finished_at"
+            f" FROM task{clause} ORDER BY created_at DESC, task_id DESC LIMIT ?",
+            (*params, size + 1),
+        )
+
+        has_more = len(rows) > size
+        page = rows[:size]
+        next_cursor: str | None = None
+        if has_more and page:
+            last = page[-1]
+            next_cursor = encode_cursor(str(last["created_at"]), str(last["task_id"]))
+
+        return {
+            "tasks": [_row_to_record(row).to_wire() for row in page],
+            "next_cursor": next_cursor,
+            "limit": size,
+        }
+
+    async def get_task(self, task_id: str) -> dict[str, object]:
+        """`GET /api/v1/admin/tasks/{task_id}`：含事件时间线。不存在 → `E_NOT_FOUND`。"""
+        row = await self._writer.fetch_one(
+            "SELECT task_id, request_id, client_id, device_id, conn_id, action, status, outcome,"
+            " error_code, exit_code, duration_ms, cancel_requested_at, created_at, dispatched_at,"
+            " started_at, last_progress_at, expires_at, finished_at, params_redacted_json"
+            " FROM task WHERE task_id = ?",
+            (task_id,),
+        )
+        if row is None:
+            raise CogLinkError(
+                ErrorCode.E_NOT_FOUND,
+                f"任务 {task_id} 不存在",
+                hint="用 GET /api/v1/admin/tasks 列出可见任务",
+            )
+        events = await self._events(task_id)
+        payload = _row_to_record(row, events=events).to_detail_wire()
+        # 已脱敏的参数是库里那一份，原样回传（它本来就是给排查看的投影）。
+        payload["params"] = json.loads(str(row["params_redacted_json"]))
+        return payload
+
+    async def _events(self, task_id: str) -> list[dict[str, object]]:
+        """事件时间线，按写入顺序升序。
+
+        `data_json` 解析失败不抛：审计数据里出现一条坏行，不该让整次查询失败——
+        把原文放进 `raw` 供排查，这正是审计的用途。
+        """
+        rows = await self._writer.fetch_all(
+            "SELECT event_id, event_type, phase, data_json, created_at"
+            " FROM task_event WHERE task_id = ? ORDER BY created_at, event_id",
+            (task_id,),
+        )
+        events: list[dict[str, object]] = []
+        for row in rows:
+            raw = str(row["data_json"])
+            try:
+                parsed: object = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = {"raw": raw}
+            events.append(
+                {
+                    "event_id": str(row["event_id"]),
+                    "event_type": str(row["event_type"]),
+                    "phase": row["phase"],
+                    "data": parsed,
+                    "created_at": str(row["created_at"]),
+                }
+            )
+        return events
+
+
+def _row_to_record(
+    row: sqlite3.Row, *, events: list[dict[str, object]] | None = None
+) -> TaskRecord:
+    """把一行 `task` 投影成记录。`str()` / `int()` 只做收窄，不做语义改写。"""
+    exit_code = row["exit_code"]
+    duration_ms = row["duration_ms"]
+    return TaskRecord(
+        task_id=str(row["task_id"]),
+        request_id=str(row["request_id"]),
+        client_id=str(row["client_id"]),
+        device_id=str(row["device_id"]),
+        conn_id=str(row["conn_id"]),
+        action=str(row["action"]),
+        status=str(row["status"]),
+        outcome=None if row["outcome"] is None else str(row["outcome"]),
+        error_code=None if row["error_code"] is None else str(row["error_code"]),
+        exit_code=exit_code if isinstance(exit_code, int) else None,
+        duration_ms=duration_ms if isinstance(duration_ms, int) else None,
+        cancel_requested_at=(
+            None if row["cancel_requested_at"] is None else str(row["cancel_requested_at"])
+        ),
+        created_at=str(row["created_at"]),
+        dispatched_at=None if row["dispatched_at"] is None else str(row["dispatched_at"]),
+        started_at=None if row["started_at"] is None else str(row["started_at"]),
+        last_progress_at=(
+            None if row["last_progress_at"] is None else str(row["last_progress_at"])
+        ),
+        expires_at=str(row["expires_at"]),
+        finished_at=None if row["finished_at"] is None else str(row["finished_at"]),
+        events=tuple(events or ()),
+    )
