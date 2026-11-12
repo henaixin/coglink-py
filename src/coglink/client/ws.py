@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Final, Protocol
@@ -57,7 +58,7 @@ class FrameSocket(Protocol):
 
     def send_json(self, payload: object) -> object: ...
 
-    def receive_json(self) -> Mapping[str, object]: ...
+    def receive_json(self) -> object: ...
 
 
 class ClientConnectionError(Exception):
@@ -66,6 +67,45 @@ class ClientConnectionError(Exception):
     def __init__(self, error: ErrorObject) -> None:
         super().__init__(error.message)
         self.error = error
+
+
+class JsonTransport(Protocol):
+    """`websockets` 连接里适配层实际用到的那两个方法。
+
+    写结构化类型而不是 `websockets` 的具体连接类：适配层只需要 `send` / `recv`，
+    绑死类型会把协议层和库版本捆在一起。
+    """
+
+    async def send(self, message: str) -> None: ...
+
+    async def recv(self) -> str | bytes: ...
+
+
+class WebsocketsAdapter:
+    """把 `websockets` 的客户端连接适配成 `FrameSocket`。
+
+    `websockets` 收发的是 **str/bytes**，线上契约却是 UTF-8 JSON 文本帧（`05` §一）。
+    以前 `ClientRuntime.connect()` 把裸连接直接当 `FrameSocket` 用，靠一个
+    `# type: ignore[arg-type]` 压住了类型不匹配——真实运行时第一帧就炸
+    `'ClientConnection' object has no attribute 'send_json'`。适配器是这条链路上
+    唯一该知道「库与协议不是一回事」的地方。
+    """
+
+    def __init__(self, connection: JsonTransport) -> None:
+        self._connection = connection
+
+    async def send_json(self, payload: object) -> None:
+        await self._connection.send(json.dumps(payload, ensure_ascii=False))
+
+    async def receive_json(self) -> object:
+        raw = await self._connection.recv()
+        if isinstance(raw, bytes):
+            raise ClientConnectionError(_local_error("只接受 UTF-8 JSON 文本帧"))
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise ClientConnectionError(_local_error("对端发送的帧不是合法 JSON")) from exc
+        return parsed
 
 
 class ClientWs:
@@ -131,8 +171,12 @@ class ClientWs:
         第三个线程，而测试的「等帧超时」保护依赖主线程的 `signal.setitimer`，搬走就失效。
         """
         if inspect.iscoroutinefunction(self._socket.receive_json):
-            return dict(await self._socket.receive_json())
-        return dict(self._socket.receive_json())
+            raw = await self._socket.receive_json()
+        else:
+            raw = self._socket.receive_json()
+        if not isinstance(raw, Mapping):
+            raise ClientConnectionError(_local_error("对端发送的不是 JSON 对象"))
+        return dict(raw)
 
     async def register(
         self, *, entity_id: str, secret: str, client_version: str
@@ -175,6 +219,20 @@ class ClientWs:
         if self._closed:
             raise ClientConnectionError(not_started_error(message.request_id))
         await self._send(message)
+
+    async def send_frame(self, payload: dict[str, object]) -> None:
+        """发一帧**非任务**业务帧（当前只有 `connect_request`，D-3）。
+
+        为什么不复用 `send_task`：它带「发送前持久化」的语义与 `E_TASK_NOT_STARTED`
+        守卫，而会话建立既不是任务、也不需要落盘。`connect_request` 里的密码是
+        `SecretStr` 语义字段，这里显式按字典发，**不经过 `model_dump` 的掩码**——
+        掩码是给日志用的，发到线上就成了错口令（`05` §二）。
+        """
+        if self._closed:
+            raise ClientConnectionError(_local_error("连接已断开，无法发送帧"))
+        result = self._socket.send_json(payload)
+        if inspect.isawaitable(result):
+            await result
 
     # ---------------------------------------------------------------- 收
 
@@ -238,7 +296,44 @@ class ClientWs:
                 logger.warning("收到未登记任务的结果，已忽略", task_id=message.task_id)
             return
         if frame_type == WsMessageType.ERROR:
-            logger.warning("控制端收到错误帧", error=frame.get("error"))
+            await self._on_error_frame(frame)
+
+    async def _on_error_frame(self, frame: dict[str, object]) -> None:
+        """`error` 帧：能对上任务就**立刻**收敛为失败，并带回那个码（D-1）。
+
+        以前这里只记一行 warning，于是「center 在入口就拒了、根本没下发」在本地被当成
+        「已下发但没回结果」，等到超时就落成 `timeout_unknown`。这抹掉了
+        `01` §五 的核心不变式——「明确拒绝」和「不知道执没执行」是两件完全不同的事，
+        后者要求人工去现场确认，前者只要求改参数重发。
+
+        对齐靠 `request_id`：`ErrorObject` 的字段里**没有** `task_id`（`03` §1.2 冻结的
+        7 个字段），而 `task_id` 是本地入口造的。唯一双方都有的键就是 `request_id`
+        （ERR-002：入口生成、全链路一致），所以用它在等待者里反查。
+        """
+        raw = frame.get("error")
+        if not isinstance(raw, dict):
+            logger.warning("控制端收到无 error 体的错误帧", frame=frame)
+            return
+        try:
+            error = ErrorObject.model_validate(raw)
+        except Exception:  # noqa: BLE001 - 对端错误对象不合规时不该拖垮读循环
+            logger.warning("控制端收到不合规的错误对象", raw=raw)
+            return
+
+        task_id = self._waiter.task_id_for_request(error.request_id)
+        if task_id is None:
+            # 与在途任务无关的错误帧（例如注册后某条控制帧被拒）：记下来，不改任何任务。
+            logger.warning("控制端收到错误帧（无对应在途任务）", code=str(error.code))
+            return
+        if await self._waiter.fail(task_id, error):
+            logger.info(
+                "center 明确拒绝任务，本地按该码收敛",
+                task_id=task_id,
+                code=str(error.code),
+                retryable=error.retryable,
+            )
+        else:
+            logger.warning("错误帧命中的任务已收尾，忽略", task_id=task_id, code=str(error.code))
 
     # ---------------------------------------------------------------- 断开
 

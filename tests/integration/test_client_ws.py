@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from pathlib import Path
 
@@ -44,6 +45,15 @@ def _store(tasks_db: Path) -> tuple[LocalTaskStore, SingleWriter]:
     database = LocalTaskStore.database(tasks_db.parent)
     writer = SingleWriter(database, name="p2-04-client-ws")
     return LocalTaskStore(writer), writer
+
+
+def _local_row(tasks_db: Path, task_id: str) -> sqlite3.Row | None:
+    conn = sqlite3.connect(tasks_db)
+    conn.row_factory = sqlite3.Row
+    try:
+        return conn.execute("SELECT * FROM local_task WHERE task_id = ?", (task_id,)).fetchone()
+    finally:
+        conn.close()
 
 
 # ----------------------------------------------------------------- 注册
@@ -399,11 +409,16 @@ async def test_peers_update_replaces_snapshot(tasks_db: Path) -> None:
 
 
 async def test_error_frame_is_logged_not_raised(tasks_db: Path) -> None:
-    """`error` 帧只记日志：它是服务端的通知，不该让读循环炸掉。"""
+    """`error` 帧不该让读循环炸掉。
+
+    对不上任何在途任务时它只记日志（这里 `req-err` 没登记过）——**不影响连接**，
+    也不会凭空造行。能对上的情况见下面 `test_d1_*`。
+    """
     store, writer = _store(tasks_db)
     await writer.start()
     try:
-        ws = ClientWs(socket=_ScriptedSocket([]), waiter=TaskWaiter(store))  # type: ignore[arg-type]
+        waiter = TaskWaiter(store)
+        ws = ClientWs(socket=_ScriptedSocket([]), waiter=waiter)  # type: ignore[arg-type]
         await ws.on_frame(
             {
                 "type": "error",
@@ -417,8 +432,74 @@ async def test_error_frame_is_logged_not_raised(tasks_db: Path) -> None:
                 },
             }
         )
+        assert waiter.pending_count == 0
     finally:
         await writer.close()
+
+
+async def test_d1_error_frame_routes_by_request_id_to_the_inflight_task(tasks_db: Path) -> None:
+    """D-1 的接线点：读循环拿到 `error` 帧，用 `request_id` 找到任务并收敛。
+
+    `error` 帧里没有 `task_id`（`03` §1.2 冻结的字段里没有它），只有 `request_id`；
+    这里验的正是「靠反向索引对齐」这一段接线。
+    """
+    store, writer = _store(tasks_db)
+    await writer.start()
+    try:
+        waiter = TaskWaiter(store)
+        await waiter.prepare(
+            task_id="task-wire", request_id="req-wire", action="tcp_probe", params={"port": 1}
+        )
+        ws = ClientWs(socket=_ScriptedSocket([]), waiter=waiter)  # type: ignore[arg-type]
+        pending = asyncio.create_task(
+            waiter.wait("task-wire", request_id="req-wire", timeout_seconds=30)
+        )
+        await asyncio.sleep(0)
+        await ws.on_frame(
+            {
+                "type": "error",
+                "request_id": "req-wire",
+                "error": {
+                    "code": "E_TTL_EXCEED",
+                    "message": "deadline_ms 超上限",
+                    "retryable": False,
+                    "source": "center",
+                    "request_id": "req-wire",
+                },
+            }
+        )
+        outcome = await pending
+    finally:
+        await writer.close()
+
+    assert outcome.error is not None
+    assert outcome.error.code.value == "E_TTL_EXCEED", "本地必须拿到 center 给的那个码"
+    assert outcome.error.retryable is False
+    row = _local_row(tasks_db, "task-wire")
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["status"] != "timeout_unknown"
+
+
+async def test_d1_error_frame_with_malformed_body_does_not_break_the_loop(tasks_db: Path) -> None:
+    """错误对象不合规（少了必填字段）：记日志、返回，不抛给读循环。"""
+    store, writer = _store(tasks_db)
+    await writer.start()
+    try:
+        waiter = TaskWaiter(store)
+        await waiter.prepare(
+            task_id="task-bad-err", request_id="req-bad", action="tcp_probe", params={}
+        )
+        ws = ClientWs(socket=_ScriptedSocket([]), waiter=waiter)  # type: ignore[arg-type]
+        await ws.on_frame(
+            {"type": "error", "request_id": "req-bad", "error": {"code": "E_INVALID_PARAMS"}}
+        )
+    finally:
+        await writer.close()
+
+    row = _local_row(tasks_db, "task-bad-err")
+    assert row is not None
+    assert row["status"] == "dispatched", "不合规的错误对象不得改写任务状态"
 
 
 async def test_register_error_frame_carries_server_object(tasks_db: Path) -> None:

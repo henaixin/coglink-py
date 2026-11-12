@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from typing import Final
 
 from pydantic import BaseModel, ConfigDict
@@ -31,6 +32,19 @@ from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ResultMessage, TaskOutcome
 
 logger = get_logger(__name__)
+
+
+class _TaskFailed(Exception):
+    """内部信号：`error` 帧已经把这次等待收敛为失败。
+
+    用异常而不是「往 `ResultMessage` 里塞一个假 outcome」：`error` 帧不是结果帧，
+    协议上没有对应 `TaskOutcome`；硬造一个 `failed` 会让调用方以为 edge 执行过了。
+    """
+
+    def __init__(self, error: ErrorObject) -> None:
+        super().__init__(error.message)
+        self.error = error
+
 
 #: 本地等不到结果时的统一结论（`05` §五「下发后断线」；`04` §2.1 同口径）。
 _LOCAL_TIMEOUT_MESSAGE: Final = "任务结果未知：已下发但本地未在截止时间前收到结果"
@@ -44,6 +58,27 @@ _STATUS_BY_OUTCOME: Final[dict[TaskOutcome, str]] = {
     TaskOutcome.UNKNOWN: "timeout_unknown",
     TaskOutcome.BUSY: "failed",
     TaskOutcome.CANCELLED: "cancelled",
+}
+
+#: `error.code` → 本地 `local_task.status`。center 在**入口**拒绝任务时回的是 `error` 帧，
+#: 此时任务根本没下发，本地不该记 `timeout_unknown`（那是「发出去但不知道结果」）。
+#:
+#: 映射依据是「这个码是否意味着已下发」：
+#: - `E_TASK_NOT_STARTED` → `timeout_not_started`（`05` §五：确定未执行）
+#: - `E_INVALID_PARAMS` / `E_TTL_EXCEED` → `failed`（center 在落库前就拒了，任务不存在）
+#: - `E_DEVICE_OFFLINE` / `E_SESSION_EXPIRED` / `E_SESSION_PEER_GONE` → `timeout_not_started`
+#:   （可重试的「没发出去」，与 `not_started_error()` 同口径）
+#: - 其余一律 `failed`：收到了明确的失败结论，就不该含糊成 unknown。
+_STATUS_BY_ERROR_CODE: Final[dict[ErrorCode, str]] = {
+    ErrorCode.E_TASK_NOT_STARTED: "timeout_not_started",
+    ErrorCode.E_DEVICE_OFFLINE: "timeout_not_started",
+    ErrorCode.E_SESSION_EXPIRED: "timeout_not_started",
+    ErrorCode.E_SESSION_PEER_GONE: "timeout_not_started",
+    ErrorCode.E_INVALID_PARAMS: "failed",
+    ErrorCode.E_TTL_EXCEED: "failed",
+    ErrorCode.E_SESSION_FOREIGN: "failed",
+    ErrorCode.E_CONFLICT: "failed",
+    ErrorCode.E_BUSY: "failed",
 }
 
 
@@ -77,12 +112,36 @@ class WaitOutcome(BaseModel):
         return self.result is not None
 
 
+@dataclass
+class _Slot:
+    """一个在途任务的内存状态。
+
+    **槽的生命周期与调用方等待的生命周期是两件事**，这是 D-2 的要害：
+
+    - 槽活到「有确定结论」为止（收到 result / 收到 error / 显式 cleanup）；
+    - 调用方 `wait()` 只等到它自己愿意等的那一刻，返回后**不再拥有**这个槽。
+
+    早先二者绑在一起，`wait()` 的 `finally` 会把槽删掉，于是「断线后 center 跑完了、
+    重连后迟到的 result 回来」时已经没有槽可投递，任务永久停在 `timeout_unknown`。
+    """
+
+    task_id: str
+    request_id: str
+    future: asyncio.Future[ResultMessage]
+    #: 已经在盘上落成 `timeout_unknown`。只有这种状态允许被迟到结果**修正**一次
+    #: （见 `TaskWaiter.deliver`），其他终态一律不可覆盖。
+    abandoned: bool = False
+
+
 class TaskWaiter:
     """在途任务表。内存里只有 `asyncio.Future`，落盘在 `LocalTaskStore`。"""
 
     def __init__(self, store: LocalTaskStore) -> None:
         self._store = store
-        self._slots: dict[str, asyncio.Future[ResultMessage]] = {}
+        self._slots: dict[str, _Slot] = {}
+        #: `request_id → task_id`。`error` 帧只带 `request_id`、不带 `task_id`
+        #: （`ErrorObject` 的 7 个字段里没有它），所以必须靠这条反向索引对齐。
+        self._by_request: dict[str, str] = {}
 
     @property
     def pending_count(self) -> int:
@@ -109,7 +168,12 @@ class TaskWaiter:
             action=action,
             params=params,
         )
-        self._slots[task_id] = asyncio.get_running_loop().create_future()
+        self._slots[task_id] = _Slot(
+            task_id=task_id,
+            request_id=request_id,
+            future=asyncio.get_running_loop().create_future(),
+        )
+        self._by_request[request_id] = task_id
         return task
 
     # ---------------------------------------------------------------- 收结果
@@ -117,26 +181,68 @@ class TaskWaiter:
     async def deliver(self, message: ResultMessage) -> bool:
         """WS 读循环收到 `result` 时调用；把本地状态推进到终态。
 
-        返回 `False` 表示这个 `task_id` 从未登记过（协议外的结果）。那种情况下
-        **不落盘、不猜**，由调用方记日志——凭空造一行 `local_task` 会污染审计。
+        返回 `False` 表示这个 `task_id` 从未登记过（协议外的结果）或已经彻底收尾。
+        第一种情况下**不落盘、不猜**，由调用方记日志——凭空造一行 `local_task` 会污染审计。
+
+        **迟到结果可以修正 `timeout_unknown`**（D-2）。断线时本地只能下 unknown 这个
+        结论，但 center 那边的任务可能已经跑完；重连后它的 `result` 一到，真实结论就
+        必须能写回去。修正范围**严格限定**在 `timeout_unknown → 真实终态` 这一次，
+        其余终态（`succeeded` / `failed` / `cancelled`）仍然只写一次。
         """
         slot = self._slots.get(message.task_id)
+        status = _STATUS_BY_OUTCOME[message.outcome]
+        if slot is None:
+            # 槽没了，但盘上可能还留着一条断线时的 unknown——那是 D-2 的补充路径：
+            # 调用方早就放弃了（槽已收尾），迟到结果仍应把 unknown 修成真实终态。
+            return await self._revise_abandoned(message.task_id, status)
+        written = await self._store.mark_status(message.task_id, status)
+        if not written and slot.abandoned:
+            written = await self._revise_abandoned(message.task_id, status)
+        if not slot.future.done():
+            slot.future.set_result(message)
+        return written
+
+    async def fail(self, task_id: str, error: ErrorObject) -> bool:
+        """用 `error` 帧把等待**立刻**收敛为失败，并带回 center 给的那个码（D-1）。
+
+        为什么必须走这条路径：center 在入口拒绝任务时（非法 action、参数不合法、
+        TTL 超限）**不建 task 行、不下发**，只回一帧 `error`。读循环以前把它记成一行
+        warning 就过去了，于是本地只能等超时，然后把「明确拒绝」说成「结果未知」——
+        这正好抹掉了 `01` §五 的核心不变式「没发出去 ≠ 不知道执没执行」。
+
+        `error` 的 `retryable` 原样保留：它由码表决定（ERR-001a），本地不重算。
+        """
+        slot = self._slots.get(task_id)
         if slot is None:
             return False
-        await self._store.mark_status(message.task_id, _STATUS_BY_OUTCOME[message.outcome])
-        if not slot.done():
-            slot.set_result(message)
+        status = _STATUS_BY_ERROR_CODE.get(error.code, "failed")
+        await self._store.mark_status(task_id, status)
+        if not slot.future.done():
+            slot.future.set_exception(_TaskFailed(error))
+            # 取走异常标记：`wait()` 里会 `await` 它并转成 `WaitOutcome`；
+            # 若此刻没有任何人在等（早到的错误帧），必须自己消费掉，否则 asyncio
+            # 会在 GC 时报「Future exception was never retrieved」。
+            slot.future.exception()
         return True
+
+    async def _revise_abandoned(self, task_id: str, status: str) -> bool:
+        """把盘上的 `timeout_unknown` 修正为真实终态。**只动这一种状态。**"""
+        if status == "timeout_unknown":
+            return False
+        return await self._store.revise_timeout_unknown(task_id, status)
 
     # ---------------------------------------------------------------- 等
 
     async def wait(
         self, task_id: str, *, request_id: str, timeout_seconds: float | None
     ) -> WaitOutcome:
-        """等 `result` 或超时；调用方取消时原样上抛 `CancelledError`。
+        """等 `result`、`error` 或超时；调用方取消时原样上抛 `CancelledError`。
 
         槽在 `prepare` 就建好了，所以「结果早到」在这里表现为 `future` 已 `done`，
         `await` 立刻返回——这正是 TASK-004 要证明的行为。
+
+        **返回后不删槽**（D-2）：调用方等到的是「它愿意等的那个时刻」的结论，而任务本身
+        可能还没结束。槽交给 `release()` 显式收尾，这样断线重连后迟到的结果仍有地方可投。
         """
         slot = self._slots.get(task_id)
         if slot is None:
@@ -144,19 +250,37 @@ class TaskWaiter:
 
         try:
             if timeout_seconds is None:
-                return WaitOutcome(result=await slot)
-            return WaitOutcome(result=await asyncio.wait_for(slot, timeout=timeout_seconds))
+                return WaitOutcome(result=await slot.future)
+            # `shield`：超时只结束**这一次等待**，不该把槽里的 future 一起取消——
+            # 槽要活过调用方的等待，迟到的结果才有地方可投（D-2）。
+            shielded = asyncio.shield(slot.future)
+            return WaitOutcome(result=await asyncio.wait_for(shielded, timeout_seconds))
+        except _TaskFailed as exc:
+            return WaitOutcome(error=exc.error)
         except TimeoutError:
             await self._store.mark_status(task_id, "timeout_unknown")
+            slot.abandoned = True
             return WaitOutcome(error=local_timeout_error(request_id))
-        finally:
-            self._slots.pop(task_id, None)
+
+    def release(self, task_id: str) -> None:
+        """收尾一个槽（调用方已拿到结论、且不再需要迟到结果时）。
+
+        `wait()` 不再自动调用它：断线重连的场景恰恰需要槽活过 `wait()` 返回。
+        由 `LjbTools.ljb_call` 在拿到终态后调用，避免槽无限增长。
+        """
+        slot = self._slots.pop(task_id, None)
+        if slot is not None:
+            self._by_request.pop(slot.request_id, None)
+
+    def task_id_for_request(self, request_id: str) -> str | None:
+        """`error` 帧只带 `request_id`；用它反查是哪条任务（D-1 的对齐依据）。"""
+        return self._by_request.get(request_id)
 
     # ---------------------------------------------------------------- 收尾
 
     def forget(self, task_id: str) -> None:
         """丢掉一个槽（发帧失败、调用方放弃时用）。**不碰**落盘行。"""
-        self._slots.pop(task_id, None)
+        self.release(task_id)
 
     async def abandon_all(self) -> list[str]:
         """连接断开时把所有在途任务收敛成 `timeout_unknown`（`05` §五「下发后断线」）。
@@ -167,25 +291,29 @@ class TaskWaiter:
 
         `request_id` 复用该任务原先登记的那个（ERR-002：入口生成、全链路一致），
         不在这里新造。
+
+        **槽不 pop、索引不删**（D-2）：断线只是「这一次连接给不出结论」，任务本身还没
+        结束。重连后迟到的 `result` 要靠这个槽找到归属，并把 unknown 修正成真实终态。
         """
-        pending: list[tuple[str, asyncio.Future[ResultMessage], str]] = []
+        pending: list[tuple[_Slot, str]] = []
         for task_id, slot in list(self._slots.items()):
             task = await self._store.get(task_id)
             if task is not None:
-                pending.append((task_id, slot, task.request_id))
-        for task_id, slot, request_id in pending:
-            await self._store.mark_status(task_id, "timeout_unknown")
+                pending.append((slot, task.request_id))
+        for slot, request_id in pending:
+            await self._store.mark_status(slot.task_id, "timeout_unknown")
+            slot.abandoned = True
             # **不** pop 槽：等待者可能还没进场（结果早到也是合法顺序），
             # 槽留着它才能取到这条 unknown。取走时由 `wait()` 的 finally 清理。
-            if not slot.done():
-                slot.set_result(
+            if not slot.future.done():
+                slot.future.set_result(
                     ResultMessage(
                         request_id=request_id,
-                        task_id=task_id,
+                        task_id=slot.task_id,
                         outcome=TaskOutcome.UNKNOWN,
                         error=local_timeout_error(request_id),
                     )
                 )
         if pending:
             logger.warning("连接断开：在途任务收敛为 unknown", count=len(pending))
-        return [task_id for task_id, _, _ in pending]
+        return [slot.task_id for slot, _ in pending]
