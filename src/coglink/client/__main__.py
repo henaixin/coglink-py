@@ -65,6 +65,8 @@ async def _serve(config: ClientConfig, *, with_mcp: bool) -> int:
         server = build_server(runtime.tools)
         # 读循环与 MCP server 必须并发跑在**同一个**事件循环里：`result` 帧由前者分发，
         # `ljb_call` 在后者里等 future。用 TaskGroup 让任一先结束就收掉另一个。
+        # `pump()` 等的是**连接守护**（读循环 + 断线重连都在里面），所以这里不会再起
+        # 第二条读循环去抢同一条连接。
         async with asyncio.TaskGroup() as group:
             group.create_task(runtime.pump(), name="coglink-client-pump")
             await server.run_stdio_async()

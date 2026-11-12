@@ -12,6 +12,9 @@
 4. center 在**入口**拒绝任务时，本地立刻拿到同一个码、落非 unknown 终态（D-1）。
 5. 断线后 center 跑完、重连后本地能把 `timeout_unknown` 修正成真实终态（D-2）。
 6. 连一台不存在的设备时，`ljb_connect` 拿到 center 判定的明确错误码（D-3）。
+7. `ws://` + `tls_verify: false` 能连、能跑完任务（G-1）。
+8. center 重启后客户端自己按退避重连、重新注册，在途任务与 center 一致（G-2）。
+9. 用**真实 MCP 客户端**走一遍 `coglink-client mcp` 入口（README 承诺的那条路）。
 
 **刻意不做的事**：不 mock transport、不用 `TestClient`、不替换 `tcp_probe`。
 唯一的「假」是探测目标——`tcp_probe` 探的是本进程内的临时监听端口、一个必然
@@ -25,6 +28,7 @@ import contextlib
 import json
 import socket
 import sqlite3
+import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,17 +89,56 @@ def center_config(tmp_path: Path) -> CenterConfig:
     )
 
 
-def client_config(ws_url: str, state_dir: Path) -> ClientConfig:
+def client_config(
+    ws_url: str,
+    state_dir: Path,
+    *,
+    tls_verify: bool = True,
+    reconnect_min_ms: int | None = None,
+    reconnect_max_ms: int | None = None,
+) -> ClientConfig:
+    center: dict[str, object] = {
+        "ws_url": ws_url,
+        "api_url": "https://coglink.test",
+        "tls_verify": tls_verify,
+    }
+    # 只覆盖需要的键：其余仍由 `ClientCenter` 的默认值说话（不在这儿复制默认值）。
+    if reconnect_min_ms is not None:
+        center["reconnect_min_ms"] = reconnect_min_ms
+    if reconnect_max_ms is not None:
+        center["reconnect_max_ms"] = reconnect_max_ms
     return ClientConfig.model_validate(
         {
             "version": 1,
             "client": {"id": CLIENT_ID, "name": "e2e-client"},
-            "center": {"ws_url": ws_url, "api_url": "https://coglink.test"},
+            "center": center,
             "credentials": {"token_store": "inline", "token": CLIENT_TOKEN},
             "knowledge": {"node_id": "node-e2e", "state_dir": state_dir.as_posix()},
             "logging": {"file": (state_dir / "client.log").as_posix()},
         }
     )
+
+
+def _write_client_config(path: Path, ws_url: str, state_dir: Path) -> None:
+    """写一份**真配置文件**给子进程用（`coglink-client mcp --config <这个文件>`）。
+
+    JSON 是 YAML 的子集，所以直接 `json.dumps` 就够了，不必手拼缩进——手拼的 YAML
+    一旦对不齐，症状是子进程读配置失败，而报错出现在另一个进程里，很难查。
+    """
+    state_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "client": {"id": CLIENT_ID, "name": "e2e-client"},
+        "center": {
+            "ws_url": ws_url,
+            "api_url": "https://coglink.test",
+            "tls_verify": False,
+        },
+        "credentials": {"token_store": "inline", "token": CLIENT_TOKEN},
+        "knowledge": {"node_id": "node-e2e", "state_dir": state_dir.as_posix()},
+        "logging": {"file": (state_dir / "client.log").as_posix()},
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _seed_principals(db_path: Path) -> None:
@@ -134,6 +177,56 @@ class Stack:
         return self.root / client_state / "tasks.db"
 
 
+class _Center:
+    """真 center，能在**同一个端口**上停/起（G-2 要重启它）。
+
+    端口固定而不是每次重取：客户端重连打的是配置里那个地址，端口一变就成了
+    「换了一台中心」而不是「中心重启」，测不到退避重连。
+    """
+
+    def __init__(self, tmp_path: Path) -> None:
+        self._tmp_path = tmp_path
+        self._port = _free_port()
+        self._server: uvicorn.Server | None = None
+        self._serving: asyncio.Task[None] | None = None
+
+    @property
+    def base_ws(self) -> str:
+        return f"ws://127.0.0.1:{self._port}"
+
+    async def start(self) -> None:
+        if self._server is not None:
+            raise AssertionError("center 已经在跑")
+        server = uvicorn.Server(
+            uvicorn.Config(
+                create_app(center_config(self._tmp_path)),
+                host="127.0.0.1",
+                port=self._port,
+                log_level="warning",
+                lifespan="on",
+            )
+        )
+        serving = asyncio.create_task(server.serve(), name="e2e-center")
+        deadline = asyncio.get_running_loop().time() + E2E_TIMEOUT_S
+        while not server.started:
+            if serving.done():
+                serving.result()  # center 起步就炸，把原始异常抛出来
+            if asyncio.get_running_loop().time() > deadline:
+                await _stop(serving)
+                raise AssertionError("uvicorn 未能在预算内进入 started 状态")
+            await asyncio.sleep(0.01)
+        self._server, self._serving = server, serving
+
+    async def stop(self) -> None:
+        server, serving = self._server, self._serving
+        self._server, self._serving = None, None
+        if server is None or serving is None:
+            return
+        server.should_exit = True
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(serving, timeout=10)
+
+
 @contextlib.asynccontextmanager
 async def _running_center(tmp_path: Path) -> AsyncIterator[str]:
     _seed_principals(tmp_path / "forward.db")
@@ -141,30 +234,12 @@ async def _running_center(tmp_path: Path) -> AsyncIterator[str]:
         path=tmp_path / "admin.db", migrations_dir=default_migrations_dir("center_admin")
     ).migrate()
 
-    port = _free_port()
-    server = uvicorn.Server(
-        uvicorn.Config(
-            create_app(center_config(tmp_path)),
-            host="127.0.0.1",
-            port=port,
-            log_level="warning",
-            lifespan="on",
-        )
-    )
-    serving = asyncio.create_task(server.serve(), name="e2e-center")
+    center = _Center(tmp_path)
+    await center.start()
     try:
-        deadline = asyncio.get_running_loop().time() + E2E_TIMEOUT_S
-        while not server.started:
-            if serving.done():
-                serving.result()  # center 起步就炸，把原始异常抛出来
-            if asyncio.get_running_loop().time() > deadline:
-                raise AssertionError("uvicorn 未能在预算内进入 started 状态")
-            await asyncio.sleep(0.01)
-        yield f"ws://127.0.0.1:{port}"
+        yield center.base_ws
     finally:
-        server.should_exit = True
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(serving, timeout=10)
+        await center.stop()
 
 
 def _write_device_file(state_dir: Path) -> None:
@@ -235,10 +310,24 @@ async def stack(tmp_path: Path) -> AsyncIterator[Stack]:
 
 
 async def _connect_client(
-    st: Stack, tmp_path: Path, *, name: str
+    st: Stack,
+    tmp_path: Path,
+    *,
+    name: str,
+    tls_verify: bool = True,
+    reconnect_min_ms: int | None = None,
+    reconnect_max_ms: int | None = None,
 ) -> tuple[ClientRuntime, SingleWriter]:
     """按产品路径连一条 local-client（`coglink.client.runtime.connect`）。"""
-    return await connect_client(client_config(f"{st.base_ws}/ws/v1/client", tmp_path / name))
+    return await connect_client(
+        client_config(
+            f"{st.base_ws}/ws/v1/client",
+            tmp_path / name,
+            tls_verify=tls_verify,
+            reconnect_min_ms=reconnect_min_ms,
+            reconnect_max_ms=reconnect_max_ms,
+        )
+    )
 
 
 # --------------------------------------------------------------------- 断言辅助
@@ -276,14 +365,13 @@ def _listening_port() -> tuple[socket.socket, int]:
     return sock, int(sock.getsockname()[1])
 
 
-async def _await_inflight(st: Stack, client_state: str) -> str:
+async def _await_inflight(forward_db: Path, tasks_db: Path) -> str:
     """等到本地库里出现一条**在途**任务，返回它的 `task_id`。
 
     断线用例必须先确认「任务真的发出去了」，否则收敛的是空集，断言会失去意义。
     两个条件都要满足：本地已落盘（`prepare()` 是发送前持久化），center 已收下
     （`task` 表有行）——只满足前者时帧可能还在缓冲区，断线等于没发。
     """
-    tasks_db = st.tasks_db(client_state)
     deadline = asyncio.get_running_loop().time() + E2E_TIMEOUT_S
     while True:
         if tasks_db.exists():
@@ -298,7 +386,7 @@ async def _await_inflight(st: Stack, client_state: str) -> str:
                 conn.close()
             if row is not None:
                 task_id = str(row[0])
-                if _center_status(st.forward_db, task_id) is not None:
+                if _center_status(forward_db, task_id) is not None:
                     return task_id
         if asyncio.get_running_loop().time() > deadline:
             raise AssertionError("任务未能在预算内变成在途状态")
@@ -481,7 +569,7 @@ async def test_e2e_4_reconnect_realigns_a_task_center_finished(tmp_path: Path) -
         # 固定 sleep 不可靠：快的时候任务已经跑完（槽为空），慢的时候还没落盘
         # （`abandon_all` 也没有可收敛的），两种都会让 `abandoned` 的断言失效。
         dispatch = asyncio.create_task(runtime.tools.ljb_call("tcp_probe", slow_probe))
-        task_id = await _await_inflight(st, "client-4")
+        task_id = await _await_inflight(st.forward_db, st.tasks_db("client-4"))
 
         # 断线：读循环停掉、在途任务收敛成 unknown（本地当时唯一的诚实结论）。
         abandoned = await runtime.ws.mark_disconnected()
@@ -560,3 +648,213 @@ async def test_e2e_5_connect_to_a_missing_device_returns_a_clear_code(tmp_path: 
         )
         assert error["source"] == "center", "设备在不在线由 center 判定，不该是本地凭快照下的结论"
         assert "conn_id" not in answer, "失败时不得返回 conn_id"
+
+
+# --------------------------------------------------------------------- E2E-6 G-1
+
+
+async def test_e2e_6_ws_with_tls_verify_false_still_connects(tmp_path: Path) -> None:
+    """E2E-6（G-1）：`ws://` + `tls_verify: false` 能连，且整条链路照常跑完任务。
+
+    验收报告专项① 的附加失败：`connect()` 无条件把 `ssl=` 传给 `websockets`，于是
+    `ws://` 上直接 `ValueError: ssl argument is incompatible with a ws:// URI`，进程崩在
+    启动。本机联调用的就是 `ws://`，而 `tls_verify: false` 是最常见的自签证书配置——
+    这条组合必须有兜底。
+
+    **为什么走三端而不是只连一下**：只断言「连上了」会漏掉「连上但注册不了」这类
+    半死状态；跑完一次真实任务才算这条链路可用。
+    """
+    async with stack(tmp_path) as st:
+        listener, port = _listening_port()
+        runtime, writer = await _connect_client(st, tmp_path, name="client-6", tls_verify=False)
+        try:
+            connected = await runtime.tools.ljb_connect(EDGE_ID, DEVICE_SECRET, "e2e")
+            assert "error" not in connected, f"connect 失败：{connected}"
+            answer = await asyncio.wait_for(
+                runtime.tools.ljb_call("tcp_probe", {"host": "127.0.0.1", "port": port}),
+                timeout=E2E_TIMEOUT_S,
+            )
+            assert "error" not in answer, f"任务失败：{answer}"
+            assert answer["outcome"] == "succeeded"
+        finally:
+            await runtime.close()
+            await writer.close()
+            listener.close()
+
+
+# --------------------------------------------------------------------- E2E-7 G-2
+
+#: 重连预算。退避下限配 200ms，一次成功的重连应当在秒级完成。
+RECONNECT_BUDGET_S = 10.0
+
+
+def _client_last_seen(forward_db: Path, entity_id: str = CLIENT_ID) -> str | None:
+    """center 侧记的 `principal.last_seen_at`（注册与心跳都会刷新它）。"""
+    conn = sqlite3.connect(forward_db)
+    try:
+        row = conn.execute(
+            "SELECT last_seen_at FROM principal WHERE role = 'client' AND entity_id = ?",
+            (entity_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None or row[0] is None:
+        return None
+    return str(row[0])
+
+
+async def test_e2e_7_client_reconnects_after_center_restart(tmp_path: Path) -> None:
+    """E2E-7（G-2）：center 重启后客户端自己重连、重新注册，在途任务与 center 一致。
+
+    验收报告专项③ 的证据是：SIGKILL center 再重启，20 秒内 `/ws/v1/client` 一次都没
+    再出现（对照：edge 会重连）。`05` §七 第 6 条要求「WS 重连必须采用有上限的指数
+    退避」，所以旧 docstring 里那句「不做的：不自动重连」是与契约冲突的自我豁免。
+
+    这条钉三件事：
+
+    1. 断线后客户端**自己**回来——不重建进程、不重新 `connect()`；
+    2. 回来时**真的重新注册**了：center 的 `principal.last_seen_at` 前移
+       （只有 `register` 与心跳写这一列，而心跳间隔 30s，预算内不可能是心跳）；
+    3. 断线时的那条在途任务，本地与 center 最终给出**同一个结论**：都是
+       `timeout_unknown`。center 侧是 `recover_after_restart()` 把上一进程的在飞任务
+       统一转 unknown（`05` §五），本地侧是断线那一刻的唯一诚实结论。重连后若
+       center 还能给出真实结果，D-2 的槽会把 unknown 修正掉——那是 E2E-4 覆盖的路径。
+    """
+    forward_db = tmp_path / "forward.db"
+    _seed_principals(forward_db)
+    Database(
+        path=tmp_path / "admin.db", migrations_dir=default_migrations_dir("center_admin")
+    ).migrate()
+
+    center = _Center(tmp_path)
+    await center.start()
+    edge_task = await _start_edge(center.base_ws, tmp_path / "edge-state")
+    st = Stack(base_ws=center.base_ws, forward_db=forward_db, root=tmp_path)
+    try:
+        runtime, writer = await _connect_client(
+            st,
+            tmp_path,
+            name="client-7",
+            # 退避调小：验收关注「会不会重连」，不是「等多久」。
+            reconnect_min_ms=200,
+            reconnect_max_ms=1000,
+        )
+        try:
+            connected = await runtime.tools.ljb_connect(EDGE_ID, DEVICE_SECRET, "e2e")
+            assert "error" not in connected, f"connect 失败：{connected}"
+            seen_before = _client_last_seen(forward_db)
+            assert seen_before is not None, "注册必须刷新 last_seen_at"
+
+            dispatch = asyncio.create_task(
+                runtime.tools.ljb_call(
+                    "tcp_probe",
+                    # 20s 才出结论：保证 center 被停掉时任务确实在飞。
+                    {"host": BLACKHOLE_HOST, "port": 9, "timeout_ms": 20000},
+                )
+            )
+            task_id = await _await_inflight(forward_db, st.tasks_db("client-7"))
+
+            await center.stop()
+            # 断线要立刻可见：不等本地 deadline 到点（那是几十秒后的事）。
+            outcome = await asyncio.wait_for(dispatch, timeout=E2E_TIMEOUT_S)
+            assert outcome.get("error", {}).get("code") == "E_TASK_UNKNOWN"  # type: ignore[union-attr]
+            assert runtime.ws.closed is True, "center 停了，本地连接必须已标记断开"
+            assert _local_status(st.tasks_db("client-7"), task_id) == "timeout_unknown"
+
+            await center.start()
+            deadline = asyncio.get_running_loop().time() + RECONNECT_BUDGET_S
+            while True:
+                reconnected = not runtime.ws.closed
+                re_registered = _client_last_seen(forward_db) != seen_before
+                if reconnected and re_registered:
+                    break
+                if asyncio.get_running_loop().time() > deadline:
+                    raise AssertionError(
+                        "客户端未在预算内重连并重新注册："
+                        f"closed={runtime.ws.closed} last_seen={_client_last_seen(forward_db)}"
+                    )
+                await asyncio.sleep(0.05)
+        finally:
+            await runtime.close()
+            await writer.close()
+    finally:
+        await _stop(edge_task)
+        await center.stop()
+
+    # 双库一致：断线那一刻本地只能下 unknown，center 重启时也把在飞任务统一转 unknown。
+    center_row = _center_status(forward_db, task_id)
+    assert center_row is not None
+    assert center_row["status"] == "timeout_unknown"
+    assert _local_status(st.tasks_db("client-7"), task_id) == "timeout_unknown"
+
+
+# --------------------------------------------------------------------- E2E-8 正式入口
+
+
+async def test_e2e_8_formal_mcp_entry_serves_ljb_tools(tmp_path: Path) -> None:
+    """E2E-8：用**真实 MCP 客户端**走一遍 `coglink-client mcp`（README 承诺的入口）。
+
+    验收的取证方式是「起子进程后直接观察 stdout」：`run_stdio_async()` 在 stdin 不是
+    真 MCP 客户端时会立刻 EOF，TaskGroup 收掉读循环、连接随之关闭——那是**预期行为**，
+    不是缺陷。所以这一条按验收方要求补上真实 session（`mcp` SDK 的 stdio client）：
+    `initialize` → `list_tools` → `tools/call ljb_connect` → `tools/call ljb_call`。
+
+    这条在 G-2 之前会失败，且症状与验收报告 F-1 完全一致：`start()` 起过一条读循环，
+    `mcp` 模式又起一条 `runtime.pump()`，两条 `recv()` 抢同一条连接，第二条一起就把
+    `closed` 置位带死整条连接，于是 `ljb_connect` 恒 `E_SESSION_PEER_GONE`。现在连接
+    守护只有一个，`pump()` 只是「在守护上等待」，重复调用不会多出一条读循环。
+    """
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    async with stack(tmp_path) as st:
+        config_path = tmp_path / "mcp-client.json"
+        _write_client_config(config_path, f"{st.base_ws}/ws/v1/client", tmp_path / "client-8")
+        listener, port = _listening_port()
+        try:
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-m", "coglink.client", "mcp", "--config", str(config_path)],
+            )
+            async with (
+                stdio_client(params) as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                listed = await session.list_tools()
+                names = {tool.name for tool in listed.tools}
+                assert {"ljb_connect", "ljb_call", "ljb_devices"} <= names, (
+                    f"MCP 工具面缺项：{sorted(names)}"
+                )
+
+                connected = await session.call_tool(
+                    "ljb_connect",
+                    {
+                        "device_id": EDGE_ID,
+                        "password": DEVICE_SECRET,
+                        "purpose": "e2e-mcp",
+                    },
+                )
+                connect_text = connected.content[0].text  # type: ignore[union-attr]
+                assert connected.is_error is False, f"ljb_connect 失败：{connect_text}"
+                connect_payload = json.loads(connect_text)
+                assert str(connect_payload.get("conn_id", "")).startswith("conn-"), (
+                    "05 §4.1：conn_id 由 local-client 生成，格式 conn-<ULID>"
+                )
+                assert "error" not in connect_payload, (
+                    "正式入口不该出现 E_SESSION_PEER_GONE 之类的连接层错误"
+                )
+
+                called = await session.call_tool(
+                    "ljb_call",
+                    {
+                        "action": "tcp_probe",
+                        "args": {"host": "127.0.0.1", "port": port},
+                    },
+                )
+                call_text = called.content[0].text  # type: ignore[union-attr]
+                assert called.is_error is False, f"ljb_call 失败：{call_text}"
+                call_payload = json.loads(call_text)
+                assert call_payload["outcome"] == "succeeded", f"任务未成功：{call_payload}"
+        finally:
+            listener.close()

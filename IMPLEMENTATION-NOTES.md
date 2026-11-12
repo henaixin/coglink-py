@@ -1166,3 +1166,89 @@ E2E-4 的任务要**够慢**：探本地监听端口会瞬间成功，断线时�
 `abandon_all()` 收敛的是空集。改用 RFC 5737 的 TEST-NET-1（`192.0.2.1`）——保证
 不可路由，SYN 石沉大海，一直挂到 `timeout_ms`。并用 `_await_inflight()` 等
 「本地已落盘 **且** center 已收下」再断线，替代不可靠的固定 `sleep`。
+
+## 二十六、R2 第三份盲验收整改：G-1 `ws://` + `tls_verify:false`、G-2 客户端重连
+
+对应 `specs/.review-impl-R2-6.md` 的 G-1 / G-2。**F-1 未按「缺陷」处理**（见本节末）。
+
+### G-1：`tls_verify: false` + `ws://` 直接崩
+
+**原证据**：`client/runtime.py` 无条件把 `ssl=` 传给 `websockets.connect`，于是
+`ValueError: ssl argument is incompatible with a ws:// URI`，进程崩在启动。本机联调用的
+就是 `ws://`，而 `tls_verify: false` 是自签证书场景的标准配置——两者一撞就死。
+
+**改法**：新增 `ssl_context_for(ws_url, tls_verify)`，把「一个 URL 该配什么 SSL 上下文」
+收成一处纯函数：
+
+| 组合 | 返回 | 理由 |
+|---|---|---|
+| `ws://` + 任意 `tls_verify` | `None` | 明文连接，`ssl=` 是 `websockets` 的非法组合 |
+| `wss://` + `tls_verify: true` | `None` | 交给库默认校验（`05` §二 末条：默认不许关） |
+| `wss://` + `tls_verify: false` | `CERT_NONE` 上下文 | 自签证书要能连；`check_hostname` 也置 `False` |
+
+只关 `verify_mode` 不关 `check_hostname` 是「关了等于没关」的典型写法：`ssl` 会在握手
+阶段抛 `ValueError: check_hostname requires server_hostname`。两个开关都显式关。
+
+`ssl=None` 也不是可行替代：`websockets` 对 `ws://` 传 `ssl=` 就报错，无论值是什么。
+所以是**不传这个关键字**，而不是传 `None`。
+
+**用例**：`tests/unit/test_client_tls.py` 三条判定（`ws://` 两种都不给上下文、
+`wss://` + true 交给库、`wss://` + false 真的关掉两个开关）+
+`test_e2e_three_tier.py::test_e2e_6_ws_with_tls_verify_false_still_connects`
+（真 center + 真 edge + 真 client，`ws://` + `tls_verify: false` 跑完一次 `tcp_probe`）。
+
+### G-2：center 重启后客户端不重连
+
+**原证据**：SIGKILL center 后重启，20 秒内 `/ws/v1/client` 一次都没再出现（对照：edge 会
+重连）。`client/runtime.py` 的 docstring 还写着「不做的：不自动重连」——这是与 `05` §七
+第 6 条（「WS 重连必须采用有上限的指数退避」）直接冲突的自我豁免，删掉。
+
+**改法**：把「读循环」升级成「连接守护」。
+
+- `start()` 注册成功后起**一个**守护任务 `_supervise()`；读循环、断线收敛、退避重连
+  都在它里面。
+- `pump()` 的语义从「跑读循环」改成「在守护上等待」。这同时消灭了一个真实隐患：
+  以前 `start()` 起一条读循环、`mcp` 模式又起一条 `runtime.pump()`，两条 `recv()` 抢
+  同一条连接，第二条一起就把 `closed` 置位带死整条连接。守护只有一个，调用方等几次
+  都只有一条读循环。
+- 退避：`center.reconnect_min_ms` 起步、逐次翻倍、上限 `center.reconnect_max_ms`。
+  **连上不等于可用**，必须完成一次 `register` 才算回到「已注册」；注册被拒也继续退避
+  且不重置计数——把「TCP 连上」当成功会让「注册一直被拒」变成每 `min_ms` 一次的忙轮询。
+- 重连成功不新造任何帧。在途任务沿用 D-2 的槽（断线时已收敛成 `timeout_unknown`，
+  重连后迟到的 `result` 会把它修正成真实终态）。`ClientWs.attach()` 只换 socket 与
+  `closed` 标志，**不碰** `TaskWaiter`——在途任务属于「这次任务」，不属于「这条连接」。
+- 连接工厂 `_open_socket(config)` 首次连接与每次重连共用一份实现，G-1 的 ssl 判定
+  因此只有一份，不会被抄第二份。
+
+**用例**：`test_e2e_7_client_reconnects_after_center_restart`（真 center + 真 edge + 真
+client）：发起一条 20s 才出结论的任务 → 停掉 center（同端口）→ 断线立刻可见
+（`ws.closed`、本地 `timeout_unknown`、`ljb_call` 回 `E_TASK_UNKNOWN`）→ 重启 center →
+预算 10s 内 `ws.closed` 复位**且** center 的 `principal.last_seen_at` 前移（只有
+`register` 与心跳写这一列，心跳间隔 30s，预算内不可能是心跳）→ 最后断言双库对这条任务
+的结论一致（都是 `timeout_unknown`：center 是 `recover_after_restart()` 把上一进程的
+在飞任务统一转 unknown，本地是断线那一刻的唯一诚实结论）。
+
+**反向验证**：把 `connect()` 的 `connector` 临时改成 `None`（等于关掉重连）后重跑，
+该用例在 10s 预算处失败；恢复后 2.18s 通过。这条用例不是空转的。
+
+### F-1：不按缺陷改代码，但补了真实取证
+
+验收的取证方式是「起子进程后直接观察」：`run_stdio_async()` 在 stdin 不是真 MCP 客户端
+时会立刻 EOF，TaskGroup 收掉读循环、连接随之关闭——这是预期行为。按裁定**未为它改代码**。
+
+按要求补了真实 MCP 客户端取证，并固化成用例
+`test_e2e_8_formal_mcp_entry_serves_ljb_tools`：用 `mcp` SDK 的 stdio client 完成
+`initialize` → `list_tools`（5 个 `ljb_*`）→ `tools/call ljb_connect`（拿到真
+`conn-<ULID>`）→ `tools/call ljb_call(tcp_probe)`（`outcome=succeeded`）。
+
+结论：**G-2 之前 F-1 的症状是真的**（双读循环互相踩死，`ljb_connect` 恒
+`E_SESSION_PEER_GONE`），但根因在「谁拥有读循环」，与 G-2 是同一处代码。G-2 把读循环
+收成单守护之后该症状消失——这不是「为 F-1 改的代码」，是结构改动的结果；用例留着
+防它复发。
+
+### 文档
+
+`README.md` 的「起三端」改成两条路：装了包用 console script（`uv sync --all-groups`），
+没装包用 `python -m coglink.center|edge|client`。并写明「`.venv` 里没有 `coglink-*`
+是因为这个 venv 没装过本包（也没有 pip），不是 `pyproject.toml` 的问题」。
+顺带修正端到端示例里的入参名：`ljb_call` 的第二个参数叫 `args`，不是 `params`。

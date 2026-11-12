@@ -4,17 +4,23 @@
 但产品里**没有任何一处**把 `ClientWs` + `TaskWaiter` + `LjbTools` 组装到一起：
 `LjbTools()` 的 `executor` 恒为 `None`，`ljb_connect` 只改本地内存表、不发
 `connect_request`，于是真进程里 `ljb_call` 永远回「本版本未接入任务执行器」。
-验收报告 D-3 记的就是这件事。
 
-装配后的两条链路：
+装配后的三条链路：
 
 - `ljb_connect` → `connect_request` 帧 → center 转 edge → `connect_response` 回来
   → 本地会话置 `ready`。**设备在不在线由 center 判定**，本地快照只作 hint。
 - `ljb_call` → `waiter.prepare()`（发送前落盘）→ `send_task()` → 读循环把 `result`
   交给等待者 / 把 `error` 交给 `waiter.fail()`（D-1）→ 返回统一形状。
+- 断线 → `mark_disconnected()`（在途任务收敛成 `timeout_unknown`，槽留着）→
+  按有上限的指数退避重连 → 重新 `register` → 继续读。
 
-**不做的**：不自动重连（`reconnect` 由调用方决定要不要重连一条**新**连接）、
-不补传、不重试任务。
+**重连是契约要求**：`05` §七 第 6 条「对 HTTP 5xx 和 WS 重连必须采用有上限的指数
+退避」。下限/上限取 `center.reconnect_min_ms` / `center.reconnect_max_ms`（`11` §2.1）。
+重连成功后不新造任何帧：在途任务靠 D-2 的槽与 `revise_timeout_unknown()` 对齐，
+`result` 帧本来就带 `task_id`，center 按正常路径重投即可。
+
+**不做的**：不补传（断线期间不缓存任务，`outbox` 属 P5-03）、不自动重试任务
+（TASK-003：`retryable=true` 才允许重试，且由调用方决定）。
 
 **TLS**：`tls_verify=false` 时只在 `wss://` 下构造关闭校验的 `SSLContext`。
 `websockets` 对 `ws://` 传 `ssl=` 会直接抛 `ValueError: ssl argument is incompatible
@@ -27,7 +33,7 @@ import asyncio
 import contextlib
 import json
 import ssl
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
 
 import websockets
@@ -38,7 +44,7 @@ from coglink.client.waiter import TaskWaiter
 from coglink.client.ws import (
     ClientConnectionError,
     ClientWs,
-    FrameSocket,
+    ClosableFrameSocket,
     WebsocketsAdapter,
     new_task_message,
 )
@@ -59,6 +65,10 @@ DEFAULT_HEARTBEAT_MS: Final = 30000
 DEFAULT_DEADLINE_MS: Final = 1800000
 DEFAULT_STALE_TTL_MS: Final = 65000
 
+#: 造一条新连接。重连要的是「和首次连接一模一样的连接」，所以把这段逻辑交出去，
+#: 而不是让运行时自己拼 `websockets.connect` 的参数（那样 ssl 判定会被抄第二份）。
+SocketConnector = Callable[[], Awaitable[ClosableFrameSocket]]
+
 
 class ClientRuntimeError(Exception):
     """运行时层错误（连接没起来、应答超时等）。带统一错误对象。"""
@@ -71,19 +81,31 @@ class ClientRuntimeError(Exception):
 class ClientRuntime:
     """一条已注册的控制端连接 + 它的工具面。
 
-    生命周期由调用方管理：`open()` → 用 `tools` → `close()`。
+    生命周期由调用方管理：`start()` → 用 `tools` → `close()`。
+    断线不影响 `tools` 的可用性：期间的调用会拿到可重试的 `E_TASK_NOT_STARTED`。
     """
 
-    def __init__(self, config: ClientConfig, *, socket: FrameSocket, writer: SingleWriter) -> None:
+    def __init__(
+        self,
+        config: ClientConfig,
+        *,
+        socket: ClosableFrameSocket,
+        writer: SingleWriter,
+        connector: SocketConnector | None = None,
+    ) -> None:
         self.config = config
         self._socket = socket
+        #: `None` 表示「这条连接断了就断了」——只有测试手工装配时会这样；
+        #: `connect()` 一定给出 connector，进程内断线必然重连。
+        self._connector = connector
         store = LocalTaskStore(writer)
         self.waiter = TaskWaiter(store)
         self.ws = ClientWs(socket=socket, waiter=self.waiter)
         #: `conn_id → 等待中的 connect_response`。`connect_response` 帧按 `conn_id`
         #: 配对（`05` §4.1），与任务那条路径（按 `request_id`）不同的键，所以单开一张表。
         self._conn_waits: dict[str, asyncio.Future[dict[str, object]]] = {}
-        self._reader: asyncio.Task[None] | None = None
+        self._supervisor: asyncio.Task[None] | None = None
+        self._closing = False
         self.tools = LjbTools(
             connect_executor=self._connect_over_ws,
             executor=self._call_over_ws,
@@ -92,52 +114,123 @@ class ClientRuntime:
     # ---------------------------------------------------------------- 生命周期
 
     async def start(self) -> None:
-        """注册并把读循环挂起来。注册失败直接抛，不带着半死连接继续。"""
+        """注册并把连接守护挂起来。注册失败直接抛，不带着半死连接继续。
+
+        之后的重连（含重新注册）由守护自己做，调用方不必操心。
+        """
+        await self._register()
+        self._supervisor = asyncio.create_task(self._supervise(), name="coglink-client-connection")
+
+    async def _register(self) -> None:
+        """在当前 socket 上走一次 `register` 往返。首次连接与每次重连都走这里。"""
         await self.ws.register(
             entity_id=self.config.client.id,
             secret=self._client_token(),
             client_version=_client_version(),
         )
         await self._refresh_snapshot()
-        # 读循环必须走 `pump()`，不能是 `ws.receive_loop()`：只有前者认识
-        # `connect_response`。以前起的是后者的等价物，于是 `connect_request` 发出去了、
-        # edge 也回了，应答却在本地被当成「未知帧」丢掉——`ljb_connect` 只能干等超时。
-        self._reader = asyncio.create_task(self.pump(), name="coglink-client-reader")
+
+    async def pump(self) -> None:
+        """驱动连接直到终结（`coglink-client mcp` / `run` 的主循环）。
+
+        现在它只是「在连接守护上等待」：读循环、断线收敛、退避重连都在守护里。
+        以前这里自己跑读循环，于是 `mcp` 模式在 `start()` 已经起过一条读循环之后
+        又起第二条，两条 `recv()` 抢同一条连接——第二条一起就死，还会把 `closed`
+        置位带死整条连接。守护只有一个，无论调用方等几次都只有一条读循环。
+        """
+        supervisor = self._supervisor
+        if supervisor is None:
+            raise ClientRuntimeError(_closed_error())
+        await supervisor
+
+    async def _supervise(self) -> None:
+        """读循环 + 断线收敛 + 有上限的指数退避重连（`05` §七 第 6 条）。"""
+        while True:
+            try:
+                await self._read_loop()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 断开是常态，不该让守护退出
+                logger.warning("控制端读循环结束（连接已断开）", detail=str(exc))
+            await self._after_disconnect()
+            if self._connector is None or self._closing:
+                return
+            await self._reconnect()
+
+    async def _read_loop(self) -> None:
+        while True:
+            frame = await self.ws.receive_raw()
+            await self._route(frame)
+
+    async def _after_disconnect(self) -> None:
+        """断线收尾：在途任务收敛成 unknown（D-2：槽不 pop），挂起的 connect 立刻失败。
+
+        幂等：没有在途任务、没有挂起会话时是空操作，所以 `close()` 里可以再调一次。
+        """
+        await self.ws.mark_disconnected()
+        self._fail_pending_connects(_closed_error())
+
+    async def _reconnect(self) -> None:
+        """按 `center.reconnect_min_ms` 起步、逐次翻倍、上限 `reconnect_max_ms` 重连。
+
+        连上不等于可用：必须完成一次 `register` 才算回到「已注册」，否则中心端会
+        把这条连接当成未认证的半开连接。注册失败按同一条退避继续，不重置计数——
+        把「TCP 连上」当成成功会让「注册一直被拒」变成每 `min_ms` 一次的忙轮询。
+        """
+        delay_ms = self.config.center.reconnect_min_ms
+        while not self._closing:
+            await asyncio.sleep(delay_ms / 1000)
+            delay_ms = min(delay_ms * 2, self.config.center.reconnect_max_ms)
+            connector = self._connector
+            if connector is None or self._closing:
+                return
+            try:
+                socket = await connector()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 连不上就继续退避
+                logger.warning("控制端重连失败，继续退避", detail=str(exc), next_delay_ms=delay_ms)
+                continue
+
+            previous = self._socket
+            self._socket = socket
+            self.ws.attach(socket)
+            try:
+                await self._register()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 注册被拒也走退避重试
+                logger.warning("重连后注册失败，继续退避", detail=str(exc))
+                self.ws.mark_closed()
+                await _close_quietly(socket)
+                continue
+
+            await _close_quietly(previous)
+            logger.info("已重新注册到 center", entity_id=self.config.client.id)
+            return
 
     async def close(self) -> None:
-        if self._reader is not None:
-            self._reader.cancel()
+        """收掉守护与连接。在途任务照样收敛成 unknown——进程要走了，这是唯一诚实的结论。"""
+        self._closing = True
+        supervisor, self._supervisor = self._supervisor, None
+        if supervisor is not None:
+            supervisor.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await self._reader
-            self._reader = None
+                await supervisor
+        self.ws.mark_closed()
+        await self._after_disconnect()
+        await _close_quietly(self._socket)
+
+    def _fail_pending_connects(self, error: ErrorObject) -> None:
+        """把还在等 `connect_response` 的调用立刻结束（断线时那帧不会来了）。"""
         for future in self._conn_waits.values():
             if not future.done():
-                future.set_exception(ClientRuntimeError(_closed_error()))
+                future.set_exception(ClientRuntimeError(error))
                 # 消费掉，避免 GC 时报「exception was never retrieved」。
                 future.exception()
         self._conn_waits.clear()
 
     # ---------------------------------------------------------------- 帧路由
-
-    async def pump(self) -> None:
-        """跑读循环（`coglink-client mcp` 与 `start()` 的主循环就是它）。
-
-        读循环需要认识 `connect_response`，而 `ClientWs.on_frame` 只处理任务类帧，
-        所以在外面套一层：先按 `connect_response` 试配对，其余原样交给 `ClientWs`。
-
-        断开语义与 `ClientWs.receive_loop` 一致：异常退出即「连接已断」，
-        由 `mark_disconnected()` 把在途任务按 D-2 收敛（槽不 pop，重连后可修正）。
-        """
-        try:
-            while True:
-                frame = await self.ws.receive_raw()
-                await self._route(frame)
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 - 断开是常态，收尾走 mark_disconnected
-            logger.warning("控制端读循环结束（连接已关闭）")
-        finally:
-            await self.ws.mark_disconnected()
 
     async def _route(self, frame: dict[str, object]) -> None:
         if frame.get("type") == WsMessageType.CONNECT_RESPONSE:
@@ -186,6 +279,10 @@ class ClientRuntime:
                     hint="设备可能刚刚掉线，稍后重试或先 ljb_devices 确认在线",
                 ).to_wire()
             }
+        except ClientRuntimeError as exc:
+            # 断线把这次等待结束了（`_fail_pending_connects`）：帧可能已发出、也可能没有，
+            # 会话建立是幂等的重试动作，所以按可重试的会话错误回，不猜「已建立」。
+            return {"error": exc.error.to_wire()}
 
         if frame.get("conn_id") != conn_id:
             # `05` §4.1：`connect_response` 必须回同一个 `conn_id`。对不上说明配对错乱，
@@ -278,7 +375,7 @@ class ClientRuntime:
     # ---------------------------------------------------------------- 设备快照
 
     async def _refresh_snapshot(self) -> None:
-        """把注册时收到的 `peers` 快照装进工具面。
+        """把注册时收到的 `peers` 快照装进工具面（每次注册/重连都刷一次）。
 
         **只作 hint**：`ljb_connect` 的在线判断以 center 的 `connect_response` 为准
         （D-3 裁定），快照陈旧时会误杀刚上线的设备。
@@ -307,36 +404,6 @@ class ClientRuntime:
         return token.get_secret_value()
 
 
-def _closed_error() -> ErrorObject:
-    return ErrorObject(
-        code=ErrorCode.E_SESSION_PEER_GONE,
-        message="控制端连接已断开",
-        retryable=True,
-        source=ErrorSource.LOCAL_CLIENT,
-        request_id=new_request_id(),
-        hint="重新启动控制端或重新连接后再试",
-    )
-
-
-def _positive_int(value: object, fallback: int) -> int:
-    """取一个正整数时间参数；非整数/非正数一律退回默认值。
-
-    工具面已经校验过入参类型，这里再守一道是因为 `timeouts` 是 `dict[str, object]`，
-    调用方可以塞任何东西进来——宁可回退到契约默认值，也不让 `int()` 抛给读循环。
-    """
-    if isinstance(value, bool):  # bool 是 int 的子类，单独挡住
-        return fallback
-    if isinstance(value, int) and value > 0:
-        return value
-    return fallback
-
-
-def _client_version() -> str:
-    from coglink import __version__
-
-    return __version__
-
-
 def ssl_context_for(ws_url: str, tls_verify: bool) -> ssl.SSLContext | None:
     """按 `ws_url` 的 scheme 决定要不要自带 `SSLContext`（G-1）。
 
@@ -358,6 +425,62 @@ def ssl_context_for(ws_url: str, tls_verify: bool) -> ssl.SSLContext | None:
     return context
 
 
+def _closed_error() -> ErrorObject:
+    return ErrorObject(
+        code=ErrorCode.E_SESSION_PEER_GONE,
+        message="控制端连接已断开",
+        retryable=True,
+        source=ErrorSource.LOCAL_CLIENT,
+        request_id=new_request_id(),
+        hint="控制端正在重连；确认 center 恢复后再试",
+    )
+
+
+async def _close_quietly(socket: ClosableFrameSocket) -> None:
+    """关掉一条连接，失败不打断调用方（对端可能已经没了）。"""
+    try:
+        await socket.aclose()
+    except Exception:  # noqa: BLE001 - 关不掉的连接不值得让重连/退出失败
+        logger.warning("关闭控制端连接失败（忽略）")
+
+
+def _positive_int(value: object, fallback: int) -> int:
+    """取一个正整数时间参数；非整数/非正数一律退回默认值。
+
+    工具面已经校验过入参类型，这里再守一道是因为 `timeouts` 是 `dict[str, object]`，
+    调用方可以塞任何东西进来——宁可回退到契约默认值，也不让 `int()` 抛给读循环。
+    """
+    if isinstance(value, bool):  # bool 是 int 的子类，单独挡住
+        return fallback
+    if isinstance(value, int) and value > 0:
+        return value
+    return fallback
+
+
+def _client_version() -> str:
+    from coglink import __version__
+
+    return __version__
+
+
+async def _open_socket(config: ClientConfig) -> ClosableFrameSocket:
+    """按配置建一条连接（首次连接与每次重连共用这一条路径）。
+
+    `ssl` 只在 `wss://` 且 `tls_verify: false` 时才显式传入；`ws://` 传 `ssl=` 是
+    `websockets` 的非法组合，会直接 `ValueError`（G-1）。
+    """
+    url = config.center.ws_url
+    timeout = config.center.connect_timeout_ms / 1000
+    context = ssl_context_for(url, config.center.tls_verify)
+    if context is None:
+        connection = await websockets.connect(url, open_timeout=timeout, ping_interval=None)
+    else:
+        connection = await websockets.connect(
+            url, ssl=context, open_timeout=timeout, ping_interval=None
+        )
+    return WebsocketsAdapter(connection)
+
+
 async def connect(config: ClientConfig) -> tuple[ClientRuntime, SingleWriter]:
     """建一条已注册的连接，返回运行时与写者（调用方负责关）。"""
     from pathlib import Path
@@ -371,24 +494,18 @@ async def connect(config: ClientConfig) -> tuple[ClientRuntime, SingleWriter]:
     writer = SingleWriter(database, name="coglink-client-tasks")
     await writer.start()
 
-    ssl_context = ssl_context_for(config.center.ws_url, config.center.tls_verify)
-    url = config.center.ws_url
-    timeout = config.center.connect_timeout_ms / 1000
-    # `ssl` 只在 wss:// + tls_verify=false 时才出现：ws:// 传这个关键字是 websockets
-    # 的非法组合（G-1）。
-    if ssl_context is None:
-        connection = await websockets.connect(url, open_timeout=timeout, ping_interval=None)
-    else:
-        connection = await websockets.connect(
-            url, ssl=ssl_context, open_timeout=timeout, ping_interval=None
-        )
-    # `websockets` 的连接收发 str/bytes，不是 `FrameSocket`；适配在这一层做，
-    # 让 `ClientWs` 只认协议、不认库（与 edge 入口同构）。
-    runtime = ClientRuntime(config, socket=WebsocketsAdapter(connection), writer=writer)
+    socket = await _open_socket(config)
+    # 重连复用同一条装配路径：ssl 判定、超时、ping 策略都只有一份实现。
+    runtime = ClientRuntime(
+        config,
+        socket=socket,
+        writer=writer,
+        connector=lambda: _open_socket(config),
+    )
     try:
         await runtime.start()
     except Exception:
-        await connection.close()
+        await _close_quietly(socket)
         await writer.close()
         raise
     return runtime, writer
@@ -402,6 +519,7 @@ def dump(payload: dict[str, object]) -> str:
 __all__ = [
     "ClientRuntime",
     "ClientRuntimeError",
+    "SocketConnector",
     "connect",
     "dump",
     "ssl_context_for",

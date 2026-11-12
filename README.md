@@ -35,19 +35,33 @@ TMPDIR=$PWD/.review-tmp/wb uv run pytest -q
 
 ## 起三端
 
-三个入口都装成了 console script（`pyproject.toml` 的 `[project.scripts]`，依据 `08` §5/§六），
-`python -m` 与脚本等价：
+有**两种**等价起法，按本机是否装了本包选一种即可：
 
-| 进程 | console script | 模块入口 |
+- **装了包**（`uv sync --all-groups` 会把本包装进 `.venv`）：用 console script。
+- **没装包**（例如手边这个 `.venv` 里没有 `coglink-*`，因为它没装过本包、也没有 pip）：
+  用 `python -m`。这不是 `pyproject.toml` 的问题——`[project.scripts]` 已经声明好了，
+  只是这个环境没执行过安装。
+
+| 进程 | console script（装了包） | 模块入口（没装包） |
 |---|---|---|
 | center | `coglink-center` | `python -m coglink.center` |
 | edge-agent | `coglink-agent run` | `python -m coglink.edge run` |
 | local-client | `coglink-client` | `python -m coglink.client` |
 
+脚本命名依据 `08` §5/§六（systemd 单元里写的是 `coglink-agent run`）。
+装包的两条命令：
+
+```bash
+uv sync --all-groups          # 建 .venv 并安装本包 + 全部依赖
+uv run coglink-center --help  # console script，等价于 .venv/bin/coglink-center
+```
+
 ### 1. center
 
 ```bash
 coglink-center --config ./center.yaml --host 127.0.0.1 --port 8181
+# 没装包时：
+python -m coglink.center --config ./center.yaml --host 127.0.0.1 --port 8181
 ```
 
 `--config` 省略时默认 `/etc/coglink/config.yaml`；`--host` / `--port` 覆盖配置里的监听地址。
@@ -65,6 +79,8 @@ edge 的连接密码来自 **`<state_dir>/device.json` 的 `device_secret`**（`
 
 ```bash
 coglink-agent run --config ./edge.yaml
+# 没装包时：
+python -m coglink.edge run --config ./edge.yaml
 ```
 
 `--config` 默认 `/etc/coglink-agent/config.yaml`。断线后按 `center.reconnect_min_ms` /
@@ -76,10 +92,19 @@ coglink-agent run --config ./edge.yaml
 coglink-client mcp          # stdio MCP server，给 MCP 宿主连
 coglink-client doctor       # 自检：配置、凭据、能否连上 center
 coglink-client run          # 前台跑，看日志
+# 没装包时把 coglink-client 换成 python -m coglink.client
 ```
 
-`mcp` 子命令在同一个事件循环里并发跑「读循环」和「stdio MCP server」，因此
+`mcp` 子命令在同一个事件循环里并发跑「连接守护」和「stdio MCP server」，因此
 `connect_response`、`result`、`error`、`ping` 都能被及时消费。
+
+**断线会自己重连**：按 `center.reconnect_min_ms` / `center.reconnect_max_ms` 做有上限的
+指数退避（`05` §七 第 6 条），重连成功后重新 `register`。断线那一刻在途任务落
+`timeout_unknown`，重连后若 center 还能给出真实结果，会被修正成真实终态（D-2）。
+
+**TLS**：`center.tls_verify: false` 只在 `wss://` 下生效——`ws://` 本就不加密，
+`websockets` 对 `ws://` 传 `ssl=` 会直接抛 `ValueError`。所以本机联调（`ws://`）
+可以放心写 `tls_verify: false`。
 
 ## 跑一次端到端
 
@@ -88,11 +113,12 @@ coglink-client run          # 前台跑，看日志
 ```jsonc
 // 1) 建会话：conn_id 由 local-client 生成（05 §4.1），格式 conn-<ULID>
 {"tool": "ljb_connect", "arguments": {"device_id": "edge-1", "password": "change-me", "purpose": "联调"}}
-// → {"conn_id": "conn-01J...", "ok": true}
+// → {"conn_id": "conn-01J...", "device_id": "edge-1", "purpose": "联调", ...}
 
 // 2) 探一个开着的端口：连得上是成功执行的动作结果
+//    注意工具入参是 args（不是 params）
 {"tool": "ljb_call", "arguments": {"action": "tcp_probe",
-  "params": {"host": "127.0.0.1", "port": 22, "timeout_ms": 2000}}}
+  "args": {"host": "127.0.0.1", "port": 22, "timeout_ms": 2000}}}
 // → {"task_id": "task-01J...", "outcome": "succeeded", "data": {"connected": true, ...}}
 
 // 3) 探一个没人监听的端口：仍然 outcome=succeeded，但 connected=false + error_code
@@ -102,11 +128,16 @@ coglink-client run          # 前台跑，看日志
 设备在不在线**以 center 的 `connect_response` 为准**：本地 `peers` 快照只作提示，
 快照陈旧时不会误杀刚上线的设备。设备不存在时 `ljb_connect` 返回 `E_DEVICE_NOT_FOUND`。
 
-这条链路有一个真三端的集成用例兜底（真 center + 真 edge + 真 client，不 mock transport）：
+这条链路有真三端的集成用例兜底（真 center + 真 edge + 真 client，不 mock transport），
+其中最后一条用**真实 MCP 客户端**（`mcp` SDK 的 stdio client）走一遍上面这个入口：
 
 ```bash
 uv run pytest -q tests/integration/test_e2e_three_tier.py
 ```
+
+9 条用例覆盖：`tcp_probe` 成功 / 连不上仍算执行完成 / center 入口拒绝（2 参）/
+断线重连后对齐 / connect 到不存在的设备 / `ws://` + `tls_verify: false` /
+center 重启后自动重连 / 真实 MCP session 调 `ljb_connect` + `ljb_call`。
 
 ## 目录
 

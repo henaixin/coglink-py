@@ -11,7 +11,10 @@
 4. **断开时把在途任务收敛成 unknown**：客户端唯一「替用户下结论」的地方，且结论只能是
    `E_TASK_UNKNOWN`（下发后失联，`05` §五），不能是可重试。
 
-**不做的**：不重连、不补传、不自动重试、不解释 `error` 之外的帧。
+**不做的**：不补传、不自动重试、不解释 `error` 之外的帧。**重连**由
+`coglink.client.runtime` 的连接守护负责（`05` §七 第 6 条要求有上限的指数退避），
+本模块只提供 `attach()` 让守护换掉底层连接——把重连策略塞进读循环会让「读一帧」
+这件小事沾上退避状态。
 
 `TaskWaiter.abandon_all()` 是本模块依赖的唯一扩展：断开时逐个把槽置成 unknown。
 """
@@ -61,6 +64,17 @@ class FrameSocket(Protocol):
     def receive_json(self) -> object: ...
 
 
+class ClosableFrameSocket(FrameSocket, Protocol):
+    """能被主动关掉的 `FrameSocket`。
+
+    重连时要先把旧连接收干净（否则每次断线都留一条半死连接），而 `FrameSocket` 只
+    承诺收发两件事。分开写而不是给 `FrameSocket` 加方法：`WebSocketTestSession`
+    这类测试替身没有 `aclose`，逼它实现等于给测试加无关负担。
+    """
+
+    async def aclose(self) -> None: ...
+
+
 class ClientConnectionError(Exception):
     """注册失败或连接层被关掉。携带统一错误对象，便于上层原样回给工具调用方。"""
 
@@ -79,6 +93,8 @@ class JsonTransport(Protocol):
     async def send(self, message: str) -> None: ...
 
     async def recv(self) -> str | bytes: ...
+
+    async def close(self) -> None: ...
 
 
 class WebsocketsAdapter:
@@ -106,6 +122,9 @@ class WebsocketsAdapter:
         except ValueError as exc:
             raise ClientConnectionError(_local_error("对端发送的帧不是合法 JSON")) from exc
         return parsed
+
+    async def aclose(self) -> None:
+        await self._connection.close()
 
 
 class ClientWs:
@@ -337,6 +356,17 @@ class ClientWs:
 
     # ---------------------------------------------------------------- 断开
 
+    def attach(self, socket: FrameSocket) -> None:
+        """换一条底层连接（重连成功后由连接守护调用）。
+
+        只换 socket 与 `closed` 标志，**不碰** `TaskWaiter`：在途任务属于「这次任务」，
+        不属于「这条连接」——断开时它们已被收敛成 `timeout_unknown`，重连后迟到的
+        `result` 还要靠同一个等待者把结论修正回去（D-2）。顺带换掉等待者等于把
+        D-2 的修正路径一起扔掉。
+        """
+        self._socket = socket
+        self._closed = False
+
     def mark_closed(self) -> None:
         """把连接标成已关闭（读循环退出时自动调用，也可由调用方显式置位）。
 
@@ -418,6 +448,9 @@ __all__ = [
     "DEFAULT_HEARTBEAT_MS",
     "ClientConnectionError",
     "ClientWs",
+    "ClosableFrameSocket",
     "FrameSocket",
+    "JsonTransport",
+    "WebsocketsAdapter",
     "new_task_message",
 ]
