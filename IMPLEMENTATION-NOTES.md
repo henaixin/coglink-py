@@ -719,3 +719,44 @@
   由调用方决定；② 本地超时只标记 `timeout_unknown`，不向 center 发取消——取消本轮只由
   watchdog 与测试夹具触发（§5 第 5 条）；③ `progress` 只回调、不刷新本地心跳时刻，
   「进度延寿」是 center 侧判据（P2-03）；④ MCP 工具面在 P2-07，本包只提供连接与等待底座。
+
+## 十九、R2-P2 / P2-05：edge runner 双车道、背压与进度
+
+- **车道划分是冻结表，不是启发式。** `LANE_BY_ACTION` 只有四项：
+  `tcp_probe` / `http_request` → FAST（并发 8），`exec` / `ssh_exec` → SLOW（并发 2）。
+  查不到的动作**没有车道**（`lane_of()` 返回 `None`），直接回 `not_executed`，
+  **绝不**落到某个「默认车道」——默认降落是将来误执行未登记动作的入口。
+- **背压是「立即 E_BUSY」，不是排队。** `LaneQueue.submit()` 用 `put_nowait()`，
+  满就抛 `LaneBusy`；**没有** `await queue.put()`。这一行是 TASK-009 的全部实现：
+  允许等待就等于把上限交给了调用方的耐心，慢车道被 `exec` 堵死时会连带拖住
+  所有后续请求，而它们本来可以立刻拿到 `busy` 去别处重试。队列深度常量
+  `DEFAULT_QUEUE_SIZE = 32`，与 `05` §五 一致。
+- **快车道与慢车道互不占用槽位**：`test_task_008_fast_lane_survives_saturated_slow_lane`
+  把慢车道塞满后用 `tcp_probe` 走通，`test_task_008_fast_lane_does_not_consume_slow_slots`
+  反向证明快车道跑满时慢车道仍有额度。两条是同一个命题的两面，缺一条就会漏掉
+  「共享一个线程池」这种看似能过、实则退化成单车道的写法。
+- **`Runner.handle()` 从不抛异常。** 一切失败都折成 `ResultMessage`：
+  未登记动作 → `not_executed` + `E_UNSUPPORTED_ACTION`；车道满 → `busy` + `E_BUSY`；
+  handler 内部异常 → `failed` + `E_INTERNAL`。理由：这里是 edge 的最后一个兜底，
+  抛出去会打断 WS 读循环，一次业务失败变成整条连接失效。
+- **心跳与 handler 并行、随任务结束收尾。** `_execute()` 起 `_heartbeat` 任务，
+  `finally` 里 cancel 并 `suppress(CancelledError)` await——不比 handler 活得久、
+  不漏取消异常。`heartbeat_interval_ms <= 0` 时不起心跳（显式关掉，不假装在报）。
+  心跳只报 `running` 进度，不动结果；handler 自己调 `sink.report()` 打里程碑是**叠加**
+  而非替代（`test_handler_can_report_milestones_on_top_of_heartbeat`）。
+- **edge WS 客户端落本包**（§5 第 8 条），不新增工作包：
+  - 收到 `ping` 回 `pong`，`ts` 用 `utc_now_rfc3339()`（`PongMessage.ts` 必填）。
+  - `task` 帧 → `Runner.handle()` → 回 `result`；`control` 帧**只记日志**——
+    进程组终止属 P5-02，本轮不实现取消落点。
+  - `send_progress()` 断连时**吞掉并记 warning**，不上抛：执行本身不能被「报不上去」
+    打断，进度是观测不是业务。
+- **覆盖率**：`edge/runner.py` 96%、`edge/ws.py` 92%（两处门槛均为 90%）。
+  未覆盖的 6 行 `runner.py` 是 `LaneQueue.close()` 与若干防御分支；
+  `ws.py` 剩余缺口集中在 `50->exit` / `52->exit` 这类异常收尾路径，
+  已由 `test_edge_progress_failure_does_not_break_execution` 与
+  `test_edge_error_frame_is_logged_not_raised` 覆盖主分支，未为凑数造用例。
+- **本包没有新增**：WS 消息类型、错误码、配置键、依赖、HTTP 路由。
+- **已知限制（登记，不抢跑）**：① 只有车道骨架与传输层，**没有实现任何 action**
+  （`tcp_probe` 在 P2-06，`http_request` / `exec` / `ssh_exec` 属后续轮次）；
+  ② 不重连、不补传（P5-03）；③ `control` 帧不执行取消（P5-02）；④ edge 侧不判
+  `env` 分句（§5：`ljb_connect` 的 `env` 本轮不分句）。

@@ -26,7 +26,10 @@ from coglink.client.ws import (
 )
 from coglink.common.db import SingleWriter
 from coglink.common.ids import new_conn_id, new_request_id
-from coglink.protocol.ws import TaskOutcome
+from coglink.edge.runner import ActionRegistry
+from coglink.edge.runner import Runner as EdgeRunner
+from coglink.edge.ws import EdgeConnectionError, EdgeWs
+from coglink.protocol.ws import ProgressMessage, ResultMessage, TaskMessage, TaskOutcome
 
 
 @pytest.fixture
@@ -497,3 +500,406 @@ async def test_heartbeat_falls_back_when_server_omits_it(tasks_db: Path) -> None
         await writer.close()
 
     assert ws.heartbeat_interval_ms == DEFAULT_HEARTBEAT_MS
+
+
+# ----------------------------------------------------------------- edge WS
+
+
+def _edge_runner() -> EdgeRunner:
+    """默认 edge runner：只登记 `tcp_probe`，双车道压到最小。"""
+    return EdgeRunner(
+        ActionRegistry({"tcp_probe": _probe_ok}), fast_lane=1, slow_lane=1, queue_size=2
+    )
+
+
+async def _probe_ok(task: TaskMessage, sink: object) -> ResultMessage:
+    return ResultMessage(
+        request_id=task.request_id,
+        task_id=task.task_id,
+        outcome=TaskOutcome.SUCCEEDED,
+        data={"connected": True, "latency_ms": 2},
+    )
+
+
+async def test_edge_register_and_receive_task(center: TestClient, creds: dict[str, str]) -> None:
+    """edge 侧真实往返：注册成功、拿到服务端心跳间隔。"""
+    runner = _edge_runner()
+    await runner.start()
+    try:
+        with center.websocket_connect("/ws/v1/edge") as socket:
+            ws = EdgeWs(socket=socket, runner=runner)
+            frame = await ws.register(
+                entity_id=creds["edge_id"],
+                secret=creds["device_secret"],
+                capabilities=["tcp_probe", "os=linux"],
+                client_version="1.0.0",
+            )
+            assert frame["ok"] is True
+            assert ws.heartbeat_interval_ms > 0
+    finally:
+        await runner.stop()
+
+
+async def test_edge_answers_task_with_result(center: TestClient, creds: dict[str, str]) -> None:
+    """收到 `task` 帧后必须回一帧 `result`，`task_id` 与 `request_id` 原样带回。"""
+    runner = _edge_runner()
+    await runner.start()
+
+    class _OneShot:
+        """吐一帧 `task`，然后把发出去的东西记下来。"""
+
+        def __init__(self, task_frame: dict[str, object]) -> None:
+            self._frames = [task_frame]
+            self.sent: list[dict[str, object]] = []
+
+        def send_json(self, payload: object) -> None:
+            self.sent.append(dict(payload))  # type: ignore[arg-type]
+
+        def receive_json(self) -> dict[str, object]:
+            if not self._frames:
+                raise ConnectionError("done")
+            return self._frames.pop(0)
+
+    task = new_task_message(
+        conn_id=new_conn_id(),
+        action="tcp_probe",
+        params={"host": "10.0.0.10", "port": 443},
+        heartbeat_interval_ms=0,
+        deadline_ms=1800000,
+        stale_ttl_ms=65000,
+    )
+    socket = _OneShot(task.model_dump(mode="json", exclude_none=True))
+    try:
+        ws = EdgeWs(socket=socket, runner=runner)  # type: ignore[arg-type]
+        await ws.receive_loop()
+    finally:
+        await runner.stop()
+
+    results = [item for item in socket.sent if item.get("type") == "result"]
+    assert len(results) == 1
+    assert results[0]["task_id"] == task.task_id
+    assert results[0]["request_id"] == task.request_id
+    assert results[0]["outcome"] == "succeeded"
+
+
+async def test_edge_replies_pong_to_ping() -> None:
+    """`05` §3.5：edge 收到 `ping` 必须回 `pong`（带 `ts`）。"""
+    runner = _edge_runner()
+    await runner.start()
+
+    class _Quiet:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, object]] = []
+
+        def send_json(self, payload: object) -> None:
+            self.sent.append(dict(payload))  # type: ignore[arg-type]
+
+        def receive_json(self) -> dict[str, object]:
+            raise AssertionError("不该读")
+
+    socket = _Quiet()
+    try:
+        ws = EdgeWs(socket=socket, runner=runner)  # type: ignore[arg-type]
+        await ws.on_frame({"type": "ping", "request_id": "req-ping", "ts": "2026-11-12T00:00:00Z"})
+    finally:
+        await runner.stop()
+
+    assert socket.sent and socket.sent[0]["type"] == "pong"
+    assert socket.sent[0]["ts"]
+
+
+async def test_edge_sends_true_secret_not_mask(center: TestClient, creds: dict[str, str]) -> None:
+    """edge 注册帧里的 `secret` 也是真值而不是 `**********`。"""
+    runner = _edge_runner()
+    await runner.start()
+    captured: list[dict[str, object]] = []
+
+    class _Capture:
+        def __init__(self, inner: WebSocketTestSession) -> None:
+            self._inner = inner
+
+        def send_json(self, payload: object) -> None:
+            captured.append(dict(payload))  # type: ignore[arg-type]
+            self._inner.send_json(payload)  # type: ignore[arg-type]
+
+        def receive_json(self) -> dict[str, object]:
+            return self._inner.receive_json()
+
+    try:
+        with center.websocket_connect("/ws/v1/edge") as socket:
+            ws = EdgeWs(socket=_Capture(socket), runner=runner)  # type: ignore[arg-type]
+            await ws.register(
+                entity_id=creds["edge_id"],
+                secret=creds["device_secret"],
+                capabilities=["tcp_probe"],
+                client_version="1.0.0",
+            )
+    finally:
+        await runner.stop()
+
+    assert captured[0]["secret"] == creds["device_secret"]
+    assert captured[0]["role"] == "edge"
+
+
+async def test_edge_progress_failure_does_not_break_execution() -> None:
+    """进度上报失败（连接已断）只记日志，任务照常执行。"""
+    runner = _edge_runner()
+    await runner.start()
+
+    class _Dead:
+        def send_json(self, payload: object) -> None:
+            raise ConnectionError("closed")
+
+        def receive_json(self) -> dict[str, object]:
+            raise ConnectionError("closed")
+
+    try:
+        ws = EdgeWs(socket=_Dead(), runner=runner)  # type: ignore[arg-type]
+        await ws.send_progress(
+            ProgressMessage(request_id="req-p", task_id="task-p", phase="running", elapsed_ms=1)
+        )
+    finally:
+        await runner.stop()
+
+
+async def test_edge_connect_request_invokes_callback() -> None:
+    """`connect_request` 交给注入的回调；没有回调就静默（不崩、不回错帧）。"""
+    runner = _edge_runner()
+    await runner.start()
+    seen: list[dict[str, object]] = []
+
+    async def on_connect(frame: dict[str, object]) -> None:
+        seen.append(frame)
+        await ws.respond_connect(
+            conn_id=str(frame["conn_id"]), request_id=str(frame["request_id"]), ok=True
+        )
+
+    class _Quiet:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, object]] = []
+
+        def send_json(self, payload: object) -> None:
+            self.sent.append(dict(payload))  # type: ignore[arg-type]
+
+        def receive_json(self) -> dict[str, object]:
+            raise AssertionError("不该读")
+
+    socket = _Quiet()
+    try:
+        ws = EdgeWs(
+            socket=socket,
+            runner=runner,
+            on_connect_request=on_connect,  # type: ignore[arg-type]
+        )
+        await ws.on_frame(
+            {
+                "type": "connect_request",
+                "request_id": "req-c",
+                "conn_id": "conn-1",
+                "device_id": "dev-1",
+                "purpose": "probe",
+            }
+        )
+    finally:
+        await runner.stop()
+
+    assert len(seen) == 1
+    responses = [item for item in socket.sent if item.get("type") == "connect_response"]
+    assert len(responses) == 1
+    assert responses[0]["conn_id"] == "conn-1"
+    assert responses[0]["request_id"] == "req-c"
+    assert responses[0]["ok"] is True
+
+
+async def test_edge_control_frame_is_logged_only() -> None:
+    """`control(cancel)` 只记日志：进程组终止属 P5-02，本轮无子进程可杀。"""
+    runner = _edge_runner()
+    await runner.start()
+
+    class _Quiet:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, object]] = []
+
+        def send_json(self, payload: object) -> None:
+            self.sent.append(dict(payload))  # type: ignore[arg-type]
+
+        def receive_json(self) -> dict[str, object]:
+            raise AssertionError("不该读")
+
+    socket = _Quiet()
+    try:
+        ws = EdgeWs(socket=socket, runner=runner)  # type: ignore[arg-type]
+        await ws.on_frame({"type": "control", "request_id": "r", "task_id": "t", "op": "cancel"})
+    finally:
+        await runner.stop()
+
+    assert socket.sent == [], "取消不该触发任何回帧（没有 result 也没执行）"
+
+
+async def test_edge_register_error_frame_raises() -> None:
+    """注册阶段收到 `error`：抛 `EdgeConnectionError` 并带出服务端错误对象。"""
+    runner = _edge_runner()
+    await runner.start()
+
+    class _One:
+        def __init__(self, frame: dict[str, object]) -> None:
+            self._frame = frame
+
+        def send_json(self, payload: object) -> None:
+            return None
+
+        def receive_json(self) -> dict[str, object]:
+            return self._frame
+
+    server_error = {
+        "code": "E_AUTH_UNAUTHORIZED",
+        "message": "凭据无效",
+        "retryable": False,
+        "source": "center",
+        "request_id": "req-e",
+    }
+    try:
+        ws = EdgeWs(
+            socket=_One({"type": "error", "request_id": "req-e", "error": server_error}),  # type: ignore[arg-type]
+            runner=runner,
+        )
+        with pytest.raises(EdgeConnectionError) as info:
+            await ws.register(
+                entity_id="dev-1", secret="s", capabilities=[], client_version="1.0.0"
+            )
+    finally:
+        await runner.stop()
+
+    assert info.value.error.code.value == "E_AUTH_UNAUTHORIZED"
+
+
+async def test_edge_register_rejected_raises() -> None:
+    """`registered(ok=false)`：抛错并带出原因，不当成功。"""
+    runner = _edge_runner()
+    await runner.start()
+
+    class _One:
+        def __init__(self, frame: dict[str, object]) -> None:
+            self._frame = frame
+
+        def send_json(self, payload: object) -> None:
+            return None
+
+        def receive_json(self) -> dict[str, object]:
+            return self._frame
+
+    failure = {
+        "type": "registered",
+        "request_id": "req-r",
+        "ok": False,
+        "protocol": 1,
+        "server_time": "2026-11-12T00:00:00Z",
+        "error": {
+            "code": "E_DEVICE_RESET",
+            "message": "需要重新申领",
+            "retryable": False,
+            "source": "center",
+            "request_id": "req-r",
+        },
+    }
+    try:
+        ws = EdgeWs(socket=_One(failure), runner=runner)  # type: ignore[arg-type]
+        with pytest.raises(EdgeConnectionError) as info:
+            await ws.register(
+                entity_id="dev-1", secret="s", capabilities=[], client_version="1.0.0"
+            )
+    finally:
+        await runner.stop()
+
+    assert info.value.error.code.value == "E_DEVICE_RESET"
+
+
+async def test_edge_register_unexpected_frame_raises() -> None:
+    """注册后收到非 `registered` 帧：明确失败。"""
+    runner = _edge_runner()
+    await runner.start()
+
+    class _One:
+        def send_json(self, payload: object) -> None:
+            return None
+
+        def receive_json(self) -> dict[str, object]:
+            return {"type": "peers", "devices": []}
+
+    try:
+        ws = EdgeWs(socket=_One(), runner=runner)  # type: ignore[arg-type]
+        with pytest.raises(EdgeConnectionError) as info:
+            await ws.register(
+                entity_id="dev-1", secret="s", capabilities=[], client_version="1.0.0"
+            )
+    finally:
+        await runner.stop()
+
+    assert info.value.error.code.value == "E_INTERNAL"
+
+
+async def test_edge_supports_async_socket() -> None:
+    """生产用 `websockets` 是协程 socket：异步 `send_json` / `receive_json` 也必须工作。"""
+    runner = _edge_runner()
+    await runner.start()
+
+    class _AsyncOne:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, object]] = []
+
+        async def send_json(self, payload: object) -> None:
+            self.sent.append(dict(payload))  # type: ignore[arg-type]
+
+        async def receive_json(self) -> dict[str, object]:
+            return {
+                "type": "registered",
+                "request_id": "req-a",
+                "ok": True,
+                "protocol": 1,
+                "server_time": "2026-11-12T00:00:00Z",
+                "heartbeat_interval_ms": 15000,
+            }
+
+    socket = _AsyncOne()
+    try:
+        ws = EdgeWs(socket=socket, runner=runner)  # type: ignore[arg-type]
+        frame = await ws.register(
+            entity_id="dev-1", secret="s", capabilities=[], client_version="1.0.0"
+        )
+    finally:
+        await runner.stop()
+
+    assert frame["ok"] is True
+    assert ws.heartbeat_interval_ms == 15000
+    assert socket.sent[0]["type"] == "register"
+
+
+async def test_edge_error_frame_is_logged_not_raised() -> None:
+    """`error` 帧只记日志，不让读循环崩掉。"""
+    runner = _edge_runner()
+    await runner.start()
+
+    class _Quiet:
+        def send_json(self, payload: object) -> None:
+            return None
+
+        def receive_json(self) -> dict[str, object]:
+            raise AssertionError("不该读")
+
+    try:
+        ws = EdgeWs(socket=_Quiet(), runner=runner)  # type: ignore[arg-type]
+        await ws.on_frame(
+            {
+                "type": "error",
+                "request_id": "req-x",
+                "error": {
+                    "code": "E_INVALID_PARAMS",
+                    "message": "参数不合法",
+                    "retryable": False,
+                    "source": "center",
+                    "request_id": "req-x",
+                },
+            }
+        )
+    finally:
+        await runner.stop()
