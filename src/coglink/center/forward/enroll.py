@@ -633,7 +633,21 @@ class EnrollService:
             try:
                 evicted = await self._writer.transaction(work)
             except sqlite3.IntegrityError as exc:
-                if _conflict_field(exc) == _DEVICE_CODE_CONFLICT:
+                field = _conflict_field(exc)
+                if field == _INSTALL_CONFLICT:
+                    # 并发换码：两个 `rotate_identity=true` 的请求抢同一个 `install_id`，
+                    # 败者的 UPDATE 打在已作废的旧行上、INSERT 撞 `uq_principal_install`
+                    # （`05` §3.1.1「撞唯一约束时视为重试，返回已存在的那条记录」）。
+                    # 照 create 分支（`enroll.py:467-478`）的现成范式处理：重查当前
+                    # 记录并重新分流——带 `rotate_identity` 的会在新记录上再换一次码，
+                    # 最后一笔生效，库里始终只有一条 `enabled=1` 持有该 `install_id`。
+                    # **不能**改成返回别人的明文 `device_secret`（库里只有哈希，拿不到），
+                    # 也不新增错误码（`09` §3.1 冻结码表，`05` 没有这个码）。
+                    existing = await self._find_by_install(request.install_id)
+                    if existing is None:
+                        raise
+                    return await self._continue(batch, existing, request, client_ip=client_ip)
+                if field == _DEVICE_CODE_CONFLICT:
                     continue
                 raise
             except _QuotaExceeded as exc:

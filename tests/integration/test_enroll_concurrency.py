@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import sqlite3
 import threading
 import time
@@ -23,7 +24,8 @@ import pytest
 import uvicorn
 
 from coglink.center.app import create_app
-from coglink.common.credentials import fingerprint_secret
+from coglink.center.forward.enroll import EnrollService
+from coglink.common.credentials import fingerprint_secret, verify_secret
 from coglink.common.db import Database, SingleWriter, default_migrations_dir
 from coglink.common.ids import new_ulid
 from coglink.common.time import utc_now_rfc3339
@@ -192,3 +194,136 @@ def test_tok_016(
     assert duplicates == [], f"库里出现同码记录：{duplicates}"
     rows = query(forward_db, "SELECT COUNT(*) FROM principal WHERE role = 'edge'")
     assert int(rows[0][0]) == 50
+
+
+# ------------------------------------------------- R4-01 并发换码撞 uq_principal_install
+
+
+def test_r4_01_concurrent_rotate_on_same_install_id_never_5xx(
+    tmp_path: Path,
+    live_center: str,
+    creds: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4-01：两个并发 `rotate_identity=true`（同一 `install_id`）不许出现 5xx。
+
+    缺陷形态：一个请求换码成功（201），另一个撞 `uq_principal_install` → 500
+    （日志 `UNIQUE constraint failed: principal.install_id`）。根因是「查行」在写事务之外
+    （`enroll.py:298`）：两笔请求拿到同一份过期快照，第二笔的 UPDATE 打在已作废的旧行上，
+    INSERT 随即撞上第一笔刚插入的新行所持有的 `install_id`。
+
+    **为什么必须 monkeypatch `_find_by_install`**：单写者队列会把两笔写事务排开，朴素的两
+    线程并发在坏代码上也是绿的（第二笔预查时已经看到第一笔提交后的新记录，走的是正常
+    换码，撞不到冲突）。所以这里在「读完行」之后 `await asyncio.sleep(0.4)`，只对目标
+    `install_id` 生效，人为拉开「预查」与「写事务」之间的窗口。
+
+    **关于「两次都拿到可用身份」**：`05` §3.1.1 的换码语义是「新身份接管、旧身份作废」，
+    同一 `install_id` 上不可能同时存在两条 `enabled=1` 的记录。因此这里的判据是：
+    两笔响应都 < 500 且都带凭据；库里恰好一条 `enabled=1` 持有该 `install_id`；
+    该存活记录的 `secret_hash` 能校验通过其中一笔响应的 `device_secret`（即这份身份
+    真的可用）；另一笔响应对应的那条记录已被后一笔换码作废（`enabled=0`、`install_id` 已
+    让出）——这就是「最后一笔生效」。若实现选择让败者拿 `05` 冻结码表里的可判定错误码，
+    下面那条「两笔都带凭据」会失败并把差异暴露出来。
+    """
+    forward_db = tmp_path / "forward.db"
+    execute(
+        forward_db,
+        "INSERT INTO edge_enroll_token (enroll_id, token_hash, batch_label, enabled,"
+        " max_uses, used_count, expires_at, created_at) VALUES (?, ?, ?, 1, NULL, 0, NULL, ?)",
+        (new_ulid(), fingerprint_secret(creds["edge_token"]), "r4-01", utc_now_rfc3339()),
+    )
+
+    install_id = str(uuid.uuid4())
+
+    # 先正常登记一台，造出「该 install_id 已有现行记录」的局面（后续两笔都走换码分支）。
+    seeded = httpx.post(
+        f"{live_center}{ENDPOINT}",
+        json={
+            "edge_token": creds["edge_token"],
+            "install_id": install_id,
+            "client_version": "1.0.0",
+            "rotate_identity": False,
+        },
+        timeout=60.0,
+    )
+    assert seeded.status_code == 201, seeded.text
+
+    # 把「预查 → 写事务」的窗口拉开：两笔请求因此拿到同一份过期快照。
+    original_find = EnrollService._find_by_install
+
+    async def slow_find(self: EnrollService, target_install_id: str) -> sqlite3.Row | None:
+        row = await original_find(self, target_install_id)
+        if target_install_id == install_id:
+            await asyncio.sleep(0.4)
+        return row
+
+    monkeypatch.setattr(EnrollService, "_find_by_install", slow_find)
+
+    start = threading.Barrier(2)
+
+    def rotate_once() -> tuple[int, str]:
+        # 屏障让两笔请求尽量同时进入服务层（写事务仍由单写者队列串行化）。
+        start.wait(timeout=30)
+        response = httpx.post(
+            f"{live_center}{ENDPOINT}",
+            json={
+                "edge_token": creds["edge_token"],
+                "install_id": install_id,
+                "client_version": "1.0.0",
+                "rotate_identity": True,
+            },
+            timeout=60.0,
+        )
+        return response.status_code, response.text
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: rotate_once(), range(2)))
+
+    statuses = [status for status, _ in results]
+    # ① 两个响应都 < 500：不得因为撞 install_id 唯一约束就变成 5xx。
+    assert all(status < 500 for status in statuses), (
+        f"并发换码出现了 5xx：{statuses}；响应体：{[text for _, text in results]}"
+    )
+    assert statuses == [201, 201], f"两笔并发换码都应当成功：{statuses}"
+
+    bodies = [json.loads(text) for _, text in results]
+    # 两笔都必须带凭据（不许用空成功糊弄过去）。
+    for body in bodies:
+        assert body.get("device_secret"), body
+        assert body.get("device_code"), body
+
+    # ② 库里该 install_id 只有一条 enabled=1 的 principal。
+    holders = query(
+        forward_db,
+        "SELECT entity_id, device_code, secret_hash, enabled FROM principal WHERE install_id = ?",
+        (install_id,),
+    )
+    live = [row for row in holders if int(row[3]) == 1]
+    assert len(live) == 1, f"该 install_id 必须只由一条 enabled=1 的记录持有：{holders}"
+    assert len(holders) == 1, f"该 install_id 不该同时挂在多条记录上：{holders}"
+
+    # ③ 存活的那条身份必须真的可用：它的哈希能校验通过某一笔响应的 device_secret。
+    live_entity_id, live_device_code, live_secret_hash, _ = live[0]
+    matched = [
+        body
+        for body in bodies
+        if str(body.get("device_id")) == str(live_entity_id)
+        and str(body.get("device_code")) == str(live_device_code)
+        and verify_secret(str(live_secret_hash), str(body.get("device_secret")))
+    ]
+    assert len(matched) == 1, "存活记录必须对应且只对应一笔响应的凭据（哈希校验通过）"
+
+    # 另一笔响应对应的那条记录已被后一笔换码作废（`05` §3.1.1：新身份接管、旧身份作废）。
+    for body in bodies:
+        if str(body.get("device_id")) == str(live_entity_id):
+            continue
+        superseded = query(
+            forward_db,
+            "SELECT enabled, install_id, superseded_by FROM principal WHERE entity_id = ?",
+            (str(body.get("device_id")),),
+        )
+        assert len(superseded) == 1, superseded
+        enabled, still_owns_install, superseded_by = superseded[0]
+        assert int(enabled) == 0, "被后一笔换码取代的记录必须已作废"
+        assert still_owns_install is None, "作废的记录必须把 install_id 让给新身份"
+        assert superseded_by is not None, "作废的记录必须指向它的后继"
