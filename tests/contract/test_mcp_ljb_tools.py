@@ -1,0 +1,879 @@
+"""P2-07：MCP 工具面契约（`specs/R2-P2.md` §2 的 MCP-LJB-* 五行）。
+
+判据来源：`10` §3.2 对应的「组」单元格（该节无编号、无「预期」列，见注 3），
+以及 `11` §7.1 / §7.2 的入参与返回形状。
+
+**本轮不判的分句**（注 4 / 注 9，逐条登记在 §4.1，判据原文未删）：
+- `MCP-LJB-CONNECT` 的 `env.shell` / `env.encoding`：`05` §二 无承载帧，加帧＝新增
+  WS 消息类型（§3 禁止）。测试断言「**不返回** `env`」，把「缺字段」钉成明确行为，
+  而不是让实现随手塞一个猜出来的 `env`。
+- `MCP-LJB-CALL` 的 `exec` / `ssh_exec` / `http_request` 三种 action：实现属 P5-01。
+- `MCP-LJB-DEVICES` 的「`query` 命中备注」：`principal` 无备注列（§5 第 2 条）。
+
+每个工具都覆盖 `10` §3.2 的通用五项：正常、缺参、非法枚举、资源不存在、权限不足（如适用）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+
+import pytest
+
+from coglink.client.mcp_server import (
+    CALL_ACTIONS,
+    DEFAULT_DEVICE_LIMIT,
+    MAX_DEVICE_LIMIT,
+    DeviceSnapshot,
+    LjbTools,
+)
+from coglink.client.sessions import (
+    SNAPSHOT_STALE_AFTER,
+    Credential,
+    CredentialSource,
+    SessionError,
+    SessionState,
+    SessionTable,
+)
+from coglink.common.time import utc_now
+from coglink.protocol.errors import RETRYABLE, ErrorCode
+from coglink.protocol.tools import TOOL_GROUPS, ToolGroup, ToolName
+
+# --------------------------------------------------------------------- 夹具
+
+
+def _device(
+    device_id: str,
+    *,
+    name: str | None = None,
+    online: bool = True,
+    os_name: str = "linux",
+) -> dict[str, object]:
+    return {
+        "device_id": device_id,
+        "name": name if name is not None else device_id,
+        "online": online,
+        "os": os_name,
+        "arch": "x86_64",
+        "agent_version": "1.0.0",
+        "capabilities": ["tcp_probe", "result_cache"],
+        "last_seen": "2026-11-10T12:02:00.000Z",
+        "registered_at": "2026-10-01T08:00:00.000Z",
+    }
+
+
+def _tools(
+    devices: list[dict[str, object]] | None = None,
+    *,
+    fetched_at: object = "now",
+    credential: Credential | None = None,
+) -> LjbTools:
+    """造一套工具。默认快照是「刚收到」的，避免每条用例都要处理 `stale`。"""
+    snapshot = DeviceSnapshot()
+    moment = utc_now() if fetched_at == "now" else fetched_at
+    snapshot.replace(devices or [], now=moment)  # type: ignore[arg-type]
+    return LjbTools(snapshot=snapshot, credential=credential)
+
+
+@pytest.fixture
+def two_devices() -> list[dict[str, object]]:
+    return [_device("dev-a", name="edge-01"), _device("dev-b", name="edge-02")]
+
+
+# --------------------------------------------------------------------- 工具面规模
+
+
+async def test_exactly_the_five_ljb_tools_are_registered(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """本轮只注册 5 个 `ljb_*`。**不挂 `kb_*` / `sync_*` 占位工具**（MCP-001 属 §4.1）。"""
+    from coglink.client.mcp_server import build_server
+
+    server = build_server(_tools(two_devices))
+    listed = await server.list_tools()
+
+    names = sorted(tool.name for tool in listed)
+    expected = sorted(member.value for member in TOOL_GROUPS[ToolGroup.LJB])
+    assert names == expected, "本轮工具面必须恰好是指令组 5 个"
+    assert len(names) == 5
+
+
+async def test_no_kb_or_sync_tool_leaks_in() -> None:
+    """反向断言：17 减 5 的 12 个工具本轮**不存在**，不能靠空壳凑数。"""
+    from coglink.client.mcp_server import build_server
+
+    listed = await build_server(_tools()).list_tools()
+    names = {tool.name for tool in listed}
+
+    forbidden = {name.value for name in ToolName} - {
+        name.value for name in TOOL_GROUPS[ToolGroup.LJB]
+    }
+    assert not (names & forbidden), f"本轮不得出现：{sorted(names & forbidden)}"
+
+
+# --------------------------------------------------------------------- ljb_connect
+
+
+async def test_ljb_connect_creates_a_ready_session(two_devices: list[dict[str, object]]) -> None:
+    """正常：建会话，返回 `conn_id` / `device_id` / `credential`，状态变 `ready`。"""
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_connect("dev-a", "s3cret", purpose="排查")
+
+    assert "error" not in result, f"不该失败：{result}"
+    assert result["device_id"] == "dev-a"
+    assert result["purpose"] == "排查"
+    conn_id = result["conn_id"]
+    assert isinstance(conn_id, str) and conn_id
+    assert tools.sessions.get(conn_id).state is SessionState.READY  # type: ignore[union-attr]
+    assert tools.sessions.active_conn_id == conn_id
+
+
+async def test_ljb_connect_does_not_return_env(two_devices: list[dict[str, object]]) -> None:
+    """`env` 本轮**不返回**（注 9 第 1 条）。缺字段是明确行为，不许猜一个出来。"""
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_connect("dev-a", "s3cret")
+
+    assert "env" not in result, "`05` §二 无承载帧，不得凭空造 env"
+
+
+async def test_ljb_connect_never_echoes_the_password(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """密码绝不回显、绝不进会话对象。"""
+    tools = _tools(two_devices)
+    secret = "pa55w0rd-should-never-appear"
+
+    result = await tools.ljb_connect("dev-a", secret)
+
+    serialised = repr(result) + repr(tools.sessions.all())
+    assert secret not in serialised, "密码不得出现在返回或会话对象里"
+
+
+async def test_ljb_connect_reports_persistent_false_with_warning(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """无安全存储：`persistent=false` 且**必须**带 warning（`11` §7.2 末段）。"""
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_connect("dev-a", "s3cret")
+
+    credential = result["credential"]
+    assert credential == {"source": "memory", "persistent": False}  # type: ignore[index]
+    warnings = result["warnings"]
+    assert isinstance(warnings, list) and warnings, "persistent=false 时必须带 warning"
+    assert any("重启" in item for item in warnings)
+
+
+async def test_ljb_connect_with_persistent_credential_has_no_warning(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """有安全存储时不该凭空给 warning——warning 是有信息量的，不能恒有。"""
+    tools = _tools(
+        two_devices,
+        credential=Credential(source=CredentialSource.KEYRING, persistent=True),
+    )
+
+    result = await tools.ljb_connect("dev-a", "s3cret")
+
+    assert result["warnings"] == []
+
+
+async def test_ljb_connect_unknown_device(two_devices: list[dict[str, object]]) -> None:
+    """资源不存在：`E_DEVICE_NOT_FOUND`，可重试（码表如此）。"""
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_connect("dev-missing", "s3cret")
+
+    error = result["error"]
+    assert error["code"] == ErrorCode.E_DEVICE_NOT_FOUND.value  # type: ignore[index]
+    assert error["retryable"] is RETRYABLE[ErrorCode.E_DEVICE_NOT_FOUND]  # type: ignore[index]
+
+
+async def test_ljb_connect_offline_device(two_devices: list[dict[str, object]]) -> None:
+    """设备离线：`E_DEVICE_OFFLINE`，可重试（设备可能正在重连）。"""
+    devices = [*two_devices, _device("dev-off", online=False)]
+    tools = _tools(devices)
+
+    result = await tools.ljb_connect("dev-off", "s3cret")
+
+    error = result["error"]
+    assert error["code"] == ErrorCode.E_DEVICE_OFFLINE.value  # type: ignore[index]
+    assert error["retryable"] is True  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    ("device_id", "password"),
+    [("", "s3cret"), ("dev-a", ""), ("dev-a", " "), ("   ", "s3cret")],
+)
+async def test_ljb_connect_rejects_blank_args(
+    two_devices: list[dict[str, object]], device_id: str, password: str
+) -> None:
+    """缺参：`device_id` / `password` 为空都判参数非法。
+
+    注意 `" "` 对 password 是**合法**的（密码可以有空格）——这条 parametrize 里
+    `("dev-a", " ")` 因此不该失败。为免误伤，单独断言它成功。
+    """
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_connect(device_id, password)
+
+    if password == " " and device_id == "dev-a":
+        assert "error" not in result, "空格密码是合法密码"
+    else:
+        assert result["error"]["code"] == ErrorCode.E_INVALID_PARAMS.value  # type: ignore[index]
+
+
+async def test_ljb_connect_twice_gives_two_sessions(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """重复连接：**不是错误**，是「两会话并存」（`ljb_session` 复数语义的前提）。"""
+    tools = _tools(two_devices)
+
+    first = await tools.ljb_connect("dev-a", "s3cret")
+    second = await tools.ljb_connect("dev-b", "s3cret")
+
+    assert first["conn_id"] != second["conn_id"]
+    assert len(tools.sessions.all()) == 2
+    assert tools.sessions.active_conn_id == second["conn_id"], "最近一次连接成为活跃会话"
+
+
+# --------------------------------------------------------------------- ljb_disconnect
+
+
+async def test_ljb_disconnect_active_session(two_devices: list[dict[str, object]]) -> None:
+    """当前会话：不传 `conn_id` 关活跃会话，返回 `{conn_id, closed: true}`。"""
+    tools = _tools(two_devices)
+    opened = await tools.ljb_connect("dev-a", "s3cret")
+
+    result = await tools.ljb_disconnect()
+
+    assert result == {"conn_id": opened["conn_id"], "closed": True}
+    assert tools.sessions.all() == []
+    assert tools.sessions.active_conn_id is None, "关掉活跃会话后不能留悬空指针"
+
+
+async def test_ljb_disconnect_named_session(two_devices: list[dict[str, object]]) -> None:
+    """指定会话：只关那一台，另一台与活跃指针不受影响。"""
+    tools = _tools(two_devices)
+    first = await tools.ljb_connect("dev-a", "s3cret")
+    second = await tools.ljb_connect("dev-b", "s3cret")
+
+    result = await tools.ljb_disconnect(str(first["conn_id"]))
+
+    assert result["conn_id"] == first["conn_id"]
+    remaining = tools.sessions.all()
+    assert [item.conn_id for item in remaining] == [second["conn_id"]]
+    assert tools.sessions.active_conn_id == second["conn_id"]
+
+
+async def test_ljb_disconnect_without_any_session() -> None:
+    """无会话：`E_TASK_NOT_STARTED`（还没连），不是「不存在」。"""
+    tools = _tools()
+
+    result = await tools.ljb_disconnect()
+
+    assert result["error"]["code"] == ErrorCode.E_TASK_NOT_STARTED.value  # type: ignore[index]
+
+
+async def test_ljb_disconnect_foreign_conn_id(two_devices: list[dict[str, object]]) -> None:
+    """权限/归属：不属于当前客户端的 `conn_id` → `E_SESSION_FOREIGN`（§5 第 9 条）。"""
+    tools = _tools(two_devices)
+    await tools.ljb_connect("dev-a", "s3cret")
+
+    result = await tools.ljb_disconnect("conn-not-mine")
+
+    assert result["error"]["code"] == ErrorCode.E_SESSION_FOREIGN.value  # type: ignore[index]
+
+
+async def test_ljb_disconnect_on_a_lost_session(two_devices: list[dict[str, object]]) -> None:
+    """对已 `lost` 的会话断开**不是错误**：会话仍属于我们，关掉它就是清理残局。"""
+    tools = _tools(two_devices)
+    opened = await tools.ljb_connect("dev-a", "s3cret")
+    conn_id = str(opened["conn_id"])
+    tools.sessions.mark_lost(conn_id)
+
+    result = await tools.ljb_disconnect(conn_id)
+
+    assert result == {"conn_id": conn_id, "closed": True}
+
+
+# --------------------------------------------------------------------- ljb_session
+
+
+async def test_ljb_session_without_sessions_is_an_empty_array() -> None:
+    """无会话：返回**空数组**（复数语义），不是 null。"""
+    tools = _tools()
+
+    result = await tools.ljb_session()
+
+    assert result["sessions"] == []
+    assert result["active_conn_id"] is None
+
+
+async def test_ljb_session_single(two_devices: list[dict[str, object]]) -> None:
+    """单会话：形状仍是 `sessions` 数组，Agent 只需一套解析逻辑。"""
+    tools = _tools(two_devices)
+    opened = await tools.ljb_connect("dev-a", "s3cret", purpose="排查")
+
+    result = await tools.ljb_session()
+
+    sessions = result["sessions"]
+    assert isinstance(sessions, list) and len(sessions) == 1  # type: ignore[arg-type]
+    only = sessions[0]  # type: ignore[index]
+    assert only["conn_id"] == opened["conn_id"]
+    assert only["state"] == SessionState.READY.value
+    assert only["device_name"] == "edge-01"
+    assert set(only) == {
+        "conn_id",
+        "device_id",
+        "device_name",
+        "purpose",
+        "state",
+        "connected_at",
+        "last_activity_at",
+    }
+
+
+async def test_ljb_session_two_sessions_coexist(two_devices: list[dict[str, object]]) -> None:
+    """**两会话并存**（`10` §3.2 的分句）：两条都返回，`active_conn_id` 指向最近那条。"""
+    tools = _tools(two_devices)
+    first = await tools.ljb_connect("dev-a", "s3cret")
+    second = await tools.ljb_connect("dev-b", "s3cret")
+
+    result = await tools.ljb_session()
+
+    sessions = result["sessions"]
+    assert isinstance(sessions, list) and len(sessions) == 2  # type: ignore[arg-type]
+    assert {item["conn_id"] for item in sessions} == {first["conn_id"], second["conn_id"]}  # type: ignore[index]
+    assert result["active_conn_id"] == second["conn_id"]
+
+
+async def test_ljb_session_by_conn_id(two_devices: list[dict[str, object]]) -> None:
+    """传 `conn_id` 只返回那一条。"""
+    tools = _tools(two_devices)
+    first = await tools.ljb_connect("dev-a", "s3cret")
+    await tools.ljb_connect("dev-b", "s3cret")
+
+    result = await tools.ljb_session(str(first["conn_id"]))
+
+    sessions = result["sessions"]
+    assert isinstance(sessions, list) and len(sessions) == 1  # type: ignore[arg-type]
+    assert sessions[0]["conn_id"] == first["conn_id"]  # type: ignore[index]
+
+
+async def test_ljb_session_lost_hints_reconnect(two_devices: list[dict[str, object]]) -> None:
+    """`state=lost` 时**提示重连**（`10` §3.2 的分句）。"""
+    tools = _tools(two_devices)
+    opened = await tools.ljb_connect("dev-a", "s3cret")
+    tools.sessions.mark_lost(str(opened["conn_id"]))
+
+    result = await tools.ljb_session()
+
+    session = result["sessions"][0]  # type: ignore[index]
+    assert session["state"] == SessionState.LOST.value
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert any("重新 ljb_connect" in item or "断开" in item for item in warnings)
+
+
+async def test_ljb_session_never_leaks_credentials(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """返回中不含密码 / token / 凭据路径（`11` §7.2 末段）。"""
+    tools = _tools(two_devices)
+    await tools.ljb_connect("dev-a", "top-secret-value")
+
+    result = await tools.ljb_session()
+    text = repr(result)
+
+    assert "top-secret-value" not in text
+    for forbidden in ("password", "token", "secret", "keyring_path", "credential_ref"):
+        assert forbidden not in text, f"返回里出现了 {forbidden}"
+
+
+async def test_ljb_session_unknown_conn_id(two_devices: list[dict[str, object]]) -> None:
+    """不存在的 `conn_id` → `E_SESSION_FOREIGN`。"""
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_session("conn-nope")
+
+    assert result["error"]["code"] == ErrorCode.E_SESSION_FOREIGN.value  # type: ignore[index]
+
+
+async def test_ljb_session_does_not_change_state(two_devices: list[dict[str, object]]) -> None:
+    """只读查询：调用前后会话表完全一致（不联网、不改状态）。"""
+    tools = _tools(two_devices)
+    await tools.ljb_connect("dev-a", "s3cret")
+    before = [(item.conn_id, item.state, item.last_activity_at) for item in tools.sessions.all()]
+
+    await tools.ljb_session()
+
+    after = [(item.conn_id, item.state, item.last_activity_at) for item in tools.sessions.all()]
+    assert before == after
+
+
+# --------------------------------------------------------------------- ljb_devices
+
+
+async def test_ljb_devices_empty_list() -> None:
+    """空列表：`devices=[]`、`total=0`、`truncated=false`。"""
+    tools = _tools([])
+
+    result = await tools.ljb_devices()
+
+    assert result["devices"] == []
+    assert result["total"] == 0
+    assert result["truncated"] is False
+
+
+async def test_ljb_devices_pagination_marks_truncated() -> None:
+    """多设备分页：`limit` 生效，超出时 `truncated=true`，`total` 是过滤后的总数。"""
+    devices = [_device(f"dev-{index:02d}") for index in range(30)]
+    tools = _tools(devices)
+
+    result = await tools.ljb_devices(limit=5)
+
+    listed = result["devices"]
+    assert isinstance(listed, list) and len(listed) == 5  # type: ignore[arg-type]
+    assert result["total"] == 30
+    assert result["truncated"] is True
+
+
+async def test_ljb_devices_default_limit_is_twenty() -> None:
+    """`limit` 默认 20（`03` §2.3）。"""
+    devices = [_device(f"dev-{index:02d}") for index in range(25)]
+    tools = _tools(devices)
+
+    result = await tools.ljb_devices()
+
+    listed = result["devices"]
+    assert isinstance(listed, list) and len(listed) == DEFAULT_DEVICE_LIMIT  # type: ignore[arg-type]
+    assert result["truncated"] is True
+
+
+async def test_ljb_devices_query_hits_name() -> None:
+    """`query` 命中 `name`（不区分大小写）。"""
+    devices = [_device("dev-a", name="盘古-板卡"), _device("dev-b", name="edge-02")]
+    tools = _tools(devices)
+
+    result = await tools.ljb_devices(query="盘古")
+
+    listed = result["devices"]
+    assert isinstance(listed, list) and len(listed) == 1  # type: ignore[arg-type]
+    assert listed[0]["device_id"] == "dev-a"  # type: ignore[index]
+    assert result["total"] == 1
+
+
+async def test_ljb_devices_query_hits_device_id() -> None:
+    """`query` 也命中 `device_id`。"""
+    devices = [_device("prod-edge-01"), _device("dev-b", name="edge-02")]
+    tools = _tools(devices)
+
+    result = await tools.ljb_devices(query="PROD")
+
+    listed = result["devices"]
+    assert isinstance(listed, list) and len(listed) == 1  # type: ignore[arg-type]
+    assert listed[0]["device_id"] == "prod-edge-01"  # type: ignore[index]
+
+
+async def test_ljb_devices_query_and_device_id_are_mutually_exclusive(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """`device_id` 与 `query` 互斥（`11` §7.1）→ `E_INVALID_PARAMS`。"""
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_devices(device_id="dev-a", query="edge")
+
+    assert result["error"]["code"] == ErrorCode.E_INVALID_PARAMS.value  # type: ignore[index]
+
+
+async def test_ljb_devices_hides_offline_by_default(two_devices: list[dict[str, object]]) -> None:
+    """默认不返回离线设备；`include_offline=true` 才带上。"""
+    devices = [*two_devices, _device("dev-off", name="edge-03", online=False)]
+    tools = _tools(devices)
+
+    default_result = await tools.ljb_devices()
+    all_result = await tools.ljb_devices(include_offline=True)
+
+    assert default_result["total"] == 2
+    assert all_result["total"] == 3
+
+
+async def test_ljb_devices_single_online(two_devices: list[dict[str, object]]) -> None:
+    """单台在线：只答「在不在、是什么」。"""
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_devices(device_id="dev-a")
+
+    assert result["online"] is True
+    assert result["device_id"] == "dev-a"
+    assert result["name"] == "edge-01"
+
+
+async def test_ljb_devices_single_offline(two_devices: list[dict[str, object]]) -> None:
+    """单台离线：**不是错误**，`online=false` 就是答案。"""
+    devices = [*two_devices, _device("dev-off", online=False)]
+    tools = _tools(devices)
+
+    result = await tools.ljb_devices(device_id="dev-off")
+
+    assert "error" not in result
+    assert result["online"] is False
+
+
+async def test_ljb_devices_single_omits_execution_environment(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """单台**不含** `shell` / `encoding` / `disk_free`（`03` §2.3 的刻意设计）。
+
+    也不含 `os_version`：内核版本随时变，快照值会被误当成实时值。
+    """
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_devices(device_id="dev-a")
+
+    for forbidden in ("shell", "encoding", "disk_free", "os_version"):
+        assert forbidden not in result, f"单台查询不得返回 {forbidden}"
+
+
+async def test_ljb_devices_single_missing(two_devices: list[dict[str, object]]) -> None:
+    """资源不存在：`E_DEVICE_NOT_FOUND`。"""
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_devices(device_id="dev-nope")
+
+    assert result["error"]["code"] == ErrorCode.E_DEVICE_NOT_FOUND.value  # type: ignore[index]
+
+
+async def test_ljb_devices_fresh_snapshot_is_not_stale(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """刚收到的快照 `stale=false`。"""
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_devices()
+
+    assert result["stale"] is False
+    assert isinstance(result["fetched_at"], str)
+
+
+async def test_ljb_devices_snapshot_older_than_five_minutes_is_stale(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """快照超 5 分钟标 `stale=true`（从**收到时刻**起算，注 9 第 3 条）。"""
+    old = utc_now() - SNAPSHOT_STALE_AFTER - timedelta(seconds=1)
+    tools = _tools(two_devices, fetched_at=old)
+
+    result = await tools.ljb_devices()
+
+    assert result["stale"] is True
+
+
+async def test_ljb_devices_without_any_snapshot_is_stale() -> None:
+    """从未收到过快照：`fetched_at=null` 且 `stale=true`——不假装有数据。"""
+    tools = LjbTools(snapshot=DeviceSnapshot())
+
+    result = await tools.ljb_devices()
+
+    assert result["fetched_at"] is None
+    assert result["stale"] is True
+
+
+@pytest.mark.parametrize("limit", [0, -1, MAX_DEVICE_LIMIT + 1])
+async def test_ljb_devices_rejects_bad_limit(
+    two_devices: list[dict[str, object]], limit: int
+) -> None:
+    """非法枚举/边界：`limit` 超范围 → `E_INVALID_PARAMS`。"""
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_devices(limit=limit)
+
+    assert result["error"]["code"] == ErrorCode.E_INVALID_PARAMS.value  # type: ignore[index]
+
+
+async def test_ljb_devices_rejects_empty_query(two_devices: list[dict[str, object]]) -> None:
+    """`query` 长度必须 1..100（`11` §7.1）。"""
+    tools = _tools(two_devices)
+
+    result = await tools.ljb_devices(query="")
+
+    assert result["error"]["code"] == ErrorCode.E_INVALID_PARAMS.value  # type: ignore[index]
+
+
+# --------------------------------------------------------------------- ljb_call
+
+
+async def test_ljb_call_without_a_session(two_devices: list[dict[str, object]]) -> None:
+    """无会话：`E_TASK_NOT_STARTED`（还没连）。"""
+    tools = _tools(
+        two_devices,
+    )
+    tools.with_executor(_fake_executor({}))
+
+    result = await tools.ljb_call("tcp_probe", {"host": "10.0.0.1", "port": 443})
+
+    assert result["error"]["code"] == ErrorCode.E_TASK_NOT_STARTED.value  # type: ignore[index]
+
+
+async def test_ljb_call_unknown_action(two_devices: list[dict[str, object]]) -> None:
+    """未知 action：`E_INVALID_PARAMS`，且**不发给 edge**。"""
+    tools = _tools(two_devices)
+    await tools.ljb_connect("dev-a", "s3cret")
+    calls: list[str] = []
+    tools.with_executor(_fake_executor({}, seen=calls))
+
+    result = await tools.ljb_call("rm_rf", {})
+
+    assert result["error"]["code"] == ErrorCode.E_INVALID_PARAMS.value  # type: ignore[index]
+    assert calls == [], "未知 action 不该下发"
+
+
+async def test_ljb_call_tcp_probe_succeeds(two_devices: list[dict[str, object]]) -> None:
+    """正常一次：`tcp_probe` 走通，返回 `task_id` / `outcome` / `data`。"""
+    tools = _tools(two_devices)
+    await tools.ljb_connect("dev-a", "s3cret")
+    tools.with_executor(
+        _fake_executor(
+            {
+                "task_id": "task-1",
+                "outcome": "succeeded",
+                "data": {"connected": True, "latency_ms": 3},
+            }
+        )
+    )
+
+    result = await tools.ljb_call("tcp_probe", {"host": "10.0.0.1", "port": 443})
+
+    assert result["outcome"] == "succeeded"
+    assert result["task_id"] == "task-1"
+
+
+async def test_ljb_call_refreshes_last_activity(two_devices: list[dict[str, object]]) -> None:
+    """成功下发后 `last_activity_at` 前进，并把活跃指针指向该会话（`03` §2.3 定义）。"""
+    tools = _tools(two_devices)
+    opened = await tools.ljb_connect("dev-a", "s3cret")
+    conn_id = str(opened["conn_id"])
+    before = tools.sessions.get(conn_id).last_activity_at  # type: ignore[union-attr]
+    tools.with_executor(_fake_executor({"task_id": "t", "outcome": "succeeded", "data": {}}))
+
+    await tools.ljb_call("tcp_probe", {})
+
+    after = tools.sessions.get(conn_id).last_activity_at  # type: ignore[union-attr]
+    assert after >= before
+    assert tools.sessions.active_conn_id == conn_id
+
+
+async def test_ljb_call_on_a_lost_session_reports_the_original_session(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """**禁止静默切换**（`03` §2.3）：会话 `lost` 时不得换设备重试，用原会话报错。
+
+    这是全文件最危险的一处：偷偷切到另一台会让命令打到错的机器上。
+    """
+    tools = _tools(two_devices)
+    first = await tools.ljb_connect("dev-a", "s3cret")
+    await tools.ljb_connect("dev-b", "s3cret")
+    # 让 dev-a 成为活跃会话后再断开它。
+    tools.sessions.touch(str(first["conn_id"]))
+    tools.sessions.mark_lost(str(first["conn_id"]))
+    calls: list[str] = []
+    tools.with_executor(_fake_executor({"task_id": "t", "outcome": "succeeded"}, seen=calls))
+
+    result = await tools.ljb_call("tcp_probe", {})
+
+    assert result["error"]["code"] == ErrorCode.E_SESSION_PEER_GONE.value  # type: ignore[index]
+    assert calls == [], "不得在 lost 会话上静默改打另一台设备"
+    assert tools.sessions.active_conn_id == first["conn_id"], "活跃指针不得被挪走"
+
+
+async def test_ljb_call_without_executor_fails_loudly(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """未接传输层：明确 `E_INTERNAL`，**不返回假的 `succeeded`**（TASK-017）。"""
+    tools = _tools(two_devices)
+    await tools.ljb_connect("dev-a", "s3cret")
+
+    result = await tools.ljb_call("tcp_probe", {})
+
+    assert result["error"]["code"] == ErrorCode.E_INTERNAL.value  # type: ignore[index]
+    assert "outcome" not in result, "不能伪造 outcome"
+
+
+async def test_ljb_call_propagates_executor_error_body(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """执行器返回的错误体原样上抛（传输层已经组好统一错误对象）。"""
+    tools = _tools(two_devices)
+    await tools.ljb_connect("dev-a", "s3cret")
+    error_body = {"error": {"code": ErrorCode.E_TASK_UNKNOWN.value, "retryable": False}}
+    tools.with_executor(_fake_executor(error_body))
+
+    result = await tools.ljb_call("tcp_probe", {})
+
+    assert result == error_body
+
+
+async def test_ljb_call_rejects_non_object_args(two_devices: list[dict[str, object]]) -> None:
+    """`args` 必须是对象。"""
+    tools = _tools(two_devices)
+    await tools.ljb_connect("dev-a", "s3cret")
+
+    result = await tools.ljb_call("tcp_probe", ["not", "an", "object"])  # type: ignore[arg-type]
+
+    assert result["error"]["code"] == ErrorCode.E_INVALID_PARAMS.value  # type: ignore[index]
+
+
+def test_call_actions_match_the_frozen_contract() -> None:
+    """`ljb_call` 的 action 枚举来自 `03` §二 / `11` §8，四项不多不少。"""
+    assert CALL_ACTIONS == ("tcp_probe", "http_request", "exec", "ssh_exec")
+
+
+# --------------------------------------------------------------------- 会话表单元
+
+
+def test_session_table_rejects_duplicate_conn_id() -> None:
+    """重复 `conn_id` 直接拒，不静默覆盖。"""
+    table = SessionTable()
+    table.open(conn_id="c1", device_id="d1", device_name="n1")
+
+    with pytest.raises(SessionError):
+        table.open(conn_id="c1", device_id="d2", device_name="n2")
+
+
+def test_session_table_blocks_illegal_transitions() -> None:
+    """`connecting` 不能直接 `degraded`；`lost` 只能回 `ready`。"""
+    table = SessionTable()
+    table.open(conn_id="c1", device_id="d1", device_name="n1")
+
+    with pytest.raises(SessionError):
+        table.mark_degraded("c1")
+
+    table.mark_lost("c1")
+    with pytest.raises(SessionError):
+        table.mark_degraded("c1")
+
+
+def test_session_table_keeps_active_pointer_on_lost() -> None:
+    """`mark_lost` **不动** `active_conn_id`——指针跟着用户的选择，不跟着"谁还活着"。"""
+    table = SessionTable()
+    table.open(conn_id="c1", device_id="d1", device_name="n1")
+    table.open(conn_id="c2", device_id="d2", device_name="n2")
+
+    table.mark_lost("c1")
+
+    assert table.active_conn_id == "c2"
+
+
+@pytest.mark.asyncio
+async def test_tools_are_usable_from_async_context() -> None:
+    """工具方法都是协程，必须在事件循环里调用（防止有人改成同步阻塞实现）。"""
+    tools = _tools()
+    assert asyncio.iscoroutinefunction(tools.ljb_session)
+    assert asyncio.iscoroutinefunction(tools.ljb_devices)
+
+
+# --------------------------------------------------------------------- 辅助
+
+
+def _fake_executor(payload: dict[str, object], *, seen: list[str] | None = None) -> object:
+    """造一个记录调用并返回固定体的执行出口。"""
+
+    async def _run(
+        conn_id: str,
+        action: str,
+        args: dict[str, object],
+        timeouts: dict[str, object],
+    ) -> dict[str, object]:
+        if seen is not None:
+            seen.append(action)
+        return payload
+
+    return _run
+
+
+# --------------------------------------------------------------------- MCP 声明层
+
+
+async def test_every_tool_is_callable_through_the_mcp_layer(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """5 个包装函数必须真能经 MCP 声明层调到实现，而不只是「注册成功」。
+
+    直接调 `LjbTools` 的方法会绕过 `@server.tool` 的包装函数——那层如果写错了
+    （参数顺序、缺省值、名字），单测照样全绿而线上全错。这里逐个走一遍。
+    """
+    from coglink.client.mcp_server import build_server
+
+    tools = _tools(two_devices)
+    tools.with_executor(_fake_executor({"task_id": "t-1", "outcome": "succeeded", "data": {}}))
+    server = build_server(tools)
+
+    connected = await server.call_tool("ljb_connect", {"device_id": "dev-a", "password": "pw"})
+    assert connected.structured_content is not None
+    payload = connected.structured_content
+    conn_id = payload["conn_id"]
+    assert payload["device_id"] == "dev-a"
+
+    listed = await server.call_tool("ljb_devices", {})
+    assert listed.structured_content["total"] == 2
+
+    single = await server.call_tool("ljb_devices", {"device_id": "dev-a"})
+    assert single.structured_content["online"] is True
+
+    sessions = await server.call_tool("ljb_session", {})
+    entries = sessions.structured_content["sessions"]
+    assert [item["conn_id"] for item in entries] == [conn_id]
+
+    called = await server.call_tool("ljb_call", {"action": "tcp_probe", "args": {}})
+    assert called.structured_content["task_id"] == "t-1"
+
+    closed = await server.call_tool("ljb_disconnect", {"conn_id": conn_id})
+    assert closed.structured_content == {"conn_id": conn_id, "closed": True}
+
+
+async def test_mcp_layer_rejects_unknown_tool(two_devices: list[dict[str, object]]) -> None:
+    """工具面之外的名字必须不可调用（`kb_*` 本轮不存在）。"""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from coglink.client.mcp_server import build_server
+
+    server = build_server(_tools(two_devices))
+
+    with pytest.raises(ToolError):
+        await server.call_tool("kb_search", {"query": "x"})
+
+
+def test_touch_on_unknown_session_raises() -> None:
+    """`touch` 一个不存在的会话：`E_SESSION_FOREIGN`，不静默忽略。"""
+    table = SessionTable()
+
+    with pytest.raises(SessionError) as excinfo:
+        table.touch("conn-nope")
+
+    assert excinfo.value.code_name == "E_SESSION_FOREIGN"
+
+
+def test_transition_on_unknown_session_raises() -> None:
+    """对不存在的会话迁移状态：同样 `E_SESSION_FOREIGN`。"""
+    table = SessionTable()
+
+    with pytest.raises(SessionError) as excinfo:
+        table.mark_ready("conn-nope")
+
+    assert excinfo.value.code_name == "E_SESSION_FOREIGN"
+
+
+async def test_connect_reports_a_conflicting_conn_id(two_devices: list[dict[str, object]]) -> None:
+    """会话号冲突时不静默覆盖，按 `E_SESSION_FOREIGN` 返回。
+
+    `_next_conn_id()` 自增，正常路径撞不上；但会话表是共享的——若外部（例如未来的
+    重连逻辑）先占了这个号，`open()` 会抛，这里必须把它折成错误对象而不是 500。
+    """
+    tools = _tools(two_devices)
+    tools.sessions.open(conn_id="conn-0001", device_id="dev-x", device_name="占位")
+
+    result = await tools.ljb_connect("dev-a", "pw")
+
+    assert result["error"]["code"] == ErrorCode.E_SESSION_FOREIGN.value

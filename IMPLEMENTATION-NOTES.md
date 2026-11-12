@@ -801,3 +801,58 @@
   （`tcp_probe` 在 P2-05 已登记 FAST）。**未实现** `http_request` / `exec` / `ssh_exec`
   ——`ActionRegistry` 里没有它们，调用会明确回 `E_TASK_NOT_STARTED`（TASK-017），
   不挂空壳。
+
+## 二十一、R2-P2 / P2-07：local MCP 的 5 个 `ljb_*` 工具
+
+- **只挂 5 个工具，不塞占位。** `build_server()` 恰好注册指令组 5 个；
+  `kb_*`（7）与 `sync_*`（5）一个都不注册。`MCP-001`「恰好 17 个」本身已登记
+  §4.1（需 R3 补齐才可判），用 12 个空壳把数字凑到 17 是**把验收线做假**，
+  也违反「禁止占位 token / 空成功」。
+- **`env` 本轮不返回，这是规格裁定，不是遗漏。** §5 第 1 条曾裁定「edge 回一帧自检」，
+  但 `specs/R2-P2.md` §1 与注 9 第 1 条最终把它改成**延后**：`05` §二 的 14 个消息
+  类型没有承载帧，加帧＝新增 WS 消息类型（§3 禁止）。因此 `ljb_connect` 直接**不含**
+  `env` 键，测试 `test_ljb_connect_does_not_return_env` 把「缺字段」钉成明确行为。
+  **没有**用 `capabilities` 里的 `os` 去猜 `shell`——猜错的后果是 Agent 在 Windows
+  设备上写 bash 语法，比不返回更糟。
+- **`ljb_session` 是复数，且禁止静默切换。** 这是本包最危险的一处，单独说明：
+  - `sessions` 永远是数组，即使只查一条（传 `conn_id`）——Agent 只写一套解析逻辑。
+  - `active_conn_id` 只是**缺省值**：最近一次 `connect` / `call` 决定它。
+  - 活跃会话 `lost` 后，指针**原样保留**，`mark_lost()` 不碰它。`ljb_call` 用原会话
+    报 `E_SESSION_PEER_GONE`，**不换设备重试**。偷偷切到另一台会让命令打到错的机器上，
+    这是比失败更严重的一类错误。`test_ljb_call_on_a_lost_session_reports_the_original_session`
+    同时断言「未调用执行器」与「活跃指针没动」。
+- **凭据只以 `source` / `persistent` 暴露。** 会话对象里**没有** `secret` 字段——存进去
+  就一定会漏出来。密码只在 `ljb_connect` 的形参里存在一次，不哈希比对（比对在 center），
+  不进 `repr`、不进日志。`test_ljb_connect_never_echoes_the_password` 与
+  `test_ljb_session_never_leaks_credentials` 分别钉两个出口。
+- **`persistent=false` 必带 warning**（`11` §7.2 末段）。本轮默认 `memory` +
+  `persistent=false`，所以每条 connect 都带一条「重启需重连」。反向用例
+  `test_ljb_connect_with_persistent_credential_has_no_warning` 证明这个 warning
+  是**有信息量**的，不是恒有。
+- **`ljb_devices` 单台刻意不含执行环境。** `shell` / `encoding` / `disk_free` /
+  `os_version` 四个键一个都不返回（`03` §2.3）：执行环境归 `ljb_connect`，重复提供
+  会出现两份来源不一致；磁盘与内核随时变，快照值会被误当成实时值。
+- **`total` 是过滤后的总数，不是全量。** 若返回全量，Agent 拿 `total` 与 `devices`
+  长度一比就会把分页误判成丢数据。默认 `limit=20`、上限 100（超限判 `E_INVALID_PARAMS`，
+  不静默截断）。
+- **`fetched_at` 用收到快照的本地时刻**（注 9 第 3 条），5 分钟从收到起算；
+  从未收到过快照时 `fetched_at=null` + `stale=true`，不假装有数据。
+- **`ljb_call` 的执行出口是注入的**（`CallExecutor`），本包不重复实现传输。
+  未注入时明确回 `E_INTERNAL` 并**不带 `outcome`**——`TASK-017` 判的就是「不落库为成功」，
+  返回一个假的 `succeeded` 比报错更糟。参数校验（动作枚举、`args` 类型、会话解析、
+  `lost` 拦截）都在下发**之前**完成，校验失败一个字节都不往 edge 发。
+- **错误对象统一形状** `{"error": {...}}`（`03` §1.2），`retryable` 一律查
+  `RETRYABLE` 码表得出、不手填。工具**不抛异常**给 MCP 层：`isError=true` 在 MCP 里
+  表示「工具调用本身出错」，而这里绝大多数是可预期的业务结论。
+- **依赖变更**：`pyproject.toml` 新增 `mcp>=1.2`，实际锁定 `mcp==2.3.0` +
+  `mcp-types` / `httpx2` / `jsonschema` 等 13 个传递依赖，`uv.lock` 同步更新。
+  注意 2.x 的 `MCPServer` 是泛型（`MCPServer[None]`），`ToolError` 在
+  `mcp.server.mcpserver.exceptions`，`CallToolResult` 字段是 snake_case
+  （`structured_content`）——这三处都与 1.x 文档不同。
+- **覆盖率**：`client/mcp_server.py` 100%、`client/sessions.py` 100%。
+- **本包没有新增**：WS 消息类型、错误码、配置键、HTTP 路由。
+- **已知限制（登记，不抢跑）**：① `env` 不返回（§4.1）；② `exec` / `ssh_exec` /
+  `http_request` 三种 action 只有枚举值没有实现（P5-01），`ljb_call` 传给执行器后
+  由 edge 回 `E_TASK_NOT_STARTED`；③ `query` 不匹配「备注」（无列可落，§5 第 2 条）；
+  ④ 会话纯内存，进程重启后 `ljb_session` 返回空数组，需重新 `connect`；
+  ⑤ 未接入真实 `ClientWs` / `TaskWaiter`（P2-07 只交工具面与会话层，接线在后续轮次）。

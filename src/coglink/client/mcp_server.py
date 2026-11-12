@@ -1,0 +1,523 @@
+"""local MCP 工具面：5 个 `ljb_*`（P2-07；`03` §二、`11` §7）。
+
+本轮只注册指令组 5 个工具。`kb_*`（7）与 `sync_*`（5）属 R3，**不注册占位工具**——
+`MCP-001` 要求「恰好 17 个」是 R3 补齐后才可判的事，本轮把它登记在 §4.1，
+而不是先塞 12 个空壳把数字凑到 17。
+
+四条贯穿全文件的规则：
+
+1. **失败走统一错误对象**（`03` §1.2）。工具不抛异常给 MCP 层，而是返回
+   `{"error": {...}}` 的文本 JSON；`isError` 保持 false——`isError=true` 在 MCP 里
+   表示「工具调用本身出错」，而这里绝大多数是可预期的业务结论。
+2. **绝不返回凭据。** 会话对象只带 `credential.source` 与 `persistent`；密码在
+   `ljb_connect` 用完即弃，不进 `repr`、不进日志、不进返回。
+3. **`ljb_session` 是复数，禁止静默切换**（`03` §2.3）。活跃指针悬在 `lost` 会话上
+   是正确终态，只带 warning，不改指到别的设备。
+4. **`env` 本轮不返回**（`specs/R2-P2.md` 注 9 第 1 条）：`05` §二 的 14 个消息类型
+   没有承载 `env` 的帧，新增帧等于新增 WS 消息类型，§3 禁止。工具**不做半真半假的
+   环境推断**（例如用 `capabilities` 里的 `os` 猜 `shell`）——那会让 Agent 在
+   Windows 设备上写 bash 语法，比不返回更糟。`env` 分句登记在 §4.1。
+
+`ljb_devices` 的数据来自 `peers` 快照，`fetched_at` 用**收到快照的本地时刻**
+（注 9 第 3 条），5 分钟从收到起算。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Final
+
+from mcp.server import MCPServer
+
+from coglink.client.sessions import (
+    SNAPSHOT_STALE_AFTER,
+    Credential,
+    CredentialSource,
+    SessionError,
+    SessionState,
+    SessionTable,
+)
+from coglink.common.ids import new_request_id
+from coglink.common.log import get_logger
+from coglink.common.time import utc_now
+from coglink.protocol.errors import RETRYABLE, ErrorCode, ErrorObject, ErrorSource
+from coglink.protocol.tools import ToolName
+
+logger = get_logger(__name__)
+
+#: `03` §二 `ljb_call` 的 `action` 枚举。本轮只实现 `tcp_probe`；
+#: 另外三个是**契约里存在但本版本不支持**的值——传了明确回 `E_TASK_NOT_STARTED`。
+CALL_ACTIONS: Final[tuple[str, ...]] = ("tcp_probe", "http_request", "exec", "ssh_exec")
+
+#: `ljb_devices` 分页：默认 20，上限 100（`03` §2.3）。
+DEFAULT_DEVICE_LIMIT: Final = 20
+MAX_DEVICE_LIMIT: Final = 100
+
+#: `ljb_devices` 的 `query` 长度上限（`11` §7.1）。
+MAX_QUERY_LENGTH: Final = 100
+
+
+# --------------------------------------------------------------------- 错误对象
+
+
+def tool_error(code: ErrorCode, message: str, *, hint: str | None = None) -> dict[str, object]:
+    """工具失败的统一形状：`{"error": {…}}`（`03` §1.2）。
+
+    `retryable` 由码表决定，不在这里手填——手填迟早会和 `RETRYABLE` 表打架。
+    `request_id` 用一次性的本地值：工具面是入口，这里生成、全线复用（ERR-002）。
+    """
+    object_ = ErrorObject(
+        code=code,
+        message=message,
+        retryable=_retryable(code),
+        source=ErrorSource.LOCAL_CLIENT,
+        request_id=new_request_id(),
+        hint=hint,
+    )
+    return {"error": object_.to_wire()}
+
+
+def _retryable(code: ErrorCode) -> bool:
+    """查码表，不硬编码。`E_INVALID_PARAMS` 之类天然为 False。"""
+    return RETRYABLE[code]
+
+
+def _invalid(message: str, hint: str | None = None) -> dict[str, object]:
+    return tool_error(ErrorCode.E_INVALID_PARAMS, message, hint=hint)
+
+
+def _session_error(exc: SessionError) -> dict[str, object]:
+    """把 `SessionError` 的码名映射回 `ErrorCode`。码名对不上就是内部 bug，直接暴露。"""
+    return tool_error(ErrorCode(exc.code_name), exc.message)
+
+
+# --------------------------------------------------------------------- 设备快照
+
+
+@dataclass
+class DeviceSnapshot:
+    """`peers` 快照的本地视图。`fetched_at` 是**收到那一刻**的本地时间。"""
+
+    devices: list[dict[str, object]] = field(default_factory=list)
+    fetched_at: datetime | None = None
+
+    def replace(self, devices: list[dict[str, object]], *, now: datetime | None = None) -> None:
+        self.devices = list(devices)
+        self.fetched_at = now or utc_now()
+
+    def is_stale(self, *, now: datetime | None = None) -> bool:
+        """超过 5 分钟标 `stale`。没有快照也算 stale（从未收到过）。"""
+        if self.fetched_at is None:
+            return True
+        return (now or utc_now()) - self.fetched_at > SNAPSHOT_STALE_AFTER
+
+    def find(self, device_id: str) -> dict[str, object] | None:
+        for device in self.devices:
+            if device.get("device_id") == device_id:
+                return device
+        return None
+
+    def search(self, query: str) -> list[dict[str, object]]:
+        """`query` 匹配 `device_id` 与 `name`（不区分大小写）。
+
+        备注（remark）本轮不支持——`11` §3.2 的 `principal` 只有 `name`，无列可落
+        （§5 第 2 条，登记在 §4.1）。
+        """
+        needle = query.casefold()
+        return [
+            device
+            for device in self.devices
+            if needle in str(device.get("device_id", "")).casefold()
+            or needle in str(device.get("name", "")).casefold()
+        ]
+
+
+# --------------------------------------------------------------------- 工具表面
+
+#: `ljb_call` 的执行出口：`(conn_id, action, args, timeouts) -> 响应体`。
+#: 返回 `{"task_id":…, "outcome":…, "data":…}` 成功体，或 `{"error":{…}}` 失败体。
+#: 真实实现由 P2-04 的 `ClientWs` + `TaskWaiter` 接线（本文件不重复实现传输）。
+CallExecutor = Callable[
+    [str, str, dict[str, object], dict[str, object]], Awaitable[dict[str, object]]
+]
+
+
+class LjbTools:
+    """5 个 `ljb_*` 的实现。与 MCP 框架解耦：测试可以直接调方法，不必起传输层。
+
+    `executor` 是 `ljb_call` 的执行出口（见 `CallExecutor`）。不给就明确失败，
+    **不返回假的成功**——`TASK-017` 判的就是「不落库为成功」。
+    """
+
+    def __init__(
+        self,
+        *,
+        sessions: SessionTable | None = None,
+        snapshot: DeviceSnapshot | None = None,
+        credential: Credential | None = None,
+        identity: str = "local-client",
+        executor: CallExecutor | None = None,
+    ) -> None:
+        self.sessions = sessions or SessionTable()
+        self.snapshot = snapshot or DeviceSnapshot()
+        #: 本轮没有安全存储时默认 `memory` + `persistent=false`，与 `03` §2.3 的
+        #: 「无系统安全存储时 persistent=false 且带 warning」一致。
+        self.credential = credential or Credential(source=CredentialSource.MEMORY, persistent=False)
+        self.identity = identity
+        self.executor = executor
+        self._counter = 0
+
+    # ---------------------------------------------------------------- connect
+
+    async def ljb_connect(
+        self, device_id: str, password: str, purpose: str | None = None
+    ) -> dict[str, object]:
+        """`03` §2.2：建立会话；密码错误不自动重试。
+
+        密码只在本方法内存在：不做哈希比对（比对在 center），不进会话对象，
+        不进返回。`persistent=false` 时返回带 `warnings`。
+        """
+        if not isinstance(device_id, str) or not device_id.strip():
+            return _invalid("device_id 必须是非空字符串")
+        if not isinstance(password, str) or password == "":
+            return _invalid("password 必须是非空字符串")
+
+        device = self.snapshot.find(device_id)
+        if device is None:
+            # 快照里没有 = 这台设备没注册过（或从未收到快照）。
+            return tool_error(
+                ErrorCode.E_DEVICE_NOT_FOUND,
+                f"设备 {device_id} 不存在",
+                hint="用 ljb_devices 查看可用设备",
+            )
+        if device.get("online") is not True:
+            # 离线是**可重试**的：设备可能正在重连（`03` §五 E_DEVICE_OFFLINE）。
+            return tool_error(
+                ErrorCode.E_DEVICE_OFFLINE,
+                f"设备 {device_id} 当前离线",
+                hint="设备重新上线后再试",
+            )
+
+        conn_id = self._next_conn_id()
+        try:
+            session = self.sessions.open(
+                conn_id=conn_id,
+                device_id=device_id,
+                device_name=str(device.get("name") or device_id),
+                purpose=purpose or "",
+            )
+            session = self.sessions.mark_ready(conn_id)
+        except SessionError as exc:
+            return _session_error(exc)
+
+        # `env` 本轮不返回（注 9 第 1 条）：没有承载帧，宁可缺字段也不猜。
+        return {
+            "conn_id": session.conn_id,
+            "device_id": session.device_id,
+            "purpose": session.purpose,
+            "credential": {
+                "source": self.credential.source.value,
+                "persistent": self.credential.persistent,
+            },
+            "warnings": self.sessions.warnings_for(session, self.credential),
+        }
+
+    # ---------------------------------------------------------------- disconnect
+
+    async def ljb_disconnect(self, conn_id: str | None = None) -> dict[str, object]:
+        """`11` §7.2 的返回形状：`{"conn_id": …, "closed": true}`。
+
+        对已 `lost` 的会话断开**不是错误**：状态是 `lost`、会话仍属于我们，
+        关掉它就是清理残局。只有「不属于当前客户端」的 `conn_id` 才拒。
+        """
+        try:
+            closed = self.sessions.close(conn_id)
+        except SessionError as exc:
+            return _session_error(exc)
+        return {"conn_id": closed, "closed": True}
+
+    # ---------------------------------------------------------------- session
+
+    async def ljb_session(self, conn_id: str | None = None) -> dict[str, object]:
+        """只读查询：不传返回**全部**，传则返回单个。不联网、不改状态。
+
+        「传则返回单个」也保持 `sessions` 数组形状——`03` §2.3 的示例就是数组，
+        让 Agent 只写一套解析逻辑，不必按参数分支。
+        """
+        if conn_id is not None:
+            session = self.sessions.get(conn_id)
+            if session is None:
+                return _session_error(
+                    SessionError("E_SESSION_FOREIGN", f"会话 {conn_id} 不属于当前客户端")
+                )
+            selected = [session]
+        else:
+            selected = self.sessions.all()
+
+        active = self.sessions.active()
+        warnings: list[str] = []
+        for session in selected:
+            warnings.extend(self.sessions.warnings_for(session, self.credential))
+        return {
+            "active_conn_id": active.conn_id if active is not None else None,
+            "sessions": [session.to_wire() for session in selected],
+            "credential": {
+                "source": self.credential.source.value,
+                "persistent": self.credential.persistent,
+            },
+            "warnings": warnings,
+        }
+
+    # ---------------------------------------------------------------- devices
+
+    async def ljb_devices(
+        self,
+        device_id: str | None = None,
+        query: str | None = None,
+        limit: int = DEFAULT_DEVICE_LIMIT,
+        include_offline: bool = False,
+    ) -> dict[str, object]:
+        """设备发现：不传 `device_id` 返回列表，传则只答单台「在不在」。
+
+        `device_id` 与 `query` 互斥（`11` §7.1）；`limit` 默认 20、上限 100，
+        超出时 `truncated=true` 并提示用 `query` 收窄。
+        """
+        if device_id is not None and query is not None:
+            return _invalid("device_id 与 query 互斥，请只传一个")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            return _invalid("limit 必须是正整数")
+        if limit > MAX_DEVICE_LIMIT:
+            return _invalid(f"limit 最大 {MAX_DEVICE_LIMIT}，实际 {limit}")
+        if query is not None and (
+            not isinstance(query, str) or not 1 <= len(query) <= MAX_QUERY_LENGTH
+        ):
+            return _invalid(f"query 长度必须为 1~{MAX_QUERY_LENGTH}")
+
+        stale = self.snapshot.is_stale()
+        fetched_at = _wire_time(self.snapshot.fetched_at)
+
+        if device_id is not None:
+            return self._single_device(device_id, fetched_at=fetched_at, stale=stale)
+        return self._device_list(
+            query=query,
+            limit=limit,
+            include_offline=include_offline,
+            fetched_at=fetched_at,
+            stale=stale,
+        )
+
+    def _single_device(
+        self, device_id: str, *, fetched_at: str | None, stale: bool
+    ) -> dict[str, object]:
+        """单台：只答「在不在、是什么」。
+
+        **刻意不含** `shell` / `encoding` / `disk_free` / `os_version`（`03` §2.3）：
+        执行环境归 `ljb_connect`，重复提供会出现两份来源不一致；磁盘与内核随时变化，
+        快照值会被误当成实时值。
+        """
+        device = self.snapshot.find(device_id)
+        if device is None:
+            return tool_error(
+                ErrorCode.E_DEVICE_NOT_FOUND,
+                f"设备 {device_id} 不存在",
+                hint="用 ljb_devices 查看可用设备",
+            )
+        return {
+            "device_id": device.get("device_id"),
+            "name": device.get("name"),
+            "online": device.get("online"),
+            "os": device.get("os"),
+            "arch": device.get("arch"),
+            "agent_version": device.get("agent_version"),
+            "capabilities": list(_as_list(device.get("capabilities"))),
+            "last_seen": device.get("last_seen"),
+            "registered_at": device.get("registered_at"),
+            "fetched_at": fetched_at,
+            "stale": stale,
+        }
+
+    def _device_list(
+        self,
+        *,
+        query: str | None,
+        limit: int,
+        include_offline: bool,
+        fetched_at: str | None,
+        stale: bool,
+    ) -> dict[str, object]:
+        """列表：`{devices, total, truncated, fetched_at, stale}`。
+
+        `total` 是**过滤后**的总数，不是全量——否则 Agent 拿 `total` 与 `devices`
+        长度一比就会误判分页。
+        """
+        candidates = self.snapshot.devices
+        if query is not None:
+            candidates = self.snapshot.search(query)
+        if not include_offline:
+            candidates = [item for item in candidates if item.get("online") is True]
+
+        truncated = len(candidates) > limit
+        page = candidates[:limit]
+        return {
+            "devices": [
+                {
+                    "device_id": item.get("device_id"),
+                    "name": item.get("name"),
+                    "online": item.get("online"),
+                    "os": item.get("os"),
+                    "arch": item.get("arch"),
+                    "agent_version": item.get("agent_version"),
+                    "last_seen": item.get("last_seen"),
+                }
+                for item in page
+            ],
+            "total": len(candidates),
+            "truncated": truncated,
+            "fetched_at": fetched_at,
+            "stale": stale,
+        }
+
+    # ---------------------------------------------------------------- call
+
+    async def ljb_call(
+        self,
+        action: str,
+        args: dict[str, object] | None = None,
+        request_id: str | None = None,
+        heartbeat_interval_ms: int | None = None,
+        deadline_ms: int | None = None,
+        stale_ttl_ms: int | None = None,
+    ) -> dict[str, object]:
+        """下发一条任务到活跃会话。
+
+        本文件只做**参数校验与会话解析**；真正的传输与等待由注入的 `_call_executor`
+        完成（P2-04 的 `ClientWs` / `TaskWaiter`）。未注入时明确回失败，
+        不返回假的 `succeeded`——`TASK-017` 要的就是「不落库为成功」。
+        """
+        if action not in CALL_ACTIONS:
+            return _invalid(
+                f"未知 action：{action}",
+                hint="可用：" + "、".join(CALL_ACTIONS),
+            )
+        if args is not None and not isinstance(args, dict):
+            return _invalid("args 必须是对象")
+        if self.executor is None:
+            return tool_error(
+                ErrorCode.E_INTERNAL,
+                "本版本未接入任务执行器，无法下发",
+                hint="任务下发能力属 R2-P2 的传输层接线，当前构建不含",
+            )
+        try:
+            session = self.sessions.resolve(None)
+        except SessionError as exc:
+            return _session_error(exc)
+        if session.state is SessionState.LOST:
+            # 禁止静默切换：原会话已断，用原会话的语义报错，不换设备重试。
+            return tool_error(
+                ErrorCode.E_SESSION_PEER_GONE,
+                f"会话 {session.conn_id} 的连接已断开",
+                hint="客户端不会自动切换到其他设备，请重新 ljb_connect",
+            )
+        payload = await self.executor(
+            session.conn_id,
+            action,
+            args or {},
+            {
+                "request_id": request_id,
+                "heartbeat_interval_ms": heartbeat_interval_ms,
+                "deadline_ms": deadline_ms,
+                "stale_ttl_ms": stale_ttl_ms,
+            },
+        )
+        if "error" not in payload:
+            self.sessions.touch(session.conn_id)
+        return payload
+
+    def with_executor(self, executor: CallExecutor) -> LjbTools:
+        """注入执行出口（P2-04 的接线点）。返回自身，便于链式构造。"""
+        self.executor = executor
+        return self
+
+    # ---------------------------------------------------------------- 内部
+
+    def _next_conn_id(self) -> str:
+        """会话号在**本进程内**生成。不用全局序列：进程重启后从 1 开始不会撞上旧值，
+        因为旧会话已经不在了。"""
+        self._counter += 1
+        return f"conn-{self._counter:04d}"
+
+
+def _as_list(value: object) -> list[object]:
+    return list(value) if isinstance(value, list) else []
+
+
+def _wire_time(moment: datetime | None) -> str | None:
+    if moment is None:
+        return None
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+# --------------------------------------------------------------------- 组装
+
+
+def build_server(tools: LjbTools) -> MCPServer[None]:
+    """把 5 个工具挂到一个 MCP server 上。**只挂这 5 个**，不挂占位工具。"""
+    server: MCPServer[None] = MCPServer(
+        name="coglink",
+        instructions=(
+            "CogLink 本地控制端。用 ljb_devices 看设备，ljb_connect 建会话，"
+            "ljb_call 下发动作，ljb_session 查看会话，ljb_disconnect 断开。"
+        ),
+    )
+
+    @server.tool(name=ToolName.LJB_CONNECT.value)
+    async def ljb_connect(
+        device_id: str, password: str, purpose: str | None = None
+    ) -> dict[str, object]:
+        return await tools.ljb_connect(device_id, password, purpose)
+
+    @server.tool(name=ToolName.LJB_DISCONNECT.value)
+    async def ljb_disconnect(conn_id: str | None = None) -> dict[str, object]:
+        return await tools.ljb_disconnect(conn_id)
+
+    @server.tool(name=ToolName.LJB_SESSION.value)
+    async def ljb_session(conn_id: str | None = None) -> dict[str, object]:
+        return await tools.ljb_session(conn_id)
+
+    @server.tool(name=ToolName.LJB_DEVICES.value)
+    async def ljb_devices(
+        device_id: str | None = None,
+        query: str | None = None,
+        limit: int = DEFAULT_DEVICE_LIMIT,
+        include_offline: bool = False,
+    ) -> dict[str, object]:
+        return await tools.ljb_devices(device_id, query, limit, include_offline)
+
+    @server.tool(name=ToolName.LJB_CALL.value)
+    async def ljb_call(
+        action: str,
+        args: dict[str, object] | None = None,
+        request_id: str | None = None,
+        heartbeat_interval_ms: int | None = None,
+        deadline_ms: int | None = None,
+        stale_ttl_ms: int | None = None,
+    ) -> dict[str, object]:
+        return await tools.ljb_call(
+            action, args, request_id, heartbeat_interval_ms, deadline_ms, stale_ttl_ms
+        )
+
+    return server
+
+
+__all__ = [
+    "CALL_ACTIONS",
+    "CallExecutor",
+    "DEFAULT_DEVICE_LIMIT",
+    "DeviceSnapshot",
+    "LjbTools",
+    "MAX_DEVICE_LIMIT",
+    "build_server",
+    "tool_error",
+]
