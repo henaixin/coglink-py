@@ -1,0 +1,10 @@
+{
+  "roles": {
+    "spec":        { "adapter": "cli", "cmd": ["dsh", "headless"], "timeoutMs": 1800000 },
+    "spec_review": { "adapter": "cli", "cmd": ["pi", "-p"], "timeoutMs": 900000 },
+    "implement":   { "adapter": "human" },
+    "code_review": { "adapter": "cli", "cmd": ["dsh", "headless"], "timeoutMs": 1800000 },
+    "accept":      { "adapter": "http", "url": "http://127.0.0.1:9999/run", "headers": { "authorization": "Bearer <token>" }, "timeoutMs": 1800000 },
+    "docs":        { "adapter": "cli", "cmd": ["opencode", "run"], "stdin": true, "timeoutMs": 900000 }
+  }
+}

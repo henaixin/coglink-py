@@ -12,3 +12,7 @@ build/
 *.egg-info/
 .Trash-0/
 .pytest-tmp/
+specs/.raw-*
+specs/.prompt-*
+specs/.handoff-*
+.review-tmp/

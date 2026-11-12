@@ -1,0 +1,10 @@
+{
+  "roles": {
+    "spec":        { "adapter": "human" },
+    "spec_review": { "adapter": "human" },
+    "implement":   { "adapter": "human" },
+    "code_review": { "adapter": "human" },
+    "accept":      { "adapter": "human" },
+    "docs":        { "adapter": "human" }
+  }
+}

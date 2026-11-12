@@ -1,0 +1,5 @@
+- insert:
+    - id: coglink-wf
+      name: dsh-plugin-coglink-wf
+      config:
+        workspace: /home/corerain/env/DevForge/products/coglink-py

@@ -1,0 +1,20 @@
+{
+  "name": "dsh-plugin-coglink-wf",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CogLink 六轮流程编排器：在 DSH 对话里直接查当前步骤、取提示词、跑出口检查、落盘判断席位的产出。",
+  "type": "module",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "cordis.patch.yml"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
