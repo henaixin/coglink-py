@@ -945,7 +945,7 @@
 - **未改动**：`LjbTools` 各方法仍返回 `dict`（解耦不变，测试可以直接调方法），
   口径转换只在 MCP 声明层做一次。错误码、WS 消息类型、配置键、依赖均未新增。
 
-## 二十四、R2 盲验收整改：WS 运行依赖、参数错误统一错误体、disconnect 无会话待裁
+## 二十四、R2 盲验收整改：WS 运行依赖、参数错误统一错误体、disconnect 无会话改幂等
 
 来源：`specs/.test-report-R2.md`（R2 盲验收，20 通过 / 0 失败 / 9 待人工）。
 本节只记两条「必须修」的处置，以及一条「核对」的结论。
@@ -1007,26 +1007,35 @@
 
 ### 24.3 核对：`ljb_disconnect` 无会话返回 `E_TASK_NOT_STARTED`
 
-**结论：`03` 与 `11` 都没有规定，停下来交裁，代码未改。**
+**裁定：改为幂等成功，返回 `{"conn_id": null, "closed": false}`。已落地。**
 
-实测三个场景：
+起初我停下来交裁，理由与依据核查如下（保留备查）：
 
-| 场景 | 返回 |
-|---|---|
-| 无会话 + 未指定 `conn_id` | `E_TASK_NOT_STARTED`（retryable=true） |
-| 指定一个不存在的 `conn_id` | `E_SESSION_FOREIGN`（retryable=false） |
-| 有会话，关闭后再断 | `E_TASK_NOT_STARTED` |
+| 场景 | 整改前 | 整改后 |
+|---|---|---|
+| 无会话 + 未指定 `conn_id` | `E_TASK_NOT_STARTED`（retryable=true） | `{"conn_id": null, "closed": false}` |
+| 指定一个不存在的 `conn_id` | `E_SESSION_FOREIGN` | `E_SESSION_FOREIGN`（不变） |
+| 有会话，关闭后再断 | `E_TASK_NOT_STARTED` | `{"conn_id": null, "closed": false}` |
 
-依据核查：
 - `03` §2.2 对该工具只有一句行为描述「断开指定会话，缺省为当前活跃会话；清除自动重连状态」，
   **没有**规定无会话时的错误码。
 - `11` §7.1 / §7.2 只给入参 `conn_id?: str` 与成功返回 `{"conn_id":…, "closed":true}`，
   同样没有错误码。
 - `03` §5.2 的码表里 `E_TASK_NOT_STARTED` 的含义是「超时但确定未执行」，属**任务**层面；
-  用它回答「没有会话可断」在语义上不贴切。
-- 现有实现是 `SessionTable.close(None)` 复用 `resolve(None)` 的结果，不是为 disconnect 单独选的码。
+  用它回答「没有会话可断」在语义上不贴切——而且它是 `retryable=true`，会诱导 Agent
+  对着一个**永远不会成功**的操作反复重试。
 
-**不擅自改的理由**：`specs/R2-P2.md` §5 第 9 条只裁了「TASK-011 被占用用 `E_SESSION_FOREIGN`」，
-没有覆盖本场景；改码等于实现方单方面定口径，与上一轮 M-1 的教训相反。
-**需要裁的是**：无会话时 disconnect 应返回 `E_TASK_NOT_STARTED`（现状），
-还是 `E_SESSION_FOREIGN` / 新增语义码，或者干脆视为幂等成功返回 `closed:false`。
+**裁定依据**：`11` §7.2 成功返回里的 `closed` 布尔字段本身就把「到底关掉了一条没有」
+编码进去了，不需要新增错误码来区分「没断成」与「本来就没得断」。断开天然幂等，
+清理动作（`finally` 里兜底 disconnect）不该因为「本来就没连」而失败。
+**不新增错误码、不改 `03`/`11`、不改 `specs/R2-P2.md` §2**，所以不需要重签。
+
+实现要点：
+- `SessionTable.close(conn_id)` 返回类型由 `str` 改为 `str | None`；`conn_id is None`
+  且 `self.active() is None` 时返回 `None`，其余路径不动（`resolve` 仍抛
+  `E_TASK_NOT_STARTED` / `E_SESSION_FOREIGN`，供 `ljb_call` 等其他调用方使用）。
+- `ljb_disconnect` 收到 `None` 映射成 `{"conn_id": None, "closed": False}`，`conn_id`
+  用 JSON `null`，**不编假 ID** 补位。
+- 幂等只覆盖「手上没有任何会话」；点名一个不存在的 `conn_id` 仍报 `E_SESSION_FOREIGN`
+  ——静默成功会把传错 `conn_id` 掩盖掉，两者语义不同。
+- `close()` 的唯一调用点是 `mcp_server.py:289`，改动不波及别的路径。

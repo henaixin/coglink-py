@@ -205,13 +205,25 @@ class SessionTable:
         self.active_conn_id = conn_id
         return updated
 
-    def close(self, conn_id: str | None) -> str:
-        """关闭一条会话，返回它的 `conn_id`。缺省取活跃会话。
+    def close(self, conn_id: str | None) -> str | None:
+        """关闭一条会话，返回它的 `conn_id`；**无会话可断时返回 `None`**。
+
+        缺省取活跃会话。**断开是幂等操作**（R2 审核裁定，依据 `11` §7.2 的 `closed`
+        布尔）：本来就没有会话可断，等于「已经断干净了」，不该报错——报错会让调用方
+        为了做清理还得先包一层 `try`，而且 `E_TASK_NOT_STARTED` 按 `03` §5.2 的定义是
+        「超时但确定未执行」，属任务层语义，用在会话层会误导重试判断。
+        因此 `conn_id is None` 且没有活跃会话时返回 `None`，由调用方映射成
+        `{"conn_id": null, "closed": false}`。
+
+        指定了一个不存在的 `conn_id` 仍然拒：那是在说「这条会话不是你的」，
+        与「手上没有任何会话」是两码事，静默当成成功会掩盖 conn_id 传错。
 
         同时清掉自动重连状态（本轮没有重连实现，但指针必须一并处理：关掉活跃会话后
         不能留下一个指向已删除会话的悬空指针，否则下一次 `ljb_call` 的报错会变成
         「会话不属于你」而不是「还没连」）。
         """
+        if conn_id is None and self.active() is None:
+            return None
         session = self.resolve(conn_id)
         self.sessions.pop(session.conn_id, None)
         if self.active_conn_id == session.conn_id:

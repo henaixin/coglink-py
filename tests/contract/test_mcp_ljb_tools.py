@@ -270,12 +270,46 @@ async def test_ljb_disconnect_named_session(two_devices: list[dict[str, object]]
 
 
 async def test_ljb_disconnect_without_any_session() -> None:
-    """无会话：`E_TASK_NOT_STARTED`（还没连），不是「不存在」。"""
+    """无会话：**幂等成功**，`{"conn_id": null, "closed": false}`，不是错误。
+
+    R2 审核裁定：`11` §7.2 的 `closed` 布尔本身就把「到底关掉了一条没有」编码进去了，
+    本来就没会话可断 = 已经断干净了。`conn_id` 用 JSON `null`，不编假 ID 补位。
+    """
     tools = _tools()
 
     result = await tools.ljb_disconnect()
 
-    assert result["error"]["code"] == ErrorCode.E_TASK_NOT_STARTED.value  # type: ignore[index]
+    assert result == {"conn_id": None, "closed": False}
+    assert "error" not in result, "幂等成功不能夹带错误对象"
+
+
+async def test_ljb_disconnect_twice_second_call_is_idempotent(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """连→断→再断：第二次成功且 `closed=false`，不报「还没连」，也不复读上一条 `conn_id`。"""
+    tools = _tools(two_devices)
+    opened = await tools.ljb_connect("dev-a", "s3cret")
+
+    first = await tools.ljb_disconnect()
+    second = await tools.ljb_disconnect()
+
+    assert first == {"conn_id": opened["conn_id"], "closed": True}
+    assert second == {"conn_id": None, "closed": False}
+    assert "error" not in second
+    assert tools.sessions.all() == []
+
+
+async def test_ljb_disconnect_without_session_still_rejects_a_named_conn_id() -> None:
+    """幂等只覆盖「手上没有会话」；点名了一个不存在的 `conn_id` 仍然拒。
+
+    两者语义不同：前者是「无事可做」，后者是「这条会话不是你的」——
+    静默成功会把传错 conn_id 掩盖掉。
+    """
+    tools = _tools()
+
+    result = await tools.ljb_disconnect("conn-not-mine")
+
+    assert result["error"]["code"] == ErrorCode.E_SESSION_FOREIGN.value  # type: ignore[index]
 
 
 async def test_ljb_disconnect_foreign_conn_id(two_devices: list[dict[str, object]]) -> None:

@@ -280,15 +280,19 @@ class LjbTools:
     # ---------------------------------------------------------------- disconnect
 
     async def ljb_disconnect(self, conn_id: str | None = None) -> dict[str, object]:
-        """`11` §7.2 的返回形状：`{"conn_id": …, "closed": true}`。
+        """`11` §7.2 的返回形状：`{"conn_id": …, "closed": <bool>}`。
 
-        对已 `lost` 的会话断开**不是错误**：状态是 `lost`、会话仍属于我们，
-        关掉它就是清理残局。只有「不属于当前客户端」的 `conn_id` 才拒。
+        **幂等**：本来就没有会话可断 → `{"conn_id": null, "closed": false}`，不是错误
+        （R2 审核裁定，依据 `11` §7.2 的 `closed` 布尔字段本身就把「断过没有」编码进去了，
+        不需要新增错误码区分）。对已 `lost` 的会话断开也不是错误：状态是 `lost`、
+        会话仍属于我们，关掉它就是清理残局。只有「不属于当前客户端」的 `conn_id` 才拒。
         """
         try:
             closed = self.sessions.close(conn_id)
         except SessionError as exc:
             return _session_error(exc)
+        if closed is None:
+            return {"conn_id": None, "closed": False}
         return {"conn_id": closed, "closed": True}
 
     # ---------------------------------------------------------------- session
