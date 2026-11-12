@@ -678,3 +678,44 @@
   ③ 召回一次取全部在飞任务，未加分页/批量上限——在飞任务量级由 `tasks` 与 watchdog
   间隔共同约束，R2 不做；④ 进程崩溃前的 `running` 任务在重启后无法区分「已执行完成但
   回包丢失」与「未执行」，统一按 unknown 处理正是规格要求，不做推测性降级。
+
+## 十八、R2-P2 / P2-04：local-client 连接、任务等待者与发送前持久化
+
+- **`local_task` 落在 `state/tasks.db`，独立于 center 的三个库。** 迁移目录是
+  `migrations/client_tasks/`，**没有**并入 `ALL_DATABASES`（那是 center 三库的字面量，
+  加进去会让 `--only=knowledge` 之类的开关语义变形）。§5 第 6 条：只建这一张表，
+  `11` §3.4 的其余表（`kb_meta` / `kb_mirror` / `kb_doc` / `kb_fts` / `kb_sync_state`）
+  仍归 R3，属 `index.db` 那一面。
+- **发送前持久化的顺序是硬要求**：`waiter.prepare()`（= `local_task.create` + 建在途槽）
+  必须在 `send_task()` **之前**。TASK-004 的机制就一句话：槽先建好，结果无论多早到都能
+  被记住；等待者进场先看槽、再挂起。**没有**用「先登记再发帧」以外的任何技巧，
+  也没有靠 sleep / 事件排序去赌时序。
+- **`SecretStr` 在线上必须发真值。** `model_dump(mode="json")` 会把 `SecretStr` 打成
+  `"**********"`（那是给日志的掩码），直接发出去等于发了个错口令。`ClientWs._send()`
+  统一把 `SecretStr` 字段按 `get_secret_value()` 写回；覆盖的两个字段是
+  `register.secret` 与 `connect_request.password`，都只在本机内存出现、不进日志不落盘。
+  这条踩过一次真实的「凭据无效」，测试里留了专门的断言（`test_register_sends_real_secret_not_mask`）。
+- **socket 同步/异步都支持**：生产是 `websockets`（协程），测试是 Starlette 的
+  `WebSocketTestSession`（同步方法）。`_send` 看返回值是不是 awaitable，`_recv` 看
+  `iscoroutinefunction`；**同步分支不走 `asyncio.to_thread`**——测试的「等帧 3 秒超时」
+  保护靠主线程的 `signal.setitimer`，搬到子线程会变成
+  `ValueError: signal only works in main thread`。
+- **TASK-001 的分界两边都要有实现**：
+  - 客户端侧：`send_task()` 发现连接已关闭 → `E_TASK_NOT_STARTED`（`retryable=true`），
+    **不发帧、不建 `local_task` 行**。行代表「可能已下发」，凭空留一行会污染崩溃恢复。
+  - 服务端侧：会话不存在 / 已 `lost` / edge 不在线 → 三码分开，都是可重试（P2-02 已落）。
+  - `test_dispatch_failures.py` 同时钉了这两侧，并用一条对照用例证明「帧已发出去再断开」
+    必须是 `E_TASK_UNKNOWN` + `retryable=false`——同样的「断开」，位置不同结论相反。
+- **断开收敛不 pop 在途槽**：`abandon_all()` 把 future 置成 `unknown` 结果但保留槽，
+  等等待者取走时由 `wait()` 的 `finally` 清理。曾写成「先 pop 再置结果」，结果等待者
+  进场时 `KeyError`——这正好说明「结果早到」是合法顺序，不能假设等待者一定已在等。
+- **`request_id` 全链路复用**（ERR-002）：`abandon_all()` 与本地超时错误都用**该任务
+  登记时那一个** `request_id`，不新造；只有「连入口都没走到」的传输层错误才新造。
+- **崩溃后的口径**（`11` §3.4 末段）：`pending_after_crash()` 只捞出非终态行，
+  **不改状态、不重试**，怎么收敛由调用方决定。
+- **本包没有新增**：WS 消息类型、错误码、配置键、HTTP 路由、center 侧行为、依赖。
+  `peers` 帧字段未动（§5 第 3 条：`fetched_at` 不进协议，本地记收到时刻）。
+- **已知限制（登记，不抢跑）**：① 不重连、不补传（`outbox` 属 P5-03），reconnect 策略
+  由调用方决定；② 本地超时只标记 `timeout_unknown`，不向 center 发取消——取消本轮只由
+  watchdog 与测试夹具触发（§5 第 5 条）；③ `progress` 只回调、不刷新本地心跳时刻，
+  「进度延寿」是 center 侧判据（P2-03）；④ MCP 工具面在 P2-07，本包只提供连接与等待底座。
