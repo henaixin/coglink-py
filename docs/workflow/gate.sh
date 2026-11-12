@@ -108,7 +108,8 @@ tr_="$(latest specs/.test-report-R"$n".md specs/.test-report-R"$n"b.md specs/.te
 if [[ -z "$tr_" ]]; then
   bad "没有验收报告（specs/.test-report-R$n.md）"
 else
-  if grep -qE '失败[[:space:]]*0([^0-9]|$)' "$tr_"; then
+  # 兼容两种写法：「失败 0 / 未验证 0」与表格「| 失败 | 0 |」
+  if grep -qE '失败[[:space:]|]*0([^0-9]|$)' "$tr_"; then
     ok "验收失败 0: $tr_"
   else
     bad "验收仍有失败: $tr_ → $(grep -E '失败' "$tr_" | head -1)"
