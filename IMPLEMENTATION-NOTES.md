@@ -842,8 +842,8 @@
   返回一个假的 `succeeded` 比报错更糟。参数校验（动作枚举、`args` 类型、会话解析、
   `lost` 拦截）都在下发**之前**完成，校验失败一个字节都不往 edge 发。
 - **错误对象统一形状** `{"error": {...}}`（`03` §1.2），`retryable` 一律查
-  `RETRYABLE` 码表得出、不手填。工具**不抛异常**给 MCP 层：`isError=true` 在 MCP 里
-  表示「工具调用本身出错」，而这里绝大多数是可预期的业务结论。
+  `RETRYABLE` 码表得出、不手填。工具**不抛异常**给 MCP 层，而是返回 `CallToolResult`：
+  **错误分支 `is_error=True`，成功分支 `is_error=False`**（见下面第二十三节的整改）。
 - **依赖变更**：`pyproject.toml` 新增 `mcp>=1.2`，实际锁定 `mcp==2.3.0` +
   `mcp-types` / `httpx2` / `jsonschema` 等 13 个传递依赖，`uv.lock` 同步更新。
   注意 2.x 的 `MCPServer` 是泛型（`MCPServer[None]`），`ToolError` 在
@@ -900,3 +900,47 @@
 - **已知限制（登记，不抢跑）**：① 无取消、无重试、无导出（P4-02 / P4-03）；
   ② 无九维过滤与全文搜索（§5 第 11 条）；③ `next_cursor` 只在**恰好取满**时返回，
   最后一页不给（避免调用方多翻一次空页）；④ 审计只读，不校验任务归属设备是否仍在线。
+
+## 二十三、R2 审核第 1 轮整改 / M-1：`isError` 改为按 MCP-003 置真
+
+- **问题性质：实现与已签字判据的文字不同，不是理解分歧。**
+  `specs/R2-P2.md` §2 的 `MCP-003` 判据原文是「`isError=true`，text JSON 为统一错误
+  对象」；原实现错误分支返回 `dict`，框架包成 `CallToolResult(is_error=False)`，
+  并在模块 docstring 第 10 行写了「`isError` 保持 false」的理由。
+  该理由（「`isError=true` 表示工具调用本身出错」）是对 MCP 语义的个人解读，
+  `03` §二 只要求失败返回统一错误对象，**没有**规定 `isError` 必须为 false。
+  判据既已签字，实现方不得单方面改口径——要么按判据做，要么走规格变更。
+- **改法**：新增三个结果构造器，5 个包装函数统一走 `to_result()`。
+  - `failure_result(payload)` → `CallToolResult(is_error=True, content=[TextContent(text=JSON)])`
+  - `success_result(payload)` → `CallToolResult(is_error=False, content=[…], structured_content=payload)`
+  - `to_result(payload)` → 判据**只有一处**：顶层有没有 `error` 键。
+    不看 `code` / `message` 之类业务字段，避免某天业务数据里出现 `code`
+    被误判成错误。
+  - 抽成函数而不是在 5 个包装里各写一遍，正是因为原来 5 处各写一遍
+    才容易出现「一处改了、另一处没改」的不一致。
+- **错误分支不填 `structuredContent`**：§2 只规定了 `isError` 与 text 两件事，
+  多塞一份结构体等于多一处可能与 text 打架的真相来源。测试
+  `test_mcp_003_payload_classification_is_decided_by_the_error_key` 钉住这一点。
+- **成功分支保留 `structuredContent`**：它是「人读 text、程序读结构体」的两份视图，
+  由同一份 `payload` 序列化而来，`test_mcp_004_success_path_sets_is_error_false`
+  断言二者相等，任何一边被单独改动都会红。
+- **docstring 第 9~14 行重写**：删掉「`isError` 保持 false」的理由，改成
+  「按 `MCP-003` 执行」，并写明 `03` §二 没有规定 `isError=false`，避免下一个人
+  照旧注释又把口径改回去。
+- **错误体字段数不是固定 7 个。** `ErrorObject.to_wire()` 用
+  `exclude_none=True`，`hint` / `details` 不给就不出现。测试用
+  `REQUIRED_ERROR_FIELDS`（5 个必填）断言「都在」，用 `ALLOWED_ERROR_FIELDS`
+  断言「不越界」，而不是断言恒等于 7 键——后者会在 `details` 补上时误伤。
+- **新增用例 4 条**（`tests/contract/test_mcp_ljb_tools.py`）：
+  - `test_mcp_003_error_path_sets_is_error_true`：`ljb_connect` 未知设备，
+    断言 `is_error is True`、text 能 `json.loads` 出 `{"error": {...}}`、必填字段齐全。
+  - `test_mcp_003_every_tool_error_path_sets_is_error_true`：**5 个工具逐个**走一遍
+    错误路径，防止某个包装函数漏改（本次的成因）。
+  - `test_mcp_004_success_path_sets_is_error_false`：成功路径 `is_error is False`，
+    结构与 `03` 一致，且 text 与 `structuredContent` 相等。
+  - `test_mcp_003_payload_classification_is_decided_by_the_error_key`：直连单测分类函数。
+- **先红后绿已验证**：把 `failure_result` 临时改回 `is_error=False`，3 条 MCP-003
+  用例全红（MCP-004 不红，因为成功路径本来就对），还原后全绿。
+  不是「写完就绿、从未证明能捕获回归」的测试。
+- **未改动**：`LjbTools` 各方法仍返回 `dict`（解耦不变，测试可以直接调方法），
+  口径转换只在 MCP 声明层做一次。错误码、WS 消息类型、配置键、依赖均未新增。

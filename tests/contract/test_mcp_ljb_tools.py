@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import timedelta
 
 import pytest
@@ -843,6 +844,138 @@ async def test_mcp_layer_rejects_unknown_tool(two_devices: list[dict[str, object
 
     with pytest.raises(ToolError):
         await server.call_tool("kb_search", {"query": "x"})
+
+
+# ---------------------------------------------------------- MCP-003 / MCP-004
+
+
+#: `ErrorObject.to_wire()` 的必填字段（`03` §1.2）。`hint` / `details` 是可选，
+#: `exclude_none=True` 下不给就不出现——因此**不能**要求错误体恒定 7 键。
+REQUIRED_ERROR_FIELDS = frozenset({"code", "message", "retryable", "source", "request_id"})
+
+ALLOWED_ERROR_FIELDS = REQUIRED_ERROR_FIELDS | {"hint", "details"}
+
+
+async def test_mcp_003_error_path_sets_is_error_true(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """MCP-003：**任一 `ljb_*` 的错误路径必须 `isError=true`**，text 是统一错误对象。
+
+    判据原文（`specs/R2-P2.md` §2）：「`isError=true`，text JSON 为统一错误对象」。
+    这里用 `ljb_connect` 的「设备不存在」做代表——它是纯本地校验失败，
+    不依赖传输层，最稳定的一条错误路径。
+    """
+    from coglink.client.mcp_server import build_server
+
+    server = build_server(_tools(two_devices))
+    result = await server.call_tool("ljb_connect", {"device_id": "dev-nope", "password": "pw"})
+
+    assert result.is_error is True, "错误路径必须置 isError=true（MCP-003）"
+    assert result.content, "错误也必须带内容，不能是空 content"
+    assert result.content[0].type == "text"
+
+    body = json.loads(result.content[0].text)  # type: ignore[union-attr]
+    assert list(body) == ["error"], "顶层只能有 error 一个键（统一错误对象）"
+
+    error = body["error"]
+    missing = REQUIRED_ERROR_FIELDS - set(error)
+    assert not missing, f"错误对象缺必填字段：{sorted(missing)}"
+    extra = set(error) - ALLOWED_ERROR_FIELDS
+    assert not extra, f"出现表外字段：{sorted(extra)}"
+    assert error["code"] == "E_DEVICE_NOT_FOUND"
+    assert error["retryable"] is True, "E_DEVICE_NOT_FOUND 按码表可重试"
+    assert error["source"] == "local-client", "工具面产生的错误 source 恒为 local-client"
+    assert error["request_id"].startswith("req-"), "ERR-002 要求带 request_id"
+
+
+async def test_mcp_003_every_tool_error_path_sets_is_error_true(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """MCP-003 不只看一个工具：**5 个工具各自的错误路径都必须是 `isError=true`**。
+
+    只测 `ljb_connect` 会漏掉「某个包装函数忘了转换」——那正是这次整改的成因，
+    `to_result()` 抽出来之前，5 个包装函数各写一遍很容易不一致。
+    """
+    from coglink.client.mcp_server import build_server
+
+    server = build_server(_tools(two_devices))
+
+    # 每个工具给一组**必然失败**的参数，断言同一条判据。
+    cases: list[tuple[str, dict[str, object], str]] = [
+        ("ljb_connect", {"device_id": "", "password": "pw"}, "E_INVALID_PARAMS"),
+        ("ljb_disconnect", {"conn_id": "conn-9999"}, "E_SESSION_FOREIGN"),
+        ("ljb_session", {"conn_id": "conn-9999"}, "E_SESSION_FOREIGN"),
+        ("ljb_devices", {"device_id": "dev-a", "query": "x"}, "E_INVALID_PARAMS"),
+        ("ljb_call", {"action": "rm_rf"}, "E_INVALID_PARAMS"),
+    ]
+
+    for name, arguments, expected_code in cases:
+        result = await server.call_tool(name, arguments)
+        assert result.is_error is True, f"{name} 的错误路径没有置 isError=true"
+        body = json.loads(result.content[0].text)  # type: ignore[union-attr]
+        assert list(body) == ["error"], f"{name} 的错误体顶层必须只有 error"
+        assert body["error"]["code"] == expected_code, (
+            f"{name} 期望 {expected_code}，实际 {body['error']['code']}"
+        )
+        assert set(body["error"]) >= REQUIRED_ERROR_FIELDS
+
+
+async def test_mcp_004_success_path_sets_is_error_false(
+    two_devices: list[dict[str, object]],
+) -> None:
+    """MCP-004：**成功路径必须 `isError=false`**，结构符合 `03`。
+
+    同时钉住「text 与 structuredContent 是同一份数据」：两者由同一 `payload`
+    序列化而来，若哪天只改了一边，这条会红。
+    """
+    from coglink.client.mcp_server import build_server
+
+    server = build_server(_tools(two_devices))
+
+    listed = await server.call_tool("ljb_devices", {})
+    assert listed.is_error is False, "成功路径必须置 isError=false（MCP-004）"
+    assert listed.structured_content is not None, "成功路径要给结构体，方便程序读"
+    assert "error" not in listed.structured_content, "成功体不能混进 error"
+
+    # 列表返回 `{devices, total, truncated, fetched_at, stale}` 五个键。
+    assert set(listed.structured_content) == {
+        "devices",
+        "total",
+        "truncated",
+        "fetched_at",
+        "stale",
+    }
+    assert listed.structured_content["total"] == 2
+    assert listed.structured_content["truncated"] is False
+    assert json.loads(listed.content[0].text) == listed.structured_content  # type: ignore[union-attr]
+
+    connected = await server.call_tool("ljb_connect", {"device_id": "dev-a", "password": "pw"})
+    assert connected.is_error is False
+    assert connected.structured_content is not None
+    assert "env" not in connected.structured_content, "env 本轮不返回（注 9 第 1 条）"
+    assert json.loads(connected.content[0].text) == connected.structured_content  # type: ignore[union-attr]
+
+
+def test_mcp_003_payload_classification_is_decided_by_the_error_key() -> None:
+    """`to_result()` 的分支判据只有「有没有 `error` 键」这一处，不猜别的字段。
+
+    业务数据里出现 `message` / `code` 之类的键（例如某天 `result` 带 `code`）
+    不能被误判成错误——所以这条直连单测钉住分类函数本身。
+    """
+    from coglink.client.mcp_server import failure_result, success_result, to_result
+
+    assert to_result({"conn_id": "conn-0001", "closed": True}).is_error is False
+
+    # 业务体里有 code/message，但没有顶层 error —— 仍是成功。
+    looks_like_error_but_is_not = {"code": "E_SOMETHING", "message": "这是数据不是错误"}
+    assert to_result(looks_like_error_but_is_not).is_error is False
+
+    failed = to_result({"error": {"code": "E_BUSY"}})
+    assert failed.is_error is True
+    assert failed.structured_content is None, "错误分支不塞 structuredContent（§2 只规定 text）"
+
+    assert failure_result({"error": {"code": "E_BUSY"}}).is_error is True
+    assert success_result({"a": 1}).is_error is False
 
 
 def test_touch_on_unknown_session_raises() -> None:

@@ -6,9 +6,12 @@
 
 四条贯穿全文件的规则：
 
-1. **失败走统一错误对象**（`03` §1.2）。工具不抛异常给 MCP 层，而是返回
-   `{"error": {...}}` 的文本 JSON；`isError` 保持 false——`isError=true` 在 MCP 里
-   表示「工具调用本身出错」，而这里绝大多数是可预期的业务结论。
+1. **失败按 `MCP-003` 返回：`isError=true`，text 是统一错误对象**（`03` §1.2）。
+   `specs/R2-P2.md` §2 的判据原文就是「`isError=true`，text JSON 为统一错误对象」，
+   因此错误分支一律 `CallToolResult(is_error=True, content=[TextContent(text=…JSON…)])`。
+   成功分支 `is_error=False`（`MCP-004`）。
+   `03` §二 只要求失败返回统一错误对象，没有规定 `isError` 必须为 false——
+   此前「错误当普通文本、`isError` 恒 false」的写法与判据冲突，已修正。
 2. **绝不返回凭据。** 会话对象只带 `credential.source` 与 `persistent`；密码在
    `ljb_connect` 用完即弃，不进 `repr`、不进日志、不进返回。
 3. **`ljb_session` 是复数，禁止静默切换**（`03` §2.3）。活跃指针悬在 `lost` 会话上
@@ -24,12 +27,14 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final
 
 from mcp.server import MCPServer
+from mcp.types import CallToolResult, TextContent
 
 from coglink.client.sessions import (
     SNAPSHOT_STALE_AFTER,
@@ -46,7 +51,6 @@ from coglink.protocol.errors import RETRYABLE, ErrorCode, ErrorObject, ErrorSour
 from coglink.protocol.tools import ToolName
 
 logger = get_logger(__name__)
-
 #: `03` §二 `ljb_call` 的 `action` 枚举。本轮只实现 `tcp_probe`；
 #: 另外三个是**契约里存在但本版本不支持**的值——传了明确回 `E_TASK_NOT_STARTED`。
 CALL_ACTIONS: Final[tuple[str, ...]] = ("tcp_probe", "http_request", "exec", "ssh_exec")
@@ -91,6 +95,55 @@ def _invalid(message: str, hint: str | None = None) -> dict[str, object]:
 def _session_error(exc: SessionError) -> dict[str, object]:
     """把 `SessionError` 的码名映射回 `ErrorCode`。码名对不上就是内部 bug，直接暴露。"""
     return tool_error(ErrorCode(exc.code_name), exc.message)
+
+
+# ------------------------------------------------------------------ MCP 结果
+
+
+def dump_error(payload: dict[str, object]) -> str:
+    """把 `{"error": {…}}` 打成文本 JSON。
+
+    `ensure_ascii=False`：错误消息是中文时不要打成 `\\uXXXX`——
+    调试的人看到的是「设备不在线」，不是一串转义。
+    """
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def failure_result(payload: dict[str, object]) -> CallToolResult:
+    """`MCP-003`：**失败 → `is_error=True`，text 是统一错误对象 JSON。**
+
+    `specs/R2-P2.md` §2 判据原文为「`isError=true`，text JSON 为统一错误对象」。
+    这里不填 `structured_content`：§2 只规定了 `isError` 与 text 两件事，
+    多塞一份结构体等于多一处可能与 text 不一致的真相来源。
+    """
+    return CallToolResult(
+        is_error=True,
+        content=[TextContent(type="text", text=dump_error(payload))],
+    )
+
+
+def success_result(payload: dict[str, object]) -> CallToolResult:
+    """`MCP-004`：**成功 → `is_error=False`**，text 与 `structuredContent` 一致。
+
+    成功路径保留 `structured_content`：它是给人读 text、给程序读结构体的两份视图，
+    二者由同一份 `payload` 序列化而来，不会打架。
+    """
+    return CallToolResult(
+        is_error=False,
+        content=[TextContent(type="text", text=dump_error(payload))],
+        structured_content=payload,
+    )
+
+
+def to_result(payload: dict[str, object]) -> CallToolResult:
+    """按 `payload` 里有没有 `error` 键决定走失败还是成功分支。
+
+    判据只有一处：`tool_error()` 与 `_invalid()` / `_session_error()` 产出的
+    一定是 `{"error": …}`，其余都是成功形状。**不猜、不看别的字段**。
+    """
+    if "error" in payload:
+        return failure_result(payload)
+    return success_result(payload)
 
 
 # --------------------------------------------------------------------- 设备快照
@@ -475,16 +528,16 @@ def build_server(tools: LjbTools) -> MCPServer[None]:
     @server.tool(name=ToolName.LJB_CONNECT.value)
     async def ljb_connect(
         device_id: str, password: str, purpose: str | None = None
-    ) -> dict[str, object]:
-        return await tools.ljb_connect(device_id, password, purpose)
+    ) -> CallToolResult:
+        return to_result(await tools.ljb_connect(device_id, password, purpose))
 
     @server.tool(name=ToolName.LJB_DISCONNECT.value)
-    async def ljb_disconnect(conn_id: str | None = None) -> dict[str, object]:
-        return await tools.ljb_disconnect(conn_id)
+    async def ljb_disconnect(conn_id: str | None = None) -> CallToolResult:
+        return to_result(await tools.ljb_disconnect(conn_id))
 
     @server.tool(name=ToolName.LJB_SESSION.value)
-    async def ljb_session(conn_id: str | None = None) -> dict[str, object]:
-        return await tools.ljb_session(conn_id)
+    async def ljb_session(conn_id: str | None = None) -> CallToolResult:
+        return to_result(await tools.ljb_session(conn_id))
 
     @server.tool(name=ToolName.LJB_DEVICES.value)
     async def ljb_devices(
@@ -492,8 +545,8 @@ def build_server(tools: LjbTools) -> MCPServer[None]:
         query: str | None = None,
         limit: int = DEFAULT_DEVICE_LIMIT,
         include_offline: bool = False,
-    ) -> dict[str, object]:
-        return await tools.ljb_devices(device_id, query, limit, include_offline)
+    ) -> CallToolResult:
+        return to_result(await tools.ljb_devices(device_id, query, limit, include_offline))
 
     @server.tool(name=ToolName.LJB_CALL.value)
     async def ljb_call(
@@ -503,9 +556,11 @@ def build_server(tools: LjbTools) -> MCPServer[None]:
         heartbeat_interval_ms: int | None = None,
         deadline_ms: int | None = None,
         stale_ttl_ms: int | None = None,
-    ) -> dict[str, object]:
-        return await tools.ljb_call(
-            action, args, request_id, heartbeat_interval_ms, deadline_ms, stale_ttl_ms
+    ) -> CallToolResult:
+        return to_result(
+            await tools.ljb_call(
+                action, args, request_id, heartbeat_interval_ms, deadline_ms, stale_ttl_ms
+            )
         )
 
     return server
@@ -519,5 +574,9 @@ __all__ = [
     "LjbTools",
     "MAX_DEVICE_LIMIT",
     "build_server",
+    "dump_error",
+    "failure_result",
+    "success_result",
+    "to_result",
     "tool_error",
 ]
