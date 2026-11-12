@@ -528,3 +528,105 @@
   这个真实后果。R2-02 的用例按「`late` 不被淘汰 → `early` 不被淘汰 → `spare` 被淘汰
   → 调用次数」排序。
 
+## 十五、R2-P2 / P2-01：转发面接线与 R1 契约的衔接
+
+- **`peers` 的时机**：`05` §二 只给方向（center → local-client）与字段（`devices`），
+  没有「请求快照」的帧，因此只能由 center 在 `role=client` 注册成功后主动下发全量
+  `peers`；edge 上线 / 下线时向所有在线 client 下发 `peers_update`。`fetched_at` 按
+  §5 第 3 条由 local-client 用本地收到时刻计时，**不进协议帧**；`os` / `arch` /
+  `agent_version` 按 §5 第 2 条从 `principal.capabilities_json` 投影，不改表结构。
+- **与 R1 契约用例的冲突及处理**：R1 的 `tests/contract/test_ws_register.py::_register`
+  在注册后直接读 `pong` / `error`，R2 多出的这一帧会让 12 个用例读错帧。处理方式是只改
+  那个辅助函数：对**成功的 client 注册**再读一帧并断言 `type == "peers"`、
+  `devices` 是数组。这是新增断言，原有断言一条没动、没注释、没放宽。其余 R1 用例
+  （edge 注册、注册失败、注册后不再读帧）不受影响。全量从 548 变为 558 passed。
+- **帧分派位置**：`WsSession._serve` 只保留 `register` / `ping` 的 R1 逻辑，其余入站帧
+  统一交给 `ForwardHub.dispatch`。P2-01 未接入的 `task` / `progress` / `result` /
+  `control` 仍回 `E_INVALID_PARAMS`（`details.type` 保留），**不提前改成
+  `E_UNAVAILABLE`**——R1 的 `test_known_but_unimplemented_or_unknown_type_gets_error_frame`
+  就是按这个码写的，P2-02 补分支时只需改 hub、不动 `ws.py`。
+- **`conn_id` 归属是进程内表**：`ConnectionRegistry` 扩出 `Session` / `PendingConnect`
+  两张内存表（`conn_id → owner/device_id/两端 socket`），**不落库、不加迁移**；
+  center 重启后在飞任务由 P2-03 的 watchdog 统一转 unknown。`add()` 新增可选 `role`
+  参数，R1 的 `online()` / `disconnect()` / 旧调用语义不变。
+- **`connect_response` 不加字段**：`ConnectRequestMessage.password` 是 `SecretStr`，
+  `model_dump()` 会掩码，转发给 edge 时手工取 `get_secret_value()` 构造字典，密码明文
+  只在这一跳出现、不落库、不写日志。成功回包用 `exclude_none=True`，`error=None` 不出现，
+  因此 wire 上恰好 `{type, request_id, conn_id, ok}` 四个键（§3 禁止加 `env`）。
+- **TASK-011 本轮判定的三个分句**：会话过期 → `E_SESSION_EXPIRED`、对端断开 →
+  `E_SESSION_PEER_GONE`、被占用 → `E_SESSION_FOREIGN`（§5 第 9 条）。「服务重启」
+  对应 `E_SESSION_SERVER_GONE` 本轮不判（无 `conn_close` 帧，§5 第 12 条）。
+  `SESSION_IDLE_TIMEOUT = 30min` 取 `05` §4.1。
+- **本包没有新增**：WS 消息类型、错误码、配置键、HTTP 路由、迁移、依赖。
+  `E_TTL_EXCEED` 上限（1800000）与判死复核窗口（10s）分别在 P2-02 / P2-03 落成常量时
+  再写入本文件，本包不预写。
+
+## 十六、R2-P2 / P2-02：任务状态机与持久化
+
+- **落点**：新增 `src/coglink/center/forward/tasks.py`（`TaskManager`）；`hub.py` 只加
+  「角色 + 类型」四个分派分支；`app.py` 构造 `TaskManager` 注入 `ForwardHub`；`ws.py` 不动。
+  `task` / `task_event` / `task_output` 是 R1 已建的表，**本包不新增迁移、不加列、不加索引**。
+  所有写都经 `SingleWriter.transaction`（单个 `BEGIN IMMEDIATE`），这是 TASK-014「100 并发无
+  `database is locked`」的实现面；实现里没有第二条直写连接。
+- **`E_TTL_EXCEED` 上限落成常量**：`MAX_DEADLINE_MS = 1800000`（§5 第 4 条 / §2 注 6），
+  取 `tasks.deadline_ms` 默认值，即「默认即上限」。`deadline_ms > 1800000` 在落库之前直接
+  回 `E_TTL_EXCEED`（`retryable=false`）、不下发、不落任务行；**不新增配置键**。判死复核
+  窗口（10s）仍留给 P2-03。
+- **状态机严格按 `11` §4.1**：`task` 下发成功落 `dispatched`（+ `task_event(dispatched)`）；
+  `progress` 把 `dispatched → running`（可选经过）并刷新 `started_at` / `last_progress_at`；
+  `result` 按 `outcome` 一次写定终态。八个 status 之外没有迁移；`running` 不要求必经。
+  `result.outcome → (status, outcome)`：`succeeded→(succeeded,succeeded)`、
+  `failed→(failed,failed)`、`cancelled→(cancelled,cancelled)`、
+  `unknown→(timeout_unknown,unknown)`、`busy→(failed,busy)`、
+  `not_executed→(failed,not_executed)`。
+- **终态只写一次 / 迟到结果**：`finalize_result` 在事务内先读 `status`，命中五个终态之一
+  （`succeeded/failed/timeout_not_started/timeout_unknown/cancelled`）就只记
+  `task_event(late_result)`、**不回写任务行**，但结果帧仍转发给 client（TASK-016a）。
+  因此「canceled 后迟到结果」与「第二次 result」都不会覆盖 `status` / `outcome` / `finished_at`。
+- **`E_TASK_UNKNOWN` 永不自动重试**：`unknown` → `status=timeout_unknown`，`error_code` 落
+  `E_TASK_UNKNOWN`；`RETRYABLE` 码表为 False，契约测试与集成测试双向钉死（P6 自查 a）。
+- **下发前失败与「status / error_code 可不一致」**（§5 第 10 条）分三种，码不混用：
+  会话不存在或不属于本控制端 → `E_TASK_NOT_STARTED`；会话仍在但已被标 `lost`
+  （对端断开后 `registry.mark_lost` 的结果）→ `E_SESSION_EXPIRED`；会话 ready 但
+  edge 连接已不在 → `E_DEVICE_OFFLINE`。三者都 `retryable=true`、**都不是**
+  `E_TASK_UNKNOWN`，并且都落一行 `status=timeout_not_started, outcome=not_executed,
+  error_code=<真实原因>` 的监察行（TASK-001，`05` §五「任务不被静默删除」）。`status` 是
+  结局、`error_code` 是原因，不强行归一。会话完全不存在时 `device_id` 无法解析，落空串
+  并把 `conn_id` / `client_id` 保留在行里。
+- **错误帧回到发帧的那一端**：`progress` / `result` 在库里找不到 `task_id` 时回
+  `E_NOT_FOUND` 给**发帧的 edge**；若 `task_id` 存在但会话已不在，帧转发给源连接而不是
+  静默丢弃（`05` §一.5 不静默忽略）。这两种情形都有用例钉住。
+- **断线分界**：下发前失败走上面这条可重试路径；`task` 已转发给 edge 之后，本包不做判死，
+  由 P2-03 watchdog 统一转 `E_TASK_UNKNOWN`（`05` §五）。两条路径在本包由「是否已
+  `create_dispatched`」分开，不混用错误码。
+- **持久化时序（P6 自查 d）**：center 侧 `on_task` 先 `create_dispatched`（写 `task` 行 +
+  `dispatched` 事件）**再**转发给 edge，避免「结果早于任务行」。local-client 的
+  `local_task` 发送前持久化属 P2-04，本包不碰。
+- **取消（§5 第 5 条）**：`control(cancel)` 只 `UPDATE task SET cancel_requested_at`，并加
+  `task_event(cancel_requested)`，**不改 status**；控制帧转发给 edge，终态由 edge 结果或
+  watchdog 决定。本轮取消只由 watchdog 与测试夹具触发，MCP/Agent 侧无入口、不加
+  `notifications/cancelled`。进程树终止属 P5-02，本包没有子进程可杀，不实现、不伪造测试。
+- **本轮只有 `tcp_probe`**：`SUPPORTED_ACTIONS = {"tcp_probe"}`；非法 action 回
+  `E_INVALID_PARAMS(details.field="action")`，缺 `host` / 非法 `port` / 非法 `timeout_ms`
+  回 `E_INVALID_PARAMS(details.field="params.*")`，全部在落库之前明确失败、不落库为成功
+  （TASK-017）。参数校验口径取 `11` §8.4。
+- **输出与哈希**：`params_redacted_json` 走 `common/redact.sanitize`（与错误 `details` 同一
+  口径），`params_md5` / `task_output.md5` 取规范 JSON 字节的 MD5（`11` §一：只用于完整性/
+  去重，非签名）。`task_output` 只存首尾与 MD5/字节数，`OUTPUT_HEAD_BYTES` /
+  `OUTPUT_TAIL_BYTES = 32768` 与 `11` §2.2 默认值一致，写成常量、**不新增配置键**。
+- **与 R1 契约用例的衔接**：`tests/contract/test_ws_register.py` 的
+  `test_known_but_unimplemented_or_unknown_type_gets_error_frame[task]` 现在会进入 `on_task`；
+  Payload 缺必填字段，在 `TaskMessage.model_validate` 阶段就失败。为让那条 R1 断言
+  `details.type == "task"` 继续成立，任务类帧的 `E_INVALID_PARAMS` 在 `details` 里同时带
+  `type` 与 `field`——**没有注释、没有放宽任何一条 R1 断言**，只是新路径也提供同一个字段。
+- **本包没有新增**：WS 消息类型、错误码、配置键、HTTP 路由、迁移、依赖。
+  `peers` / `connect_*` 路径与 R1 契约测试全部保持原样。
+- **覆盖率**：`center/forward/tasks.py` 94%（新增代码行门槛 85%），全量 `TOTAL` 见门禁输出。
+  未覆盖的少数行是 `ValidationError.errors()` 为空的兜底分支与 `_send` 的断连异常分支——
+  前者 pydantic 不会返回空列表、后者需要真实 socket 断开，都不为凑覆盖率去伪造。
+- **已知限制（登记，不抢跑）**：① 进程组终止 / 子进程清理属 P5-02，本轮无 `exec` 类动作；
+  ② 断线补传 `outbox` 属 P5-03，edge 断开后在飞任务只能等 P2-03 watchdog；③ `progress`
+  只刷新 `last_progress_at`，不改 `expires_at`——「延长活跃截止」由 P2-03 watchdog 依据
+  `last_progress_at` 判定，本包不提前引入判死逻辑；④ 真实 MCP 工具面与 `local_task` 分别
+  在 P2-07 / P2-04；⑤ 会话完全不存在时 `task.device_id` 为空串（无法解析）。
+

@@ -1,0 +1,445 @@
+"""center 侧任务状态机与持久化（P2-02；`11` §3.2 / §4.1、`05` §四/§五）。
+
+只在 R1 已建好的 `task` / `task_event` / `task_output` 三张表上跑状态机：不新增迁移、
+不加列、不加索引。所有写都经 `SingleWriter`，因此 100 并发下也不会 `database is locked`。
+
+四种帧的方向（`05` §二）：
+- `task` / `control` 来自 `role=client`，center 落库后转发给 `role=edge`；
+- `progress` / `result` 来自 `role=edge`，center 落库后转发给 `role=client`。
+
+状态机严格按 `11` §4.1 的图迁移；终态只写一次，迟到结果只记 `late_result` 事件。
+`E_TASK_UNKNOWN` → `timeout_unknown`，`RETRYABLE` 为 False，永不自动重试。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from datetime import timedelta
+from typing import Final
+
+from fastapi import WebSocket
+from pydantic import BaseModel, ValidationError
+
+from coglink.center.forward.auth import Principal
+from coglink.center.forward.hub import send_frame
+from coglink.center.forward.registry import SESSION_READY, ConnectionRegistry
+from coglink.common.db import SingleWriter
+from coglink.common.errors import CogLinkError
+from coglink.common.ids import new_ulid
+from coglink.common.log import get_logger
+from coglink.common.redact import sanitize
+from coglink.common.time import to_rfc3339, utc_now, utc_now_rfc3339
+from coglink.protocol.errors import ErrorCode
+from coglink.protocol.ws import (
+    ControlMessage,
+    ProgressMessage,
+    ResultMessage,
+    TaskMessage,
+    TaskOutcome,
+    WsRole,
+)
+
+logger = get_logger(__name__)
+
+#: §5 第 4 条 / §2 注 6：`E_TTL_EXCEED` 的上限 = `tasks.deadline_ms` 默认值
+#: **1800000 ms（30 分钟）**，即「默认值同时是上限」。写成常量，不新增配置键。
+MAX_DEADLINE_MS: Final = 1_800_000
+
+#: §3 / §1 P2-06：本轮只有 `tcp_probe` 一个 action，其余一律在入口明确失败。
+SUPPORTED_ACTIONS: Final = frozenset({"tcp_probe"})
+
+#: `11` §2.2 的 `output_head_bytes` / `output_tail_bytes` 默认值（32768）。
+#: center 只保存审计用的首尾与 MD5，不保存完整正文（`11` §8.1）。
+OUTPUT_HEAD_BYTES: Final = 32 * 1024
+OUTPUT_TAIL_BYTES: Final = 32 * 1024
+
+#: `11` §4.1 八个 status 里的五个终态；终态不可再迁移。
+TERMINAL_STATUSES: Final = frozenset(
+    {"succeeded", "failed", "timeout_not_started", "timeout_unknown", "cancelled"}
+)
+
+#: `result.outcome` → (`task.status`, `task.outcome`)。`05` §4.4 / `11` §4.1。
+_STATUS_BY_OUTCOME: Final[dict[TaskOutcome, tuple[str, str]]] = {
+    TaskOutcome.SUCCEEDED: ("succeeded", "succeeded"),
+    TaskOutcome.FAILED: ("failed", "failed"),
+    TaskOutcome.NOT_EXECUTED: ("failed", "not_executed"),
+    TaskOutcome.UNKNOWN: ("timeout_unknown", "unknown"),
+    TaskOutcome.BUSY: ("failed", "busy"),
+    TaskOutcome.CANCELLED: ("cancelled", "cancelled"),
+}
+
+
+def _canonical_json(value: object) -> str:
+    """规范 JSON：key 排序、无多余空白，MD5 与落库共用同一份字节（`11` §一）。"""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _md5(data: bytes) -> str:
+    """`11` §一：统一 MD5，32 字符小写 hex，用于完整性校验/去重，不用于签名。"""
+    return hashlib.md5(data).hexdigest()
+
+
+def _as_int(value: object) -> int | None:
+    """从 `result.data` 里取整数列；`bool` 不是合法整数，非整数一律留空。"""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _field_of(exc: ValidationError) -> str:
+    errors = exc.errors()
+    if not errors:
+        return "<frame>"
+    return ".".join(str(part) for part in errors[0].get("loc", ())) or "<frame>"
+
+
+def _invalid(message_type: str, field: str, text: str) -> CogLinkError:
+    """帧形状/参数不合法：`details` 同时带 `type` 与 `field`（`05` §一.5 不静默忽略）。
+
+    `type` 沿用 R1 的 `E_INVALID_PARAMS` 细节口径：`tests/contract/test_ws_register.py`
+    对「已知但本轮不处理」的帧断言 `details.type == <帧类型>`，这里保留同一字段，
+    不改动、不放宽那条 R1 断言。
+    """
+    return CogLinkError(
+        ErrorCode.E_INVALID_PARAMS,
+        text,
+        details={"type": message_type, "field": field},
+    )
+
+
+class TaskManager:
+    """任务状态机 + 持久化。进程内只依赖 `SingleWriter` 与 `ConnectionRegistry`。"""
+
+    def __init__(self, writer: SingleWriter, registry: ConnectionRegistry) -> None:
+        self._writer = writer
+        self._registry = registry
+
+    # ---------------------------------------------------------------- 下发
+
+    async def on_task(
+        self, principal: Principal, payload: dict[str, object], request_id: str
+    ) -> None:
+        """`task`（client → center → edge）：校验 → 落库 → 转发。"""
+        try:
+            message = TaskMessage.model_validate(payload)
+        except ValidationError as exc:
+            field = _field_of(exc)
+            raise _invalid("task", field, f"字段不合法：{field}") from exc
+
+        self._validate_task(message)
+
+        session = self._registry.session_for(message.conn_id)
+        if session is None or session.owner != principal.entity_id:
+            # 下发前失败：可重试、绝不 unknown。写一行 `timeout_not_started` 监察记录，
+            # `status` 是结局、`error_code` 是原因，二者允许不一致（§5 第 10 条）。
+            code = ErrorCode.E_TASK_NOT_STARTED
+            device_id = "" if session is None else session.device_id
+            await self._insert_not_started(message, principal.entity_id, device_id, code)
+            raise CogLinkError(code, "会话不存在或属于其他控制端，任务未下发")
+
+        if session.state != SESSION_READY:
+            code = ErrorCode.E_SESSION_EXPIRED
+            await self._insert_not_started(message, principal.entity_id, session.device_id, code)
+            raise CogLinkError(code, "会话已失效，任务未下发")
+
+        if not self._registry.has_role_connection(session.device_id, role=WsRole.EDGE):
+            # 会话本身还是 ready，但对端 edge 的连接没了（掉线）——这是 `E_DEVICE_OFFLINE`
+            # 而不是会话失效；两者都 `retryable=true`，但原因不同，不能混成一个码。
+            code = ErrorCode.E_DEVICE_OFFLINE
+            await self._insert_not_started(message, principal.entity_id, session.device_id, code)
+            raise CogLinkError(code, "设备当前不在线，任务未下发")
+
+        # 「发送前写库」：先把 task 行与 dispatched 事件落库，再转发给 edge。
+        # 结果即使比登记还快回来，也不会出现「结果早于任务行」（`05` §五 的同一口径）。
+        await self.create_dispatched(
+            message, client_id=principal.entity_id, device_id=session.device_id
+        )
+        await self._send(session.edge_ws, message)
+
+    def _validate_task(self, message: TaskMessage) -> None:
+        """TTL 上限、本轮允许的 action、`tcp_probe` 参数校验；失败均在落库之前。"""
+        if message.deadline_ms > MAX_DEADLINE_MS:
+            raise CogLinkError(
+                ErrorCode.E_TTL_EXCEED,
+                f"deadline_ms 超过上限 {MAX_DEADLINE_MS}，任务不下发",
+            )
+        if message.deadline_ms <= 0:
+            raise _invalid("task", "deadline_ms", "deadline_ms 必须为正整数")
+        if message.action not in SUPPORTED_ACTIONS:
+            raise _invalid("task", "action", f"本轮不支持的 action：{message.action}")
+        self._validate_probe_params(message.params)
+
+    @staticmethod
+    def _validate_probe_params(params: dict[str, object]) -> None:
+        """`11` §8.4：`host` 必填；`port` 为 1..65535；`timeout_ms` 可选且为正整数。"""
+        host = params.get("host")
+        if not isinstance(host, str) or not host:
+            raise _invalid("task", "params.host", "tcp_probe 缺少 host")
+        port = params.get("port")
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            raise _invalid("task", "params.port", "tcp_probe 的 port 必须是 1..65535")
+        timeout_ms = params.get("timeout_ms")
+        if timeout_ms is not None and (
+            not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms <= 0
+        ):
+            raise _invalid("task", "params.timeout_ms", "timeout_ms 必须为正整数")
+
+    # ---------------------------------------------------------------- 取消
+
+    async def on_control(
+        self, principal: Principal, payload: dict[str, object], request_id: str
+    ) -> None:
+        """`control(cancel)`：只记 `cancel_requested_at`，终态由 edge 结果/watchdog 决定。"""
+        try:
+            message = ControlMessage.model_validate(payload)
+        except ValidationError as exc:
+            field = _field_of(exc)
+            raise _invalid("control", field, f"字段不合法：{field}") from exc
+        conn_id = await self.mark_cancel_requested(message.task_id, principal.entity_id)
+        if conn_id is None:
+            raise CogLinkError(ErrorCode.E_NOT_FOUND, "任务不存在")
+        session = self._registry.session_for(conn_id)
+        if session is not None:
+            await self._send(session.edge_ws, message)
+
+    # ---------------------------------------------------------------- 进度
+
+    async def on_progress(
+        self, socket: WebSocket, payload: dict[str, object], request_id: str
+    ) -> None:
+        """`progress`（edge → center → client）：`dispatched → running`，刷新进度时刻。"""
+        try:
+            message = ProgressMessage.model_validate(payload)
+        except ValidationError as exc:
+            field = _field_of(exc)
+            raise _invalid("progress", field, f"字段不合法：{field}") from exc
+        conn_id = await self.apply_progress(message)
+        if conn_id is None:
+            raise CogLinkError(ErrorCode.E_NOT_FOUND, "任务不存在")
+        await self._forward_to_client(socket, conn_id, message)
+
+    # ---------------------------------------------------------------- 结果
+
+    async def on_result(
+        self, socket: WebSocket, payload: dict[str, object], request_id: str
+    ) -> None:
+        """`result`（edge → center → client）：终态只写一次，迟到结果仍转发但不回写。"""
+        try:
+            message = ResultMessage.model_validate(payload)
+        except ValidationError as exc:
+            field = _field_of(exc)
+            raise _invalid("result", field, f"字段不合法：{field}") from exc
+        conn_id = await self.finalize_result(message)
+        if conn_id is None:
+            raise CogLinkError(ErrorCode.E_NOT_FOUND, "任务不存在")
+        await self._forward_to_client(socket, conn_id, message)
+
+    # ---------------------------------------------------------------- 持久化核心
+
+    async def create_dispatched(
+        self, message: TaskMessage, *, client_id: str, device_id: str
+    ) -> None:
+        """下发成功：落 `task(dispatched)` + `task_event(dispatched)`。
+
+        `on_task` 与并发测试共用这一条写入路径。
+        """
+        now = utc_now_rfc3339()
+        redacted = _canonical_json(sanitize(message.params))
+        digest = _md5(_canonical_json(message.params).encode("utf-8"))
+        expires_at = to_rfc3339(utc_now() + timedelta(milliseconds=message.deadline_ms))
+        task_id = message.task_id
+
+        def work(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT INTO task (task_id, request_id, client_id, device_id, conn_id, action,"
+                " params_redacted_json, params_md5, status, created_at, dispatched_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'dispatched', ?, ?, ?)",
+                (
+                    task_id,
+                    message.request_id,
+                    client_id,
+                    device_id,
+                    message.conn_id,
+                    message.action,
+                    redacted,
+                    digest,
+                    now,
+                    now,
+                    expires_at,
+                ),
+            )
+            self._event(conn, task_id, "dispatched", {"action": message.action}, now)
+
+        await self._writer.transaction(work)
+
+    async def _insert_not_started(
+        self,
+        message: TaskMessage,
+        client_id: str,
+        device_id: str,
+        code: ErrorCode,
+    ) -> None:
+        """下发前失败：监察行保留（`status=timeout_not_started`），任务不被静默删除。"""
+        now = utc_now_rfc3339()
+        redacted = _canonical_json(sanitize(message.params))
+        digest = _md5(_canonical_json(message.params).encode("utf-8"))
+        expires_at = to_rfc3339(utc_now() + timedelta(milliseconds=message.deadline_ms))
+        task_id = message.task_id
+
+        def work(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT INTO task (task_id, request_id, client_id, device_id, conn_id, action,"
+                " params_redacted_json, params_md5, status, outcome, error_code, created_at,"
+                " expires_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?,"
+                " 'timeout_not_started', 'not_executed', ?, ?, ?, ?)",
+                (
+                    task_id,
+                    message.request_id,
+                    client_id,
+                    device_id,
+                    message.conn_id,
+                    message.action,
+                    redacted,
+                    digest,
+                    code.value,
+                    now,
+                    expires_at,
+                    now,
+                ),
+            )
+            self._event(conn, task_id, "not_started", {"code": code.value}, now)
+
+        await self._writer.transaction(work)
+
+    async def mark_cancel_requested(self, task_id: str, client_id: str) -> str | None:
+        """取消请求：只置 `cancel_requested_at`，不动 status；返回 conn_id 供转发。"""
+        now = utc_now_rfc3339()
+
+        def work(conn: sqlite3.Connection) -> str | None:
+            row = conn.execute(
+                "SELECT status, conn_id, client_id FROM task WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if row is None or str(row["client_id"]) != client_id:
+                return None
+            if str(row["status"]) not in TERMINAL_STATUSES:
+                conn.execute(
+                    "UPDATE task SET cancel_requested_at = ? WHERE task_id = ?", (now, task_id)
+                )
+                self._event(conn, task_id, "cancel_requested", {}, now)
+            return str(row["conn_id"])
+
+        return await self._writer.transaction(work)
+
+    async def apply_progress(self, message: ProgressMessage) -> str | None:
+        """进度：`dispatched → running`（`running` 可选），刷新 `last_progress_at`。"""
+        now = utc_now_rfc3339()
+        task_id = message.task_id
+
+        def work(conn: sqlite3.Connection) -> str | None:
+            row = conn.execute(
+                "SELECT status, conn_id FROM task WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            event_type = "late_progress" if str(row["status"]) in TERMINAL_STATUSES else "progress"
+            self._event(
+                conn,
+                task_id,
+                event_type,
+                {"phase": message.phase, "elapsed_ms": message.elapsed_ms},
+                now,
+                phase=message.phase,
+            )
+            conn.execute(
+                "UPDATE task SET status = 'running', started_at = COALESCE(started_at, ?),"
+                " last_progress_at = ? WHERE task_id = ? AND status IN ('dispatched', 'running')",
+                (now, now, task_id),
+            )
+            return str(row["conn_id"])
+
+        return await self._writer.transaction(work)
+
+    async def finalize_result(self, message: ResultMessage) -> str | None:
+        """结果：终态只写一次；迟到结果只记 `late_result`；返回 conn_id 供转发。"""
+        status, outcome = _STATUS_BY_OUTCOME[message.outcome]
+        error = message.error
+        error_code = error.code.value if error is not None else None
+        error_json = _canonical_json(error.to_wire()) if error is not None else None
+        data = message.data
+        exit_code = _as_int(data.get("exit_code")) if data is not None else None
+        duration_ms = _as_int(data.get("duration_ms")) if data is not None else None
+        output = _canonical_json(data).encode("utf-8") if data is not None else None
+        now = utc_now_rfc3339()
+        task_id = message.task_id
+
+        def work(conn: sqlite3.Connection) -> str | None:
+            row = conn.execute(
+                "SELECT status, conn_id FROM task WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn_id = str(row["conn_id"])
+            if str(row["status"]) in TERMINAL_STATUSES:
+                self._event(conn, task_id, "late_result", {"outcome": message.outcome.value}, now)
+                return conn_id
+            conn.execute(
+                "UPDATE task SET status = ?, outcome = ?, error_code = ?, error_json = ?,"
+                " exit_code = ?, duration_ms = ?, finished_at = ? WHERE task_id = ?",
+                (status, outcome, error_code, error_json, exit_code, duration_ms, now, task_id),
+            )
+            self._event(conn, task_id, "result", {"outcome": message.outcome.value}, now)
+            if output is not None:
+                conn.execute(
+                    "INSERT INTO task_output (task_id, head, tail, md5, size, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        task_id,
+                        output[:OUTPUT_HEAD_BYTES],
+                        output[-OUTPUT_TAIL_BYTES:],
+                        _md5(output),
+                        len(output),
+                        now,
+                    ),
+                )
+            return conn_id
+
+        return await self._writer.transaction(work)
+
+    # ---------------------------------------------------------------- 小工具
+
+    @staticmethod
+    def _event(
+        conn: sqlite3.Connection,
+        task_id: str,
+        event_type: str,
+        data: dict[str, object],
+        now: str,
+        *,
+        phase: str | None = None,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO task_event (event_id, task_id, event_type, phase, data_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (new_ulid(), task_id, event_type, phase, _canonical_json(data), now),
+        )
+
+    async def _forward_to_client(self, socket: WebSocket, conn_id: str, message: BaseModel) -> None:
+        """转发给 session 的 client；会话已不在时回给源连接（不能静默丢弃，`05` §一.5）。"""
+        session = self._registry.session_for(conn_id)
+        if session is None:
+            await self._send(socket, message)
+            return
+        await self._send(session.client_ws, message)
+
+    @staticmethod
+    async def _send(socket: WebSocket, message: BaseModel) -> None:
+        """帧已落库后才转发；单条连接断开不能把整条会话带崩（结果由 watchdog 兜底）。"""
+        try:
+            await send_frame(socket, message)
+        except Exception:  # noqa: BLE001 - 连接可能已被对端关掉，帧已落库，不阻断调用方
+            logger.exception("下发帧失败（连接可能已断开）")
+
+
+__all__ = ["MAX_DEADLINE_MS", "SUPPORTED_ACTIONS", "TaskManager"]

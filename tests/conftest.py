@@ -7,22 +7,25 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import signal
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
 
 import pytest
-from starlette.testclient import TestClient
+from starlette.testclient import TestClient, WebSocketTestSession
 
 from coglink.center.app import create_app
 from coglink.common.config import CenterConfig
 from coglink.common.credentials import Secret, fingerprint_secret, hash_secret
 from coglink.common.db import Database, default_migrations_dir
-from coglink.common.ids import new_ulid
+from coglink.common.ids import new_conn_id, new_request_id, new_ulid
 from coglink.common.time import to_rfc3339, utc_now, utc_now_rfc3339
 
 #: 夹具里的三类凭据。`BUILTIN_EDGE_TOKEN` 刻意只存在于测试中：它不是任何 principal 的
@@ -53,6 +56,32 @@ class SeededDevice:
 def repo_root() -> Path:
     """仓库根目录（`tests/conftest.py` 的上一级）。"""
     return Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _ws_receive_deadline(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """给 `WebSocketTestSession.receive_json` 加 8 秒硬超时。
+
+    R2 的集成测试常要「先让测试红、再实现到绿」；实现前中心端还没下发某帧，
+    `receive_json()` 会无限阻塞，把整轮 pytest 拖到被 SIGTERM（默认 /tmp 之外也一样）。
+    用 `SIGALRM` 把它变成一条带路径的 `AssertionError`，红得可复现、也保护 CI。
+    """
+    original = WebSocketTestSession.receive_json
+
+    def _on_alarm(signum: int, frame: object) -> None:
+        raise AssertionError("等待 WS 帧超时（3s）：中心端尚未实现该下发路径")
+
+    def wrapped(self: WebSocketTestSession, *args: object, **kwargs: object) -> object:
+        previous = signal.signal(signal.SIGALRM, _on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, 3.0)
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    monkeypatch.setattr(WebSocketTestSession, "receive_json", wrapped)
+    yield
 
 
 @lru_cache(maxsize=8)
@@ -322,3 +351,175 @@ def fast_secret_hash(monkeypatch: pytest.MonkeyPatch) -> None:
         return f"cheap${salt}${hashlib.sha256(f'{salt}{raw}'.encode()).hexdigest()}"
 
     monkeypatch.setattr("coglink.center.forward.enroll.hash_secret", cheap)
+
+
+# ------------------------------------------------------------------ P2 共用夹具
+
+#: edge 注册时自报的能力（`11` §3.2 `capabilities_json`）。`os` / `arch` / `agent_version`
+#: 按 §5 第 2 条投影进这一列，`ljb_devices` 从快照里读，不新增列、不新增协议字段。
+EDGE_CAPABILITIES: tuple[str, ...] = (
+    "tcp_probe",
+    "os=linux",
+    "arch=x86_64",
+    "agent_version=1.0.0",
+)
+
+
+@pytest.fixture
+def ws_frame() -> Callable[..., dict[str, object]]:
+    """integration 用的 register 帧构造器（contract 目录另有 `register_frame`）。"""
+
+    def build(
+        *,
+        role: str,
+        entity_id: str,
+        secret: str,
+        capabilities: list[str] | None = None,
+        **overrides: object,
+    ) -> dict[str, object]:
+        frame: dict[str, object] = {
+            "type": "register",
+            "request_id": new_request_id(),
+            "role": role,
+            "entity_id": entity_id,
+            "secret": secret,
+            "protocol": 1,
+            "capabilities": capabilities if capabilities is not None else ["tcp_probe"],
+            "client_version": "1.0.0",
+        }
+        frame.update(overrides)
+        return frame
+
+    return build
+
+
+@pytest.fixture
+def second_client(forward_db: Path) -> str:
+    """TASK-011「被占用」用：第二条 `role=client` 身份，与默认控制端共享同一口令。"""
+    entity_id = "client-second"
+    conn = sqlite3.connect(forward_db, isolation_level=None)
+    try:
+        conn.execute(
+            "INSERT INTO principal (principal_id, role, entity_id, secret_hash, created_at)"
+            " VALUES (?, 'client', ?, ?, ?)",
+            (new_ulid(), entity_id, _hash(CLIENT_TOKEN), utc_now_rfc3339()),
+        )
+    finally:
+        conn.close()
+    return entity_id
+
+
+@pytest.fixture
+def seed_edges(forward_db: Path) -> Callable[..., list[str]]:
+    """额外造带 `capabilities_json` 的 edge 身份，返回 device_id 列表。
+
+    与 `seed_devices` 的区别：这里把 `os=linux` 等自报能力写进库，供 `peers` 快照
+    与 `ljb_devices` 投影（`§5` 第 2 条），且默认 `enabled=1` / `purged_at IS NULL`。
+    """
+
+    def create(*, count: int, capabilities: tuple[str, ...] = EDGE_CAPABILITIES) -> list[str]:
+        device_ids: list[str] = []
+        sealed = _hash(DEVICE_SECRET)
+        conn = sqlite3.connect(forward_db, isolation_level=None)
+        try:
+            for index in range(count):
+                device_id = f"dev-{uuid.uuid4().hex}"
+                conn.execute(
+                    "INSERT INTO principal (principal_id, role, entity_id, name, secret_hash,"
+                    " enabled, capabilities_json, created_at, last_seen_at)"
+                    " VALUES (?, 'edge', ?, ?, ?, 1, ?, ?, ?)",
+                    (
+                        new_ulid(),
+                        device_id,
+                        f"edge-{index}",
+                        sealed,
+                        json.dumps(list(capabilities)),
+                        to_rfc3339(utc_now() - timedelta(days=1)),
+                        utc_now_rfc3339(),
+                    ),
+                )
+                device_ids.append(device_id)
+        finally:
+            conn.close()
+        return device_ids
+
+    return create
+
+
+@pytest.fixture
+def live_pair(
+    center: TestClient,
+    ws_frame: Callable[..., dict[str, object]],
+    creds: dict[str, str],
+) -> Iterator[tuple[WebSocketTestSession, WebSocketTestSession]]:
+    """真实 client + edge 各一条连接，但**不**建立 `conn_id` 会话。
+
+    给「会话不存在」「设备离线」这两类下发前失败用：`connected_session` 那种
+    「已建好会话」的形状覆盖不到它们。
+    """
+    with ExitStack() as stack:
+        cws = stack.enter_context(center.websocket_connect("/ws/v1/client"))
+        cws.send_json(
+            ws_frame(role="client", entity_id=creds["client_id"], secret=creds["client_token"])
+        )
+        assert cws.receive_json()["type"] == "registered"
+        assert cws.receive_json()["type"] == "peers"
+
+        ews = stack.enter_context(center.websocket_connect("/ws/v1/edge"))
+        ews.send_json(
+            ws_frame(role="edge", entity_id=creds["edge_id"], secret=creds["device_secret"])
+        )
+        assert ews.receive_json()["type"] == "registered"
+        assert cws.receive_json()["type"] == "peers_update"
+        yield cws, ews
+
+
+@pytest.fixture
+def connected_session(
+    center: TestClient,
+    ws_frame: Callable[..., dict[str, object]],
+    creds: dict[str, str],
+) -> Iterator[tuple[WebSocketTestSession, WebSocketTestSession, str]]:
+    """P2-02 起：真实 client + edge 各一条连接、并已建立 `conn_id` 会话。
+
+    返回 `(cws, ews, conn_id)`。所有中间帧（`peers` / `peers_update` /
+    `connect_request` / `connect_response`）都在这里读掉并断言，测试体只需关心任务帧。
+    """
+    with ExitStack() as stack:
+        cws = stack.enter_context(center.websocket_connect("/ws/v1/client"))
+        cws.send_json(
+            ws_frame(role="client", entity_id=creds["client_id"], secret=creds["client_token"])
+        )
+        assert cws.receive_json()["type"] == "registered"
+        assert cws.receive_json()["type"] == "peers"
+
+        ews = stack.enter_context(center.websocket_connect("/ws/v1/edge"))
+        ews.send_json(
+            ws_frame(role="edge", entity_id=creds["edge_id"], secret=creds["device_secret"])
+        )
+        assert ews.receive_json()["type"] == "registered"
+        assert cws.receive_json()["type"] == "peers_update"
+
+        conn_id = new_conn_id()
+        request_id = new_request_id()
+        cws.send_json(
+            {
+                "type": "connect_request",
+                "request_id": request_id,
+                "conn_id": conn_id,
+                "device_id": creds["edge_id"],
+                "password": creds["device_secret"],
+                "purpose": "P2-02 测试",
+            }
+        )
+        assert ews.receive_json()["type"] == "connect_request"
+        ews.send_json(
+            {
+                "type": "connect_response",
+                "request_id": request_id,
+                "conn_id": conn_id,
+                "ok": True,
+            }
+        )
+        assert cws.receive_json()["ok"] is True
+        yield cws, ews, conn_id
