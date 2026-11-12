@@ -24,8 +24,13 @@ import pytest
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from coglink.center.admin.audit import AdminAudit
+from coglink.center.admin.auth import AdminPrincipal
+from coglink.center.admin.identity import DeviceAdminService
 from coglink.center.forward.registry import ConnectionRegistry
+from coglink.common.db import Database, SingleWriter, default_migrations_dir
 from coglink.common.time import to_rfc3339, utc_now
+from coglink.protocol.admin import AdminRole, PurgeRequest
 
 #: 逐字使用外部契约里的路径，不从实现常量 import——路径漂移必须让测试红。
 ENROLL_PATH = "/api/v1/edge/enroll"
@@ -970,3 +975,145 @@ def test_restore_brings_a_disabled_device_back(
     body = response.json()
     assert body["status"] == "already_registered"
     assert body["device_id"] == victim.device_id
+
+
+# ------------------------------------------- R4-02 purge 的在线判定必须落在写事务内
+
+
+class _FakeRegistry:
+    """可控的在线集合：把「设备在快照之后才连上」这个窗口造出来。
+
+    真 `ConnectionRegistry` 的 `add` 走事件循环线程、不经过写队列，所以「快照取完之后、
+    写事务开始之前」确实可能多出一台在线设备——这正是 R4-02 的缺陷窗口。这里用可控集合
+    精确地把它复现出来。
+    """
+
+    def __init__(self) -> None:
+        self.online_ids: set[str] = set()
+
+    def online(self) -> frozenset[str]:
+        return frozenset(self.online_ids)
+
+    async def disconnect(self, entity_id: str, *, reason: str) -> bool:
+        return False
+
+
+async def _purge_service(
+    forward_db: Path, admin_db: Path, registry: _FakeRegistry
+) -> tuple[DeviceAdminService, SingleWriter, SingleWriter]:
+    """用真实的 forward 库 + 真实的 admin 审计库装配一个 `DeviceAdminService`。"""
+    forward = Database(path=forward_db, migrations_dir=default_migrations_dir("center_forward"))
+    admin = Database(path=admin_db, migrations_dir=default_migrations_dir("center_admin"))
+    forward_writer = SingleWriter(forward, name="r4-02-forward")
+    admin_writer = SingleWriter(admin, name="r4-02-admin")
+    await forward_writer.start()
+    await admin_writer.start()
+    service = DeviceAdminService(
+        forward=forward_writer,
+        audit=AdminAudit(admin_writer),
+        registry=registry,  # type: ignore[arg-type] - 只用到 online()，这里用可控替身
+    )
+    return service, forward_writer, admin_writer
+
+
+def _device_row(forward_db: Path, entity_id: str) -> tuple[object, ...]:
+    rows = _rows(
+        forward_db,
+        "SELECT enabled, purged_at, purge_reason FROM principal WHERE entity_id = ?",
+        (entity_id,),
+    )
+    assert len(rows) == 1, rows
+    return rows[0]
+
+
+async def test_r4_02_purge_skips_device_that_came_online_after_the_snapshot(
+    forward_db: Path,
+    admin_db: Path,
+    seed_devices: Callable[..., list[object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4-02：快照之后才连上线的设备，不得被 purge 清掉。
+
+    缺陷形态：`purge` 取在线快照与 `_apply_purge` 的写事务是**两次独立事务**，快照之后
+    连上来的设备照样被清，而且 `skipped_online=0`——运维看到的是「purged=1、跳过 0 台」，
+    完全看不出这台设备当时正连着（`11` §6.6「在线设备一律跳过」、`06` S23）。
+
+    这里用真实 forward 库 + 可控的在线集合，把目标设备在「快照之后、`_apply_purge` 之前」
+    注入在线集合，然后断言：设备行**完全没变**（`enabled` 仍为 1、`purged_at` 仍为 NULL）。
+    """
+    victim = seed_devices(count=1, last_seen_days_ago=100, created_days_ago=200)[0]
+    registry = _FakeRegistry()
+    service, forward_writer, admin_writer = await _purge_service(forward_db, admin_db, registry)
+    try:
+        original_apply = service._apply_purge
+
+        async def inject_then_apply(rows, *, stamped):  # type: ignore[no-untyped-def]
+            # 快照已经取完（此时 registry 里还没有这台设备），现在它连上来了。
+            registry.online_ids.add(victim.device_id)
+            return await original_apply(rows, stamped=stamped)
+
+        monkeypatch.setattr(service, "_apply_purge", inject_then_apply)
+
+        body = await service.purge(
+            PurgeRequest(older_than_days=90, reason="季度清理", dry_run=False),
+            actor=AdminPrincipal(token_id="fixture-admin", role=AdminRole.ADMIN),
+            request_id="req-r4-02",
+            ip="127.0.0.1",
+        )
+    finally:
+        await forward_writer.close()
+        await admin_writer.close()
+
+    assert body["purged"] == 0, "快照之后才在线的设备不得被清掉"
+    assert body["skipped_online"] == 1, "被在线判定跳过的设备必须计入 skipped_online"
+    assert _device_row(forward_db, victim.device_id) == (1, None, None), (
+        "在线设备行必须完全没变：enabled 仍为 1、purged_at 仍为 NULL、purge_reason 仍为空"
+    )
+
+
+async def test_r4_02_purge_skips_devices_online_before_and_after_the_snapshot(
+    forward_db: Path,
+    admin_db: Path,
+    seed_devices: Callable[..., list[object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4-02：两种在线时机都必须跳过——快照前就在线的，与快照之后才上线的。
+
+    复审门槛第 2 条要求同一个测试覆盖两种情况：
+
+    * `early` 在取快照之前就已在线 → 读事务就把它排除在待清列表外；
+    * `late` 在快照之后、写事务之前才连上 → 只能靠**写事务内重查在线集合**才拦得住。
+
+    两种情况下这两台设备都必须原封不动，且 `skipped_online` 要把两台都算进去。
+    """
+    devices = seed_devices(count=2, last_seen_days_ago=100, created_days_ago=200)
+    early, late = devices
+    registry = _FakeRegistry()
+    registry.online_ids.add(early.device_id)
+    service, forward_writer, admin_writer = await _purge_service(forward_db, admin_db, registry)
+    try:
+        original_apply = service._apply_purge
+
+        async def inject_then_apply(rows, *, stamped):  # type: ignore[no-untyped-def]
+            registry.online_ids.add(late.device_id)
+            return await original_apply(rows, stamped=stamped)
+
+        monkeypatch.setattr(service, "_apply_purge", inject_then_apply)
+
+        body = await service.purge(
+            PurgeRequest(older_than_days=90, reason="季度清理", dry_run=False),
+            actor=AdminPrincipal(token_id="fixture-admin", role=AdminRole.ADMIN),
+            request_id="req-r4-02-both",
+            ip="127.0.0.1",
+        )
+    finally:
+        await forward_writer.close()
+        await admin_writer.close()
+
+    assert body["purged"] == 0, "两台在线设备一台都不许被清"
+    assert body["skipped_online"] == 2, "快照前在线与快照后上线的都要计入 skipped_online"
+    assert body["affected"] == [], "被跳过的设备不该出现在 affected 清单里"
+    for device in (early, late):
+        assert _device_row(forward_db, device.device_id) == (1, None, None), (
+            f"{device.device_id} 在线，必须完全没变"
+        )

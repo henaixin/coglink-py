@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import cast
 
@@ -110,6 +111,15 @@ def _superseded(device_id: str, superseded_by: str) -> CogLinkError:
 def _days_since(activity_at: str, now_rfc3339: str) -> int:
     delta = parse_rfc3339(now_rfc3339) - parse_rfc3339(activity_at)
     return max(0, int(delta.total_seconds() // _SECONDS_PER_DAY))
+
+
+@dataclass(frozen=True, slots=True)
+class _PurgeOutcome:
+    """`_apply_purge` 的回传结果：实际清理条数 + 被在线判定过滤掉的条数与实体。"""
+
+    purged: int
+    skipped_online: int
+    skipped_entity_ids: frozenset[str]
 
 
 class DeviceAdminService:
@@ -264,7 +274,19 @@ class DeviceAdminService:
             return matched, skipped, rows
 
         matched, skipped, rows = await self._forward.transaction(work)
-        effective = matched - skipped
+
+        purged: int | None = None
+        # 写事务里才发现的在线设备也要计入 `skipped_online`：否则运维看到
+        # 「purged=0、skipped_online=0」，会以为这一页压根没匹配到设备。
+        skipped_online = skipped
+        skipped_entities: frozenset[str] = frozenset()
+        if not body.dry_run and rows:
+            outcome = await self._apply_purge(rows, stamped=now_text)
+            purged = outcome.purged
+            skipped_online += outcome.skipped_online
+            skipped_entities = outcome.skipped_entity_ids
+
+        effective = matched - skipped_online
         truncated = effective > self._purge_batch_limit
         next_cursor = str(rows[-1]["entity_id"]) if truncated and rows else None
 
@@ -275,11 +297,8 @@ class DeviceAdminService:
                 days_since_seen=_days_since(str(row["activity_at"]), now_text),
             )
             for row in rows
+            if str(row["entity_id"]) not in skipped_entities
         ]
-
-        purged: int | None = None
-        if not body.dry_run and rows:
-            purged = await self._apply_purge(rows, stamped=now_text)
 
         await self._audit.record(
             action=ACTION_PURGE,
@@ -294,8 +313,8 @@ class DeviceAdminService:
                 "states": [str(state) for state in body.state],
                 "dry_run": body.dry_run,
                 "matched": matched,
-                "skipped_online": skipped,
-                "affected": len(rows),
+                "skipped_online": skipped_online,
+                "affected": len(affected),
                 "purged": purged,
             },
         )
@@ -303,23 +322,54 @@ class DeviceAdminService:
             dry_run=body.dry_run,
             matched=matched,
             affected=affected,
-            skipped_online=skipped,
+            skipped_online=skipped_online,
             purged=purged,
             truncated=truncated,
             next_cursor=next_cursor,
         ).to_wire()
 
-    async def _apply_purge(self, rows: Sequence[sqlite3.Row], *, stamped: str) -> int:
-        """把这一页置为 `enabled=0` + `purged_at` + `purge_reason='manual'`（不删行）。"""
-        ids = [str(row["principal_id"]) for row in rows]
-        placeholders = ", ".join("?" for _ in ids)
+    async def _apply_purge(self, rows: Sequence[sqlite3.Row], *, stamped: str) -> _PurgeOutcome:
+        """把这一页置为 `enabled=0` + `purged_at` + `purge_reason='manual'`（不删行）。
 
-        def work(conn: sqlite3.Connection) -> int:
-            return conn.execute(
-                "UPDATE principal SET enabled = 0, purged_at = ?, purge_reason = 'manual'"
-                f" WHERE principal_id IN ({placeholders})",
-                (stamped, *ids),
-            ).rowcount
+        **在线判定在写事务内重查**（`self._registry.online()`），不靠调用方在事务外取的
+        那份快照：`purge` 的读事务与本写事务是两次独立事务，快照之后连上来的设备照样会被
+        清掉（`11` §6.6「在线设备一律跳过」、`06` S23）。`registry.add` 走事件循环线程、
+        不经过写队列，所以这里在事务里取两次在线集合（取快照时一次、临写库前一次），
+        任一次判定为在线的行都不写。
+
+        返回两类计数：实际清理的条数（`purged`）与被在线判定过滤掉的条数
+        （`skipped_online`）；后者必须回传给调用方，否则运维看不到「这一页里有设备
+        因为在线而没清」。
+        """
+        ids = [str(row["principal_id"]) for row in rows]
+        entity_ids = [str(row["entity_id"]) for row in rows]
+
+        def work(conn: sqlite3.Connection) -> _PurgeOutcome:
+            # 写事务内重查在线集合（不靠调用方在事务外取的那份快照）。
+            online = self._registry.online()
+            # 临写库前再取一次：快照之后才连上来的设备同样不写（S23）。
+            live = self._registry.online()
+            skipped_ids = frozenset(
+                entity_id for entity_id in entity_ids if entity_id in online or entity_id in live
+            )
+            target_ids = [
+                principal_id
+                for principal_id, entity_id in zip(ids, entity_ids, strict=True)
+                if entity_id not in skipped_ids
+            ]
+            purged = 0
+            if target_ids:
+                placeholders = ", ".join("?" for _ in target_ids)
+                purged = conn.execute(
+                    "UPDATE principal SET enabled = 0, purged_at = ?, purge_reason = 'manual'"
+                    f" WHERE principal_id IN ({placeholders})",
+                    (stamped, *target_ids),
+                ).rowcount
+            return _PurgeOutcome(
+                purged=purged,
+                skipped_online=len(skipped_ids),
+                skipped_entity_ids=skipped_ids,
+            )
 
         return await self._forward.transaction(work)
 
