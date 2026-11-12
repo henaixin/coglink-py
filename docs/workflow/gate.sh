@@ -67,8 +67,11 @@ if [[ -z "$rev" ]]; then
   bad "没有规格评审问题单（specs/.review-R$n.md）"
 elif grep -qE '结论(：|:)?[[:space:]]*(可开工|通过)' "$rev"; then
   ok "规格评审可开工: $rev"
+elif grep -qE '^SIGNED:' "$spec" 2>/dev/null; then
+  # 评审退回但人已签字：签字是终裁，降级为告警
+  warn "规格评审结论是退回，但 §2 已由人签字覆盖: $rev"
 else
-  bad "规格评审未通过: $rev → $(grep -E '结论[:：]' "$rev" | tail -1)"
+  bad "规格评审未通过: $rev → $(grep -E '结论(：|:)' "$rev" | tail -1)"
 fi
 
 # 4 代码审核（最后一轮必须修 0）
