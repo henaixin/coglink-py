@@ -1,8 +1,8 @@
-"""local MCP 工具面：5 个 `ljb_*`（P2-07；`03` §二、`11` §7）。
+"""local MCP 工具面：5 个 `ljb_*`（P2-07）+ 7 个 `kb_*`（P3-11）。
 
-本轮只注册指令组 5 个工具。`kb_*`（7）与 `sync_*`（5）属 R3，**不注册占位工具**——
-`MCP-001` 要求「恰好 17 个」是 R3 补齐后才可判的事，本轮把它登记在 §4.1，
-而不是先塞 12 个空壳把数字凑到 17。
+`sync_*`（5）属 P3-12，下一批再挂；本轮**不注册占位工具**，工具面数量必须反映
+真实能力（5 + 7 = 12）。`kb_*` 与 `ljb_*` 共用一个 MCP server，但**不共用连接**：
+`kb_*` 一个字节都不经过 WS，除 `kb_extract` 的 URL 型外不得触网。
 
 四条贯穿全文件的规则：
 
@@ -27,7 +27,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -36,6 +35,7 @@ from typing import Final
 from mcp.server import MCPServer
 from mcp.types import CallToolResult, TextContent
 
+from coglink.client.kb_tools import KbTools
 from coglink.client.sessions import (
     SNAPSHOT_STALE_AFTER,
     Credential,
@@ -44,10 +44,17 @@ from coglink.client.sessions import (
     SessionState,
     SessionTable,
 )
-from coglink.common.ids import new_conn_id, new_request_id
+from coglink.client.tool_results import (
+    dump_error,
+    failure_result,
+    success_result,
+    to_result,
+    tool_error,
+)
+from coglink.common.ids import new_conn_id
 from coglink.common.log import get_logger
 from coglink.common.time import utc_now
-from coglink.protocol.errors import RETRYABLE, ErrorCode, ErrorObject, ErrorSource
+from coglink.protocol.errors import ErrorCode
 from coglink.protocol.tools import ToolName
 
 logger = get_logger(__name__)
@@ -66,28 +73,6 @@ MAX_QUERY_LENGTH: Final = 100
 # --------------------------------------------------------------------- 错误对象
 
 
-def tool_error(code: ErrorCode, message: str, *, hint: str | None = None) -> dict[str, object]:
-    """工具失败的统一形状：`{"error": {…}}`（`03` §1.2）。
-
-    `retryable` 由码表决定，不在这里手填——手填迟早会和 `RETRYABLE` 表打架。
-    `request_id` 用一次性的本地值：工具面是入口，这里生成、全线复用（ERR-002）。
-    """
-    object_ = ErrorObject(
-        code=code,
-        message=message,
-        retryable=_retryable(code),
-        source=ErrorSource.LOCAL_CLIENT,
-        request_id=new_request_id(),
-        hint=hint,
-    )
-    return {"error": object_.to_wire()}
-
-
-def _retryable(code: ErrorCode) -> bool:
-    """查码表，不硬编码。`E_INVALID_PARAMS` 之类天然为 False。"""
-    return RETRYABLE[code]
-
-
 def _invalid(message: str, hint: str | None = None) -> dict[str, object]:
     return tool_error(ErrorCode.E_INVALID_PARAMS, message, hint=hint)
 
@@ -98,52 +83,6 @@ def _session_error(exc: SessionError) -> dict[str, object]:
 
 
 # ------------------------------------------------------------------ MCP 结果
-
-
-def dump_error(payload: dict[str, object]) -> str:
-    """把 `{"error": {…}}` 打成文本 JSON。
-
-    `ensure_ascii=False`：错误消息是中文时不要打成 `\\uXXXX`——
-    调试的人看到的是「设备不在线」，不是一串转义。
-    """
-    return json.dumps(payload, ensure_ascii=False)
-
-
-def failure_result(payload: dict[str, object]) -> CallToolResult:
-    """`MCP-003`：**失败 → `is_error=True`，text 是统一错误对象 JSON。**
-
-    `specs/R2-P2.md` §2 判据原文为「`isError=true`，text JSON 为统一错误对象」。
-    这里不填 `structured_content`：§2 只规定了 `isError` 与 text 两件事，
-    多塞一份结构体等于多一处可能与 text 不一致的真相来源。
-    """
-    return CallToolResult(
-        is_error=True,
-        content=[TextContent(type="text", text=dump_error(payload))],
-    )
-
-
-def success_result(payload: dict[str, object]) -> CallToolResult:
-    """`MCP-004`：**成功 → `is_error=False`**，text 与 `structuredContent` 一致。
-
-    成功路径保留 `structured_content`：它是给人读 text、给程序读结构体的两份视图，
-    二者由同一份 `payload` 序列化而来，不会打架。
-    """
-    return CallToolResult(
-        is_error=False,
-        content=[TextContent(type="text", text=dump_error(payload))],
-        structured_content=payload,
-    )
-
-
-def to_result(payload: dict[str, object]) -> CallToolResult:
-    """按 `payload` 里有没有 `error` 键决定走失败还是成功分支。
-
-    判据只有一处：`tool_error()` 与 `_invalid()` / `_session_error()` 产出的
-    一定是 `{"error": …}`，其余都是成功形状。**不猜、不看别的字段**。
-    """
-    if "error" in payload:
-        return failure_result(payload)
-    return success_result(payload)
 
 
 # --------------------------------------------------------------------- 设备快照
@@ -524,13 +463,87 @@ def _wire_time(moment: datetime | None) -> str | None:
 # --------------------------------------------------------------------- 组装
 
 
-def build_server(tools: LjbTools) -> MCPServer[None]:
-    """把 5 个工具挂到一个 MCP server 上。**只挂这 5 个**，不挂占位工具。"""
+def kb_result(name: str, payload: dict[str, object]) -> CallToolResult:
+    """把 `KbTools` 的 payload 投影成 MCP 结果（`03` §1.1、§3.2、`11` §7.3）。
+
+    - 检索类：text 只放 `{keys,rows,warnings?}`；`total/truncated/miss` 放
+      `structuredContent`，避免纯文本宿主把分页元数据当结果行读。
+    - 原文类：text 是原文/大纲/Markdown，分页与来源信息只放 `structuredContent`；
+      **不在正文里插入任何附加文字**（`kb_read` 的 frontmatter 因此不会被破坏）。
+    - 状态类：text 与 `structuredContent` 是同一个 JSON 对象。
+    """
+    if "error" in payload:
+        return failure_result(payload)
+
+    if name in {ToolName.KB_SEARCH.value, ToolName.KB_BACKLINKS.value}:
+        text_payload: dict[str, object] = {
+            "keys": payload.get("keys", []),
+            "rows": payload.get("rows", []),
+        }
+        if "warnings" in payload:
+            text_payload["warnings"] = payload["warnings"]
+        structured: dict[str, object] = {}
+        if name == ToolName.KB_SEARCH.value:
+            structured["total"] = payload.get("total", 0)
+            structured["truncated"] = payload.get("truncated", False)
+        if "miss" in payload:
+            structured["miss"] = payload["miss"]
+        return CallToolResult(
+            is_error=False,
+            content=[TextContent(type="text", text=dump_error(text_payload))],
+            structured_content=structured,
+        )
+
+    if name == ToolName.KB_READ.value:
+        return CallToolResult(
+            is_error=False,
+            content=[TextContent(type="text", text=str(payload.get("text", "")))],
+            structured_content={
+                "returned_lines": payload.get("returned_lines", 0),
+                "total_lines": payload.get("total_lines", 0),
+                "truncated": payload.get("truncated", False),
+            },
+        )
+
+    if name == ToolName.KB_OUTLINE.value:
+        structured = {
+            "dirs": payload.get("dirs", []),
+            "local_version": payload.get("local_version"),
+        }
+        if "miss" in payload:
+            structured["miss"] = payload["miss"]
+        return CallToolResult(
+            is_error=False,
+            content=[TextContent(type="text", text=str(payload.get("text", "")))],
+            structured_content=structured,
+        )
+
+    if name == ToolName.KB_EXTRACT.value:
+        return CallToolResult(
+            is_error=False,
+            content=[TextContent(type="text", text=str(payload.get("text", "")))],
+            structured_content={
+                "source_type": payload.get("source_type"),
+                "bytes": payload.get("bytes", 0),
+                "truncated": payload.get("truncated", False),
+            },
+        )
+
+    return success_result(payload)
+
+
+def build_server(tools: LjbTools, kb_tools: KbTools) -> MCPServer[None]:
+    """把 5 个 `ljb_*` 与 7 个 `kb_*` 挂到同一个 MCP server 上（本轮共 12 个）。
+
+    `sync_*` 5 个属下一批，**不注册占位工具**：工具面数量必须反映真实能力。
+    """
     server: MCPServer[None] = MCPServer(
         name="coglink",
         instructions=(
             "CogLink 本地控制端。用 ljb_devices 看设备，ljb_connect 建会话，"
             "ljb_call 下发动作，ljb_session 查看会话，ljb_disconnect 断开。"
+            "知识库用 kb_search / kb_outline / kb_read / kb_backlinks / kb_status / "
+            "kb_extract / kb_reindex；它们全部只读本地，不会自动同步。"
         ),
     )
 
@@ -572,6 +585,36 @@ def build_server(tools: LjbTools) -> MCPServer[None]:
             )
         )
 
+    # ---------------------------------------------------------------- kb_*（7）
+
+    @server.tool(name=ToolName.KB_SEARCH.value)
+    async def kb_search(query: str, limit: int = 10) -> CallToolResult:
+        return kb_result(ToolName.KB_SEARCH.value, await kb_tools.kb_search(query, limit))
+
+    @server.tool(name=ToolName.KB_OUTLINE.value)
+    async def kb_outline() -> CallToolResult:
+        return kb_result(ToolName.KB_OUTLINE.value, await kb_tools.kb_outline())
+
+    @server.tool(name=ToolName.KB_READ.value)
+    async def kb_read(path: str, offset: int = 0, max_lines: int = 200) -> CallToolResult:
+        return kb_result(ToolName.KB_READ.value, await kb_tools.kb_read(path, offset, max_lines))
+
+    @server.tool(name=ToolName.KB_BACKLINKS.value)
+    async def kb_backlinks(name: str, direction: str = "in") -> CallToolResult:
+        return kb_result(ToolName.KB_BACKLINKS.value, await kb_tools.kb_backlinks(name, direction))
+
+    @server.tool(name=ToolName.KB_STATUS.value)
+    async def kb_status() -> CallToolResult:
+        return kb_result(ToolName.KB_STATUS.value, await kb_tools.kb_status())
+
+    @server.tool(name=ToolName.KB_EXTRACT.value)
+    async def kb_extract(source: str) -> CallToolResult:
+        return kb_result(ToolName.KB_EXTRACT.value, await kb_tools.kb_extract(source))
+
+    @server.tool(name=ToolName.KB_REINDEX.value)
+    async def kb_reindex() -> CallToolResult:
+        return kb_result(ToolName.KB_REINDEX.value, await kb_tools.kb_reindex())
+
     return server
 
 
@@ -585,6 +628,7 @@ __all__ = [
     "build_server",
     "dump_error",
     "failure_result",
+    "kb_result",
     "success_result",
     "to_result",
     "tool_error",

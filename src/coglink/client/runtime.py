@@ -38,6 +38,7 @@ from typing import Final
 
 import websockets
 
+from coglink.client.kb_tools import KbTools
 from coglink.client.mcp_server import LjbTools
 from coglink.client.tasks import LocalTaskStore
 from coglink.client.waiter import TaskWaiter
@@ -110,6 +111,9 @@ class ClientRuntime:
             connect_executor=self._connect_over_ws,
             executor=self._call_over_ws,
         )
+        #: `kb_*` 与 `ljb_*` 共用同一个 MCP server，但**不共用连接**：这里只装本地
+        #: 工作区与状态目录，工具本身没有任何 WS/HTTP 出口（`specs/R3-P3.md` 注 6）。
+        self.kb_tools = KbTools.from_config(config)
 
     # ---------------------------------------------------------------- 生命周期
 
