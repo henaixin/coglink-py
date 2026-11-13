@@ -18,7 +18,7 @@
       "adapter": "cli",
       "cmd": [
         "bash",
-        "docs/workflow/seat-dsh.sh"
+        "docs/workflow/seat-opencode.sh"
       ],
       "timeoutMs": 3600000
     },
