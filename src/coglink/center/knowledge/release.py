@@ -1,0 +1,390 @@
+"""知识库发布事务与完整清单（P3-01；`04` §3.2/§3.4、`11` §3.3/§5）。
+
+一次发布在**一个** `BEGIN IMMEDIATE` 里完成：分配版本、写 `kb_release` 与完整
+`kb_release_file` 清单、清空本次发布涉及的草稿行。任何一步失败整体回滚，不产生版本、
+不留下半个 release（KB-001/004）。
+
+已发布版本不可变：每次发布保存的是**完整清单**，不是 changes；删除通过比较两份完整
+清单得出。草稿基线在事务内与当前最新版本比对，不一致返回
+`E_KB_BASE_VERSION_CONFLICT`（KB-005 / PUB-001）。
+
+首发规则（`specs/R3-P3.md` §2 注 3）：空库必须至少含一个 bootstrap 文档；空草稿在
+非首发时返回 `E_INVALID_PARAMS`（PUB-002）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Final, cast
+
+from coglink.center.knowledge.manifest import ManifestFile, manifest_md5
+from coglink.common.db import SingleWriter
+from coglink.common.errors import CogLinkError
+from coglink.common.ids import new_release_id
+from coglink.common.time import utc_now_rfc3339
+from coglink.kb.version import next_version, parse_version
+from coglink.protocol.errors import ErrorCode
+
+__all__ = [
+    "BlobRef",
+    "ReleaseManifest",
+    "ReleaseRecord",
+    "ReleaseService",
+]
+
+_DRAFT_ACTIONS: Final = frozenset({"add", "modify", "delete"})
+
+
+# --------------------------------------------------------------------- 值对象
+
+
+@dataclass(frozen=True, slots=True)
+class BlobRef:
+    """`kb_blob` 里的一行：正文按内容哈希去重。"""
+
+    md5: str
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseRecord:
+    """发布成功后返回的不可变记录（对应 `11` §6.4 的响应字段）。"""
+
+    release_id: str
+    version: str
+    base_version: str | None
+    manifest_md5: str
+    file_count: int
+    size: int
+    created_at: str
+    created_by: str
+    summary: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseManifest:
+    """某个已发布版本的完整清单。"""
+
+    version: str
+    manifest_md5: str
+    files: tuple[ManifestFile, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _DraftFile:
+    path: str
+    action: str
+    blob_md5: str | None
+    size: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class _DraftSnapshot:
+    base_version: str | None
+    revision: int
+    files: tuple[_DraftFile, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _CurrentRelease:
+    release_id: str
+    version: str
+
+
+# ----------------------------------------------------------------------- 服务
+
+
+class ReleaseService:
+    """在 knowledge 库上执行发布事务；所有写都经 `SingleWriter`。"""
+
+    def __init__(self, writer: SingleWriter) -> None:
+        self._writer = writer
+
+    # ------------------------------------------------------------------ 写
+
+    async def store_blob(self, content: bytes) -> BlobRef:
+        """按 MD5 去重写入正文；同一内容重复写不覆盖已有行。"""
+        digest = hashlib.md5(content).hexdigest()
+        now = utc_now_rfc3339()
+
+        def write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT OR IGNORE INTO kb_blob(md5, content, size, created_at) VALUES (?, ?, ?, ?)",
+                (digest, content, len(content), now),
+            )
+
+        await self._writer.transaction(write)
+        return BlobRef(md5=digest, size=len(content))
+
+    async def publish(self, *, summary: str, created_by: str) -> ReleaseRecord:
+        """把当前草稿发布成一个新版本；失败时库内状态不变。"""
+        snapshot = await self._read_draft()
+
+        def work(conn: sqlite3.Connection) -> ReleaseRecord:
+            return self._publish_in_transaction(conn, snapshot, summary, created_by)
+
+        return cast(ReleaseRecord, await self._writer.transaction(work))
+
+    # ------------------------------------------------------------------ 读
+
+    async def get_manifest(self, version: str) -> ReleaseManifest:
+        """读取完整 manifest，并校验落库哈希与清单一致。"""
+
+        def read(conn: sqlite3.Connection) -> ReleaseManifest:
+            row = conn.execute(
+                "SELECT release_id, manifest_md5 FROM kb_release WHERE version = ?",
+                (version,),
+            ).fetchone()
+            if row is None:
+                raise CogLinkError(
+                    ErrorCode.E_KB_VERSION_NOT_FOUND,
+                    f"知识库版本不存在：{version}",
+                    details={"version": version},
+                )
+            release_id = cast(str, row["release_id"])
+            files = self._load_release_files(conn, release_id)
+            stored = cast(str, row["manifest_md5"])
+            computed = manifest_md5(files)
+            if computed != stored:
+                raise CogLinkError(
+                    ErrorCode.E_INTERNAL,
+                    "已发布版本的 manifest 与文件清单不一致",
+                    details={"version": version, "stored": stored, "computed": computed},
+                )
+            return ReleaseManifest(version=version, manifest_md5=stored, files=files)
+
+        return cast(ReleaseManifest, await self._writer.transaction(read))
+
+    # -------------------------------------------------------------- 内部实现
+
+    async def _read_draft(self) -> _DraftSnapshot:
+        """一次查询取走草稿元数据与全部文件行，避免两条语句之间被写入插队。"""
+        rows = await self._writer.fetch_all(
+            "SELECT (SELECT base_version FROM kb_draft WHERE draft_id = 1) AS base_version,"
+            " (SELECT revision FROM kb_draft WHERE draft_id = 1) AS revision,"
+            " f.path AS path, f.action AS action, f.blob_md5 AS blob_md5, f.size AS size"
+            " FROM (SELECT 1 AS one) AS dummy"
+            " LEFT JOIN kb_draft_file AS f ON 1 = 1"
+            " ORDER BY f.path"
+        )
+        if not rows:  # pragma: no cover - 子查询保证至少一行
+            return _DraftSnapshot(base_version=None, revision=1, files=())
+        head = rows[0]
+        base_version = cast(str | None, head["base_version"])
+        revision = cast(int | None, head["revision"]) or 1
+        files: list[_DraftFile] = []
+        for row in rows:
+            path = cast(str | None, row["path"])
+            if path is None:  # LEFT JOIN 的空文件行
+                continue
+            action = cast(str, row["action"])
+            if action not in _DRAFT_ACTIONS:
+                raise CogLinkError(
+                    ErrorCode.E_INTERNAL,
+                    f"草稿动作不合法：{action}",
+                    details={"path": path, "action": action},
+                )
+            files.append(
+                _DraftFile(
+                    path=path,
+                    action=action,
+                    blob_md5=cast(str | None, row["blob_md5"]),
+                    size=cast(int | None, row["size"]),
+                )
+            )
+        return _DraftSnapshot(
+            base_version=base_version,
+            revision=revision,
+            files=tuple(files),
+        )
+
+    def _publish_in_transaction(
+        self,
+        conn: sqlite3.Connection,
+        snapshot: _DraftSnapshot,
+        summary: str,
+        created_by: str,
+    ) -> ReleaseRecord:
+        current = self._current_release(conn)
+        latest_version = None if current is None else current.version
+
+        if snapshot.base_version != latest_version:
+            raise CogLinkError(
+                ErrorCode.E_KB_BASE_VERSION_CONFLICT,
+                f"草稿基线 {snapshot.base_version or '无'} 已落后于当前版本"
+                f" {latest_version or '无'}",
+                hint="刷新草稿并重新解决冲突后再发布",
+                details={
+                    "base_version": snapshot.base_version,
+                    "latest_version": latest_version,
+                },
+            )
+
+        if not snapshot.files:
+            reason = "bootstrap_required" if current is None else "empty_draft"
+            message = (
+                "空库首发至少需要一个 bootstrap 文档" if current is None else "草稿为空，无法发布"
+            )
+            raise CogLinkError(
+                ErrorCode.E_INVALID_PARAMS,
+                message,
+                details={"reason": reason},
+            )
+
+        files = self._apply_draft(conn, current, snapshot.files)
+        if not files and current is None:
+            raise CogLinkError(
+                ErrorCode.E_INVALID_PARAMS,
+                "空库首发至少需要一个 bootstrap 文档",
+                details={"reason": "bootstrap_required"},
+            )
+
+        ordered = tuple(sorted(files.values(), key=lambda item: item.path.encode("utf-8")))
+        digest = manifest_md5(ordered)
+        version = next_version(latest_version)
+        release_id = new_release_id()
+        created_at = utc_now_rfc3339()
+        total_size = sum(item.size for item in ordered)
+        major, minor = parse_version(version)
+
+        conn.execute(
+            "INSERT INTO kb_release(release_id, major, minor, version, base_version,"
+            " summary, manifest_md5, created_by, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                release_id,
+                major,
+                minor,
+                version,
+                latest_version,
+                summary,
+                digest,
+                created_by,
+                created_at,
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO kb_release_file(release_id, path, blob_md5, size) VALUES (?, ?, ?, ?)",
+            [(release_id, item.path, item.md5, item.size) for item in ordered],
+        )
+        self._clear_published_draft(conn, snapshot.files, version, created_by, created_at)
+
+        return ReleaseRecord(
+            release_id=release_id,
+            version=version,
+            base_version=latest_version,
+            manifest_md5=digest,
+            file_count=len(ordered),
+            size=total_size,
+            created_at=created_at,
+            created_by=created_by,
+            summary=summary,
+        )
+
+    def _apply_draft(
+        self,
+        conn: sqlite3.Connection,
+        current: _CurrentRelease | None,
+        draft_files: Sequence[_DraftFile],
+    ) -> dict[str, ManifestFile]:
+        """以当前版本完整清单为基线，应用草稿的 add/modify/delete。"""
+        files: dict[str, ManifestFile] = {}
+        if current is not None:
+            for item in self._load_release_files(conn, current.release_id):
+                files[item.path] = item
+
+        for draft in draft_files:
+            if draft.action == "delete":
+                files.pop(draft.path, None)
+                continue
+            if draft.blob_md5 is None or draft.size is None:
+                raise CogLinkError(
+                    ErrorCode.E_INTERNAL,
+                    "草稿文件缺少正文引用",
+                    details={"path": draft.path},
+                )
+            row = conn.execute(
+                "SELECT size FROM kb_blob WHERE md5 = ?", (draft.blob_md5,)
+            ).fetchone()
+            if row is None:
+                raise CogLinkError(
+                    ErrorCode.E_INVALID_PARAMS,
+                    "草稿引用了不存在的正文",
+                    details={"reason": "blob_missing", "path": draft.path},
+                )
+            blob_size = cast(int, row["size"])
+            if blob_size != draft.size:
+                raise CogLinkError(
+                    ErrorCode.E_INVALID_PARAMS,
+                    "草稿文件大小与正文不一致",
+                    details={"reason": "blob_size_mismatch", "path": draft.path},
+                )
+            files[draft.path] = ManifestFile(path=draft.path, md5=draft.blob_md5, size=draft.size)
+        return files
+
+    def _clear_published_draft(
+        self,
+        conn: sqlite3.Connection,
+        published: Sequence[_DraftFile],
+        version: str,
+        created_by: str,
+        updated_at: str,
+    ) -> None:
+        """只删除本次快照里的草稿行；快照之后的新改动保留。"""
+        for item in published:
+            conn.execute(
+                "DELETE FROM kb_draft_file WHERE path = ? AND action = ?"
+                " AND blob_md5 IS ? AND size IS ?",
+                (item.path, item.action, item.blob_md5, item.size),
+            )
+
+        conn.execute(
+            "INSERT INTO kb_draft(draft_id, base_version, revision, updated_by, updated_at)"
+            " VALUES (1, ?, 1, ?, ?)"
+            " ON CONFLICT(draft_id) DO NOTHING",
+            (version, created_by, updated_at),
+        )
+        remaining = conn.execute("SELECT COUNT(*) FROM kb_draft_file").fetchone()
+        assert remaining is not None
+        if cast(int, remaining[0]) == 0:
+            conn.execute(
+                "UPDATE kb_draft SET base_version = ?, revision = 1,"
+                " updated_by = ?, updated_at = ? WHERE draft_id = 1",
+                (version, created_by, updated_at),
+            )
+        else:
+            conn.execute(
+                "UPDATE kb_draft SET base_version = ?, updated_by = ?, updated_at = ?"
+                " WHERE draft_id = 1",
+                (version, created_by, updated_at),
+            )
+
+    @staticmethod
+    def _current_release(conn: sqlite3.Connection) -> _CurrentRelease | None:
+        row = conn.execute(
+            "SELECT release_id, version FROM kb_release ORDER BY major DESC, minor DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return _CurrentRelease(
+            release_id=cast(str, row["release_id"]),
+            version=cast(str, row["version"]),
+        )
+
+    @staticmethod
+    def _load_release_files(conn: sqlite3.Connection, release_id: str) -> tuple[ManifestFile, ...]:
+        rows = conn.execute(
+            "SELECT path, blob_md5, size FROM kb_release_file WHERE release_id = ? ORDER BY path",
+            (release_id,),
+        ).fetchall()
+        return tuple(
+            ManifestFile(
+                path=cast(str, row["path"]),
+                md5=cast(str, row["blob_md5"]),
+                size=cast(int, row["size"]),
+            )
+            for row in rows
+        )

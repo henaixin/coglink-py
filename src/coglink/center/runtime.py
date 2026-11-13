@@ -2,11 +2,9 @@
 
 `04` §8.5：三库都使用 WAL、单写者、`busy_timeout`；`04` §8.6：空库首次启动执行 schema v1。
 因此启动时就建**三个**库：forward（身份与登记）、admin（凭据、审计与幂等）、knowledge。
-knowledge 面本身属 P3，本轮只把库按 schema v1 建出来，不建写队列、不注册任何路由——
-「建库」和「接入业务」是两件事，少建一个库会让 `--only=knowledge` 与备份脚本在 R3 开工
-第一天就撞上一个空路径。
+P3-01 起 knowledge 也有自己的写队列——发布事务必须与任务面隔离，不能共用 forward 的队列。
 
-**两个库各自一条写队列**：`04` §八.5 要求逐库单写者，跨库共用一个队列会把两面的写互相阻塞，
+**三个库各自一条写队列**：`04` §八.5 要求逐库单写者，跨库共用一个队列会把两面的写互相阻塞，
 也让「admin 失败不影响转发面」这条隔离失效。
 """
 
@@ -35,11 +33,12 @@ class CenterRuntime:
             migrations_dir=default_migrations_dir("center_admin"),
         )
         self.admin_writer = SingleWriter(self.admin, name="center-admin")
-        # knowledge 库只建不接：没有写队列（无写者即无写），R3 再按知识库面需要接入。
+        # knowledge 面从 P3-01 起接入：发布事务的所有写都经这条独立队列。
         self.knowledge = Database(
             path=Path(config.storage.knowledge_db),
             migrations_dir=default_migrations_dir("center_knowledge"),
         )
+        self.knowledge_writer = SingleWriter(self.knowledge, name="center-knowledge")
         self.registry = ConnectionRegistry()
 
     async def start(self) -> None:
@@ -55,7 +54,9 @@ class CenterRuntime:
         self.knowledge.migrate()
         await self.forward_writer.start()
         await self.admin_writer.start()
+        await self.knowledge_writer.start()
 
     async def close(self) -> None:
         await self.forward_writer.close()
         await self.admin_writer.close()
+        await self.knowledge_writer.close()
