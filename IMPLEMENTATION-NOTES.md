@@ -1396,3 +1396,75 @@ client）：发起一条 20s 才出结论的任务 → 停掉 center（同端口
    查询本身不写库。
 6. **HTTP 面范围**：本轮只注册 `status` 这一条读取路由；`GET /api/v1/admin/kb/nodes`
    等 Admin 分发列表仍按 `specs/R3-P3.md` §4.1 留到 P4。
+
+## 三十、R3-P3 / P3-07、P3-08、P3-09：本地扫描、索引与受管镜像
+
+### 三十.1 P3-07 的路径、frontmatter 与工作区扫描
+
+1. **路径安全只有一个入口**：`kb/paths.py::validate_kb_path` 拒绝空串、NUL、反斜杠、
+   绝对路径、盘符前缀、`..` 段、空段/`.` 段、尾斜杠与超过 512 字节（按 UTF-8 字节计）；
+   `ensure_within_root` 在其上再做一次真实路径判断，符号链接指向根外返回
+   `E_INVALID_PATH` / `details.reason=symlink_escape`。扫描、镜像落盘、读取共用这一套，
+   不在各模块各写一份。
+2. **扫描范围照 `03` §3.4.1**：只收 `.md` 与 `.png .jpg .jpeg .gif .svg .pdf`；隐藏文件/
+   目录、`.DS_Store`、`*.tmp`、`*.swp` 恒忽略，`ignore_file`（默认 `.coglinkignore`）支持
+   注释、空行、`!` 反选、目录尾斜杠、`*`/`?` 通配与 `/` 锚定。目录符号链接不跟随，
+   文件符号链接只允许指向根内；指向根外一律拒绝（`03` §3.4.1 的「符号链接逃逸」）。
+3. **frontmatter 全可选**：缺整个块记 `frontmatter_missing`，缺 `title` 记
+   `title_missing`，YAML 坏/未闭合记 `frontmatter_invalid`，`tags` 不是字符串数组记
+   `tags_invalid`；四种情况都用文件名 stem 兜底标题，**不拒绝**（R3 注 7、KB-020）。
+   正文与 frontmatter 原文不被改写；`read_workspace_text` 返回原字节解码结果，供 P3-11
+   的 `kb_read` 直接使用。
+4. **扫描不做时间戳判断**：本包只产出路径、大小、MD5、mtime 与元数据；「路径 + MD5 集合
+   差异」与基线比较属 P3-10，本包不提前实现。上限按单文件 5 MiB、20,000 个文件、2 GB
+   处理；超限给 `file_too_large` / `scan_truncated` warning，不静默丢文件。
+
+### 三十.2 P3-08 的 FTS5 索引
+
+1. **迁移目录**是 `migrations/client_knowledge/0001_v1.sql`，DDL 逐字取自 `11` §3.4，
+   但**不含 `local_task`**——那张表归 R2 的 `tasks.db`，同一张库再建一次会与
+   `migrations/client_tasks` 冲突。`common/db.py` 的 `DbName` 增加 `client_knowledge`
+   以便 `default_migrations_dir` 可用；`ALL_DATABASES` 仍只有 center 三库，避免中心端启动
+   时误迁本地库。
+2. **中文预分词**：`kb/tokenizer.py` 入库 token 为「连续汉字原文 + 单字 + 双字 + 三字 +
+   英文/数字词」，空格分隔；查询侧只取单字/双字（长查询取双字组合）。这样 `板卡`、`网络`
+   直接命中，不依赖 trigram 的最短长度；查询 token 逐个加双引号，避免 FTS5 MATCH 语法
+   注入。`body_tokens` 同时包含路径、标题与 tags 的分词，因此中文文件名/标题/tag 可检索。
+3. **重建是全量的**：`KnowledgeIndex.rebuild` 在一个 `BEGIN IMMEDIATE` 里先删除并重建
+   `kb_fts`（连 shadow table 一起重来），再清空 `kb_doc` 并逐篇写入；失败整体回滚。
+   输入只有调用方给的本地正文，模块内没有 socket/http 调用；P3-11 的 `kb_reindex` 负责
+   把工作区与当前 active 镜像的文件读出来交给它，不会联网。
+4. **同路径冲突**：`SearchHit.conflict` 对同路径的 local/center 两条都置真，local 排在
+   center 前；按路径分组后组间按最佳 bm25 得分排序，组内 local 优先。`03` §7.3 的
+   `keys` 固定为 `path/title/tags/score/origin`，**没有 conflict 列**；P3-11 投影时把
+   conflict 事实放进 `warnings`（不扩 keys），这是本包留下的待接线点。
+5. **索引缺失与损坏**：`status().ready=false` 表示表不存在；`search` 返回
+   `E_KB_INDEX_CORRUPT` / `details.reason=index_missing`，不自动创建、不联网。重建会
+   先 `DROP TABLE IF EXISTS kb_fts` 再建，因此 FTS shadow table 损坏也能从正文恢复
+   （KB-016）。
+6. **`kb_mirror` / `kb_sync_state` 本包只建表不写**：它们的写入语义分别依赖 P3-12 的
+   下载流程与 P3-10 的快照基线；本包不提前填半成品状态，避免出现两个来源不一致。
+
+### 三十.3 P3-09 的受管镜像
+
+1. **目录布局**照 `11` §3.4：`state/mirror/versions/<V>/`、`state/mirror/active.json`、
+   `state/tmp/`。每个版本目录里的 `.coglink-manifest.json` 是**完成标记**：它最后写入，
+   含 version、generation、manifest_md5 与文件清单；`active.json` 只有
+   `{"version","generation"}` 两键，原子 rename 是唯一提交点。
+2. **校验复用 P3-05 的 `verify_bundle`**：包哈希、manifest 规范哈希、每个文件大小/MD5、
+   ZIP 路径/限额都在写暂存区之前完成；校验失败时连暂存目录都不创建。随后本地再按
+   `max_file_mb` 查一次单文件上限，并把 delta 的基础版本文件与目标 manifest 逐字节复核，
+   防止「旧版本本身已损坏」被 delta 带进新版本。
+3. **delta 的构建方式**：先把当前 active 版本 `copytree` 到暂存目录，再按 `changes.json`
+   写 add/modify、删 delete；full 则从空目录写全部文件。删除只作用于镜像，工作区从不
+   被读取或写入——`MirrorStore` 只拿到 `state_dir`，没有 workspace 参数。
+4. **失败不变式**：`apply_bundle` 的所有写操作都在 `tmp/mirror-<generation>` 内；任何异常
+   都 `rmtree` 暂存并重抛，`active.json` 与旧版本目录保持原字节。KB-008/009 的「旧索引
+   仍可用」由「本包完全不碰 index.db」保证，索引重建由调用方在切换成功后另行触发。
+5. **回退与清理**：`active()` 发现 active 指向缺失/未完成版本时，选择版本号最大的完整
+   目录并原子重写 `active.json`；成功切换后只保留新 active 与上一版，其余版本目录清理，
+   非版本名目录不动（避免误删用户放进 mirror 的东西）。
+6. **已知限制**：`active.json` 不带 manifest_md5（照 `11` §3.4 的两键形状），manifest
+   哈希从版本目录的完成标记读取；`MirrorStore.apply_bundle` 只消费已下载的字节，HTTP
+   下载与 `applied` 上报归 P3-12；索引与镜像的联动（切换成功后重建）归 P3-11/P3-12
+   的编排层，本包不跨层写 index.db。
