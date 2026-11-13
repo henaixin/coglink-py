@@ -38,9 +38,15 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-DbName = Literal["center_admin", "center_forward", "center_knowledge"]
+DbName = Literal[
+    "center_admin",
+    "center_forward",
+    "center_knowledge",
+    "client_knowledge",
+]
 
-#: `04` §三：三个独立库，不共享连接，也不共享迁移脚本。
+#: `04` §三：中心端三个独立库，不共享连接，也不共享迁移脚本。
+#: `client_knowledge` 是本地客户端的 index.db（R3），不属于中心端启动时必须迁移的库。
 ALL_DATABASES: tuple[DbName, ...] = ("center_admin", "center_forward", "center_knowledge")
 
 BUSY_TIMEOUT_MS = 5000
