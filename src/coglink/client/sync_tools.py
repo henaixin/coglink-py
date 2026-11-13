@@ -68,6 +68,7 @@ DEFAULT_MAX_BYTES: Final = 65_536
 MAX_MAX_BYTES: Final = 10 * 1024 * 1024
 _AUDIT_FILENAME: Final = "sync-audit.log"
 _MANIFEST_META: Final = ".coglink-manifest.json"
+_API_VERSION_PREFIX: Final = "/api/v1"
 
 
 class _CenterUnreachable(Exception):
@@ -143,6 +144,7 @@ class SyncTools:
         self.workspace = Path(workspace).expanduser()
         self.state_dir = Path(state_dir).expanduser()
         self.api_url = api_url.rstrip("/")
+        self._api_base = _api_base_url(api_url)
         self.client_token = client_token
         self.ignore_file = ignore_file
         self.max_file_mb = max_file_mb
@@ -531,7 +533,7 @@ class SyncTools:
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
             self._http = httpx.AsyncClient(
-                base_url=self.api_url,
+                base_url=self._api_base,
                 timeout=self.version_timeout_s,
             )
             self._owns_http = True
@@ -550,10 +552,13 @@ class SyncTools:
             merged: dict[str, object] = dict(headers) if isinstance(headers, dict) else {}
             merged.setdefault("Authorization", f"Bearer {self.client_token}")
             kwargs["headers"] = merged
+        # 传绝对 URL：冻结路由常量已含 `/api/v1`，不能再让注入的 client 用 base_url
+        # 的路径前缀拼一次，否则会得到 `/api/v1/api/v1/...`。
+        target = f"{self._api_base}{path}"
         try:
             return await self._client().request(
                 method,
-                path,
+                target,
                 timeout=timeout if timeout is not None else self.version_timeout_s,
                 **kwargs,  # type: ignore[arg-type]
             )
@@ -917,6 +922,19 @@ def _blocked_reason(
     return None
 
 
+def _api_base_url(api_url: str) -> str:
+    """剥掉配置 `api_url` 上的 `/api/v1`：冻结路由常量已经带这个前缀。
+
+    `11` §2.1 的示例写的是 `https://host/api/v1`，而 `protocol.routes` 的路径也是
+    `/api/v1/kb/...`。两者直接拼会变成 `/api/v1/api/v1/...`，center 返回 404。
+    只剥末尾的版本前缀，保留 origin 与可能存在的反代路径前缀。
+    """
+    base = api_url.rstrip("/")
+    if base.endswith(_API_VERSION_PREFIX):
+        return base[: -len(_API_VERSION_PREFIX)]
+    return base
+
+
 def _parse_response(response: httpx.Response) -> dict[str, object]:
     body: object
     try:
@@ -928,9 +946,11 @@ def _parse_response(response: httpx.Response) -> dict[str, object]:
             error = body.get("error")
             if isinstance(error, dict):
                 raise _CenterFailure({"error": error})
+        # 404 是「不存在」，不是「暂时不可用」：不能给一个可重试的 E_UNAVAILABLE。
+        code = ErrorCode.E_NOT_FOUND if response.status_code == 404 else ErrorCode.E_UNAVAILABLE
         raise _CenterFailure(
             tool_error(
-                ErrorCode.E_UNAVAILABLE,
+                code,
                 f"center 返回了 HTTP {response.status_code}",
                 details={"status_code": response.status_code},
             )

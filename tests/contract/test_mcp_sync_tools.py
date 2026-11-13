@@ -48,6 +48,7 @@ class Harness:
     submissions: SubmissionService
     workspace: Path
     state_dir: Path
+    transport: httpx.ASGITransport
 
 
 def _center_config(tmp_path: Path) -> CenterConfig:
@@ -123,6 +124,7 @@ async def harness(
                     submissions=submissions,
                     workspace=workspace,
                     state_dir=state_dir,
+                    transport=transport,
                 )
             finally:
                 await tools.aclose()
@@ -399,6 +401,59 @@ async def test_sync_get_submission_other_node_is_forbidden_without_leak(harness:
     assert foreign["error"]["code"] == ErrorCode.E_AUTH_FORBIDDEN.value
     assert missing["error"]["code"] == ErrorCode.E_AUTH_FORBIDDEN.value
     assert "node-other" not in json.dumps(foreign, ensure_ascii=False)
+
+
+async def test_sync_get_submission_matches_direct_http_with_version_prefixed_api_url(
+    harness: Harness,
+) -> None:
+    """R3 验收回归：`11` §2.1 的 `api_url` 带 `/api/v1`，工具不能再拼一层前缀。
+
+    旧实现把 `api_url="http://host/api/v1"` 与冻结路径 `/api/v1/kb/...` 交给 httpx
+    拼接，实际请求 `/api/v1/api/v1/kb/submissions/{id}`，center 返回 404，工具报
+    `E_UNAVAILABLE`；而同一 token 的直取 HTTP 是 200。这里从 MCP 工具入口复现。
+    """
+    await _pull_v1(harness)
+    _write(harness.workspace, "docs/a.md", "---\ntitle: A\n---\n\n板卡 v3。\n")
+    receipt = await harness.tools.sync_submit(
+        changes=[{"path": "docs/a.md", "action": "modify", "content": "板卡 v3。"}]
+    )
+    assert "error" not in receipt, receipt
+    submission_id = receipt["submission_id"]
+    token = harness.tools.client_token
+    assert token is not None
+
+    async with httpx.AsyncClient(
+        transport=harness.transport, base_url="http://center.test"
+    ) as direct_http:
+        direct = await direct_http.get(
+            f"/api/v1/kb/submissions/{submission_id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=harness.transport, base_url="http://center.test/api/v1"
+    ) as prefixed_http:
+        prefixed_tools = SyncTools(
+            node_id=harness.tools.node_id,
+            workspace=harness.workspace,
+            state_dir=harness.state_dir,
+            api_url="http://center.test/api/v1",
+            client_token=token,
+            http_client=prefixed_http,
+        )
+        prefixed_server = build_server(LjbTools(), harness.kb, prefixed_tools)
+        try:
+            result = await prefixed_server.call_tool(  # type: ignore[attr-defined]
+                "sync_get_submission", {"submission_id": submission_id}
+            )
+        finally:
+            await prefixed_tools.aclose()
+
+    assert direct.status_code == 200, direct.text
+    assert result.is_error is False, result.content[0].text
+    tool_payload = json.loads(result.content[0].text)
+    assert tool_payload["submission_id"] == submission_id
+    assert tool_payload["submission_id"] == json.loads(direct.text)["submission_id"]
 
 
 async def test_sync_get_submission_truncates_by_max_bytes(harness: Harness) -> None:

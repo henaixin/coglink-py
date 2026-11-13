@@ -448,10 +448,26 @@ def test_parse_response_handles_non_json_and_non_object() -> None:
     plain = sync_tools_module._response_error(  # noqa: SLF001
         httpx.Response(500, content=b"boom")
     )
+    missing = sync_tools_module._response_error(  # noqa: SLF001
+        httpx.Response(404, content=b"not found")
+    )
     empty = sync_tools_module._parse_response(httpx.Response(200, json=[1, 2]))  # noqa: SLF001
 
     assert plain["error"]["code"] == ErrorCode.E_UNAVAILABLE.value
+    # 404 是「不存在」，不能报成可重试的 E_UNAVAILABLE。
+    assert missing["error"]["code"] == ErrorCode.E_NOT_FOUND.value
+    assert missing["error"]["retryable"] is False
     assert empty == {}
+
+
+def test_api_base_url_strips_version_prefix_once() -> None:
+    assert sync_tools_module._api_base_url("http://center.test/api/v1") == "http://center.test"  # noqa: SLF001
+    assert sync_tools_module._api_base_url("http://center.test/api/v1/") == "http://center.test"  # noqa: SLF001
+    assert sync_tools_module._api_base_url("http://center.test") == "http://center.test"  # noqa: SLF001
+    assert (  # noqa: SLF001
+        sync_tools_module._api_base_url("https://center.test/proxy/api/v1")
+        == "https://center.test/proxy"
+    )
 
 
 def test_update_available_rejects_invalid_versions() -> None:
