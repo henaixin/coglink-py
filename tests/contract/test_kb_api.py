@@ -497,8 +497,8 @@ def test_applied_accepts_applied_version_alias(
     assert response.json()["applied_version"] == "V1.0"
 
 
-def test_exactly_seven_kb_routes_are_registered(kb_center: TestClient) -> None:
-    """P3-04 只注册 7 条；`nodes/{node_id}/status` 的读取面留给 P3-06。"""
+def test_exactly_eight_kb_routes_are_registered(kb_center: TestClient) -> None:
+    """P3-06 起：7 条规格路由 + 补登记的 `GET submissions` 列表，共 8 条。"""
     routes: set[tuple[str, str]] = set()
     for wrapper in kb_center.app.routes:
         router = getattr(wrapper, "original_router", None)
@@ -516,5 +516,6 @@ def test_exactly_seven_kb_routes_are_registered(kb_center: TestClient) -> None:
         ("POST", "/api/v1/kb/submissions"),
         ("GET", "/api/v1/kb/submissions"),
         ("GET", "/api/v1/kb/submissions/{id}"),
+        ("GET", "/api/v1/kb/nodes/{node_id}/status"),
         ("POST", "/api/v1/kb/nodes/{node_id}/applied"),
     }

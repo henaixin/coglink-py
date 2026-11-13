@@ -1,22 +1,19 @@
-"""`/api/v1/kb/*` 同步 API（P3-04；`04` §五、`11` §6.1~6.3）。
+"""`/api/v1/kb/*` 同步 API（P3-04/P3-05/P3-06；`04` §五、`11` §6.1~6.3）。
 
-本批只实现 7 条：
-current / manifest / bundle(full) / POST submissions / GET submissions /
-GET submissions/{id} / POST nodes/{node_id}/applied。
-`GET nodes/{node_id}/status` 是 P3-06 的读取面，路由常量在但本批不注册。
+本批注册 8 条：current / manifest / bundle / POST submissions / GET submissions /
+GET submissions/{id} / GET nodes/{node_id}/status / POST nodes/{node_id}/applied。
+其中 `GET submissions` 是 `03` §4.2 / `10` §3.2 的 `sync_list_submissions`
+（list + `pending_total`）要求的第 8 条，`04` §五 的表里漏了，补登记见
+`IMPLEMENTATION-NOTES.md`。
 
-鉴权只用 `client_token`，与 `/ws/v1/client` 注册同一个值。bundle 固定 full 模式：
-不写 delta 占位实现，delta 生成与 full 降级留给 P3-05（`specs/R3-P3.md` §1）。
+鉴权只用 `client_token`，与 `/ws/v1/client` 注册同一个值。manifest 的 delta/full
+判定与 bundle 的增量生成、full 降级、包校验全部委托 `BundleService`（P3-05）。
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
-import io
-import json
-import zipfile
-from collections.abc import Mapping
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -28,9 +25,9 @@ from coglink.center.http import (
     request_id_of,
 )
 from coglink.center.knowledge.auth import ClientTokenAuthenticator
+from coglink.center.knowledge.bundle import BundleService, change_wire
 from coglink.center.knowledge.draft import DraftService
 from coglink.center.knowledge.release import (
-    FileChange,
     ReleaseManifest,
     ReleaseRecord,
     ReleaseService,
@@ -51,13 +48,12 @@ from coglink.protocol.routes import (
     KB_CURRENT_PATH,
     KB_MANIFEST_PATH,
     KB_NODE_APPLIED_PATH,
+    KB_NODE_STATUS_PATH,
     KB_SUBMISSION_DETAIL_PATH,
     KB_SUBMISSIONS_PATH,
 )
 
 __all__ = ["build_kb_router"]
-
-_JSON_SEPARATORS = (",", ":")
 _MIN_CLIENT_MAJOR = 1
 
 
@@ -66,7 +62,7 @@ def build_kb_router(
     forward_writer: SingleWriter,
     knowledge: CenterKnowledge,
 ) -> APIRouter:
-    """装配 7 条同步路由；路径全部取自 `protocol.routes` 的常量。"""
+    """装配 8 条同步路由；路径全部取自 `protocol.routes` 的常量。"""
     release = ReleaseService(writer)
     draft = DraftService(writer, release)
     submissions = SubmissionService(
@@ -77,6 +73,12 @@ def build_kb_router(
         max_files=knowledge.max_submission_files,
     )
     sync = NodeSyncService(writer)
+    bundle = BundleService(
+        release,
+        sync,
+        max_bundle_mb=knowledge.max_bundle_mb,
+        max_files=knowledge.max_files,
+    )
     authenticator = ClientTokenAuthenticator(forward_writer)
     router = APIRouter()
 
@@ -105,27 +107,21 @@ def build_kb_router(
         request_id = request_id_of(request)
         try:
             await authenticator.authenticate(request.headers.get("authorization"))
-            manifest = await release.get_manifest(version)
-            if from_version is None:
-                return json_response(
-                    _full_manifest_wire(manifest), status_code=200, request_id=request_id
-                )
-            try:
-                changes = await release.diff(from_version, version)
-            except CogLinkError as exc:
-                if exc.code is not ErrorCode.E_KB_VERSION_NOT_FOUND:
-                    raise
-                payload = _full_manifest_wire(manifest)
-                payload["from_version"] = from_version
-                payload["reason"] = "base_unavailable"
+            plan = await bundle.plan(version, from_version)
+            if plan.mode == "full":
+                payload = _full_manifest_wire(plan.manifest)
+                if plan.from_version is not None:
+                    payload["from_version"] = plan.from_version
+                if plan.reason is not None:
+                    payload["reason"] = plan.reason
                 return json_response(payload, status_code=200, request_id=request_id)
             return json_response(
                 {
-                    "from_version": from_version,
-                    "to_version": version,
+                    "from_version": plan.from_version,
+                    "to_version": plan.to_version,
                     "mode": "delta",
-                    "manifest_md5": manifest.manifest_md5,
-                    "changes": [_change_wire(item) for item in changes],
+                    "manifest_md5": plan.manifest.manifest_md5,
+                    "changes": [change_wire(item) for item in plan.changes],
                 },
                 status_code=200,
                 request_id=request_id,
@@ -142,22 +138,28 @@ def build_kb_router(
         request_id = request_id_of(request)
         try:
             identity = await authenticator.authenticate(request.headers.get("authorization"))
-            manifest = await release.get_manifest(version)
             started = utc_now()
-            payload = await _full_bundle(release, manifest, from_version=from_version)
+            built = await bundle.build(version, from_version)
             duration_ms = max(0, int((utc_now() - started).total_seconds() * 1000))
             await sync.record_download(
                 node_id=identity.node_id,
                 request_id=request_id,
-                from_version=from_version,
-                to_version=version,
-                bytes_downloaded=len(payload),
+                from_version=built.from_version,
+                to_version=built.to_version,
+                bytes_downloaded=len(built.payload),
                 duration_ms=duration_ms,
+                mode=built.mode,
             )
             return Response(
-                content=payload,
+                content=built.payload,
                 media_type="application/zip",
-                headers={"X-Request-ID": request_id},
+                headers={
+                    "X-Request-ID": request_id,
+                    "X-Bundle-MD5": built.bundle_md5,
+                    "X-Bundle-Mode": built.mode,
+                    "X-Bundle-Version": built.to_version,
+                    "X-Manifest-MD5": built.manifest_md5,
+                },
             )
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)
@@ -211,6 +213,18 @@ def build_kb_router(
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)
 
+    @router.get(KB_NODE_STATUS_PATH)
+    async def get_node_status(node_id: str, request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            identity = await authenticator.authenticate(
+                request.headers.get("authorization"), node_id=node_id
+            )
+            status = await sync.status(identity.node_id)
+            return json_response(status.to_wire(), status_code=200, request_id=request_id)
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
     @router.post(KB_NODE_APPLIED_PATH)
     async def report_applied(node_id: str, request: Request) -> JSONResponse:
         request_id = request_id_of(request)
@@ -228,7 +242,11 @@ def build_kb_router(
                     "version 必须是 V<major>.<minor>",
                     details={"field": "version"},
                 ) from exc
-            payload = await sync.report_applied(node_id=identity.node_id, version=version)
+            payload = await sync.report_applied(
+                node_id=identity.node_id,
+                version=version,
+                request_id=request_id,
+            )
             return json_response(payload, status_code=200, request_id=request_id)
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)
@@ -261,55 +279,6 @@ def _full_manifest_wire(manifest: ReleaseManifest) -> dict[str, object]:
             {"path": item.path, "md5": item.md5, "size": item.size} for item in manifest.files
         ],
     }
-
-
-def _change_wire(item: FileChange) -> dict[str, object]:
-    payload: dict[str, object] = {"path": item.path, "action": item.action}
-    if item.md5 is not None:
-        payload["md5"] = item.md5
-    if item.size is not None:
-        payload["size"] = item.size
-    return payload
-
-
-async def _full_bundle(
-    release: ReleaseService,
-    manifest: ReleaseManifest,
-    *,
-    from_version: str | None,
-) -> bytes:
-    """生成 full 包：目标完整 manifest + changes(全 add) + 每个文件正文。"""
-    manifest_payload = {
-        "version": manifest.version,
-        "manifest_md5": manifest.manifest_md5,
-        "files": [
-            {"path": item.path, "md5": item.md5, "size": item.size} for item in manifest.files
-        ],
-    }
-    changes_payload = {
-        "from_version": from_version,
-        "to_version": manifest.version,
-        "mode": "full",
-        "manifest_md5": manifest.manifest_md5,
-        "changes": [
-            {"path": item.path, "action": "add", "md5": item.md5, "size": item.size}
-            for item in manifest.files
-        ],
-    }
-
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("manifest.json", _compact_json(manifest_payload))
-        archive.writestr("changes.json", _compact_json(changes_payload))
-        for item in manifest.files:
-            archive.writestr(f"files/{item.path}", await release.blob_content(item.md5))
-    return buffer.getvalue()
-
-
-def _compact_json(payload: Mapping[str, object]) -> bytes:
-    return json.dumps(
-        payload, sort_keys=True, separators=_JSON_SEPARATORS, ensure_ascii=False
-    ).encode("utf-8")
 
 
 # ---------------------------------------------------------------- 请求解析
