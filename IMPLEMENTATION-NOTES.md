@@ -1316,3 +1316,83 @@ client）：发起一条 20s 才出结论的任务 → 停掉 center（同端口
     支持它，但本批的 SUB-001~007 没有对应判据，且新增幂等表会改动 11 §3.3 的固定 schema；
     当前重复提交会得到一份新提交并带 `duplicates` 标记，不会误合并。留待 P4 管理面或后续
     单独裁定。
+
+## 二十九、R3-P3 / P3-05、P3-06：增量包、full 降级与分发状态
+
+### 二十九.1 `GET /api/v1/kb/submissions` 的补登记（第 8 条路由）
+
+`04` §五 的表只列了 7 条 local-client 同步路由，但 `03` §4.2 的只读提交工具表与
+`10` §3.2 的 `sync_list_submissions` 行都要求「默认 pending / all / 分页 / 只返回本节点
+提交 / `pending_total` 正确」。这需要一个「按节点列出提交」的 HTTP 面，`04` §五 漏了
+`GET /api/v1/kb/submissions`（与 `POST` 同路径、不同方法）。
+
+- **依据**：`03` §4.2 `sync_list_submissions`（收 `{items,next_cursor,pending_total}`）、
+  `10` §3.2 的 SUB-003 场景列、`11` §6.3/§7 的提交查询形状。
+- **为什么不能去掉**：去掉 `GET submissions` 后，`sync_list_submissions` 没有可调用的
+  list 端点，`pending_total` 也无处计算；`sync_get_submission` 只能按 id 逐个取，无法完成
+  「列出本节点待审提交」这一步，SUB-003 不可实现。
+- **性质**：这是 `04` §五 **表格遗漏的补登记**，不是新契约。路由路径、方法、鉴权与响应
+  形状均来自上述既有条款；`specs/` 未改动。
+
+### 二十九.2 P3-05 的 mode 判定与包校验
+
+1. **`mode=full` 的三条触发**按 `specs/R3-P3.md` §2 注 7 落实在
+   `center/knowledge/bundle.py::BundleService.plan/build`：
+   - `from` 不在 `kb_release` → `reason=base_unavailable`；
+   - delta 变更文件数 `* 2 >` 目标文件数（严格大于 50%）→ `reason=delta_too_large`；
+   - 生成的 delta 包字节数 `> max_bundle_mb` → 重建完整包，`reason=bundle_too_large`。
+   `manifest?from=` 只适用前两条（不需要先生成包）；`bundle?from=` 三条都适用。
+   `from` 缺省（没有 `from` 参数）固定 full，不参与 50% 判定。
+2. **不新增配置键**：解压后总大小上限默认为 `knowledge.max_bundle_mb`，文件数上限用
+   `knowledge.max_files`。`BundleService` 的构造参数只接受这三个值的注入，供测试缩小限额，
+   没有新的 YAML/env 键。
+3. **包内结构**沿用 `11` §5.2：`manifest.json`（目标完整清单）、`changes.json`
+   （`from_version/to_version/mode/manifest_md5/changes`）、`files/<path>`（仅
+   add/modify）。完整包把全部文件标成 `add`，与 P3-04 的 full 形状一致。
+4. **包 MD5 走响应头**：`X-Bundle-MD5`、`X-Bundle-Mode`、`X-Bundle-Version`、
+   `X-Manifest-MD5`。`04` §五 要求包内「至少包含包 MD5」，但把 ZIP 自身哈希写进 ZIP
+   会自指；因此包哈希与目标版本通过响应头回传，ZIP 内仍保留 manifest 与每文件 MD5。
+5. **校验入口**是 `verify_bundle` / `BundleService.verify`：先查路径与限额，再解析
+   manifest/changes，再逐文件验证。任何一步失败都抛错、不返回部分结果；P3-09 的原子
+   切换只消费成功返回值，因此 KB-008/009 的「不得部分切换」由「无中间结果」保证。
+6. **错误码与 `details.reason`**（注 7 + SEC-006）：
+   - `E_INVALID_PATH`：`traversal` / `absolute` / `nul` / `backslash` / `duplicate` /
+     `symlink` / `unexpected_entry` / `empty` / `segment`；
+   - `E_PAYLOAD_TOO_LARGE`：`bundle_size` / `file_count` / `unpacked_size`；
+   - `E_KB_HASH_MISMATCH`：`package_md5` / `zip_corrupt` / `missing_metadata` /
+     `manifest_json` / `manifest_md5` / `changes_json` / `changes_mismatch` /
+     `file_size` / `file_md5` / `to_version` / `from_version`。
+7. **安全告警落点**：`BundleService.verify_download` 在失败时写一行
+   `kb_sync_event(kind='download', status='failed', error_code=...)`；成功时写
+   `status='ok'` 并带真实 `mode`。`kb_sync_event` 没有详情列，`details.reason` 只出现在
+   错误对象里；表内保留 `request_id`、`from_version`、`to_version`、`bytes`、`duration_ms`，
+   足以按 `request_id` 与日志串联。
+8. **已知限制**：完整包超过 `max_bundle_mb` 时仍会返回。注 7 只用该阈值触发「delta → full
+   降级」，没有规定 full 也超限时怎么办；若直接拒绝，首次同步永远无法完成。客户端
+   （P3-09）仍应按 `max_bundle_mb` 做下载上限，届时可在客户端侧明确失败，而不是在 center
+   生成阶段制造一个无法自愈的版本。
+
+### 二十九.3 P3-06 的分发状态与失败留痕
+
+1. **`GET /api/v1/kb/nodes/{node_id}/status`** 只允许 `client_token` 且 `node_id` 必须与
+   token 对应（与 `POST applied` 同一鉴权路径）。返回字段：
+   `node_id`、`applied_version`、`latest_version`、`update_available`、`last_status`、
+   `last_check_at`、`last_sync_at`、`last_error_code`、`last_error`、
+   `bytes_downloaded`、`duration_ms`。
+   `update_available` 用 `kb.version.version_key` 的 `(major, minor)` 比较，不使用字符串比较。
+2. **下载成功**写 `kb_sync_event(kind='download', status='ok')`，并把
+   `kb_node_applied.last_status` 置为 `pending`；`applied_version` / `last_sync_at` 不动，
+   这样状态里能看出「已下载、待切换」。
+3. **下载失败与 applied 失败都留痕**：`NodeSyncService.record_failure` 写
+   `kb_sync_event(kind='download'|'apply', status='failed', error_code=...)`，并更新
+   `kb_node_applied.last_status='failed'`、`last_error_code`。失败**不清空**最近一次成功的
+   `applied_version` / `last_sync_at`；节点重新成功后 `last_error_code` 清空，历史失败仍可
+   从 `kb_sync_event` 查到。
+4. **applied 校验失败**（没有下载记录、上报版本与最近下载目标不符）由 `report_applied`
+   捕获 `CogLinkError` 后在新写事务里调用 `record_failure`：原校验事务已经回滚，若在同一
+   事务里写告警会一并回滚。
+5. **未知节点**查询返回空状态（`applied_version=null`、`last_status=null`），不返回 404。
+   节点身份由 `client_token` 决定；`kb_node_applied` 行只在首次下载/上报时懒创建，
+   查询本身不写库。
+6. **HTTP 面范围**：本轮只注册 `status` 这一条读取路由；`GET /api/v1/admin/kb/nodes`
+   等 Admin 分发列表仍按 `specs/R3-P3.md` §4.1 留到 P4。
