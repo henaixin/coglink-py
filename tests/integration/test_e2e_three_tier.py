@@ -119,23 +119,43 @@ def client_config(
     )
 
 
-def _write_client_config(path: Path, ws_url: str, state_dir: Path) -> None:
+def _write_client_config(
+    path: Path,
+    ws_url: str,
+    state_dir: Path,
+    *,
+    api_url: str = "https://coglink.test",
+    reconnect_min_ms: int | None = None,
+    reconnect_max_ms: int | None = None,
+    workspace: Path | None = None,
+) -> None:
     """写一份**真配置文件**给子进程用（`coglink-client mcp --config <这个文件>`）。
 
     JSON 是 YAML 的子集，所以直接 `json.dumps` 就够了，不必手拼缩进——手拼的 YAML
     一旦对不齐，症状是子进程读配置失败，而报错出现在另一个进程里，很难查。
     """
     state_dir.mkdir(parents=True, exist_ok=True)
+    center: dict[str, object] = {
+        "ws_url": ws_url,
+        "api_url": api_url,
+        "tls_verify": False,
+    }
+    if reconnect_min_ms is not None:
+        center["reconnect_min_ms"] = reconnect_min_ms
+    if reconnect_max_ms is not None:
+        center["reconnect_max_ms"] = reconnect_max_ms
+    knowledge: dict[str, object] = {
+        "node_id": CLIENT_ID,
+        "state_dir": state_dir.as_posix(),
+    }
+    if workspace is not None:
+        knowledge["workspace"] = workspace.as_posix()
     payload = {
         "version": 1,
         "client": {"id": CLIENT_ID, "name": "e2e-client"},
-        "center": {
-            "ws_url": ws_url,
-            "api_url": "https://coglink.test",
-            "tls_verify": False,
-        },
+        "center": center,
         "credentials": {"token_store": "inline", "token": CLIENT_TOKEN},
-        "knowledge": {"node_id": CLIENT_ID, "state_dir": state_dir.as_posix()},
+        "knowledge": knowledge,
         "logging": {"file": (state_dir / "client.log").as_posix()},
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -858,3 +878,90 @@ async def test_e2e_8_formal_mcp_entry_serves_ljb_tools(tmp_path: Path) -> None:
                 assert call_payload["outcome"] == "succeeded", f"任务未成功：{call_payload}"
         finally:
             listener.close()
+
+
+async def test_e2e_9_offline_mcp_entry_serves_kb_and_recovers_sync(
+    tmp_path: Path,
+) -> None:
+    """F-A：center 不在时 `coglink-client mcp` 仍要起来，`kb_*` 可用、`sync_*` 降级。
+
+    这是 R3 的架构分水岭（§2 注 6 / `07` §三）：`kb_*` 必须脱网独立工作。
+    用例走**真入口**（真子进程 + 真 MCP stdio 客户端），不绕过 `_serve()`：
+
+    1. center 未启动时拉起 client，断言 `tools/list` 有 17 个工具；
+    2. `kb_reindex` + `kb_search` 正常命中本地文档；
+    3. `sync_status` 不失败，报 `center_unreachable`；
+    4. 再启动 center，断言 `sync_status` 恢复（不再报不可达）。
+    """
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    _seed_principals(tmp_path / "forward.db")
+    Database(
+        path=tmp_path / "admin.db", migrations_dir=default_migrations_dir("center_admin")
+    ).migrate()
+
+    center = _Center(tmp_path)
+    port = center.base_ws.rsplit(":", 1)[1]
+    state_dir = tmp_path / "client-9"
+    workspace = tmp_path / "workspace-9"
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "offline.md").write_text("离线板卡说明。\n", encoding="utf-8")
+    config_path = tmp_path / "mcp-client-offline.json"
+    _write_client_config(
+        config_path,
+        f"{center.base_ws}/ws/v1/client",
+        state_dir,
+        api_url=f"http://127.0.0.1:{port}/api/v1",
+        reconnect_min_ms=200,
+        reconnect_max_ms=1000,
+        workspace=workspace,
+    )
+
+    try:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "coglink.client", "mcp", "--config", str(config_path)],
+        )
+        async with (
+            stdio_client(params) as (read, write),
+            ClientSession(read, write) as session,
+        ):
+            await asyncio.wait_for(session.initialize(), timeout=E2E_TIMEOUT_S)
+            listed = await session.list_tools()
+            assert len(listed.tools) == 17, (
+                f"离线启动的工具面应为 17 个，实际 {len(listed.tools)}："
+                f"{sorted(tool.name for tool in listed.tools)}"
+            )
+
+            reindexed = await session.call_tool("kb_reindex", {})
+            assert reindexed.is_error is False, reindexed.content[0].text  # type: ignore[union-attr]
+
+            searched = await session.call_tool("kb_search", {"query": "离线板卡"})
+            search_text = searched.content[0].text  # type: ignore[union-attr]
+            assert searched.is_error is False, f"离线 kb_search 失败：{search_text}"
+            assert json.loads(search_text)["rows"], "离线检索必须能用本地索引"
+
+            status = await session.call_tool("sync_status", {})
+            status_text = status.content[0].text  # type: ignore[union-attr]
+            assert status.is_error is False, f"sync_status 不得失败：{status_text}"
+            assert json.loads(status_text)["blocked_reason"] == "center_unreachable"
+
+            # 再起 center：同步状态必须从「不可达」恢复到真实业务结论。
+            await center.start()
+            deadline = asyncio.get_running_loop().time() + E2E_TIMEOUT_S
+            while True:
+                recovered = await session.call_tool("sync_status", {})
+                payload = json.loads(recovered.content[0].text)  # type: ignore[union-attr]
+                if recovered.is_error is False and payload.get("blocked_reason") != (
+                    "center_unreachable"
+                ):
+                    break
+                if asyncio.get_running_loop().time() > deadline:
+                    raise AssertionError(
+                        "center 启动后 sync_status 未恢复："
+                        f"is_error={recovered.is_error} payload={payload}"
+                    )
+                await asyncio.sleep(0.2)
+    finally:
+        await center.stop()

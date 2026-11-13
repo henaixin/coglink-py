@@ -80,29 +80,50 @@ class ClientRuntimeError(Exception):
         self.error = error
 
 
+class _DetachedSocket:
+    """尚未连上 center 时的占位 socket。
+
+    `ClientWs` 需要一个可发送/接收的对象；离线启动时没有真实连接，但 `kb_*` 必须
+    照常可用。任何试图收发帧的路径都按「连接已断开」失败（`ws.closed` 也会被置位、
+    提前拦住），不会伪装成一条活连接。
+    """
+
+    def send_json(self, payload: object) -> None:
+        raise ClientConnectionError(_closed_error())
+
+    async def receive_json(self) -> dict[str, object]:
+        raise ClientConnectionError(_closed_error())
+
+    async def aclose(self) -> None:
+        return None
+
+
 class ClientRuntime:
-    """一条已注册的控制端连接 + 它的工具面。
+    """一条已注册（或正在重连）的控制端连接 + 它的工具面。
 
     生命周期由调用方管理：`start()` → 用 `tools` → `close()`。
-    断线不影响 `tools` 的可用性：期间的调用会拿到可重试的 `E_TASK_NOT_STARTED`。
+    **`start()` 不要求 center 可达**：初始连接失败时连接状态标为断开，后台守护按
+    有上限的指数退避继续重连，`kb_*` 与本地状态照常可用。
     """
 
     def __init__(
         self,
         config: ClientConfig,
         *,
-        socket: ClosableFrameSocket,
+        socket: ClosableFrameSocket | None,
         writer: SingleWriter,
         connector: SocketConnector | None = None,
     ) -> None:
         self.config = config
+        #: `None` 表示「初始连接没建立」——`connect()` 会在 center 不可达时这样构造，
+        #: 由连接守护在后台重连。只有测试手工装配时才没有 connector。
         self._socket = socket
-        #: `None` 表示「这条连接断了就断了」——只有测试手工装配时会这样；
-        #: `connect()` 一定给出 connector，进程内断线必然重连。
         self._connector = connector
         store = LocalTaskStore(writer)
         self.waiter = TaskWaiter(store)
-        self.ws = ClientWs(socket=socket, waiter=self.waiter)
+        self.ws = ClientWs(
+            socket=socket if socket is not None else _DetachedSocket(), waiter=self.waiter
+        )
         #: `conn_id → 等待中的 connect_response`。`connect_response` 帧按 `conn_id`
         #: 配对（`05` §4.1），与任务那条路径（按 `request_id`）不同的键，所以单开一张表。
         self._conn_waits: dict[str, asyncio.Future[dict[str, object]]] = {}
@@ -121,11 +142,18 @@ class ClientRuntime:
     # ---------------------------------------------------------------- 生命周期
 
     async def start(self) -> None:
-        """注册并把连接守护挂起来。注册失败直接抛，不带着半死连接继续。
+        """注册并把连接守护挂起来。
+
+        **初始连接失败不是启动失败**：没有 socket 时把连接状态标为断开，仍返回并启动
+        后台重连（`specs/R3-P3.md` §2 注 6 / `07` §三 的架构分水岭）。有 socket 时按
+        原路径完成一次 `register`；注册失败仍直接抛，避免带着错误凭据静默运行。
 
         之后的重连（含重新注册）由守护自己做，调用方不必操心。
         """
-        await self._register()
+        if self._socket is None:
+            self.ws.mark_closed()
+        else:
+            await self._register()
         self._supervisor = asyncio.create_task(self._supervise(), name="coglink-client-connection")
 
     async def _register(self) -> None:
@@ -153,12 +181,13 @@ class ClientRuntime:
     async def _supervise(self) -> None:
         """读循环 + 断线收敛 + 有上限的指数退避重连（`05` §七 第 6 条）。"""
         while True:
-            try:
-                await self._read_loop()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - 断开是常态，不该让守护退出
-                logger.warning("控制端读循环结束（连接已断开）", detail=str(exc))
+            if not self.ws.closed:
+                try:
+                    await self._read_loop()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 断开是常态，不该让守护退出
+                    logger.warning("控制端读循环结束（连接已断开）", detail=str(exc))
             await self._after_disconnect()
             if self._connector is None or self._closing:
                 return
@@ -444,8 +473,10 @@ def _closed_error() -> ErrorObject:
     )
 
 
-async def _close_quietly(socket: ClosableFrameSocket) -> None:
-    """关掉一条连接，失败不打断调用方（对端可能已经没了）。"""
+async def _close_quietly(socket: ClosableFrameSocket | None) -> None:
+    """关掉一条连接，失败不打断调用方（对端可能已经没了）。`None` 是离线启动的常态。"""
+    if socket is None:
+        return
     try:
         await socket.aclose()
     except Exception:  # noqa: BLE001 - 关不掉的连接不值得让重连/退出失败
@@ -490,7 +521,13 @@ async def _open_socket(config: ClientConfig) -> ClosableFrameSocket:
 
 
 async def connect(config: ClientConfig) -> tuple[ClientRuntime, SingleWriter]:
-    """建一条已注册的连接，返回运行时与写者（调用方负责关）。"""
+    """建一条控制端连接，返回运行时与写者（调用方负责关）。
+
+    **center 不可达不阻塞启动**：首次 `_open_socket` 失败时仍构造运行时（`socket=None`、
+    `ws.closed=True`），由连接守护在后台按退避重连。`kb_*` 只读本地，因此离线时照常
+    可用；`sync_*` 通过 HTTP 自己判断可达性并返回可读错误。这样 MCP 服务不会因为
+    center 暂时停掉就起不来（R3 架构分水岭）。
+    """
     from pathlib import Path
 
     from coglink.common.db import Database
@@ -502,7 +539,19 @@ async def connect(config: ClientConfig) -> tuple[ClientRuntime, SingleWriter]:
     writer = SingleWriter(database, name="coglink-client-tasks")
     await writer.start()
 
-    socket = await _open_socket(config)
+    socket: ClosableFrameSocket | None
+    try:
+        socket = await _open_socket(config)
+    except asyncio.CancelledError:
+        await writer.close()
+        raise
+    except Exception as exc:  # noqa: BLE001 - 任何连接层失败都只意味着「暂时离线」
+        logger.warning(
+            "初始连接 center 失败，控制端继续启动并在后台重连",
+            detail=str(exc),
+            ws_url=config.center.ws_url,
+        )
+        socket = None
     # 重连复用同一条装配路径：ssl 判定、超时、ping 策略都只有一份实现。
     runtime = ClientRuntime(
         config,
