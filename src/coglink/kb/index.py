@@ -23,6 +23,7 @@ from coglink.kb.tokenizer import build_match_query, tokenize_for_index
 from coglink.protocol.errors import ErrorCode
 
 __all__ = [
+    "INDEX_SCHEMA",
     "IndexDocument",
     "IndexStatus",
     "KnowledgeIndex",
@@ -37,7 +38,8 @@ _FTS_DDL: Final = (
     "CREATE VIRTUAL TABLE kb_fts USING fts5("
     "doc_id UNINDEXED, path, title, body_tokens, tokenize = 'unicode61')"
 )
-_INDEX_SCHEMA = "fts5-unicode61-bigram"
+#: `kb_reindex` 的 `index_schema` 回执值；与建表语句里的分词器保持一致。
+INDEX_SCHEMA: Final = "fts5-unicode61-bigram"
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +170,7 @@ class KnowledgeIndex:
                 for item in prepared:
                     _insert(conn, item)
                 _write_meta(conn, "last_rebuild_at", utc_now_rfc3339())
-                _write_meta(conn, "tokenizer", _INDEX_SCHEMA)
+                _write_meta(conn, "tokenizer", INDEX_SCHEMA)
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
