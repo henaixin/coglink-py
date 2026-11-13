@@ -27,6 +27,7 @@ from coglink.center.forward.tasks import TaskManager
 from coglink.center.forward.watchdog import Watchdog
 from coglink.center.forward.ws import build_router
 from coglink.center.http import error_response, params_error, request_id_of
+from coglink.center.knowledge.api import build_kb_router
 from coglink.center.runtime import CenterRuntime
 from coglink.common.config import CenterConfig
 from coglink.common.log import bind_context
@@ -129,4 +130,12 @@ def create_app(config: CenterConfig) -> FastAPI:
     )
     # P2-08：两条只读任务查询。鉴权复用同一个 AdminAuthenticator。
     app.include_router(build_tasks_router(AdminAuthenticator(runtime.admin_writer), task_audit))
+    # P3-04：7 条 local-client 同步路由，独立用 client_token 鉴权（不碰 admin/edge 入口）。
+    app.include_router(
+        build_kb_router(
+            runtime.knowledge_writer,
+            runtime.forward_writer,
+            config.knowledge,
+        )
+    )
     return app

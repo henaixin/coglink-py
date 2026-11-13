@@ -26,14 +26,25 @@ class Route:
 
 
 #: `04` §五 local-client 同步 HTTP API（7 条）
+#: P3-04 实现 7 条；`nodes/{node_id}/status` 的读取面留给 P3-06，因此这里保留常量但
+#: 本批不注册 handler。`GET submissions` 是提交列表（P3-12 的只读工具复用同一形状）。
+KB_CURRENT_PATH = "/api/v1/kb/releases/current"
+KB_MANIFEST_PATH = "/api/v1/kb/releases/{version}/manifest"
+KB_BUNDLE_PATH = "/api/v1/kb/releases/{version}/bundle"
+KB_SUBMISSIONS_PATH = "/api/v1/kb/submissions"
+KB_SUBMISSION_DETAIL_PATH = "/api/v1/kb/submissions/{id}"
+KB_NODE_STATUS_PATH = "/api/v1/kb/nodes/{node_id}/status"
+KB_NODE_APPLIED_PATH = "/api/v1/kb/nodes/{node_id}/applied"
+
 _KB_ROUTES: tuple[Route, ...] = (
-    Route(HttpMethod.GET, "/api/v1/kb/releases/current"),
-    Route(HttpMethod.GET, "/api/v1/kb/releases/{version}/manifest"),
-    Route(HttpMethod.GET, "/api/v1/kb/releases/{version}/bundle"),
-    Route(HttpMethod.POST, "/api/v1/kb/submissions"),
-    Route(HttpMethod.GET, "/api/v1/kb/submissions/{id}"),
-    Route(HttpMethod.GET, "/api/v1/kb/nodes/{node_id}/status"),
-    Route(HttpMethod.POST, "/api/v1/kb/nodes/{node_id}/applied"),
+    Route(HttpMethod.GET, KB_CURRENT_PATH),
+    Route(HttpMethod.GET, KB_MANIFEST_PATH),
+    Route(HttpMethod.GET, KB_BUNDLE_PATH),
+    Route(HttpMethod.POST, KB_SUBMISSIONS_PATH),
+    Route(HttpMethod.GET, KB_SUBMISSIONS_PATH),
+    Route(HttpMethod.GET, KB_SUBMISSION_DETAIL_PATH),
+    Route(HttpMethod.GET, KB_NODE_STATUS_PATH),
+    Route(HttpMethod.POST, KB_NODE_APPLIED_PATH),
 )
 
 #: `05` §3.1.1 设备登记（不经过 MCP，只认内置 edge_token）
