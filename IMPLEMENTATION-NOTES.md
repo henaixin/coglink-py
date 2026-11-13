@@ -1252,3 +1252,27 @@ client）：发起一条 20s 才出结论的任务 → 停掉 center（同端口
 没装包用 `python -m coglink.center|edge|client`。并写明「`.venv` 里没有 `coglink-*`
 是因为这个 venv 没装过本包（也没有 pip），不是 `pyproject.toml` 的问题」。
 顺带修正端到端示例里的入参名：`ljb_call` 的第二个参数叫 `args`，不是 `params`。
+
+## 二十七、R3-P3 / P3-01、P3-02：发布事务与版本规则
+
+1. **版本模块落在 `coglink/kb/version.py`**，不放在 `center/`：同一套 `V<major>.<minor>`
+   既被 center 的发布事务分配，也会被 local-client 的 `sync_status`/镜像比较复用。
+   只接受两段十进制、拒绝前导零（`V01.0` 与 `V1.0` 不能成为两个版本）；分配规则是
+   `current.minor + 1`，空库固定 `V1.0`，`major` 不自动提升。
+2. **发布事务先取草稿快照、再进 `BEGIN IMMEDIATE`**。快照在事务外读，是为了让两个
+   基于同一 base 的并发发布都拿到旧基线；进入事务后重新读取当前最大版本并比对，
+   后提交的一方得到 `E_KB_BASE_VERSION_CONFLICT`（KB-005）。版本分配与清单写入在
+   同一事务内完成，失败不占号（KB-004）。
+3. **每个 release 存完整清单**，不是 changes；base 清单 + 草稿 add/modify/delete 得出
+   目标清单。`manifest_md5` 只对 `files` 数组的规范 JSON 计算（key 排序、紧凑、UTF-8），
+   不含 `version`，与 `11` §5.1 一致。
+4. **发布清空草稿时只删除快照里的行**（path/action/blob_md5/size 四项都匹配）。
+   快照之后到达的草稿改动保留，避免「发布同时编辑」丢内容（PUB-003）；没有剩余行时
+   `revision` 重置为 1，有剩余行时保留编辑者已经加过的 revision。
+5. **`kb_draft` 单例行由发布事务兜底创建**（`INSERT ... ON CONFLICT DO NOTHING`）。
+   正常入口仍由 P3-03 维护草稿；这里只是让空库首发不依赖「草稿行一定先存在」。
+6. **`CenterRuntime` 增加 `knowledge_writer`**。`04` §8.5 要求逐库单写者；knowledge 的
+   发布事务不能借 forward 的队列，否则知识库写入会阻塞任务面。
+7. **测试造草稿的方式**：P3-01 只交付发布事务，草稿状态机属 P3-03；集成测试用夹具
+   直接落 `kb_draft` / `kb_draft_file` 行，`kb_blob` 仍经 `ReleaseService.store_blob`
+   写入，保证测的是真实 blob 去重与引用关系。
