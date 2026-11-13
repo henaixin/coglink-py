@@ -1468,3 +1468,30 @@ client）：发起一条 20s 才出结论的任务 → 停掉 center（同端口
    哈希从版本目录的完成标记读取；`MirrorStore.apply_bundle` 只消费已下载的字节，HTTP
    下载与 `applied` 上报归 P3-12；索引与镜像的联动（切换成功后重建）归 P3-11/P3-12
    的编排层，本包不跨层写 index.db。
+
+## 三十一、R3-P3 / P3-10：工作区快照与提交基线
+
+1. **快照严格复用 P3-07 的扫描口径**：`take_snapshot` 调用 `scan_workspace`，只收
+   `.md` 与受支持附件，忽略隐藏文件/目录、`.DS_Store`、`*.tmp`、`*.swp` 与
+   `ignore_file`（配置键 `knowledge.ignore_file`，默认 `.coglinkignore`）。快照条目是
+   `path / md5 / size`，按路径 UTF-8 字节排序；`taken_at` 为 RFC 3339 毫秒串。扫描的
+   `truncated` 原样带进快照，超过 20,000 个文件或 2 GB 时不静默截断。
+2. **差异只看「路径 + MD5」**：`diff_snapshot` 产出 added/modified/deleted，`touch`
+   不产生变化，改一个字节一定产生变化。`03` §3.4.1 允许用 `(size, mtime_ns)` 做
+   「跳过重哈希」的缓存键，但本包落盘的基线只有「路径 → MD5」（照 `11` §3.4 的
+   `submit-baseline.json` 形状），没有时间戳可复用，因此每次快照都会全量重哈希；
+   这是已知限制，等基线形状需要扩字段时再补缓存。
+3. **基线文件**是 `state_dir/submit-baseline.json`：
+   `{"baseline_at": "<RFC3339>", "files": {"<path>": "<md5>"}}`。文件不存在、JSON 损坏
+   或形状不对时一律按空集处理——空集会让门禁先要求提交，方向是安全的；写入用同目录
+   临时文件 + `os.replace`，失败不留下半个基线。
+4. **更新只碰本次提交的文件**：`update_baseline(submitted=路径→提交时MD5, deleted=[...])`
+   在旧基线上合并，未提交的条目原样保留；同一路径同时出现在两处时删除优先。两者都为空
+   时直接返回原基线（时间戳不动）。提交被 rejected 时调用方不得调用本函数，基线因此
+   自然不回滚。
+5. **首次同步只提供判据**：`first_sync_blocked(local_version, snapshot)` 在
+   `local_version is None` 且工作区非空时返回 True（§2 注 5）；它不抛
+   `E_KB_UNCOMMITTED`，也不改 `sync_download` 的任何路径，门禁与下载编排归 P3-13。
+6. **已知限制**：基线写入没有跨进程锁，依赖 P3-12/P3-13 的调用编排保证单写者；
+   `truncated=true` 的快照可能把未扫到的文件误判为 deleted，P3-13 必须先看该标记再
+   决定是否把差异当作未提交增量。
