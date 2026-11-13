@@ -131,11 +131,15 @@ class SubmissionReceipt:
 class SubmissionPage:
     submissions: tuple[Submission, ...]
     next_cursor: str | None
+    #: 全局 pending 提交数（不限于本节点）。`sync_list_submissions` 的
+    #: `pending_total` 直接取这个值；页面不因此能读到别人的正文。
+    pending_total: int = 0
 
     def to_wire(self) -> dict[str, object]:
         return {
             "submissions": [item.to_wire() for item in self.submissions],
             "next_cursor": self.next_cursor,
+            "pending_total": self.pending_total,
         }
 
 
@@ -357,10 +361,17 @@ class SubmissionService:
             ).fetchall()
             ids = [cast(str, row["submission_id"]) for row in rows]
             page = ids[:limit]
-            next_cursor = ids[limit] if len(ids) > limit else None
+            # 游标指向**本页最后一条**：下一页的查询是「早于游标」。
+            # 指向 `ids[limit]` 会把下一条本身也排除掉，正好丢一页边界。
+            next_cursor = page[-1] if len(ids) > limit else None
+            pending_row = conn.execute(
+                "SELECT COUNT(*) FROM kb_submission WHERE status = 'pending'"
+            ).fetchone()
+            pending_total = 0 if pending_row is None else int(pending_row[0])
             return SubmissionPage(
                 submissions=tuple(self._load(conn, item) for item in page),
                 next_cursor=next_cursor,
+                pending_total=pending_total,
             )
 
         return cast(SubmissionPage, await self._writer.transaction(read))

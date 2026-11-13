@@ -22,11 +22,18 @@ __all__ = [
 ]
 
 
-def tool_error(code: ErrorCode, message: str, *, hint: str | None = None) -> dict[str, object]:
+def tool_error(
+    code: ErrorCode,
+    message: str,
+    *,
+    hint: str | None = None,
+    details: dict[str, object] | None = None,
+) -> dict[str, object]:
     """工具失败的统一形状：`{"error": {…}}`（`03` §1.2）。
 
     `retryable` 由码表决定，不在这里手填——手填迟早会和 `RETRYABLE` 表打架。
     `request_id` 用一次性的本地值：工具面是入口，这里生成、全线复用（ERR-002）。
+    `details` 只放可执行的元数据（计数、路径样本、原因），不得放正文或凭据。
     """
     object_ = ErrorObject(
         code=code,
@@ -35,6 +42,7 @@ def tool_error(code: ErrorCode, message: str, *, hint: str | None = None) -> dic
         source=ErrorSource.LOCAL_CLIENT,
         request_id=new_request_id(),
         hint=hint,
+        details=details,
     )
     return {"error": object_.to_wire()}
 

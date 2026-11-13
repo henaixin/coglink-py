@@ -40,6 +40,7 @@ import websockets
 
 from coglink.client.kb_tools import KbTools
 from coglink.client.mcp_server import LjbTools
+from coglink.client.sync_tools import SyncTools
 from coglink.client.tasks import LocalTaskStore
 from coglink.client.waiter import TaskWaiter
 from coglink.client.ws import (
@@ -114,6 +115,8 @@ class ClientRuntime:
         #: `kb_*` 与 `ljb_*` 共用同一个 MCP server，但**不共用连接**：这里只装本地
         #: 工作区与状态目录，工具本身没有任何 WS/HTTP 出口（`specs/R3-P3.md` 注 6）。
         self.kb_tools = KbTools.from_config(config)
+        #: `sync_*` 走中心端的 `/api/v1/kb/*`，与 `ljb_*` 的 WS 是两条通道。
+        self.sync_tools = SyncTools.from_config(config)
 
     # ---------------------------------------------------------------- 生命周期
 
@@ -223,6 +226,7 @@ class ClientRuntime:
                 await supervisor
         self.ws.mark_closed()
         await self._after_disconnect()
+        await self.sync_tools.aclose()
         await _close_quietly(self._socket)
 
     def _fail_pending_connects(self, error: ErrorObject) -> None:

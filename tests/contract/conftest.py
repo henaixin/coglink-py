@@ -53,6 +53,23 @@ def last_seen_at(forward_db: Path) -> Callable[..., str | None]:
 
 
 @pytest.fixture
+def sync_tools(tmp_path: Path) -> object:
+    """给只需要「工具面可枚举」的用例一个不联网的 `SyncTools`。
+
+    `build_server` 现在固定挂 17 个工具（P3-12），因此每个契约测试都要给 `sync_*`
+    一份实现；这里只装路径，第一次 HTTP 调用才会建客户端。
+    """
+    from coglink.client.sync_tools import SyncTools
+
+    return SyncTools(
+        node_id="node-test",
+        workspace=tmp_path / "workspace",
+        state_dir=tmp_path / "state",
+        api_url="http://center.test",
+    )
+
+
+@pytest.fixture
 def register_frame() -> Callable[..., dict[str, object]]:
     """按 `05` §3.2 造 register 帧；`overrides` 用于改坏某一项。"""
 

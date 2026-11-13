@@ -1,8 +1,9 @@
-"""local MCP 工具面：5 个 `ljb_*`（P2-07）+ 7 个 `kb_*`（P3-11）。
+"""local MCP 工具面：5 个 `ljb_*`（P2-07）+ 7 个 `kb_*`（P3-11）+ 5 个 `sync_*`（P3-12）。
 
-`sync_*`（5）属 P3-12，下一批再挂；本轮**不注册占位工具**，工具面数量必须反映
-真实能力（5 + 7 = 12）。`kb_*` 与 `ljb_*` 共用一个 MCP server，但**不共用连接**：
-`kb_*` 一个字节都不经过 WS，除 `kb_extract` 的 URL 型外不得触网。
+工具面数量必须反映真实能力（5 + 7 + 5 = 17）。三组共用同一个 MCP server，但连接
+边界不同：`kb_*` 一个字节都不经过 WS/HTTP（除 `kb_extract` 的 URL 型），
+`sync_*` 走 center 的 `/api/v1/kb/*`，`ljb_*` 走 WS。**不得把 `kb_*` 复用到
+`sync_*` 的连接上**——两条通道的失败语义不同（`specs/R3-P3.md` §3）。
 
 四条贯穿全文件的规则：
 
@@ -44,6 +45,7 @@ from coglink.client.sessions import (
     SessionState,
     SessionTable,
 )
+from coglink.client.sync_tools import SyncTools
 from coglink.client.tool_results import (
     dump_error,
     failure_result,
@@ -532,10 +534,11 @@ def kb_result(name: str, payload: dict[str, object]) -> CallToolResult:
     return success_result(payload)
 
 
-def build_server(tools: LjbTools, kb_tools: KbTools) -> MCPServer[None]:
-    """把 5 个 `ljb_*` 与 7 个 `kb_*` 挂到同一个 MCP server 上（本轮共 12 个）。
+def build_server(tools: LjbTools, kb_tools: KbTools, sync_tools: SyncTools) -> MCPServer[None]:
+    """把 5 + 7 + 5 = 17 个工具挂到同一个 MCP server 上。
 
-    `sync_*` 5 个属下一批，**不注册占位工具**：工具面数量必须反映真实能力。
+    三组共用 server，但**不共用连接**：`kb_*` 只读本地，`sync_*` 走 HTTP，
+    `ljb_*` 走 WS。不注册任何占位工具。
     """
     server: MCPServer[None] = MCPServer(
         name="coglink",
@@ -544,6 +547,9 @@ def build_server(tools: LjbTools, kb_tools: KbTools) -> MCPServer[None]:
             "ljb_call 下发动作，ljb_session 查看会话，ljb_disconnect 断开。"
             "知识库用 kb_search / kb_outline / kb_read / kb_backlinks / kb_status / "
             "kb_extract / kb_reindex；它们全部只读本地，不会自动同步。"
+            "需要中心视角时用 sync_status 看版本与下载决策；提交用 sync_submit，"
+            "显式拉取用 sync_download；sync_list_submissions / sync_get_submission "
+            "只能看本节点提交。"
         ),
     )
 
@@ -614,6 +620,53 @@ def build_server(tools: LjbTools, kb_tools: KbTools) -> MCPServer[None]:
     @server.tool(name=ToolName.KB_REINDEX.value)
     async def kb_reindex() -> CallToolResult:
         return kb_result(ToolName.KB_REINDEX.value, await kb_tools.kb_reindex())
+
+    # --------------------------------------------------------------- sync_*（5）
+
+    @server.tool(name=ToolName.SYNC_STATUS.value)
+    async def sync_status(node_id: str | None = None) -> CallToolResult:
+        return to_result(await sync_tools.sync_status(node_id))
+
+    @server.tool(name=ToolName.SYNC_SUBMIT.value)
+    async def sync_submit(
+        changes: list[dict[str, object]],
+        node_id: str | None = None,
+        base_version: str | None = None,
+        summary: str | None = None,
+    ) -> CallToolResult:
+        return to_result(await sync_tools.sync_submit(changes, node_id, base_version, summary))
+
+    @server.tool(name=ToolName.SYNC_DOWNLOAD.value)
+    async def sync_download(
+        node_id: str | None = None,
+        version: str | None = None,
+        mode: str = "auto",
+        discard_uncommitted: bool = False,
+        discard_reason: str | None = None,
+    ) -> CallToolResult:
+        return to_result(
+            await sync_tools.sync_download(
+                node_id, version, mode, discard_uncommitted, discard_reason
+            )
+        )
+
+    @server.tool(name=ToolName.SYNC_LIST_SUBMISSIONS.value)
+    async def sync_list_submissions(
+        status: str = "pending",
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> CallToolResult:
+        return to_result(
+            await sync_tools.sync_list_submissions(status=status, limit=limit, cursor=cursor)
+        )
+
+    @server.tool(name=ToolName.SYNC_GET_SUBMISSION.value)
+    async def sync_get_submission(
+        submission_id: str,
+        paths: list[str] | None = None,
+        max_bytes: int = 65_536,
+    ) -> CallToolResult:
+        return to_result(await sync_tools.sync_get_submission(submission_id, paths, max_bytes))
 
     return server
 

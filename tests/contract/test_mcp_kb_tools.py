@@ -42,15 +42,15 @@ async def kb(tmp_path: Path) -> KbTools:
 
 
 @pytest.fixture
-async def server(kb: KbTools) -> object:
-    return build_server(LjbTools(), kb)
+async def server(kb: KbTools, sync_tools: object) -> object:
+    return build_server(LjbTools(), kb, sync_tools)  # type: ignore[arg-type]
 
 
 # --------------------------------------------------------------------- 工具面
 
 
-async def test_registers_exactly_twelve_tools(server: object) -> None:
-    """本轮工具面 = 5 个 `ljb_*` + 7 个 `kb_*`；`sync_*` 5 个**不存在**。"""
+async def test_registers_exactly_seventeen_tools(server: object) -> None:
+    """P3-12 起工具面 = 5 个 `ljb_*` + 7 个 `kb_*` + 5 个 `sync_*`。"""
     listed = await server.list_tools()  # type: ignore[attr-defined]
     names = {tool.name for tool in listed}
 
@@ -67,10 +67,15 @@ async def test_registers_exactly_twelve_tools(server: object) -> None:
         "kb_status",
         "kb_extract",
         "kb_reindex",
+        "sync_status",
+        "sync_submit",
+        "sync_download",
+        "sync_list_submissions",
+        "sync_get_submission",
     }
     assert names == expected
-    assert len(names) == 12
-    assert not {"sync_status", "sync_submit", "sync_download"} & names
+    assert len(names) == 17
+    assert not {"sync_publish", "sync_set_submission_status", "sync_mark_applied"} & names
 
 
 # --------------------------------------------------------------------- kb_search
