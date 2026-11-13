@@ -18,9 +18,11 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
+from coglink.client.kb_tools import KbTools
 from coglink.client.mcp_server import (
     CALL_ACTIONS,
     DEFAULT_DEVICE_LIMIT,
@@ -38,7 +40,7 @@ from coglink.client.sessions import (
 )
 from coglink.common.time import utc_now
 from coglink.protocol.errors import RETRYABLE, ErrorCode
-from coglink.protocol.tools import TOOL_GROUPS, ToolGroup, ToolName
+from coglink.protocol.tools import TOOL_GROUPS, ToolGroup
 
 # --------------------------------------------------------------------- 夹具
 
@@ -80,9 +82,9 @@ def _tools(
     """
     snapshot = DeviceSnapshot()
     moment = utc_now() if fetched_at == "now" else fetched_at
-    snapshot.replace(devices or [], now=moment)  # type: ignore[arg-type]
+    snapshot.replace(devices or [], now=moment)
     if connect_executor is not None:
-        return LjbTools(snapshot=snapshot, credential=credential, connect_executor=connect_executor)  # type: ignore[arg-type]
+        return LjbTools(snapshot=snapshot, credential=credential, connect_executor=connect_executor)
     answers = center_answers or {}
 
     async def fake_center(
@@ -102,34 +104,40 @@ def two_devices() -> list[dict[str, object]]:
     return [_device("dev-a", name="edge-01"), _device("dev-b", name="edge-02")]
 
 
+@pytest.fixture
+def kb_tools(tmp_path: Path) -> KbTools:
+    """R3 起 `build_server` 同时挂 `kb_*`；本文件的 LJB 用例只需要一个空壳。"""
+    return KbTools(workspace=tmp_path / "workspace", state_dir=tmp_path / "state")
+
+
 # --------------------------------------------------------------------- 工具面规模
 
 
-async def test_exactly_the_five_ljb_tools_are_registered(
-    two_devices: list[dict[str, object]],
+async def test_exactly_the_twelve_tools_are_registered(
+    two_devices: list[dict[str, object]], kb_tools: KbTools
 ) -> None:
-    """本轮只注册 5 个 `ljb_*`。**不挂 `kb_*` / `sync_*` 占位工具**（MCP-001 属 §4.1）。"""
+    """R3 工具面 = 5 个 `ljb_*` + 7 个 `kb_*`；`sync_*` 属下一批，仍不存在。"""
     from coglink.client.mcp_server import build_server
 
-    server = build_server(_tools(two_devices))
+    server = build_server(_tools(two_devices), kb_tools)
     listed = await server.list_tools()
 
     names = sorted(tool.name for tool in listed)
-    expected = sorted(member.value for member in TOOL_GROUPS[ToolGroup.LJB])
-    assert names == expected, "本轮工具面必须恰好是指令组 5 个"
-    assert len(names) == 5
+    expected = sorted(
+        member.value for group in (ToolGroup.LJB, ToolGroup.KB) for member in TOOL_GROUPS[group]
+    )
+    assert names == expected, "本轮工具面必须是指令组 5 个 + 检索组 7 个"
+    assert len(names) == 12
 
 
-async def test_no_kb_or_sync_tool_leaks_in() -> None:
-    """反向断言：17 减 5 的 12 个工具本轮**不存在**，不能靠空壳凑数。"""
+async def test_no_sync_tool_leaks_in(kb_tools: KbTools) -> None:
+    """反向断言：`sync_*` 5 个本轮**不存在**，不能靠空壳凑数。"""
     from coglink.client.mcp_server import build_server
 
-    listed = await build_server(_tools()).list_tools()
+    listed = await build_server(_tools(), kb_tools).list_tools()
     names = {tool.name for tool in listed}
 
-    forbidden = {name.value for name in ToolName} - {
-        name.value for name in TOOL_GROUPS[ToolGroup.LJB]
-    }
+    forbidden = {name.value for name in TOOL_GROUPS[ToolGroup.SYNC]}
     assert not (names & forbidden), f"本轮不得出现：{sorted(names & forbidden)}"
 
 
@@ -425,7 +433,7 @@ async def test_ljb_session_single(two_devices: list[dict[str, object]]) -> None:
     result = await tools.ljb_session()
 
     sessions = result["sessions"]
-    assert isinstance(sessions, list) and len(sessions) == 1  # type: ignore[arg-type]
+    assert isinstance(sessions, list) and len(sessions) == 1
     only = sessions[0]  # type: ignore[index]
     assert only["conn_id"] == opened["conn_id"]
     assert only["state"] == SessionState.READY.value
@@ -450,7 +458,7 @@ async def test_ljb_session_two_sessions_coexist(two_devices: list[dict[str, obje
     result = await tools.ljb_session()
 
     sessions = result["sessions"]
-    assert isinstance(sessions, list) and len(sessions) == 2  # type: ignore[arg-type]
+    assert isinstance(sessions, list) and len(sessions) == 2
     assert {item["conn_id"] for item in sessions} == {first["conn_id"], second["conn_id"]}  # type: ignore[index]
     assert result["active_conn_id"] == second["conn_id"]
 
@@ -464,7 +472,7 @@ async def test_ljb_session_by_conn_id(two_devices: list[dict[str, object]]) -> N
     result = await tools.ljb_session(str(first["conn_id"]))
 
     sessions = result["sessions"]
-    assert isinstance(sessions, list) and len(sessions) == 1  # type: ignore[arg-type]
+    assert isinstance(sessions, list) and len(sessions) == 1
     assert sessions[0]["conn_id"] == first["conn_id"]  # type: ignore[index]
 
 
@@ -541,7 +549,7 @@ async def test_ljb_devices_pagination_marks_truncated() -> None:
     result = await tools.ljb_devices(limit=5)
 
     listed = result["devices"]
-    assert isinstance(listed, list) and len(listed) == 5  # type: ignore[arg-type]
+    assert isinstance(listed, list) and len(listed) == 5
     assert result["total"] == 30
     assert result["truncated"] is True
 
@@ -554,7 +562,7 @@ async def test_ljb_devices_default_limit_is_twenty() -> None:
     result = await tools.ljb_devices()
 
     listed = result["devices"]
-    assert isinstance(listed, list) and len(listed) == DEFAULT_DEVICE_LIMIT  # type: ignore[arg-type]
+    assert isinstance(listed, list) and len(listed) == DEFAULT_DEVICE_LIMIT
     assert result["truncated"] is True
 
 
@@ -566,7 +574,7 @@ async def test_ljb_devices_query_hits_name() -> None:
     result = await tools.ljb_devices(query="盘古")
 
     listed = result["devices"]
-    assert isinstance(listed, list) and len(listed) == 1  # type: ignore[arg-type]
+    assert isinstance(listed, list) and len(listed) == 1
     assert listed[0]["device_id"] == "dev-a"  # type: ignore[index]
     assert result["total"] == 1
 
@@ -579,7 +587,7 @@ async def test_ljb_devices_query_hits_device_id() -> None:
     result = await tools.ljb_devices(query="PROD")
 
     listed = result["devices"]
-    assert isinstance(listed, list) and len(listed) == 1  # type: ignore[arg-type]
+    assert isinstance(listed, list) and len(listed) == 1
     assert listed[0]["device_id"] == "prod-edge-01"  # type: ignore[index]
 
 
@@ -825,7 +833,7 @@ async def test_ljb_call_rejects_non_object_args(two_devices: list[dict[str, obje
     tools = _tools(two_devices)
     await tools.ljb_connect("dev-a", "s3cret")
 
-    result = await tools.ljb_call("tcp_probe", ["not", "an", "object"])  # type: ignore[arg-type]
+    result = await tools.ljb_call("tcp_probe", ["not", "an", "object"])
 
     assert result["error"]["code"] == ErrorCode.E_INVALID_PARAMS.value  # type: ignore[index]
 
@@ -902,7 +910,7 @@ def _fake_executor(payload: dict[str, object], *, seen: list[str] | None = None)
 
 
 async def test_every_tool_is_callable_through_the_mcp_layer(
-    two_devices: list[dict[str, object]],
+    two_devices: list[dict[str, object]], kb_tools: KbTools
 ) -> None:
     """5 个包装函数必须真能经 MCP 声明层调到实现，而不只是「注册成功」。
 
@@ -913,7 +921,7 @@ async def test_every_tool_is_callable_through_the_mcp_layer(
 
     tools = _tools(two_devices)
     tools.with_executor(_fake_executor({"task_id": "t-1", "outcome": "succeeded", "data": {}}))
-    server = build_server(tools)
+    server = build_server(tools, kb_tools)
 
     connected = await server.call_tool("ljb_connect", {"device_id": "dev-a", "password": "pw"})
     assert connected.structured_content is not None
@@ -938,16 +946,18 @@ async def test_every_tool_is_callable_through_the_mcp_layer(
     assert closed.structured_content == {"conn_id": conn_id, "closed": True}
 
 
-async def test_mcp_layer_rejects_unknown_tool(two_devices: list[dict[str, object]]) -> None:
-    """工具面之外的名字必须不可调用（`kb_*` 本轮不存在）。"""
+async def test_mcp_layer_rejects_unknown_tool(
+    two_devices: list[dict[str, object]], kb_tools: KbTools
+) -> None:
+    """工具面之外的名字必须不可调用（`sync_*` 属下一批，本轮不存在）。"""
     from mcp.server.mcpserver.exceptions import ToolError
 
     from coglink.client.mcp_server import build_server
 
-    server = build_server(_tools(two_devices))
+    server = build_server(_tools(two_devices), kb_tools)
 
     with pytest.raises(ToolError):
-        await server.call_tool("kb_search", {"query": "x"})
+        await server.call_tool("sync_status", {})
 
 
 # ---------------------------------------------------------- MCP-003 / MCP-004
@@ -961,7 +971,7 @@ ALLOWED_ERROR_FIELDS = REQUIRED_ERROR_FIELDS | {"hint", "details"}
 
 
 async def test_mcp_003_error_path_sets_is_error_true(
-    two_devices: list[dict[str, object]],
+    two_devices: list[dict[str, object]], kb_tools: KbTools
 ) -> None:
     """MCP-003：**任一 `ljb_*` 的错误路径必须 `isError=true`**，text 是统一错误对象。
 
@@ -972,7 +982,7 @@ async def test_mcp_003_error_path_sets_is_error_true(
     """
     from coglink.client.mcp_server import build_server
 
-    server = build_server(_tools(two_devices))
+    server = build_server(_tools(two_devices), kb_tools)
     result = await server.call_tool("ljb_connect", {"device_id": "", "password": "pw"})
 
     assert result.is_error is True, "错误路径必须置 isError=true（MCP-003）"
@@ -994,7 +1004,7 @@ async def test_mcp_003_error_path_sets_is_error_true(
 
 
 async def test_mcp_003_every_tool_error_path_sets_is_error_true(
-    two_devices: list[dict[str, object]],
+    two_devices: list[dict[str, object]], kb_tools: KbTools
 ) -> None:
     """MCP-003 不只看一个工具：**5 个工具各自的错误路径都必须是 `isError=true`**。
 
@@ -1003,7 +1013,7 @@ async def test_mcp_003_every_tool_error_path_sets_is_error_true(
     """
     from coglink.client.mcp_server import build_server
 
-    server = build_server(_tools(two_devices))
+    server = build_server(_tools(two_devices), kb_tools)
 
     # 每个工具给一组**必然失败**的参数，断言同一条判据。
     cases: list[tuple[str, dict[str, object], str]] = [
@@ -1026,7 +1036,7 @@ async def test_mcp_003_every_tool_error_path_sets_is_error_true(
 
 
 async def test_mcp_004_success_path_sets_is_error_false(
-    two_devices: list[dict[str, object]],
+    two_devices: list[dict[str, object]], kb_tools: KbTools
 ) -> None:
     """MCP-004：**成功路径必须 `isError=false`**，结构符合 `03`。
 
@@ -1035,7 +1045,7 @@ async def test_mcp_004_success_path_sets_is_error_false(
     """
     from coglink.client.mcp_server import build_server
 
-    server = build_server(_tools(two_devices))
+    server = build_server(_tools(two_devices), kb_tools)
 
     listed = await server.call_tool("ljb_devices", {})
     assert listed.is_error is False, "成功路径必须置 isError=false（MCP-004）"

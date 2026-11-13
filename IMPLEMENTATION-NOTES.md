@@ -1495,3 +1495,101 @@ client）：发起一条 20s 才出结论的任务 → 停掉 center（同端口
 6. **已知限制**：基线写入没有跨进程锁，依赖 P3-12/P3-13 的调用编排保证单写者；
    `truncated=true` 的快照可能把未扫到的文件误判为 deleted，P3-13 必须先看该标记再
    决定是否把差异当作未提交增量。
+
+## 三十二、R3-P3 / P3-11：`kb_*` 7 个工具与零网络
+
+### 32.1 依赖（`09` §四 白名单外，已获签字方批准 2026-11-13）
+
+`kb_extract` 要解析 PDF/DOCX/PPTX，而标准库没有对应解析器；不引入库就只能支持
+`.md/.txt/.html`，等于把 `03` §3.2.1 的支持格式清单砍掉一半。经签字方批准，只新增
+下面三个**纯 Python**运行期依赖，且只允许 `kb_extract` 使用：
+
+| 依赖 | 用途 | 为什么不能不加 | 为什么不用替代（无标准库方案） | 维护风险 |
+|---|---|---|---|---|
+| `pypdf>=4.0` | 读取 PDF 文本；识别加密 PDF | 标准库无 PDF 解析器 | 自写 PDF 解析要处理 xref/压缩流/加密，等于重写一个不完整的 PDF 库 | 中：纯 Python、无系统依赖；上游 API 在 4.x~7.x 有演进，读取文本的入口保持 `PdfReader.pages[].extract_text()` |
+| `python-docx>=1.1` | 读取 DOCX 段落与表格单元格文本 | `docx` 是 ZIP+XML，但关系图、样式与表格结构自解析易漏内容 | 自写 OOXML 解析只能覆盖最简单文档，且会把「解析失败」伪装成「空文档」 | 低：纯 Python；上游稳定，主要风险是极端损坏文件抛异常，已统一转 `E_EXTRACT_FAILED` |
+| `python-pptx>=0.6.23` | 读取 PPTX 幻灯片文本 | 同上，PPTX 的 shape/text frame 结构比 DOCX 更绕 | 自写只能按 XML 猜 text，容易把备注/占位符混进正文 | 低：纯 Python；上游稳定 |
+
+这三个库会带入 `lxml` / `pillow` / `xlsxwriter` 等传递依赖（由 `uv.lock` 固定），
+本轮**没有**在 `pyproject.toml` 里直接新增它们，也不允许业务代码直接 import。
+维护风险的另一半是体积：安装包会比 R2 大；这是「支持 PDF/Office 抽取」的必然代价，
+已在交付说明中注明。
+
+### 32.2 零网络的落法
+
+1. **物理隔离**：`kb_tools.py` 不 import 任何 WS/HTTP 客户端；唯一 import
+   `urllib.request` 的函数是 `_extract_url`，且只在 `source` 以 `http://` / `https://`
+   开头时进入。`kb_extract` 的本地型走 `Path.read_bytes()`，不经过该分支。
+2. **`kb_status` 只读本地**：`index.db` 用 `sqlite3.connect("file:…?mode=ro", uri=True)`
+   只读打开；`sync-audit.log` 只读尾部 8 KiB；**没有** `httpx` / `urllib` / center
+   地址的引用。`last_sync` 只来自 `kb_sync_state` 与审计日志最后一行，缺表/缺文件时为
+   `null`，不猜测中心版本。
+3. **`kb_reindex` 不从网络补镜像**：输入只有 `scan_workspace()` 的本地正文与
+   `MirrorStore.iter_active_files()` 的当前 active 版本；索引缺失/损坏时直接
+   `KnowledgeIndex.rebuild()`（会 `DROP` 并重建 `kb_fts`），不会调用 P3-12 的下载路径。
+4. **可测性**：`tests/integration/test_kb_tools.py::test_kb_021_local_tools_never_touch_the_network`
+   把 `socket.socket` / `socket.create_connection` / `http.client.HTTPConnection` /
+   `HTTPSConnection` 全部替换成「构造即抛 `AssertionError`」，逐个调用 6 个纯本地工具
+   + `kb_extract` 本地型；任何一次触发都会让用例失败。KB-014 另有连续 5 次零命中的
+   调用计数用例。
+
+### 32.3 返回形状与字段选择
+
+- **`kb_search`**：text 是 `{keys,rows,warnings?}`；`total/truncated/miss` 只在
+  `structuredContent`。`keys` 固定五列（`path,title,tags,score,origin`），冲突事实
+  不扩列，写进 `warnings`。
+- **`kb_outline`**：text 是按目录分组的 Markdown；`structuredContent.dirs` 的
+  `{path,files,origin}` 中 `files` 是**该目录下的文件路径列表**（不是数量），
+  便于 Agent 直接拿路径去 `kb_read`。
+- **`kb_read`**：text 是原文切片，frontmatter 原样保留；`returned_lines/total_lines/
+  truncated` 只在 `structuredContent`，正文里不插任何分页提示。
+- **`kb_backlinks`**：text 是 `{keys,rows}`；`in` 的 `from_path` 是「谁链接到我」，
+  `out` 的 `from_path` 是「我链接到的目标」（解析不到时保留链接原文），`line` 为
+  1 起始行号。`direction=both` 是两者并集，按 `(from_path,line,origin)` 去重。
+- **`kb_status`**：单对象，含 `workspace`、`mirror`、`local_version`、`uncommitted`
+  （`count/added/modified/deleted`）、`index`、`images`（`broken` 与
+  `docs_with_broken_images`）、`last_sync`、`warnings`；**不含** `center_latest` /
+  `center_version`。`uncommitted` 与 P3-10 的 `take_snapshot + diff_snapshot` 同源。
+- **`kb_extract`**：text 是 Markdown；`structuredContent` 只放 `source_type/bytes/
+  truncated`。`bytes` 是**截断前**的输出 UTF-8 字节数，便于判断是否被 64 KiB 上限截断。
+- **`kb_reindex`**：`{status,version,markdown_files,links,index_schema}`；另带
+  `documents` 作为本次重建的文档总数（内部诊断字段，不扩任何错误码/配置键）。
+  不接 `version` 参数；方法签名没有该参数，调用方传了会在 Python 层直接失败。
+
+### 32.4 `kb_extract` 的错误细分
+
+| 场景 | 码 | `details.reason` |
+|---|---|---|
+| 扩展名不在 `.md/.txt/.html/.htm/.pdf/.docx/.pptx` | `E_EXTRACT_UNSUPPORTED` | 无（带 `extension`） |
+| 非 http/https 的 URL scheme | `E_EXTRACT_UNSUPPORTED` | `scheme` |
+| 本地文件不存在 | `E_EXTRACT_FAILED` | `not_found` |
+| 本地文件 > 20 MiB | `E_PAYLOAD_TOO_LARGE` | `file_size` |
+| URL 响应 > 10 MiB | `E_PAYLOAD_TOO_LARGE` | `file_size` |
+| 加密 PDF | `E_EXTRACT_FAILED` | `encrypted` |
+| 损坏/解析异常 | `E_EXTRACT_FAILED` | `parse_failed` |
+| 非 UTF-8 文本 | `E_EXTRACT_FAILED` | `decode` |
+| URL 4xx/5xx | `E_EXTRACT_FAILED` | `http_status` |
+| URL 连接/读取超时 | `E_EXTRACT_FAILED` | `timeout` |
+| 其他抓取失败 | `E_EXTRACT_FAILED` | `fetch_failed` |
+| URL `content-type` 不是 HTML/PDF | `E_EXTRACT_FAILED` | `content_type` |
+
+URL 抓取使用 `urllib.request`（标准库），超时 10 s、读取上限 10 MiB；只接受
+`text/html`、`application/xhtml+xml`、`application/pdf`，其余在解析前拒绝。
+HTML 转换只保留标题/段落/列表的纯文本结构，不还原表格、不提取图片；PDF/Office 识别
+不出的内容按空文本返回，不静默截断文件内容（输出截断有 `truncated` 标记）。
+
+### 32.5 已知限制
+
+1. **MCP 框架对未知参数的宽容**：`mcp` 1.x 的参数模型 `extra=ignore`，因此从 MCP
+   层给 `kb_reindex` 传 `version` 会被框架忽略，而不是返回 `E_INVALID_PARAMS`；
+   `KbTools.kb_reindex` 本身没有该参数，直接调用/未来换传输层会立即失败。要把它变成
+   协议级拒绝，需要给 MCP 框架加 `extra=forbid` 或自定义工具注册，属于工具框架改造，
+   本轮不做（不改 `specs/`、不新增协议字段）。
+2. **`kb_extract` 的本地路径按进程 CWD 解析**（`Path(source).expanduser()`），不是
+   KB 工作区相对路径；这是与 `kb_read` 不同的语义，因为它的输入是「外部待导入文件」，
+   通常不在工作区内。
+3. **`kb_status.last_sync.audit`** 的形状由 `sync-audit.log` 的实际写入方决定：P3-12
+   尚未实现，当前读取器对 JSON 行原样透传、对纯文本行包成 `{"line": …}`；P3-12 落地后
+   应以它的写入口径为准复核。
+4. **图片断链只解析 Markdown/HTML 相对引用**；外链、`data:`、绝对路径忽略，与
+   `03` §3.2 的「相对路径」口径一致。符号链接逃逸按 `ensure_within_root` 视为无法解析。
