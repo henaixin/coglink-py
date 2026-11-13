@@ -18,8 +18,10 @@ from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 import pytest
 
+from coglink.center.app import create_app
 from coglink.center.knowledge.bundle import (
     BuiltBundle,
     BundleService,
@@ -29,6 +31,9 @@ from coglink.center.knowledge.bundle import (
 from coglink.center.knowledge.draft import DraftService
 from coglink.center.knowledge.release import ReleaseRecord, ReleaseService
 from coglink.center.knowledge.sync import NodeSyncService
+from coglink.client.kb_tools import KbTools
+from coglink.client.sync_tools import SyncTools
+from coglink.common.config import CenterConfig
 from coglink.common.db import Database, SingleWriter, default_migrations_dir
 from coglink.common.errors import CogLinkError
 from coglink.protocol.errors import ErrorCode
@@ -791,3 +796,367 @@ async def test_sec_006_package_size_limit(kb: Kb) -> None:
     assert caught.value.code is ErrorCode.E_PAYLOAD_TOO_LARGE
     assert caught.value.details is not None
     assert caught.value.details["reason"] == "bundle_size"
+
+
+# ============================================================================
+# P3-12 / P3-13：`sync_*` 与 `kb_*` 的端到端判定（KB-012~015、KB-022~026）
+# ============================================================================
+
+
+@dataclass(slots=True)
+class SyncFlow:
+    tools: SyncTools
+    kb: KbTools
+    release: ReleaseService
+    draft: DraftService
+    workspace: Path
+    state_dir: Path
+    requests: list[str]
+
+
+def _sync_center_config(tmp_path: Path) -> CenterConfig:
+    return CenterConfig.model_validate(
+        {
+            "version": 1,
+            "server": {"public_url": "https://coglink.test"},
+            "storage": {
+                "admin_db": (tmp_path / "admin.db").as_posix(),
+                "forward_db": (tmp_path / "forward.db").as_posix(),
+                "knowledge_db": (tmp_path / "knowledge.db").as_posix(),
+                "blob_dir": (tmp_path / "blobs").as_posix(),
+            },
+            "logging": {"dir": (tmp_path / "log").as_posix()},
+        }
+    )
+
+
+async def _seed_bootstrap(release: ReleaseService, draft: DraftService) -> None:
+    await draft.put_file(
+        path="docs/a.md",
+        content="---\ntitle: A\n---\n\n旧版板卡说明。\n".encode(),
+        expected_revision=1,
+        updated_by="fixture-admin",
+    )
+    await release.publish(summary="V1.0", created_by="fixture-admin")
+
+
+@pytest.fixture
+async def sync_flow(
+    tmp_path: Path,
+    forward_db: Path,
+    admin_db: Path,
+    creds: dict[str, str],
+) -> AsyncIterator[SyncFlow]:
+    assert forward_db.exists() and admin_db.exists()
+    app = create_app(_sync_center_config(tmp_path))
+    async with app.router.lifespan_context(app):
+        database = Database(
+            path=tmp_path / "knowledge.db",
+            migrations_dir=default_migrations_dir("center_knowledge"),
+        )
+        database.migrate()
+        writer = SingleWriter(database, name="kb-flow-sync-publish")
+        await writer.start()
+        release = ReleaseService(writer)
+        draft = DraftService(writer, release)
+        await _seed_bootstrap(release, draft)
+
+        requests: list[str] = []
+        base_transport = httpx.ASGITransport(app=app)
+
+        class _CountingTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                requests.append(request.url.path)
+                return await base_transport.handle_async_request(request)
+
+        async with httpx.AsyncClient(
+            transport=_CountingTransport(), base_url="http://center.test"
+        ) as http:
+            workspace = tmp_path / "workspace"
+            workspace.mkdir()
+            state_dir = tmp_path / "state"
+            tools = SyncTools(
+                node_id=creds["client_id"],
+                workspace=workspace,
+                state_dir=state_dir,
+                api_url="http://center.test",
+                client_token=creds["client_token"],
+                http_client=http,
+            )
+            kb = KbTools(workspace=workspace, state_dir=state_dir)
+            try:
+                yield SyncFlow(
+                    tools=tools,
+                    kb=kb,
+                    release=release,
+                    draft=draft,
+                    workspace=workspace,
+                    state_dir=state_dir,
+                    requests=requests,
+                )
+            finally:
+                await tools.aclose()
+        await writer.close()
+
+
+def _write_workspace(workspace: Path, path: str, text: str) -> None:
+    target = workspace / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+
+
+def _tree_hash(root: Path) -> dict[str, str]:
+    if not root.exists():
+        return {}
+    return {
+        path.relative_to(root).as_posix(): hashlib.md5(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+async def _download_v1(flow: SyncFlow) -> None:
+    result = await flow.tools.sync_download()
+    assert "error" not in result, result
+    assert result["version"] == "V1.0"
+    await flow.kb.kb_reindex()
+
+
+async def test_kb_012_already_latest_and_no_download(sync_flow: SyncFlow) -> None:
+    """KB-012：`kb_search` 引导 `sync_status`；后者报 `already_latest`，不下载。"""
+    await _download_v1(sync_flow)
+    mirror_before = _tree_hash(sync_flow.state_dir / "mirror")
+
+    miss = await sync_flow.kb.kb_search("完全不存在的词")
+    assert miss["miss"]["next"] == ["sync_status"]
+
+    status = await sync_flow.tools.sync_status()
+    assert status["blocked_reason"] == "already_latest"
+    assert status["can_download"] is False
+
+    download = await sync_flow.tools.sync_download()
+    assert download["already_latest"] is True
+    assert _tree_hash(sync_flow.state_dir / "mirror") == mirror_before
+
+
+async def test_kb_013_kb_search_never_auto_syncs(sync_flow: SyncFlow) -> None:
+    """KB-013：center 发布 V1.1 后 `kb_search` 仍返回旧结果；显式下载后才看到新内容。"""
+    await _download_v1(sync_flow)
+    assert (await sync_flow.kb.kb_search("旧版板卡"))["total"] == 1
+
+    current = await sync_flow.draft.get_draft()
+    await sync_flow.draft.put_file(
+        path="docs/new.md",
+        content="---\ntitle: 新\n---\n\n新版交换机说明。\n".encode(),
+        expected_revision=current.revision,
+        updated_by="fixture-admin",
+    )
+    await sync_flow.release.publish(summary="V1.1", created_by="fixture-admin")
+
+    before = await sync_flow.kb.kb_search("新版交换机")
+    assert before["total"] == 0, "kb_* 不得自动同步"
+
+    status = await sync_flow.tools.sync_status()
+    assert status["center_latest"] == "V1.1"
+    assert status["update_available"] is True
+    assert status["can_download"] is True
+    assert status["blocked_reason"] is None
+
+    download = await sync_flow.tools.sync_download()
+    assert "error" not in download, download
+    assert download["version"] == "V1.1"
+    assert download["changed_files"] >= 1
+
+    await sync_flow.kb.kb_reindex()
+    after = await sync_flow.kb.kb_search("新版交换机")
+    assert after["total"] == 1
+
+
+async def test_kb_014_kb_search_makes_zero_center_requests(sync_flow: SyncFlow) -> None:
+    """KB-014：`kb_search` 的 5 次调用不产生任何 center 请求。"""
+    await _download_v1(sync_flow)
+    sync_flow.requests.clear()
+
+    for _ in range(5):
+        result = await sync_flow.kb.kb_search("零命中")
+        assert result["miss"]["next"] == ["sync_status"]
+
+    assert sync_flow.requests == []
+
+
+async def test_kb_015_offline_keeps_local_results(sync_flow: SyncFlow) -> None:
+    """KB-015：断网时 `kb_search` 正常返回旧结果，`sync_status` 报 `center_unreachable`。"""
+    await _download_v1(sync_flow)
+    assert (await sync_flow.kb.kb_search("旧版板卡"))["total"] == 1
+
+    def offline(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    offline_http = httpx.AsyncClient(transport=httpx.MockTransport(offline))
+    tools = SyncTools(
+        node_id=sync_flow.tools.node_id,
+        workspace=sync_flow.workspace,
+        state_dir=sync_flow.state_dir,
+        api_url="http://center.test",
+        client_token=sync_flow.tools.client_token,
+        http_client=offline_http,
+    )
+    try:
+        status = await tools.sync_status()
+    finally:
+        await offline_http.aclose()
+
+    assert "error" not in status, status
+    assert status["blocked_reason"] == "center_unreachable"
+    assert status["can_download"] is False
+    assert any("E_KB_SYNC_UNAVAILABLE" in item for item in status["warnings"])
+    assert (await sync_flow.kb.kb_search("旧版板卡"))["total"] == 1
+
+
+async def test_kb_022_uncommitted_blocks_download_without_touching_mirror(
+    sync_flow: SyncFlow,
+) -> None:
+    """KB-022：有未提交增量时门禁拒绝，镜像与索引字节/哈希完全不变。"""
+    await _download_v1(sync_flow)
+    # KB-022 的「改一个工作区文件」以**已提交过**的文件为前提：基线只由 sync_submit
+    # 建立，下载不碰基线。先提交一次，才会有 modified 而不是 added。
+    _write_workspace(sync_flow.workspace, "docs/a.md", "已提交过的板卡说明。")
+    submitted = await sync_flow.tools.sync_submit(
+        changes=[{"path": "docs/a.md", "action": "modify", "content": "已提交过的板卡说明。"}]
+    )
+    assert "error" not in submitted, submitted
+
+    current = await sync_flow.draft.get_draft()
+    await sync_flow.draft.put_file(
+        path="docs/b.md",
+        content=b"center b",
+        expected_revision=current.revision,
+        updated_by="fixture-admin",
+    )
+    await sync_flow.release.publish(summary="V1.1", created_by="fixture-admin")
+
+    _write_workspace(sync_flow.workspace, "docs/a.md", "本地刚改过的板卡说明。")
+    mirror_before = _tree_hash(sync_flow.state_dir / "mirror")
+    index_before = {
+        key: value
+        for key, value in _tree_hash(sync_flow.state_dir).items()
+        if key.startswith("index.db")
+    }
+
+    result = await sync_flow.tools.sync_download()
+
+    error = result["error"]
+    assert error["code"] == ErrorCode.E_KB_UNCOMMITTED.value
+    assert error["details"]["count"] == 1
+    assert error["details"]["modified"] == ["docs/a.md"]
+    assert _tree_hash(sync_flow.state_dir / "mirror") == mirror_before
+    index_after = {
+        key: value
+        for key, value in _tree_hash(sync_flow.state_dir).items()
+        if key.startswith("index.db")
+    }
+    assert index_after == index_before
+
+
+async def test_kb_023_submit_unblocks_download_and_keeps_workspace(sync_flow: SyncFlow) -> None:
+    """KB-023：先 `sync_submit` 成功后放行下载；工作区文件原样存在。"""
+    await _download_v1(sync_flow)
+
+    current = await sync_flow.draft.get_draft()
+    await sync_flow.draft.put_file(
+        path="docs/b.md",
+        content=b"center b",
+        expected_revision=current.revision,
+        updated_by="fixture-admin",
+    )
+    await sync_flow.release.publish(summary="V1.1", created_by="fixture-admin")
+
+    _write_workspace(sync_flow.workspace, "docs/a.md", "本地修改后的板卡说明。")
+    submitted = await sync_flow.tools.sync_submit(
+        changes=[
+            {
+                "path": "docs/a.md",
+                "action": "modify",
+                "content": "本地修改后的板卡说明。",
+            }
+        ]
+    )
+    assert "error" not in submitted, submitted
+
+    result = await sync_flow.tools.sync_download()
+
+    assert "error" not in result, result
+    assert result["version"] == "V1.1"
+    assert (sync_flow.workspace / "docs/a.md").read_text(
+        encoding="utf-8"
+    ) == "本地修改后的板卡说明。"
+
+
+async def test_kb_024_discard_without_reason_does_not_download(sync_flow: SyncFlow) -> None:
+    """KB-024：缺 `discard_reason` → `E_INVALID_PARAMS`，不下载。"""
+    await _download_v1(sync_flow)
+    current = await sync_flow.draft.get_draft()
+    await sync_flow.draft.put_file(
+        path="docs/b.md",
+        content=b"center b",
+        expected_revision=current.revision,
+        updated_by="fixture-admin",
+    )
+    await sync_flow.release.publish(summary="V1.1", created_by="fixture-admin")
+    _write_workspace(sync_flow.workspace, "docs/a.md", "本地未提交修改。")
+    mirror_before = _tree_hash(sync_flow.state_dir / "mirror")
+
+    result = await sync_flow.tools.sync_download(discard_uncommitted=True)
+
+    assert result["error"]["code"] == ErrorCode.E_INVALID_PARAMS.value
+    assert _tree_hash(sync_flow.state_dir / "mirror") == mirror_before
+
+
+async def test_kb_025_discard_with_reason_succeeds_and_audits(sync_flow: SyncFlow) -> None:
+    """KB-025：放弃成功、`discarded.count` 正确、`sync-audit.log` 新增一行。"""
+    await _download_v1(sync_flow)
+    current = await sync_flow.draft.get_draft()
+    await sync_flow.draft.put_file(
+        path="docs/b.md",
+        content=b"center b",
+        expected_revision=current.revision,
+        updated_by="fixture-admin",
+    )
+    await sync_flow.release.publish(summary="V1.1", created_by="fixture-admin")
+    _write_workspace(sync_flow.workspace, "docs/a.md", "本地未提交修改。")
+
+    result = await sync_flow.tools.sync_download(
+        discard_uncommitted=True, discard_reason="本次改动不需要进知识库"
+    )
+
+    assert "error" not in result, result
+    assert result["discarded"]["count"] == 1
+    lines = (sync_flow.state_dir / "sync-audit.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["reason"] == "本次改动不需要进知识库"
+
+
+async def test_kb_026_discarded_file_stays_local_and_searchable(sync_flow: SyncFlow) -> None:
+    """KB-026：新镜像不含被放弃的文件，检索仍以 `origin=local` 命中。"""
+    await _download_v1(sync_flow)
+    _write_workspace(sync_flow.workspace, "docs/local-only.md", "只看本地的交换机记录。")
+    current = await sync_flow.draft.get_draft()
+    await sync_flow.draft.put_file(
+        path="docs/b.md",
+        content=b"center b",
+        expected_revision=current.revision,
+        updated_by="fixture-admin",
+    )
+    await sync_flow.release.publish(summary="V1.1", created_by="fixture-admin")
+
+    result = await sync_flow.tools.sync_download(
+        discard_uncommitted=True, discard_reason="临时记录"
+    )
+    assert "error" not in result, result
+    assert not (
+        sync_flow.state_dir / "mirror" / "versions" / "V1.1" / "docs/local-only.md"
+    ).exists()
+
+    await sync_flow.kb.kb_reindex()
+    found = await sync_flow.kb.kb_search("交换机")
+    assert [(row[0], row[4]) for row in found["rows"]] == [("docs/local-only.md", "local")]
