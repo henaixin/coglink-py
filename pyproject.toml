@@ -22,6 +22,11 @@ dependencies = [
     "pyyaml>=6.0",
     "keyring>=25.0",
     "mcp>=1.2",
+    # P3-11 的 kb_extract 需要解析 PDF/DOCX/PPTX；纯 Python，无系统依赖。
+    # 决策记录见 IMPLEMENTATION-NOTES「P3-11 依赖」。
+    "pypdf>=4.0",
+    "python-docx>=1.1",
+    "python-pptx>=0.6.23",
 ]
 
 # `08` §5 / §六 冻结了 local-client 与 edge-agent 的可执行文件名（`coglink-client` /
