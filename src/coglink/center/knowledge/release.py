@@ -30,6 +30,7 @@ from coglink.protocol.errors import ErrorCode
 
 __all__ = [
     "BlobRef",
+    "FileChange",
     "ReleaseManifest",
     "ReleaseRecord",
     "ReleaseService",
@@ -71,6 +72,20 @@ class ReleaseManifest:
     version: str
     manifest_md5: str
     files: tuple[ManifestFile, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FileChange:
+    """两份完整清单之间的一个变化（`11` §6.2 的 changes 元素）。
+
+    `delete` 不带 md5/size——目标清单里没有这个文件，带上旧哈希只会让调用方
+    误以为切换后还要校验它。
+    """
+
+    path: str
+    action: str
+    md5: str | None
+    size: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,16 +149,7 @@ class ReleaseService:
         """读取完整 manifest，并校验落库哈希与清单一致。"""
 
         def read(conn: sqlite3.Connection) -> ReleaseManifest:
-            row = conn.execute(
-                "SELECT release_id, manifest_md5 FROM kb_release WHERE version = ?",
-                (version,),
-            ).fetchone()
-            if row is None:
-                raise CogLinkError(
-                    ErrorCode.E_KB_VERSION_NOT_FOUND,
-                    f"知识库版本不存在：{version}",
-                    details={"version": version},
-                )
+            row = self._release_row(conn, version)
             release_id = cast(str, row["release_id"])
             files = self._load_release_files(conn, release_id)
             stored = cast(str, row["manifest_md5"])
@@ -157,6 +163,79 @@ class ReleaseService:
             return ReleaseManifest(version=version, manifest_md5=stored, files=files)
 
         return cast(ReleaseManifest, await self._writer.transaction(read))
+
+    async def latest(self) -> ReleaseRecord | None:
+        """读当前最新版本；空库返回 `None`（`GET releases/current` 的 404 分支）。"""
+
+        def read(conn: sqlite3.Connection) -> ReleaseRecord | None:
+            row = conn.execute(
+                "SELECT release_id, version, base_version, manifest_md5, created_at,"
+                " created_by, summary FROM kb_release ORDER BY major DESC, minor DESC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            release_id = cast(str, row["release_id"])
+            files = self._load_release_files(conn, release_id)
+            return ReleaseRecord(
+                release_id=release_id,
+                version=cast(str, row["version"]),
+                base_version=cast(str | None, row["base_version"]),
+                manifest_md5=cast(str, row["manifest_md5"]),
+                file_count=len(files),
+                size=sum(item.size for item in files),
+                created_at=cast(str, row["created_at"]),
+                created_by=cast(str, row["created_by"]),
+                summary=cast(str, row["summary"]),
+            )
+
+        return cast(ReleaseRecord | None, await self._writer.transaction(read))
+
+    async def diff(self, from_version: str | None, to_version: str) -> tuple[FileChange, ...]:
+        """比较两份完整清单；`None` 返回空变化，未知版本由调用方决定是否降级。"""
+        if from_version is None:
+            return ()
+        source = {item.path: item for item in (await self.get_manifest(from_version)).files}
+        target = {item.path: item for item in (await self.get_manifest(to_version)).files}
+        changes: list[FileChange] = []
+        for path in sorted(set(source) | set(target), key=lambda value: value.encode("utf-8")):
+            before = source.get(path)
+            after = target.get(path)
+            if before is None and after is not None:
+                changes.append(FileChange(path=path, action="add", md5=after.md5, size=after.size))
+            elif before is not None and after is None:
+                changes.append(FileChange(path=path, action="delete", md5=None, size=None))
+            elif before is not None and after is not None and before.md5 != after.md5:
+                changes.append(
+                    FileChange(path=path, action="modify", md5=after.md5, size=after.size)
+                )
+        return tuple(changes)
+
+    async def blob_content(self, md5: str) -> bytes:
+        """按内容哈希取正文；发布清单里的引用必须存在，缺失即内部不一致。"""
+
+        row = await self._writer.fetch_one("SELECT content FROM kb_blob WHERE md5 = ?", (md5,))
+        if row is None:
+            raise CogLinkError(
+                ErrorCode.E_INTERNAL,
+                "发布清单引用了不存在的正文",
+                details={"md5": md5},
+            )
+        return cast(bytes, row["content"])
+
+    @staticmethod
+    def _release_row(conn: sqlite3.Connection, version: str) -> sqlite3.Row:
+        row = conn.execute(
+            "SELECT release_id, version, base_version, manifest_md5, created_at,"
+            " created_by, summary FROM kb_release WHERE version = ?",
+            (version,),
+        ).fetchone()
+        if row is None:
+            raise CogLinkError(
+                ErrorCode.E_KB_VERSION_NOT_FOUND,
+                f"知识库版本不存在：{version}",
+                details={"version": version},
+            )
+        return cast(sqlite3.Row, row)
 
     # -------------------------------------------------------------- 内部实现
 
