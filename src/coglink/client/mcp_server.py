@@ -484,6 +484,11 @@ def kb_result(name: str, payload: dict[str, object]) -> CallToolResult:
         }
         if "warnings" in payload:
             text_payload["warnings"] = payload["warnings"]
+        # 零命中的 `miss` 必须同时出现在 text 与 `structuredContent`：MCP 客户端
+        # 可能只读 text（真机验收就是如此），只放结构化字段等于 Agent 看不到引导。
+        # 命中时 payload 没有 `miss`，这里也不会加。
+        if "miss" in payload:
+            text_payload["miss"] = payload["miss"]
         structured: dict[str, object] = {}
         if name == ToolName.KB_SEARCH.value:
             structured["total"] = payload.get("total", 0)

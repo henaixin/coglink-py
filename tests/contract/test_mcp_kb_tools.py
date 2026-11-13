@@ -113,6 +113,31 @@ async def test_kb_search_zero_hit_is_not_an_error(server: object) -> None:
     assert miss["reason"] in {"no_local_match", "empty_index", "index_missing"}
 
 
+async def test_kb_search_zero_hit_carries_miss_in_text(server: object) -> None:
+    """正式 MCP 入口：零命中的 `text` 也必须带 `miss`（F-B）。
+
+    真机验收只读 `content[0].text`，此前 `miss` 只放在 `structuredContent`，Agent
+    看到的仍是裸 `{keys,rows}`，引导等于不存在。这里按真实宿主能看到的 text 断言。
+    """
+    result = await server.call_tool("kb_search", {"query": "不存在的词"})  # type: ignore[attr-defined]
+
+    assert result.is_error is False
+    body = json.loads(result.content[0].text)  # type: ignore[union-attr]
+    assert "sync_status" in body["miss"]["next"]
+    assert body["miss"]["scope"] == "local"
+
+
+async def test_kb_search_hit_carries_no_miss_in_text(server: object) -> None:
+    """正式 MCP 入口：命中时不带 `miss`，避免把正常结果误标成未命中。"""
+    result = await server.call_tool("kb_search", {"query": "板卡"})  # type: ignore[attr-defined]
+
+    assert result.is_error is False
+    body = json.loads(result.content[0].text)  # type: ignore[union-attr]
+    assert body["rows"], "前置条件：这个查询必须命中"
+    assert "miss" not in body
+    assert "miss" not in (result.structured_content or {})
+
+
 async def test_kb_search_missing_query(server: object) -> None:
     with pytest.raises(ToolError):
         await server.call_tool("kb_search", {})  # type: ignore[attr-defined]
