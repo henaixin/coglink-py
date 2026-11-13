@@ -28,6 +28,7 @@ from pydantic import (
     Field,
     SecretStr,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -228,6 +229,28 @@ class ClientConfig(_Config):
     knowledge: ClientKnowledge
     tasks: ClientTasks = ClientTasks()
     logging: ClientLogging
+
+    @field_validator("knowledge")
+    @classmethod
+    def _check_node_id_matches_client(
+        cls, value: ClientKnowledge, info: ValidationInfo[object]
+    ) -> ClientKnowledge:
+        """`knowledge.node_id` 必须等于 `client.id`。
+
+        两者写的是同一个 `principal(role='client').entity_id`：WS 注册用 `client.id`，
+        而 `/api/v1/kb/nodes/{node_id}/...` 与 `POST /api/v1/kb/submissions` 用
+        `knowledge.node_id` 反查同一条身份。不一致时 node-scoped 端点必然 401，
+        `sync_get_submission` 也会因为作用域对不上而 403——所以在加载配置时就拒绝，
+        而不是留到运行时变成「token 看起来有效、端点却全挂」。
+        """
+        identity = info.data.get("client")
+        if isinstance(identity, ClientIdentity) and value.node_id != identity.id:
+            raise ValueError(
+                "knowledge.node_id 必须等于 client.id（两者是同一个"
+                " principal(role=client).entity_id）："
+                f"client.id={identity.id!r}，knowledge.node_id={value.node_id!r}"
+            )
+        return value
 
 
 # ------------------------------------------------------------------------ center

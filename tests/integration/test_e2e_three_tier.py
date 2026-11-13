@@ -113,7 +113,7 @@ def client_config(
             "client": {"id": CLIENT_ID, "name": "e2e-client"},
             "center": center,
             "credentials": {"token_store": "inline", "token": CLIENT_TOKEN},
-            "knowledge": {"node_id": "node-e2e", "state_dir": state_dir.as_posix()},
+            "knowledge": {"node_id": CLIENT_ID, "state_dir": state_dir.as_posix()},
             "logging": {"file": (state_dir / "client.log").as_posix()},
         }
     )
@@ -135,7 +135,7 @@ def _write_client_config(path: Path, ws_url: str, state_dir: Path) -> None:
             "tls_verify": False,
         },
         "credentials": {"token_store": "inline", "token": CLIENT_TOKEN},
-        "knowledge": {"node_id": "node-e2e", "state_dir": state_dir.as_posix()},
+        "knowledge": {"node_id": CLIENT_ID, "state_dir": state_dir.as_posix()},
         "logging": {"file": (state_dir / "client.log").as_posix()},
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

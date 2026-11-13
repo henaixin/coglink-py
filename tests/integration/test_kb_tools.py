@@ -620,7 +620,7 @@ def test_kb_tools_from_config(tmp_path: Path) -> None:
             "center": {"ws_url": "ws://localhost:8080/ws", "api_url": "http://localhost:8080"},
             "credentials": {"token_store": "inline", "token": "t"},
             "knowledge": {
-                "node_id": "n1",
+                "node_id": "c",
                 "workspace": str(tmp_path / "ws"),
                 "state_dir": str(tmp_path / "state"),
             },

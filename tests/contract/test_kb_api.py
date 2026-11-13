@@ -21,7 +21,7 @@ from starlette.testclient import TestClient
 from coglink.center.app import create_app
 from coglink.center.knowledge.draft import DraftService
 from coglink.center.knowledge.release import ReleaseService
-from coglink.common.config import CenterConfig
+from coglink.common.config import CenterConfig, load_client_config
 from coglink.common.db import Database, SingleWriter, default_migrations_dir
 
 
@@ -249,6 +249,86 @@ def test_applied_rejects_wrong_node_or_credential(
     )
     assert wrong_node.status_code == 401
     assert wrong_node.json()["error"]["code"] == "E_AUTH_UNAUTHORIZED"
+
+
+def test_node_scoped_endpoints_accept_the_configured_client_identity(
+    kb_center: TestClient, tmp_path: Path, creds: dict[str, str]
+) -> None:
+    """真配置 + 真 HTTP：同一 token 打所有 node-scoped 端点都必须成功。
+
+    回归的是验收里那组「current/submissions 200，但 nodes/{id}/status、applied、
+    POST submissions 全 401」：根因是 `knowledge.node_id` 与 `client.id` 不是同一个
+    principal entity_id。这里从**真实 client.yaml** 读配置，node_id 只从
+    `config.knowledge.node_id` 取，不手写常量，确保配置、WS 身份与 HTTP 作用域同源。
+    """
+    config_path = tmp_path / "client.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                "version: 1",
+                "client:",
+                f'  id: "{creds["client_id"]}"',
+                '  name: "contract-client"',
+                "center:",
+                '  ws_url: "ws://127.0.0.1:8080/ws/v1/client"',
+                '  api_url: "http://127.0.0.1:8080"',
+                "credentials:",
+                '  token_store: "inline"',
+                f'  token: "{creds["client_token"]}"',
+                "knowledge:",
+                f'  node_id: "{creds["client_id"]}"',
+                f'  workspace: "{(tmp_path / "ws").as_posix()}"',
+                f'  state_dir: "{(tmp_path / "state").as_posix()}"',
+                "logging:",
+                f'  file: "{(tmp_path / "client.log").as_posix()}"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    config = load_client_config(config_path)
+    assert config.client.id == config.knowledge.node_id
+
+    token = config.credentials.token
+    assert token is not None
+    headers = {"Authorization": f"Bearer {token.get_secret_value()}"}
+    node_id = config.knowledge.node_id
+
+    status = kb_center.get(f"/api/v1/kb/nodes/{node_id}/status", headers=headers)
+    assert status.status_code == 200, status.text
+    assert status.json()["node_id"] == node_id
+
+    # applied 要求先有下载记录：同一 token 先取 bundle，再上报。
+    bundle = kb_center.get("/api/v1/kb/releases/V1.0/bundle", headers=headers)
+    assert bundle.status_code == 200, bundle.text
+    applied = kb_center.post(
+        f"/api/v1/kb/nodes/{node_id}/applied",
+        headers=headers,
+        json={"version": "V1.0"},
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["node_id"] == node_id
+
+    created = kb_center.post(
+        "/api/v1/kb/submissions",
+        headers=headers,
+        json={
+            "node_id": node_id,
+            "base_version": "V1.0",
+            "summary": "node-scoped entry",
+            "changes": [{"path": "docs/node-scoped.md", "action": "add", "content": "# scoped\n"}],
+        },
+    )
+    assert created.status_code == 201, created.text
+    submission_id = created.json()["submission_id"]
+
+    listing = kb_center.get("/api/v1/kb/submissions", headers=headers)
+    assert listing.status_code == 200, listing.text
+    assert {item["submission_id"] for item in listing.json()["submissions"]} == {submission_id}
+
+    detail = kb_center.get(f"/api/v1/kb/submissions/{submission_id}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["submission_id"] == submission_id
 
 
 def test_submit_receipt_duplicates_and_scoped_read(

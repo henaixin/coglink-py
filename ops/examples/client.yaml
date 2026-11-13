@@ -19,7 +19,7 @@ credentials:
   token_store: "keyring"        # keyring | file | inline
 
 knowledge:
-  node_id: "node-home"          # 必须等于 center 侧 principal(role=client).entity_id；不一致则启动失败
+  node_id: "client-home"        # 必须等于 client.id（同一个 principal(role=client).entity_id）；不一致则启动失败
   workspace: "~/.local/state/coglink/workspace"
   state_dir: "~/.local/state/coglink"
   ignore_file: ".coglinkignore"        # 快照忽略规则，只影响「未提交增量」判定

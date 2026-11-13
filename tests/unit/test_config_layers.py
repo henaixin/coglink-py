@@ -59,7 +59,7 @@ credentials:
   token_store: "keyring"
   client_token_ref: "keyring:coglink/client-token"
 knowledge:
-  node_id: "node-home"
+  node_id: "client-home"
 logging:
   file: "{root}/log/client.log"
 """

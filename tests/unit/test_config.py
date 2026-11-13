@@ -51,7 +51,7 @@ credentials:
   token_store: "keyring"
   client_token_ref: "keyring:coglink/client-token"
 knowledge:
-  node_id: "node-home"
+  node_id: "client-home"
 logging:
   file: "{root}/log/client.log"
 """
@@ -397,6 +397,49 @@ def test_inline_store_requires_token(tmp_path: Path) -> None:
         load_client_config(path)
 
     assert "credentials.token_store=inline" in str(exc.value)
+
+
+def test_client_id_and_knowledge_node_id_must_match(tmp_path: Path) -> None:
+    """`knowledge.node_id` 与 `client.id` 不是同一条身份时，启动前就失败。
+
+    两者写的是同一个 `principal(role=client).entity_id`：WS 注册用 `client.id`，
+    node-scoped 同步端点用 `knowledge.node_id` 反查。放过去会让 token 看起来有效，
+    但 `/kb/nodes/{id}/status|applied`、`POST /kb/submissions` 全部 401。
+    """
+    body = _yaml(tmp_path, CLIENT_OK).replace('node_id: "client-home"', 'node_id: "node-home"')
+    path = _write(tmp_path, "client.yaml", body)
+
+    with pytest.raises(ConfigError) as exc:
+        load_client_config(path)
+
+    message = str(exc.value)
+    assert "knowledge.node_id" in message
+    assert "client.id" in message
+    assert "client-home" in message
+    assert "node-home" in message
+
+
+def test_client_startup_exits_when_identity_is_mismatched(tmp_path: Path) -> None:
+    """走 `coglink-client mcp` 的入口：配置不一致时进程启动失败（退出码 2）。"""
+    from coglink.client.__main__ import main
+
+    body = _yaml(tmp_path, CLIENT_OK).replace('node_id: "client-home"', 'node_id: "node-home"')
+    path = _write(tmp_path, "client.yaml", body)
+
+    assert main(["mcp", "--config", str(path)]) == 2
+
+
+def test_env_override_breaking_identity_alignment_fails(tmp_path: Path) -> None:
+    """env 层只改 `client.id`、文件层的 `node_id` 没跟着变，同样启动失败。"""
+    path = _write(tmp_path, "client.yaml", _yaml(tmp_path, CLIENT_OK))
+
+    with pytest.raises(ConfigError) as exc:
+        load_client_config(path, env={"COGLINK__CLIENT__ID": "client-renamed"})
+
+    message = str(exc.value)
+    assert "knowledge.node_id" in message
+    assert "client-renamed" in message
+    assert "client-home" in message
 
 
 def test_center_three_databases_must_differ(tmp_path: Path) -> None:

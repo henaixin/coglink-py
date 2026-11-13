@@ -501,7 +501,7 @@ def test_sync_tools_from_config(tmp_path: Path) -> None:
     config = ClientConfig.model_validate(
         {
             "version": 1,
-            "client": {"id": "c", "name": "n"},
+            "client": {"id": "node-home", "name": "n"},
             "center": {"ws_url": "ws://localhost:8080/ws", "api_url": "http://localhost:8080"},
             "credentials": {"token_store": "inline", "token": "t"},
             "knowledge": {
