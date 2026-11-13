@@ -1276,3 +1276,43 @@ client）：发起一条 20s 才出结论的任务 → 停掉 center（同端口
 7. **测试造草稿的方式**：P3-01 只交付发布事务，草稿状态机属 P3-03；集成测试用夹具
    直接落 `kb_draft` / `kb_draft_file` 行，`kb_blob` 仍经 `ReleaseService.store_blob`
    写入，保证测的是真实 blob 去重与引用关系。
+
+## 二十八、R3-P3 / P3-03、P3-04：草稿、提交审核与同步 API
+
+1. **服务入口按职责拆成四个模块**：`center/knowledge/draft.py`（草稿 CRUD/revision）、
+   `submission.py`（提交、审核、apply-to-draft）、`auth.py`（`client_token` HTTP 鉴权）、
+   `sync.py`（下载记录与 applied）。`api.py` 只做 HTTP 参数/响应投影，不写业务规则。
+2. **草稿 revision 的口径**：`kb_draft` 单例行懒创建；首次编辑时 `base_version` 固定为当前
+   最新发布版本，`revision=1`。每次 put/delete/apply 都在**同一个 `BEGIN IMMEDIATE`** 里
+   校验 `expected_revision`、改行、`revision += 1`；冲突时不落任何行。发布由 P3-01 负责，
+   发布后草稿行清空、`revision` 归 1。
+3. **提交去重按文件级 key 计算**：`md5(path + "\0" + content_md5)`，比较范围是同节点且
+   `status != 'rejected'` 的历史提交。`kb_submission.dedupe_key` 只有一列，单文件提交直接
+   存该文件的 key；多文件存所有文件 key 排序后的 MD5。去重比较始终现场按文件 key 算，
+   不依赖这列的聚合口径。命中只回 `{path, existing_submission_id}`，不合并、不改路径。
+4. **审核意见上限取 2000 字符**。`03`/`11` 没有给数值，取能容纳完整评审说明、又不会撑爆
+   一行的长度；超长是 `E_INVALID_PARAMS`，事务前拒绝，不截断后静默保存（SUB-006）。
+5. **apply-to-draft 的基线检查**是 `submission.base_version == draft.base_version`；
+   不相等返回 `E_KB_BASE_VERSION_CONFLICT`。`pending`/`rejected` 先判状态机，
+   返回 `E_KB_SUBMISSION_STATE`（SUB-004）。
+6. **P3-04 注册的 7 条路由**：`GET current`、`GET manifest`、`GET bundle`、
+   `POST submissions`、`GET submissions`、`GET submissions/{id}`、`POST applied`。
+   `GET nodes/{node_id}/status` 的常量保留，但读取面按工作包顺序留给 P3-06；本批不注册，
+   避免出现「路由在了、状态口径还没定」的半成品。`GET submissions` 是提交列表，
+   P3-12 的 `sync_list_submissions` 复用同一形状。
+7. **HTTP 鉴权只有 `client_token`**：带 `node_id` 的端点（POST submissions / applied）
+   按该节点查 `principal(role='client')` 再做 argon2id 校验；不带范围的轻查询遍历活跃
+   client 身份。`edge_token`、admin token 调这些端点一律 401，不做「查到 principal 就放行」。
+8. **applied 的证据链**：bundle 成功返回前写一行 `kb_sync_event(kind='download',
+   to_version=...)`；applied 只接受「该节点最近一次下载的 to_version」。没有下载记录或版本
+   不符都返回 `E_CONFLICT`（`details.reason` 分别为 `no_download_record` /
+   `version_mismatch`）。重复上报同版本幂等。`kb_node` 在首次下载/上报时懒补一行逻辑身份，
+   正式节点管理仍归 P3-06。
+9. **bundle 本批固定 full**：ZIP 含 `manifest.json`、`changes.json`（全 add）、`files/<path>`。
+   `GET manifest?from=` 的 delta 由 P3-03 的 `ReleaseService.diff` 提供；`from` 不存在时
+   返回 full + `reason=base_unavailable`。delta 包生成与 full 降级阈值留给 P3-05，
+   本批没有占位实现。
+10. **已知限制**：`POST /api/v1/kb/submissions` 尚未消费 `Idempotency-Key`。04 §六要求写接口
+    支持它，但本批的 SUB-001~007 没有对应判据，且新增幂等表会改动 11 §3.3 的固定 schema；
+    当前重复提交会得到一份新提交并带 `duplicates` 标记，不会误合并。留待 P4 管理面或后续
+    单独裁定。
