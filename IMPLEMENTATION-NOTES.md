@@ -1593,3 +1593,84 @@ HTML 转换只保留标题/段落/列表的纯文本结构，不还原表格、�
    应以它的写入口径为准复核。
 4. **图片断链只解析 Markdown/HTML 相对引用**；外链、`data:`、绝对路径忽略，与
    `03` §3.2 的「相对路径」口径一致。符号链接逃逸按 `ensure_within_root` 视为无法解析。
+
+## 三十三、R3-P3 / P3-12、P3-13：`sync_*` 5 个工具与下载门禁
+
+### 33.1 接线与新增文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/coglink/client/sync_tools.py` | 新增 `SyncTools`：5 个工具、HTTP 出口、门禁、`discard_uncommitted` 审计 |
+| `src/coglink/kb/sync_state.py` | 新增 `kb_sync_state` 的读写（`read_sync_state` / `write_sync_state` / `set_pending_report`） |
+| `src/coglink/client/mcp_server.py` | `build_server` 增挂 5 个 `sync_*`，工具面 17 个 |
+| `src/coglink/client/runtime.py` | 运行时持有 `sync_tools`，`close()` 一并释放 HTTP 客户端 |
+| `src/coglink/client/__main__.py` | 把 `runtime.sync_tools` 传给 `build_server` |
+| `src/coglink/client/tool_results.py` | `tool_error` 增加可选 `details`（仍是同一个统一错误对象） |
+| `src/coglink/center/knowledge/submission.py` | 列表响应增加全局 `pending_total`；修正游标指向（见 33.4） |
+
+`sync_*` 使用独立 `httpx.AsyncClient`，与 `ljb_*` 的 WS、`kb_*` 的本地文件系统
+互不复用。`kb_*` 没有任何一个方法调用 `SyncTools`，`sync_*` 也不读索引做检索。
+
+### 33.2 返回形状
+
+- **`sync_status`**：`{node_id,local_version,applied_version,center_latest,
+  update_available,uncommitted,can_download,blocked_reason,last_sync,pending_report,
+  warnings}`。`uncommitted` 与 `kb_status` 的计数同源（`take_snapshot` +
+  `diff_snapshot`），但这里额外给路径样本与 `baseline_at`。
+- **`sync_submit`**：直接透传 `11` §6.3 回执（`submission_id/node_id/base_version/
+  status/summary/file_count/files/duplicates`），不含正文/base64；成功后写
+  `submit-baseline.json`，只合并本次涉及路径。
+- **`sync_download`**：`{version,from_version,mode,changed_files,manifest_md5,
+  applied,discarded}`；另给 `already_latest` 布尔，区分「真的下载并切换」与
+  「本地已最新、未落字节」。`discarded` 为 `null` 或 `{count,paths_sample}`。
+- **`sync_list_submissions`**：`{items,next_cursor,pending_total}`；`items` 是中心端
+  `submissions` 的同一份元数据，作用域固定 self。
+- **`sync_get_submission`**：中心端提交详情 + `diff` 数组 + `truncated`。每个 diff
+  项是 `{path,action,bytes,md5,text,truncated}`；`text` 来自本地工作区与受管镜像的
+  unified diff，不新增任何取正文的 center 路由。
+
+### 33.3 决策字段与门禁
+
+`blocked_reason` 的优先级按 `specs/R3-P3.md` §2 注 4 写死：
+
+1. center 不可达 → `center_unreachable`（`center_latest=null`、
+   `update_available=null`、warning 带 `E_KB_SYNC_UNAVAILABLE`，工具**不失败**）；
+2. 有未提交增量 → `uncommitted_changes`；
+3. 本地版本等于 center 最新 → `already_latest`；
+4. 否则 `null`，`can_download=true`。
+
+`sync_download` 的**执行**顺序按 `03` §3.4.1：先算增量并挡 `E_KB_UNCOMMITTED`
+（首次同步工作区非空也走这条，且即使给了 `discard_uncommitted` 也不放行，见 §2 注 5），
+再判 center 可达、目标版本、是否已最新。`E_KB_UNCOMMITTED.details` 给
+`count/added/modified/deleted/paths_sample/baseline_at/truncated`，各路径列表最多 50 条，
+`paths_sample` 最多 20 条。
+
+`discard_uncommitted=true` 必须同时给 1..200 字的 `discard_reason`；反向也拒绝
+（只给 reason 不给 flag）。放弃在**下载成功之后**才落基线并写
+`state_dir/sync-audit.log`，每行含时间、理由、文件清单与各自 MD5；下载失败时既不放弃
+也不留痕。`applied` 上报失败只把 `kb_sync_state.pending_report` 置 1，补报只发生在
+下一次 `sync_download` 入口，`sync_status` 只展示、不补报。
+
+### 33.4 两处契约外的必要修补
+
+1. **全局 `pending_total`**：`sync_list_submissions` 要求「另给一个全局 pending 计数」，
+   而 `GET /api/v1/kb/submissions` 原先只回当前页。给同一响应增加 `pending_total`
+   字段（不新增路由、不新增错误码），它只统计 `status='pending'` 的行数，不泄露正文。
+2. **游标指向修正**：原实现把 `next_cursor` 设为「下一页的第一条」，而查询条件是
+   「早于游标」，下一页会把这条本身排除，固定丢一条边界记录。改为指向**本页最后一条**；
+   `sync_list_submissions` 的分页用例覆盖了 `limit=2` 的三条记录场景。
+
+### 33.5 已知限制
+
+1. **`sync_get_submission` 的 diff 来自本地**：中心端没有「取提交正文」的路由（R3 不
+   新增），因此 add/modify 的 after 取工作区、modify/delete 的 before 取当前受管镜像。
+   文件在提交后被删除或改名时只能给空 diff（元数据仍完整），不猜内容。
+2. **首次同步的基线是空集**：下载成功后基线仍为空，之后新建的文件会被算成 `added`
+   而不是 `modified`；这是 `03` §3.4.1「基线只由 `sync_submit` 更新」的直接结果，
+   KB-022 的造数因此先提交一次再修改文件。
+3. **`discard_uncommitted` 的审计是追加写**，没有跨进程锁；同一 local-client 的
+   `sync_submit` / `sync_download` 由进程内 `asyncio.Lock` 串行化，多进程同时操作
+   同一 `state_dir` 不在本轮保证范围内。
+4. **`sync_download` 的索引重建是「切换镜像后全量重建」**，不是与镜像同一事务的
+   原子切换；镜像本身仍由 `MirrorStore` 的暂存 + rename 保证原子。重建失败不回滚镜像，
+   下次 `kb_reindex` 会重建。
