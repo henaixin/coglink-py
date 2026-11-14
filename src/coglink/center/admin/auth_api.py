@@ -20,7 +20,12 @@ from pydantic import ValidationError
 
 from coglink.center.admin.auth import AdminAuthenticator
 from coglink.center.admin.login import LoginService
-from coglink.center.admin.sessions import COOKIE_NAME, SessionStore
+from coglink.center.admin.sessions import (
+    COOKIE_NAME,
+    SESSION_SIGNATURE_COOKIE,
+    SessionSigner,
+    SessionStore,
+)
 from coglink.center.admin.tokens import AdminTokenService
 from coglink.center.http import (
     error_response,
@@ -50,10 +55,21 @@ def _user_agent(request: Request) -> str | None:
     return request.headers.get("user-agent")
 
 
-def _set_session_cookie(response: JSONResponse, session_id: str, *, session_hours: int) -> None:
+def _set_session_cookie(
+    response: JSONResponse, session_id: str, *, signer: SessionSigner, session_hours: int
+) -> None:
     response.set_cookie(
         key=COOKIE_NAME,
         value=session_id,
+        max_age=session_hours * 3600,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+    response.set_cookie(
+        key=SESSION_SIGNATURE_COOKIE,
+        value=signer.sign(session_id),
         max_age=session_hours * 3600,
         httponly=True,
         secure=True,
@@ -64,6 +80,9 @@ def _set_session_cookie(response: JSONResponse, session_id: str, *, session_hour
 
 def _clear_session_cookie(response: JSONResponse) -> None:
     response.delete_cookie(key=COOKIE_NAME, path="/", httponly=True, secure=True, samesite="lax")
+    response.delete_cookie(
+        key=SESSION_SIGNATURE_COOKIE, path="/", httponly=True, secure=True, samesite="lax"
+    )
 
 
 def build_auth_router(
@@ -72,6 +91,7 @@ def build_auth_router(
     sessions: SessionStore,
     login_service: LoginService,
     tokens: AdminTokenService,
+    signer: SessionSigner,
     session_hours: int,
     csrf_header: str,
 ) -> APIRouter:
@@ -83,13 +103,19 @@ def build_auth_router(
         try:
             body = await read_json_object(request)
             parsed = AdminLoginRequest.model_validate(body)
+            old_session_id = request.cookies.get(COOKIE_NAME)
+            old_signature = request.cookies.get(SESSION_SIGNATURE_COOKIE)
             result = await login_service.login(
                 parsed.username,
                 parsed.password,
                 request_id=request_id,
                 ip=_client_ip(request),
                 user_agent=_user_agent(request),
-                old_session_id=request.cookies.get(COOKIE_NAME),
+                old_session_id=(
+                    old_session_id
+                    if old_session_id and signer.verify(old_session_id, old_signature)
+                    else None
+                ),
             )
             response = json_response(
                 {
@@ -104,7 +130,9 @@ def build_auth_router(
                 status_code=200,
                 request_id=request_id,
             )
-            _set_session_cookie(response, result.session_id, session_hours=session_hours)
+            _set_session_cookie(
+                response, result.session_id, signer=signer, session_hours=session_hours
+            )
             return response
         except ValidationError as exc:
             return error_response(params_error(exc), request_id=request_id)

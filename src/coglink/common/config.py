@@ -289,6 +289,9 @@ class CenterSecurity(_Section):
     csrf_header: str = Field(default="X-CSRF-Token", min_length=1)
     max_login_attempts: int = Field(default=5, gt=0)
     login_window_seconds: int = Field(default=300, gt=0)
+    #: `08` §三：安装时生成的会话签名密钥。缺失即启动失败（specs/R4-P4.md 注 11）。
+    #: 测试与容器部署可覆盖；生产默认路径固定。
+    secret_key_file: str = Field(default="/etc/coglink/secret_key", min_length=1)
 
 
 class CenterEdge(_Section):

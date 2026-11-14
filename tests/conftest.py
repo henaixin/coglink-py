@@ -112,7 +112,13 @@ def center_config(
     """按 `11` §2.2 的最小必填项造配置；路径全落在 `tmp_path` 下。
 
     `max_devices=0` 是 `11` §2.2 的默认值（不限），配额用例传 100 才让淘汰分支可达。
+    `secret_key` 是 P4-08 的启动前置条件：测试与生产一样必须显式存在，不能静默生成。
     """
+    etc_dir = tmp_path / "etc"
+    etc_dir.mkdir(parents=True, exist_ok=True)
+    secret_key = etc_dir / "secret_key"
+    if not secret_key.exists():
+        secret_key.write_text("test-secret-key-4c1f7a2b\n", encoding="utf-8")
     return CenterConfig.model_validate(
         {
             "version": 1,
@@ -123,6 +129,7 @@ def center_config(
                 "knowledge_db": (tmp_path / "knowledge.db").as_posix(),
                 "blob_dir": (tmp_path / "blobs").as_posix(),
             },
+            "security": {"secret_key_file": secret_key.as_posix()},
             "edge": {"max_devices": max_devices, "eviction": eviction},
             "logging": {"dir": (tmp_path / "log").as_posix()},
         }

@@ -25,16 +25,21 @@ from typing import Final
 import uvicorn
 
 from coglink.center.app import create_app
+from coglink.center.backup import BackupError, create_backup, restore_backup
 from coglink.common.config import CenterConfig, ConfigError, load_center_config
 from coglink.common.credentials import hash_secret
 from coglink.common.db import Database, default_migrations_dir
 from coglink.common.ids import new_ulid
+from coglink.common.secret_key import SecretKeyError
 from coglink.common.time import utc_now_rfc3339
 
 DEFAULT_CONFIG_PATH: Final = "/etc/coglink/config.yaml"
 
 #: `08` §四 的管理员命令。密码只从终端/标准输入读，不接受命令行明文。
 ADMIN_COMMANDS: Final = frozenset({"create-admin", "admin"})
+#: P4-08 的整机迁移命令。`backup <dir>` / `restore <archive>` 是位置参数，
+#: 与 `08` §4 的命令表一致；`--out` 只是文档里出现过的别名，不另立一套行为。
+BACKUP_COMMANDS: Final = frozenset({"backup", "restore"})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -65,6 +70,10 @@ def main(argv: list[str] | None = None) -> int:
         if args_list[0] == "create-admin":
             return _create_admin(args_list[1:])
         return _admin_command(args_list[1:])
+    if args_list and args_list[0] in BACKUP_COMMANDS:
+        if args_list[0] == "backup":
+            return _backup_command(args_list[1:])
+        return _restore_command(args_list[1:])
 
     # 兼容 `08` §四 的 `coglink-center serve`：serve 只是默认行为的显式写法。
     if args_list and args_list[0] == "serve":
@@ -77,8 +86,14 @@ def main(argv: list[str] | None = None) -> int:
 
     host = args.host or config.server.host
     port = args.port or config.server.port
+    try:
+        app = create_app(config)
+    except SecretKeyError as exc:
+        # 唯一不能走到 uvicorn 的启动错误：没有密钥就不该监听端口。
+        print(str(exc), file=sys.stderr)
+        return 2
     uvicorn.run(
-        create_app(config),
+        app,
         host=host,
         port=port,
         log_level=args.log_level or config.logging.level,
@@ -192,6 +207,75 @@ def _admin_command(argv: list[str]) -> int:
         print(f"已解锁：{args.username}")
     else:
         print(f"没有锁定记录：{args.username}")
+    return 0
+
+
+def _backup_command(argv: list[str]) -> int:
+    """`coglink-center backup <dir>`：三库在线备份 + `/etc/coglink` 归档。"""
+    parser = argparse.ArgumentParser(
+        prog="coglink-center backup",
+        description="在线备份 admin/forward/knowledge 三库，并把 /etc/coglink 一并归档。",
+    )
+    parser.add_argument("target", nargs="?", type=Path, help="输出目录；也可显式给 .tar.gz 路径")
+    parser.add_argument("--out", type=Path, default=None, help="同 target（`08` §九 的写法）")
+    parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    parser.add_argument(
+        "--etc-dir",
+        type=Path,
+        default=None,
+        help="要归档的配置目录，默认取 secret_key 所在目录",
+    )
+    args = parser.parse_args(argv)
+    target = args.target if args.target is not None else args.out
+    if target is None:
+        parser.error("缺少输出目录")
+
+    config = _load_config(args.config)
+    if config is None:
+        return 2
+    try:
+        archive = create_backup(config, target, etc_dir=args.etc_dir)
+    except BackupError as exc:
+        print(f"备份失败：{exc}", file=sys.stderr)
+        return 1
+    print(f"备份完成：{archive}")
+    return 0
+
+
+def _restore_command(argv: list[str]) -> int:
+    """`coglink-center restore <archive>`：解压 → 校验 → 原子替换。"""
+    parser = argparse.ArgumentParser(
+        prog="coglink-center restore",
+        description="从备份归档恢复三库与 /etc/coglink；校验失败保留旧库。",
+    )
+    parser.add_argument("archive", type=Path, help="backup 生成的 .tar.gz")
+    parser.add_argument(
+        "--config", type=Path, default=None, help="目标机配置（给出时按其库路径恢复）"
+    )
+    parser.add_argument(
+        "--etc-dir", type=Path, default=None, help="恢复配置目录，默认 /etc/coglink"
+    )
+    args = parser.parse_args(argv)
+
+    config: CenterConfig | None = None
+    if args.config is not None:
+        config = _load_config(args.config)
+        if config is None:
+            return 2
+    elif Path(DEFAULT_CONFIG_PATH).is_file():
+        config = _load_config(Path(DEFAULT_CONFIG_PATH))
+        if config is None:
+            return 2
+
+    try:
+        manifest = restore_backup(args.archive, config=config, etc_dir=args.etc_dir)
+    except BackupError as exc:
+        print(f"恢复失败（旧库未替换）：{exc}", file=sys.stderr)
+        return 1
+    versions = ", ".join(
+        f"{name}={entry.schema_version}" for name, entry in sorted(manifest.databases.items())
+    )
+    print(f"恢复完成：{args.archive}（{versions}）")
     return 0
 
 

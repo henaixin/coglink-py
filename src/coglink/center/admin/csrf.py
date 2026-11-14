@@ -22,6 +22,8 @@ from fastapi import FastAPI, Request, Response
 
 from coglink.center.admin.sessions import (
     COOKIE_NAME,
+    SESSION_SIGNATURE_COOKIE,
+    SessionSigner,
     SessionStore,
     constant_time_hash_match,
     is_bearer_authorization,
@@ -39,7 +41,9 @@ CSRF_FAILED_MESSAGE = "CSRF 校验失败"
 CSRF_FAILED_HINT = "cookie 鉴权的写请求必须在配置的头（默认 X-CSRF-Token）里带登录响应的 csrf_token"
 
 
-def install_csrf_middleware(app: FastAPI, *, sessions: SessionStore, header_name: str) -> None:
+def install_csrf_middleware(
+    app: FastAPI, *, sessions: SessionStore, signer: SessionSigner, header_name: str
+) -> None:
     """在 app 上注册唯一的 CSRF 中间件。"""
 
     @app.middleware("http")
@@ -54,7 +58,8 @@ def install_csrf_middleware(app: FastAPI, *, sessions: SessionStore, header_name
             return await call_next(request)
 
         session_id = request.cookies.get(COOKIE_NAME)
-        if not session_id:
+        signature = request.cookies.get(SESSION_SIGNATURE_COOKIE)
+        if not session_id or not signer.verify(session_id, signature):
             return await call_next(request)
 
         record = await sessions.load(session_id)

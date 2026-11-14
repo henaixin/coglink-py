@@ -52,6 +52,9 @@ class Harness:
 
 
 def _center_config(tmp_path: Path) -> CenterConfig:
+    secret_key = tmp_path / "etc" / "secret_key"
+    secret_key.parent.mkdir(parents=True, exist_ok=True)
+    secret_key.write_text("test-secret-key\n", encoding="utf-8")
     return CenterConfig.model_validate(
         {
             "version": 1,
@@ -62,6 +65,7 @@ def _center_config(tmp_path: Path) -> CenterConfig:
                 "knowledge_db": (tmp_path / "knowledge.db").as_posix(),
                 "blob_dir": (tmp_path / "blobs").as_posix(),
             },
+            "security": {"secret_key_file": secret_key.as_posix()},
             "logging": {"dir": (tmp_path / "log").as_posix()},
         }
     )

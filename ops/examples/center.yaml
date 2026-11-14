@@ -20,6 +20,9 @@ security:
   csrf_header: "X-CSRF-Token"
   max_login_attempts: 5
   login_window_seconds: 300
+  # 会话 cookie 签名密钥。必须在启动前存在；缺失时服务拒绝启动并打印路径，
+  # 不会静默生成新密钥（否则全部在线会话会无声失效）。
+  secret_key_file: "/etc/coglink/secret_key"
 
 edge:
   # 被控端身份总量上限。0 = 不限制（默认）。默认 0 是刻意的：

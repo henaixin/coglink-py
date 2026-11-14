@@ -53,6 +53,9 @@ def center_config(tmp_path: Path):  # type: ignore[no-untyped-def]
     """与 `tests/conftest.py` 同口径的最小 center 配置（integration 目录用不到那些夹具）。"""
     from coglink.common.config import CenterConfig
 
+    secret_key = tmp_path / "etc" / "secret_key"
+    secret_key.parent.mkdir(parents=True, exist_ok=True)
+    secret_key.write_text("test-secret-key\n", encoding="utf-8")
     return CenterConfig.model_validate(
         {
             "version": 1,
@@ -63,6 +66,7 @@ def center_config(tmp_path: Path):  # type: ignore[no-untyped-def]
                 "knowledge_db": (tmp_path / "knowledge.db").as_posix(),
                 "blob_dir": (tmp_path / "blobs").as_posix(),
             },
+            "security": {"secret_key_file": secret_key.as_posix()},
             "logging": {"dir": (tmp_path / "log").as_posix()},
         }
     )

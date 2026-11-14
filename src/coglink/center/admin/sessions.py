@@ -25,7 +25,9 @@ __all__ = [
     "COOKIE_NAME",
     "CSRF_HEADER_DEFAULT",
     "IssuedSession",
+    "SESSION_SIGNATURE_COOKIE",
     "SessionRecord",
+    "SessionSigner",
     "SessionStore",
     "constant_time_hash_match",
     "digest",
@@ -36,6 +38,11 @@ __all__ = [
 
 #: 浏览器会话 cookie 名。页面与 API 同进程，不需要加域名前缀。
 COOKIE_NAME = "coglink_admin_session"
+
+#: 会话 cookie 的 HMAC 随同下发。主 cookie 仍保持 256 位随机会话 ID 原样（S1），
+#: 签名单独一个 cookie：换机只搬三个 `.db`、没有旧 `secret_key` 时签名校验失败，
+#: 旧浏览器会话立即失效（DB-008）；归档 `/etc/coglink` 后签名密钥一起回来，会话继续有效。
+SESSION_SIGNATURE_COOKIE = "coglink_admin_session_sig"
 
 #: `11` §2.2 的默认 CSRF 头名；实际使用 `config.security.csrf_header`。
 CSRF_HEADER_DEFAULT = "X-CSRF-Token"
@@ -55,6 +62,21 @@ def new_session_id() -> str:
 
 def new_csrf_token() -> str:
     return secrets.token_urlsafe(SESSION_BYTES)
+
+
+class SessionSigner:
+    """用 `/etc/coglink/secret_key` 给会话 ID 做 HMAC-SHA256（`08` §九）。"""
+
+    def __init__(self, secret_key: bytes) -> None:
+        self._key = hmac.new(secret_key, b"coglink.admin.session", hashlib.sha256).digest()
+
+    def sign(self, session_id: str) -> str:
+        return hmac.new(self._key, session_id.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def verify(self, session_id: str, signature: str | None) -> bool:
+        if not session_id or not signature:
+            return False
+        return hmac.compare_digest(self.sign(session_id), signature)
 
 
 def constant_time_hash_match(stored_hash: str, candidate: str) -> bool:

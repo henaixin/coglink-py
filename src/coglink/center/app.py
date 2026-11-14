@@ -26,7 +26,7 @@ from coglink.center.admin.identity import DeviceAdminService, build_identity_rou
 from coglink.center.admin.kb import AdminKbService, build_admin_kb_router
 from coglink.center.admin.login import LoginService
 from coglink.center.admin.pages import build_pages_router
-from coglink.center.admin.sessions import SessionStore
+from coglink.center.admin.sessions import SessionSigner, SessionStore
 from coglink.center.admin.tasks import TaskAudit
 from coglink.center.admin.tasks_api import build_tasks_router
 from coglink.center.admin.tokens import AdminTokenService
@@ -42,6 +42,7 @@ from coglink.center.openapi import install_openapi
 from coglink.center.runtime import CenterRuntime
 from coglink.common.config import CenterConfig
 from coglink.common.log import bind_context
+from coglink.common.secret_key import load_secret_key
 
 
 def _quota_policy(config: CenterConfig) -> QuotaPolicy:
@@ -57,7 +58,13 @@ def _quota_policy(config: CenterConfig) -> QuotaPolicy:
 
 
 def create_app(config: CenterConfig) -> FastAPI:
-    """按配置装配 app。库的打开与迁移发生在 lifespan 里，不在构造期。"""
+    """按配置装配 app。库的打开与迁移发生在 lifespan 里，不在构造期。
+
+    签名密钥在这里同步读取：缺失时**装配即失败**，不进入监听，也不静默生成新密钥
+    （`specs/R4-P4.md` 注 11）。CLI 的 `serve` 会把它转成一句可直接照做的提示。
+    """
+    # `08` §九：secret_key 只用于会话签名；缺它时启动失败，已登录会话不会无声失效。
+    signer = SessionSigner(load_secret_key(config.security.secret_key_file))
     runtime = CenterRuntime(config)
     enroll = EnrollService(
         runtime.forward_writer,
@@ -95,7 +102,7 @@ def create_app(config: CenterConfig) -> FastAPI:
         purge_batch_limit=config.edge.purge_batch_limit,
     )
     admin_gate = AdminGate(
-        authenticator=AdminAuthenticator(runtime.admin_writer),
+        authenticator=AdminAuthenticator(runtime.admin_writer, signer=signer),
         sessions=sessions,
         audit=audit,
     )
@@ -153,7 +160,9 @@ def create_app(config: CenterConfig) -> FastAPI:
 
     # P4-01：CSRF 统一中间件。只在写请求上、只对有效 cookie 会话生效；
     # Bearer 请求与公开登录端点豁免。挂载点只有这一处（注 3）。
-    install_csrf_middleware(app, sessions=sessions, header_name=config.security.csrf_header)
+    install_csrf_middleware(
+        app, sessions=sessions, signer=signer, header_name=config.security.csrf_header
+    )
 
     @app.exception_handler(RequestValidationError)
     async def _validation_failure(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -179,10 +188,11 @@ def create_app(config: CenterConfig) -> FastAPI:
     # P4-01：登录 / 注销 / 当前会话 / token 管理。
     app.include_router(
         build_auth_router(
-            authenticator=AdminAuthenticator(runtime.admin_writer),
+            authenticator=AdminAuthenticator(runtime.admin_writer, signer=signer),
             sessions=sessions,
             login_service=login_service,
             tokens=token_service,
+            signer=signer,
             session_hours=config.security.session_hours,
             csrf_header=config.security.csrf_header,
         )

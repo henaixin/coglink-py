@@ -25,7 +25,9 @@ from fastapi import Request
 
 from coglink.center.admin.sessions import (
     COOKIE_NAME,
+    SESSION_SIGNATURE_COOKIE,
     SessionRecord,
+    SessionSigner,
     SessionStore,
     is_bearer_authorization,
 )
@@ -105,8 +107,9 @@ def forbidden_error() -> CogLinkError:
 
 
 class AdminAuthenticator:
-    def __init__(self, writer: SingleWriter) -> None:
+    def __init__(self, writer: SingleWriter, *, signer: SessionSigner) -> None:
         self._writer = writer
+        self._signer = signer
 
     # ------------------------------------------------------------------ Bearer
 
@@ -171,7 +174,8 @@ class AdminAuthenticator:
             return await self._principal_from_token(authorization)
 
         session_id = request.cookies.get(COOKIE_NAME)
-        if session_id:
+        signature = request.cookies.get(SESSION_SIGNATURE_COOKIE)
+        if session_id and self._signer.verify(session_id, signature):
             record = await sessions.load(session_id)
             if record is not None:
                 return await self._principal_from_session(record)
