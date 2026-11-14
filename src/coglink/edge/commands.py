@@ -1,0 +1,475 @@
+"""edge 的三个注册链路子命令：`enroll` / `doctor` / `status`（`12` §4.2、§4.6、§4.7）。
+
+分工：
+
+- `enroll`：POST `/api/v1/edge/enroll`，把 `device.json` 原子写到 `<state_dir>`（0600）；
+- `doctor`：三项检查（`device.json` 存在且 0600、能连 center、能注册），
+  **注册失败只报不退出**——结论放在 `status` 与 `checks` 里，命令退出码恒为 0；
+- `status`：只读，输出掩码后的 `device_code`、连接状态与最近一次错误。
+
+**凭据边界**：`device_secret` 只出现在 `enroll` 的请求体与落盘文件里；
+本模块的所有输出（含 `--json`）只允许出现 `device_code`，且必须掩码。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import websockets
+from websockets.exceptions import WebSocketException
+
+from coglink import __version__
+from coglink.common.config import EdgeConfig
+from coglink.common.credentials import Secret
+from coglink.common.ids import new_request_id
+from coglink.common.time import utc_now_rfc3339
+from coglink.edge.state import (
+    DEVICE_FILENAME,
+    DeviceIdentity,
+    StateError,
+    file_mode,
+    load_or_create_install_id,
+    mask_device_code,
+    read_device,
+    read_runtime,
+    write_device,
+)
+from coglink.protocol.routes import ENROLL_PATH
+from coglink.protocol.ws import PROTOCOL_VERSION
+
+__all__ = ["doctor", "enroll", "status"]
+
+#: 单次 HTTP / WS 探测的预算。比 `center.register_timeout_seconds` 短：
+#: `doctor` 是现场自检，不该因为 center 黑洞挂 60 秒。
+PROBE_TIMEOUT_S = 5.0
+#: `device.json` 的唯一合法权限（`12` §4.5.1）。
+DEVICE_FILE_MODE = 0o600
+
+
+def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json: bool) -> int:
+    """申领身份并写 `device.json`。
+
+    已有 `device.json` 时不发请求（`12` §4.2「已有 device.json 时不发请求」）。
+    """
+    state_dir = Path(config.agent.state_dir)
+    existing = _existing_device(state_dir)
+    if existing is not None:
+        _print(
+            as_json,
+            {
+                "status": "ok",
+                "registered": True,
+                "already_registered": True,
+                "device_code": existing.device_code,
+                "center_url": existing.center_url,
+                "device_file": str(state_dir / DEVICE_FILENAME),
+                "next_action": None,
+            },
+            lines=[
+                f"已登记：{existing.device_code}（device.json 已存在，本次未发请求）",
+                f"device.json: {state_dir / DEVICE_FILENAME}",
+            ],
+        )
+        return 0
+
+    raw_token = token or os.environ.get("COGLINK_EDGE_TOKEN", "")
+    if not raw_token:
+        return _fail(
+            as_json,
+            "缺少注册令牌：传 --token，或由构建期注入 COGLINK_EDGE_TOKEN",
+            code=None,
+            next_action="abort_contact_vendor",
+        )
+
+    try:
+        install_id = load_or_create_install_id(state_dir)
+    except (OSError, StateError) as exc:
+        return _fail(as_json, f"无法准备 state_dir：{exc}", code=None, next_action="rerun_as_root")
+
+    enroll_url, base = _endpoints(config, center)
+    request = {
+        "edge_token": raw_token,
+        "install_id": install_id,
+        "client_version": __version__,
+        "rotate_identity": False,
+    }
+    try:
+        with httpx.Client(verify=config.center.tls_verify, timeout=PROBE_TIMEOUT_S) as client:
+            response = client.post(enroll_url, json=request)
+    except httpx.HTTPError as exc:
+        return _fail(
+            as_json,
+            f"无法连接 center：{exc}",
+            code="E_EDGE_NET",
+            next_action="open_outbound",
+        )
+
+    body = _json_object_or_none(response.text)
+    if response.status_code not in (200, 201) or body is None:
+        code, message = _error_from_body(body, fallback="center 拒绝了登记请求")
+        return _fail(as_json, message, code=code, next_action=_next_action_for(code))
+
+    try:
+        device_id = _text_field(body, "device_id")
+        device_code = _text_field(body, "device_code")
+        raw_secret = _text_field(body, "device_secret")
+    except ValueError as exc:
+        return _fail(as_json, f"center 响应缺少字段：{exc}", code=None, next_action="retry_later")
+
+    enrolled_at = _optional_text(body, "center_time") or utc_now_rfc3339()
+    try:
+        device_file = write_device(
+            state_dir,
+            device_id=device_id,
+            device_code=device_code,
+            device_secret=Secret(raw_secret),
+            center_url=base,
+            enrolled_at=enrolled_at,
+        )
+    except OSError as exc:
+        return _fail(
+            as_json, f"写入 device.json 失败：{exc}", code=None, next_action="rerun_as_root"
+        )
+
+    _print(
+        as_json,
+        {
+            "status": "ok",
+            "registered": True,
+            "already_registered": False,
+            "device_code": device_code,
+            "center_url": base,
+            "device_file": str(device_file),
+            "next_action": None,
+        },
+        lines=[
+            f"登记成功：{device_code}",
+            f"center: {base}",
+            f"device.json: {device_file}（0600）",
+        ],
+    )
+    return 0
+
+
+def doctor(config: EdgeConfig, *, as_json: bool) -> int:
+    """逐项自检。**注册失败只报不退出**：命令始终返回 0，结论在 `status` / `next_action`。"""
+    state_dir = Path(config.agent.state_dir)
+    device, device_check = _device_check(state_dir)
+    checks: list[dict[str, object]] = [device_check]
+
+    base = (
+        device.center_url
+        if device is not None and device.center_url
+        else _center_base(config.center.enroll_url)
+    )
+    outbound = _check_outbound(base, config)
+    checks.append(outbound)
+    checks.append(_check_registered(config, device, outbound_ok=outbound["ok"] is True))
+
+    next_action = _doctor_next_action(checks)
+    verdict = "blocked" if next_action is not None else "ok"
+    payload: dict[str, object] = {
+        "status": verdict,
+        "version": __version__,
+        "platform": {"os": platform.system().lower(), "arch": platform.machine().lower()},
+        "checks": checks,
+        "next_action": next_action,
+    }
+    _print(
+        as_json,
+        payload,
+        lines=[
+            f"自检：{verdict}",
+            *(
+                f"  {item['id']}: {'ok' if item['ok'] else 'FAIL'}"
+                + (f"（{item['reason']}）" if item.get("reason") else "")
+                for item in checks
+            ),
+            *([f"next_action: {next_action}"] if next_action else []),
+        ],
+    )
+    return 0
+
+
+def status(config: EdgeConfig, *, as_json: bool) -> int:
+    """只读状态：掩码 `device_code`、连接状态、最近一次错误。不输出 `device_secret`。"""
+    state_dir = Path(config.agent.state_dir)
+    device, device_check = _device_check(state_dir)
+    if device is None:
+        reason = str(device_check.get("reason") or "device.json 不可用")
+        payload: dict[str, object] = {
+            "status": "blocked",
+            "version": __version__,
+            "registered": False,
+            "device_code": None,
+            "center_url": _center_base(config.center.enroll_url),
+            "connection": "unregistered",
+            "last_error": reason,
+            "next_action": "run_enroll",
+        }
+        _print(
+            as_json,
+            payload,
+            lines=[
+                f"状态：blocked（{reason}）",
+                "next_action: run_enroll",
+            ],
+        )
+        return 0
+
+    connection = "unknown"
+    last_error: str | None = None
+    try:
+        runtime = read_runtime(state_dir)
+    except StateError as exc:
+        last_error = f"运行状态文件不可读：{exc}"
+    else:
+        if runtime is not None:
+            connection = runtime.connection
+            last_error = runtime.last_error
+
+    verdict = "ok" if connection == "connected" else "degraded"
+    payload = {
+        "status": verdict,
+        "version": __version__,
+        "registered": True,
+        "device_code": mask_device_code(device.device_code),
+        "center_url": device.center_url or _center_base(config.center.enroll_url),
+        "connection": connection,
+        "last_error": last_error,
+        "next_action": None,
+    }
+    _print(
+        as_json,
+        payload,
+        lines=[
+            f"状态：{verdict}",
+            f"设备码：{payload['device_code']}",
+            f"连接：{connection}",
+            f"最近错误：{last_error or '无'}",
+        ],
+    )
+    return 0
+
+
+# ------------------------------------------------------------------ 检查项
+
+
+def _device_check(state_dir: Path) -> tuple[DeviceIdentity | None, dict[str, object]]:
+    path = state_dir / DEVICE_FILENAME
+    mode = file_mode(path)
+    if mode is None:
+        return None, {
+            "id": "device_file",
+            "ok": False,
+            "path": str(path),
+            "mode": None,
+            "reason": "device.json 不存在",
+        }
+    rendered = f"{mode:04o}"
+    if mode != DEVICE_FILE_MODE:
+        return None, {
+            "id": "device_file",
+            "ok": False,
+            "path": str(path),
+            "mode": rendered,
+            "reason": "权限必须是 0600",
+        }
+    try:
+        device = read_device(state_dir)
+    except StateError as exc:
+        return None, {
+            "id": "device_file",
+            "ok": False,
+            "path": str(path),
+            "mode": rendered,
+            "reason": str(exc),
+        }
+    return device, {"id": "device_file", "ok": True, "path": str(path), "mode": rendered}
+
+
+def _check_outbound(base: str, config: EdgeConfig) -> dict[str, object]:
+    started = time.monotonic()
+    try:
+        with httpx.Client(verify=config.center.tls_verify, timeout=PROBE_TIMEOUT_S) as client:
+            client.get(base)
+    except httpx.HTTPError as exc:
+        return {"id": "outbound_center", "ok": False, "reason": str(exc)}
+    latency_ms = int((time.monotonic() - started) * 1000)
+    return {"id": "outbound_center", "ok": True, "latency_ms": latency_ms}
+
+
+def _check_registered(
+    config: EdgeConfig, device: DeviceIdentity | None, *, outbound_ok: bool
+) -> dict[str, object]:
+    if device is None:
+        return {"id": "registered", "ok": False, "reason": "缺少可用身份（device.json）"}
+    if not outbound_ok:
+        return {"id": "registered", "ok": False, "reason": "center 不可达，未尝试注册"}
+    ok, code = asyncio.run(_probe_register(config.center.ws_url, device))
+    payload: dict[str, object] = {
+        "id": "registered",
+        "ok": ok,
+        "device_code": mask_device_code(device.device_code),
+    }
+    if not ok:
+        payload["reason"] = code or "注册被拒绝"
+    return payload
+
+
+def _doctor_next_action(checks: list[dict[str, object]]) -> str | None:
+    device, outbound, registered = checks
+    if device["ok"] is not True:
+        return "run_enroll"
+    if outbound["ok"] is not True:
+        return "open_outbound"
+    if registered["ok"] is not True:
+        return _next_action_for(str(registered.get("reason") or "")) or "run_enroll"
+    return None
+
+
+# ------------------------------------------------------------------ WS 探测
+
+
+async def _probe_register(ws_url: str, device: DeviceIdentity) -> tuple[bool, str | None]:
+    """用 `device.json` 的凭据真发一次 `register`，然后立即断开。
+
+    这不是 `enroll`：不换身份、不写文件；center 会刷新 `last_seen_at`，属于自检的正常副作用。
+    """
+    frame = {
+        "type": "register",
+        "request_id": new_request_id(),
+        "role": "edge",
+        "entity_id": device.device_id,
+        "secret": device.device_secret.reveal(),
+        "protocol": PROTOCOL_VERSION,
+        "capabilities": [
+            "tcp_probe",
+            f"os={platform.system().lower()}",
+            f"arch={platform.machine().lower()}",
+            f"agent_version={__version__}",
+        ],
+        "client_version": __version__,
+    }
+    try:
+        async with websockets.connect(
+            ws_url, open_timeout=PROBE_TIMEOUT_S, ping_interval=None
+        ) as socket:
+            await socket.send(json.dumps(frame, ensure_ascii=False))
+            raw = await asyncio.wait_for(socket.recv(), timeout=PROBE_TIMEOUT_S)
+    except (OSError, TimeoutError, WebSocketException) as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    payload = _json_object_or_none(text)
+    if payload is None:
+        return False, "对端响应不是 JSON 对象"
+    if payload.get("type") == "error":
+        return False, _optional_text(payload, "code") or "E_AUTH_UNAUTHORIZED"
+    ok = payload.get("type") == "registered" and payload.get("ok") is True
+    return ok, None
+
+
+# ------------------------------------------------------------------ 输出与解析
+
+
+def _print(as_json: bool, payload: dict[str, object], *, lines: list[str]) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return
+    for line in lines:
+        print(line)
+
+
+def _fail(as_json: bool, message: str, *, code: str | None, next_action: str | None) -> int:
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "status": "blocked",
+                    "registered": False,
+                    "device_code": None,
+                    "error": {"code": code, "message": message},
+                    "next_action": next_action,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+    else:
+        print(f"登记失败：{message}", file=sys.stderr)
+        if next_action is not None:
+            print(f"next_action: {next_action}", file=sys.stderr)
+    return 1
+
+
+def _existing_device(state_dir: Path) -> DeviceIdentity | None:
+    try:
+        return read_device(state_dir)
+    except StateError:
+        return None
+
+
+def _endpoints(config: EdgeConfig, center: str | None) -> tuple[str, str]:
+    """返回 `(enroll_url, center_base)`。`--center` 允许给基址或完整 enroll 地址。"""
+    base = (center or _center_base(config.center.enroll_url)).rstrip("/")
+    if base.endswith(ENROLL_PATH):
+        return base, base[: -len(ENROLL_PATH)]
+    return f"{base}{ENROLL_PATH}", base
+
+
+def _center_base(enroll_url: str) -> str:
+    return enroll_url[: -len(ENROLL_PATH)] if enroll_url.endswith(ENROLL_PATH) else enroll_url
+
+
+def _json_object_or_none(text: str) -> dict[str, object] | None:
+    try:
+        parsed: object = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return {str(key): value for key, value in parsed.items()}
+
+
+def _text_field(payload: dict[str, object], key: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str) or not value:
+        raise ValueError(key)
+    return value
+
+
+def _optional_text(payload: dict[str, object], key: str) -> str | None:
+    value = payload.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _error_from_body(body: dict[str, object] | None, *, fallback: str) -> tuple[str | None, str]:
+    if body is None:
+        return None, fallback
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return None, _optional_text(body, "message") or fallback
+    code = _optional_text(error, "code")
+    message = _optional_text(error, "message") or fallback
+    return code, message
+
+
+def _next_action_for(code: str | None) -> str | None:
+    match code:
+        case "E_EDGE_TOKEN":
+            return "abort_contact_vendor"
+        case "E_EDGE_ENROLL_RATE":
+            return "retry_later"
+        case "E_EDGE_NET":
+            return "open_outbound"
+        case "E_DEVICE_RESET" | "E_DEVICE_EVICTED":
+            return "run_enroll"
+        case _:
+            return None
