@@ -7,7 +7,7 @@ def test_package_importable() -> None:
     """包可导入并暴露版本号（`07` P0-01「可安装空包」）。"""
     import coglink
 
-    assert coglink.__version__ == "0.1.0"
+    assert coglink.__version__ == "1.0.0"
 
 
 def test_subpackages_importable() -> None:

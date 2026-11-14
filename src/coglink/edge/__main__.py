@@ -26,6 +26,7 @@ from typing import Final, Protocol
 
 import websockets
 
+from coglink import __version__
 from coglink.actions.tcp_probe import tcp_probe
 from coglink.common.config import ConfigError, EdgeConfig, load_edge_config
 from coglink.common.ids import new_request_id
@@ -41,7 +42,7 @@ logger = get_logger(__name__)
 DEFAULT_CONFIG_PATH: Final = "/etc/coglink-agent/config.yaml"
 
 #: 本版本的 agent 标识（`05` §3.2 的 `client_version`）。
-CLIENT_VERSION: Final = "0.1.0"
+CLIENT_VERSION: Final = __version__
 
 #: 注册超时兜底；配置里 `center.register_timeout_seconds` 有意覆盖它。
 DEFAULT_REGISTER_TIMEOUT_S: Final = 60
@@ -264,6 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coglink-agent", description="CogLink 被控端：注册、执行动作、回报进度与结果。"
     )
+    parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="前台运行（systemd 用这个）")
     run.add_argument(

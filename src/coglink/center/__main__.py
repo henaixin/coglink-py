@@ -25,6 +25,7 @@ from typing import Final
 
 import uvicorn
 
+from coglink import __version__
 from coglink.center.app import create_app
 from coglink.center.backup import BackupError, create_backup, restore_backup
 from coglink.common.config import CenterConfig, ConfigError, load_center_config
@@ -49,6 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="coglink-center",
         description="CogLink 中心端：转发面 WS + 管理面 HTTP + watchdog。",
     )
+    parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument(
         "--config",
         type=Path,

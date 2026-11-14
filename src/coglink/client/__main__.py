@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Final
 
+from coglink import __version__
 from coglink.client.mcp_server import build_server
 from coglink.client.runtime import connect
 from coglink.common.config import ClientConfig, ConfigError, load_client_config
@@ -34,6 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coglink-client", description="CogLink 本地控制端：MCP 工具面 + WS 连接。"
     )
+    parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (
         ("mcp", "以 stdio MCP server 方式运行（给 Agent 用）"),
