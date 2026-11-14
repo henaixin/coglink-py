@@ -52,13 +52,17 @@ ENROLL_PATH = "/api/v1/edge/enroll"
 _EDGE_ROUTES: tuple[Route, ...] = (Route(HttpMethod.POST, ENROLL_PATH),)
 
 #: `04` §7.1 认证与令牌（签发链路属 R4，这里只有路径常量）
+ADMIN_SESSION_PATH = "/api/v1/admin/session"
+ADMIN_ME_PATH = "/api/v1/admin/me"
+ADMIN_TOKENS_PATH = "/api/v1/admin/tokens"
+ADMIN_TOKEN_DETAIL_PATH = "/api/v1/admin/tokens/{token_id}"
 _ADMIN_AUTH_ROUTES: tuple[Route, ...] = (
-    Route(HttpMethod.POST, "/api/v1/admin/session"),
-    Route(HttpMethod.DELETE, "/api/v1/admin/session"),
-    Route(HttpMethod.GET, "/api/v1/admin/me"),
-    Route(HttpMethod.GET, "/api/v1/admin/tokens"),
-    Route(HttpMethod.POST, "/api/v1/admin/tokens"),
-    Route(HttpMethod.DELETE, "/api/v1/admin/tokens/{token_id}"),
+    Route(HttpMethod.POST, ADMIN_SESSION_PATH),
+    Route(HttpMethod.DELETE, ADMIN_SESSION_PATH),
+    Route(HttpMethod.GET, ADMIN_ME_PATH),
+    Route(HttpMethod.GET, ADMIN_TOKENS_PATH),
+    Route(HttpMethod.POST, ADMIN_TOKENS_PATH),
+    Route(HttpMethod.DELETE, ADMIN_TOKEN_DETAIL_PATH),
 )
 
 #: `04` §7.2 任务与连接

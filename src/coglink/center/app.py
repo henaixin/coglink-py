@@ -17,9 +17,14 @@ from fastapi.responses import JSONResponse
 from coglink import __version__
 from coglink.center.admin.audit import AdminAudit, IdempotencyStore
 from coglink.center.admin.auth import AdminAuthenticator
+from coglink.center.admin.auth_api import build_auth_router
+from coglink.center.admin.csrf import install_csrf_middleware
 from coglink.center.admin.identity import DeviceAdminService, build_identity_router
+from coglink.center.admin.login import LoginService
+from coglink.center.admin.sessions import SessionStore
 from coglink.center.admin.tasks import TaskAudit
 from coglink.center.admin.tasks_api import build_tasks_router
+from coglink.center.admin.tokens import AdminTokenService
 from coglink.center.forward.auth import Authenticator
 from coglink.center.forward.enroll import EnrollService, QuotaPolicy, build_enroll_router
 from coglink.center.forward.hub import ForwardHub
@@ -55,6 +60,20 @@ def create_app(config: CenterConfig) -> FastAPI:
     )
     audit = AdminAudit(runtime.admin_writer)
     idempotency = IdempotencyStore(runtime.admin_writer)
+    sessions = SessionStore(runtime.admin_writer)
+    login_service = LoginService(
+        runtime.admin_writer,
+        sessions=sessions,
+        audit=audit,
+        session_hours=config.security.session_hours,
+        max_attempts=config.security.max_login_attempts,
+        window_seconds=config.security.login_window_seconds,
+    )
+    token_service = AdminTokenService(
+        runtime.admin_writer,
+        audit=audit,
+        default_ttl_days=config.security.admin_token_ttl_days,
+    )
     task_manager = TaskManager(runtime.forward_writer, runtime.registry)
     forward_hub = ForwardHub(runtime.forward_writer, runtime.registry, task_manager)
     watchdog = Watchdog(
@@ -104,6 +123,10 @@ def create_app(config: CenterConfig) -> FastAPI:
         with bind_context(request_id=request_id_of(request)):
             return await call_next(request)
 
+    # P4-01：CSRF 统一中间件。只在写请求上、只对有效 cookie 会话生效；
+    # Bearer 请求与公开登录端点豁免。挂载点只有这一处（注 3）。
+    install_csrf_middleware(app, sessions=sessions, header_name=config.security.csrf_header)
+
     @app.exception_handler(RequestValidationError)
     async def _validation_failure(request: Request, exc: RequestValidationError) -> JSONResponse:
         """参数解析失败统一走 `{"error": {...}}` + 400（`03` §1、`09` §3.1 冻结）。
@@ -125,6 +148,17 @@ def create_app(config: CenterConfig) -> FastAPI:
         build_router(Authenticator(runtime.forward_writer), runtime.registry, forward_hub)
     )
     app.include_router(build_enroll_router(enroll))
+    # P4-01：登录 / 注销 / 当前会话 / token 管理。
+    app.include_router(
+        build_auth_router(
+            authenticator=AdminAuthenticator(runtime.admin_writer),
+            sessions=sessions,
+            login_service=login_service,
+            tokens=token_service,
+            session_hours=config.security.session_hours,
+            csrf_header=config.security.csrf_header,
+        )
+    )
     app.include_router(
         build_identity_router(AdminAuthenticator(runtime.admin_writer), device_admin, idempotency)
     )

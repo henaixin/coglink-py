@@ -14,7 +14,9 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
+    "AdminLoginRequest",
     "AdminRole",
+    "AdminTokenCreateRequest",
     "DeviceResetRequest",
     "DeviceResetResponse",
     "DeviceRestoreResponse",
@@ -145,3 +147,28 @@ class PurgeResponse(BaseModel):
         if self.purged is None:
             payload.pop("purged", None)
         return payload
+
+
+class AdminLoginRequest(BaseModel):
+    """`POST /api/v1/admin/session` 的请求体（`04` §7.1）。
+
+    `max_length` 只防超大输入；真正的强度校验在 argon2 校验里，不在这里泄露规则。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class AdminTokenCreateRequest(BaseModel):
+    """`POST /api/v1/admin/tokens`；`role` 只能是 `11` §3.1 的三个角色。
+
+    `ttl_days` 缺省时取 `security.admin_token_ttl_days`（注 5）。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(min_length=1, max_length=128)
+    role: AdminRole = AdminRole.VIEWER
+    ttl_days: int | None = Field(default=None, ge=1, le=3650)

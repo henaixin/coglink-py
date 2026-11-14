@@ -1,0 +1,204 @@
+"""认证与令牌路由（`04` §7.1、`specs/R4-P4.md` P4-01）。
+
+六条路由，全部按 `04` 的路径常量注册：
+
+- `POST /api/v1/admin/session`：用户名密码登录，设置会话 cookie 并返回 CSRF token；
+- `DELETE /api/v1/admin/session`：注销（CSRF 由统一中间件校验）；
+- `GET /api/v1/admin/me`：当前用户、角色与 CSRF 状态；
+- `GET /api/v1/admin/tokens`：列出 token（只显示前缀与元数据）；
+- `POST /api/v1/admin/tokens`：签发 token，明文只返回一次；
+- `DELETE /api/v1/admin/tokens/{token_id}`：撤销 token（立即 401）。
+
+认证只认两种凭据：Bearer 与 cookie 会话。角色判断在服务端，不靠页面隐藏按钮。
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+
+from coglink.center.admin.auth import AdminAuthenticator
+from coglink.center.admin.login import LoginService
+from coglink.center.admin.sessions import COOKIE_NAME, SessionStore
+from coglink.center.admin.tokens import AdminTokenService
+from coglink.center.http import (
+    error_response,
+    json_response,
+    params_error,
+    read_json_object,
+    request_id_of,
+)
+from coglink.common.errors import CogLinkError
+from coglink.protocol.admin import AdminLoginRequest, AdminTokenCreateRequest
+from coglink.protocol.errors import ErrorCode
+from coglink.protocol.routes import (
+    ADMIN_ME_PATH,
+    ADMIN_SESSION_PATH,
+    ADMIN_TOKEN_DETAIL_PATH,
+    ADMIN_TOKENS_PATH,
+)
+
+__all__ = ["build_auth_router"]
+
+
+def _client_ip(request: Request) -> str | None:
+    return None if request.client is None else request.client.host
+
+
+def _user_agent(request: Request) -> str | None:
+    return request.headers.get("user-agent")
+
+
+def _set_session_cookie(response: JSONResponse, session_id: str, *, session_hours: int) -> None:
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=session_id,
+        max_age=session_hours * 3600,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+
+
+def _clear_session_cookie(response: JSONResponse) -> None:
+    response.delete_cookie(key=COOKIE_NAME, path="/", httponly=True, secure=True, samesite="lax")
+
+
+def build_auth_router(
+    *,
+    authenticator: AdminAuthenticator,
+    sessions: SessionStore,
+    login_service: LoginService,
+    tokens: AdminTokenService,
+    session_hours: int,
+    csrf_header: str,
+) -> APIRouter:
+    router = APIRouter()
+
+    @router.post(ADMIN_SESSION_PATH)
+    async def login(request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            body = await read_json_object(request)
+            parsed = AdminLoginRequest.model_validate(body)
+            result = await login_service.login(
+                parsed.username,
+                parsed.password,
+                request_id=request_id,
+                ip=_client_ip(request),
+                user_agent=_user_agent(request),
+                old_session_id=request.cookies.get(COOKIE_NAME),
+            )
+            response = json_response(
+                {
+                    "user": {
+                        "user_id": result.user_id,
+                        "username": result.username,
+                        "role": result.role,
+                    },
+                    "csrf_token": result.csrf_token,
+                    "expires_at": result.expires_at,
+                },
+                status_code=200,
+                request_id=request_id,
+            )
+            _set_session_cookie(response, result.session_id, session_hours=session_hours)
+            return response
+        except ValidationError as exc:
+            return error_response(params_error(exc), request_id=request_id)
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
+    @router.delete(ADMIN_SESSION_PATH)
+    async def logout(request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            principal = await authenticator.require_authenticated_request(request, sessions)
+            session_id = request.cookies.get(COOKIE_NAME)
+            if principal.session is None or not session_id:
+                raise CogLinkError(
+                    ErrorCode.E_AUTH_FORBIDDEN,
+                    "仅浏览器会话可以注销",
+                    hint="Bearer token 请用 DELETE /api/v1/admin/tokens/{token_id} 撤销",
+                )
+            await login_service.logout(
+                session_id,
+                user_id=principal.token_id,
+                request_id=request_id,
+                ip=_client_ip(request),
+            )
+            response = json_response({"ok": True}, status_code=200, request_id=request_id)
+            _clear_session_cookie(response)
+            return response
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
+    @router.get(ADMIN_ME_PATH)
+    async def me(request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            principal = await authenticator.require_authenticated_request(request, sessions)
+            return json_response(
+                {
+                    "user_id": principal.token_id,
+                    "username": principal.username,
+                    "role": str(principal.role),
+                    "actor_type": principal.actor_type,
+                    "csrf_required": principal.session is not None,
+                    "csrf_header": csrf_header,
+                },
+                status_code=200,
+                request_id=request_id,
+            )
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
+    @router.get(ADMIN_TOKENS_PATH)
+    async def list_tokens(request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            await authenticator.require_admin_request(request, sessions)
+            payload = await tokens.list_tokens()
+            return json_response(payload, status_code=200, request_id=request_id)
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
+    @router.post(ADMIN_TOKENS_PATH)
+    async def create_token(request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            actor = await authenticator.require_admin_request(request, sessions)
+            body = await read_json_object(request)
+            parsed = AdminTokenCreateRequest.model_validate(body)
+            payload = await tokens.create(
+                name=parsed.name,
+                role=str(parsed.role),
+                ttl_days=parsed.ttl_days,
+                actor=actor,
+                request_id=request_id,
+                ip=_client_ip(request),
+            )
+            return json_response(payload, status_code=200, request_id=request_id)
+        except ValidationError as exc:
+            return error_response(params_error(exc), request_id=request_id)
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
+    @router.delete(ADMIN_TOKEN_DETAIL_PATH)
+    async def revoke_token(token_id: str, request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            actor = await authenticator.require_admin_request(request, sessions)
+            payload = await tokens.revoke(
+                token_id,
+                actor=actor,
+                request_id=request_id,
+                ip=_client_ip(request),
+            )
+            return json_response(payload, status_code=200, request_id=request_id)
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
+    return router
