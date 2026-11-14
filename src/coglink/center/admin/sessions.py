@@ -23,6 +23,7 @@ from coglink.common.time import parse_rfc3339, to_rfc3339, utc_now
 
 __all__ = [
     "COOKIE_NAME",
+    "CSRF_COOKIE_NAME",
     "CSRF_HEADER_DEFAULT",
     "IssuedSession",
     "SESSION_SIGNATURE_COOKIE",
@@ -43,6 +44,11 @@ COOKIE_NAME = "coglink_admin_session"
 #: 签名单独一个 cookie：换机只搬三个 `.db`、没有旧 `secret_key` 时签名校验失败，
 #: 旧浏览器会话立即失效（DB-008）；归档 `/etc/coglink` 后签名密钥一起回来，会话继续有效。
 SESSION_SIGNATURE_COOKIE = "coglink_admin_session_sig"
+
+#: 页面表单要携带的 CSRF 明文。服务端仍只存 `csrf_hash` 并做常量时间比对；
+#: 这个 cookie 只用于服务端渲染隐藏字段（浏览器无法给 HTML 表单加自定义头）。
+#: 保持 HttpOnly：页面在服务端读取它，XSS 也拿不到；跨站请求带得上 cookie 但读不到值。
+CSRF_COOKIE_NAME = "coglink_admin_csrf"
 
 #: `11` §2.2 的默认 CSRF 头名；实际使用 `config.security.csrf_header`。
 CSRF_HEADER_DEFAULT = "X-CSRF-Token"

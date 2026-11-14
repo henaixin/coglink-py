@@ -25,8 +25,13 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from starlette.types import ASGIApp
 
+from coglink.center.admin.csrf import CSRF_FORM_FIELD
+from coglink.center.admin.sessions import CSRF_COOKIE_NAME
 from coglink.common.log import get_logger
 from coglink.protocol.routes import (
+    ADMIN_DEVICE_PURGE_PATH,
+    ADMIN_DEVICE_RESET_PATH,
+    ADMIN_DEVICES_PATH,
     ADMIN_KB_DRAFT_FILE_PATH,
     ADMIN_KB_DRAFT_PATH,
     ADMIN_KB_NODE_DETAIL_PATH,
@@ -38,6 +43,8 @@ from coglink.protocol.routes import (
     ADMIN_KB_SUBMISSION_REVIEW_PATH,
     ADMIN_KB_SUBMISSIONS_PATH,
     ADMIN_ME_PATH,
+    ADMIN_OVERVIEW_PATH,
+    ADMIN_SESSION_PATH,
     ADMIN_TASK_DETAIL_PATH,
     ADMIN_TASKS_PATH,
 )
@@ -45,6 +52,9 @@ from coglink.protocol.routes import (
 logger = get_logger(__name__)
 
 __all__ = [
+    "PAGE_DEVICE_PURGE_PATH",
+    "PAGE_DEVICE_RESET_PATH",
+    "PAGE_DEVICES_PATH",
     "PAGE_DRAFT_FILE_PATH",
     "PAGE_DRAFT_PATH",
     "PAGE_KB_NODES_PATH",
@@ -60,8 +70,13 @@ __all__ = [
 
 #: 页面路由（不登记在 `protocol.routes`；注 2）。
 PAGE_HOME_PATH = "/admin"
+PAGE_LOGIN_PATH = "/admin/login"
 PAGE_TASKS_PATH = "/admin/tasks"
 PAGE_TASK_DETAIL_PATH = "/admin/tasks/{task_id}"
+
+PAGE_DEVICES_PATH = "/admin/devices"
+PAGE_DEVICE_RESET_PATH = "/admin/devices/{device_id}/reset"
+PAGE_DEVICE_PURGE_PATH = "/admin/devices/purge"
 
 PAGE_KB_RELEASES_PATH = "/admin/kb/releases"
 PAGE_KB_RELEASE_DETAIL_PATH = "/admin/kb/releases/{version}"
@@ -130,11 +145,17 @@ def _link(href: str, label: object) -> str:
     return f'<a href="{_e(href)}">{_e(label)}</a>'
 
 
+def _csrf_token(request: Request) -> str:
+    """页面渲染用的 CSRF 明文：登录时随会话一起下发的独立 cookie。"""
+    return request.cookies.get(CSRF_COOKIE_NAME, "")
+
+
 def _page(title: str, body: str, *, role: str | None = None) -> str:
     navigation = ""
     if role is not None:
         links = [
             ("任务", PAGE_TASKS_PATH),
+            ("设备", PAGE_DEVICES_PATH),
             ("知识库版本", PAGE_KB_RELEASES_PATH),
             ("提交审核", PAGE_KB_SUBMISSIONS_PATH),
         ]
@@ -280,12 +301,64 @@ def _synthetic_error(code: str, message: str) -> dict[str, object]:
     return {"error": {"code": code, "message": message}}
 
 
+def _login_url(request: Request) -> str:
+    """未登录时跳登录页，并带上原始路径（只允许站内 `/admin` 路径）。"""
+    target = request.url.path
+    if request.url.query:
+        target = f"{target}?{request.url.query}"
+    return f"{PAGE_LOGIN_PATH}?next={quote(target, safe='')}"
+
+
+def _safe_next(raw: str | None) -> str:
+    """登录后的回跳只接受站内 `/admin` 路径，挡开放重定向与登录页自环。"""
+    if not raw or not raw.startswith("/") or raw.startswith("//"):
+        return PAGE_TASKS_PATH
+    if raw == PAGE_LOGIN_PATH or raw.startswith(f"{PAGE_LOGIN_PATH}?"):
+        return PAGE_TASKS_PATH
+    if raw != PAGE_HOME_PATH and not raw.startswith(f"{PAGE_HOME_PATH}/"):
+        return PAGE_TASKS_PATH
+    return raw
+
+
+def _auth_failure(
+    status: int,
+    payload: object,
+    request: Request,
+    *,
+    back_href: str,
+    back_label: str,
+) -> Response:
+    """401 按 ADMIN-001 跳登录页；其余错误仍渲染最小错误页。"""
+    if status == 401:
+        return RedirectResponse(_login_url(request), status_code=302)
+    return _error_page(status, payload, back_href=back_href, back_label=back_label)
+
+
+def _render_login(*, next_path: str, username: str = "", error: str = "") -> str:
+    notice = "" if not error else f'<p class="danger">{_e(error)}</p>'
+    body = (
+        f"{notice}"
+        f'<form method="post" action="{PAGE_LOGIN_PATH}">'
+        f'<input type="hidden" name="next" value="{_e(next_path)}">'
+        f'<p><input name="username" placeholder="用户名" value="{_e(username)}" required></p>'
+        '<p><input name="password" type="password" placeholder="密码" required></p>'
+        '<p><button type="submit">登录</button></p>'
+        "</form>"
+    )
+    return _page("管理员登录", body)
+
+
 def _forward_headers(request: Request, extra: Mapping[str, str] | None = None) -> dict[str, str]:
     headers: dict[str, str] = {}
     for name in _FORWARDED_HEADERS:
         value = request.headers.get(name)
         if value is not None:
             headers[name] = value
+    # 浏览器表单没有 `X-CSRF-Token` 头；中间件校验隐藏字段后把同一个 token
+    # 放在 `request.state`，这里再转给进程内 Admin API，否则内层请求会 403。
+    state_token = getattr(request.state, "csrf_token", None)
+    if isinstance(state_token, str) and state_token:
+        headers.setdefault("x-csrf-token", state_token)
     if extra is not None:
         for name, value in extra.items():
             headers.setdefault(name, value)
@@ -303,6 +376,14 @@ async def _form(request: Request) -> dict[str, str]:
     return {key: values[0] for key, values in parsed.items() if values}
 
 
+def _json_payload(response: httpx.Response) -> object:
+    try:
+        payload: object = response.json()
+    except ValueError:
+        payload = None
+    return payload
+
+
 class AdminPageClient:
     """进程内 Admin API 客户端：页面取数与写操作转发的唯一入口。"""
 
@@ -318,24 +399,48 @@ class AdminPageClient:
         params: Mapping[str, str] | None = None,
         json_body: Mapping[str, object] | None = None,
     ) -> tuple[int, object]:
+        response = await self._send(
+            method, path, headers=headers, params=params, json_body=json_body
+        )
+        # ADMIN-010 的请求日志证据：页面拿到的每一份数据都对应一条 `/api/v1/admin/*`。
+        logger.info("管理页面取数", path=path, status=response.status_code)
+        return response.status_code, _json_payload(response)
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: Mapping[str, str],
+        params: Mapping[str, str] | None = None,
+        json_body: Mapping[str, object] | None = None,
+    ) -> httpx.Response:
         transport = httpx.ASGITransport(app=self._app)
         async with httpx.AsyncClient(
             transport=transport, base_url="http://center.internal"
         ) as client:
-            response = await client.request(
+            return await client.request(
                 method,
                 path,
                 headers=dict(headers),
                 params=params,
                 json=None if json_body is None else dict(json_body),
             )
-        # ADMIN-010 的请求日志证据：页面拿到的每一份数据都对应一条 `/api/v1/admin/*`。
-        logger.info("管理页面取数", path=path, status=response.status_code)
-        try:
-            payload: object = response.json()
-        except ValueError:
-            payload = None
-        return response.status_code, payload
+
+    async def login(self, username: str, password: str) -> tuple[int, object, list[str]]:
+        """页面登录：把表单转成 API 的 JSON 请求，并取回要转写的 `Set-Cookie`。"""
+        response = await self._send(
+            "POST",
+            ADMIN_SESSION_PATH,
+            headers={},
+            json_body={"username": username, "password": password},
+        )
+        logger.info("管理页面登录", path=ADMIN_SESSION_PATH, status=response.status_code)
+        return (
+            response.status_code,
+            _json_payload(response),
+            response.headers.get_list("set-cookie"),
+        )
 
     async def get(
         self,
@@ -372,7 +477,7 @@ def _quote_segment(value: str) -> str:
 # ------------------------------------------------------------------ 知识库页面
 
 
-def _render_releases(payload: object, *, role: str) -> str:
+def _render_releases(payload: object, *, role: str, csrf: str) -> str:
     data = _as_mapping(payload)
     rows: list[str] = []
     for item in _items(data, "releases"):
@@ -398,6 +503,7 @@ def _render_releases(payload: object, *, role: str) -> str:
         publish = (
             "<h2>发布草稿</h2>"
             f'<form method="post" action="{PAGE_KB_PUBLISH_ACTION_PATH}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
             '<p><input name="summary" placeholder="版本说明" size="60"></p>'
             '<p><button type="submit">发布草稿</button></p>'
             "</form>"
@@ -512,7 +618,7 @@ def _render_submissions(payload: object, *, role: str) -> str:
     return _page("提交审核", body, role=role)
 
 
-def _render_submission_detail(payload: object, *, role: str) -> str:
+def _render_submission_detail(payload: object, *, role: str, csrf: str) -> str:
     submission = _as_mapping(payload)
     submission_id = _text(submission.get("submission_id"))
     overview = _field_rows(
@@ -550,14 +656,17 @@ def _render_submission_detail(payload: object, *, role: str) -> str:
         actions = (
             "<h2>审核</h2>"
             f'<form class="inline" method="post" action="{_e(action)}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
             '<input type="hidden" name="status" value="accepted">'
             '<button type="submit">接受提交</button>'
             "</form>"
             f'<form class="inline" method="post" action="{_e(action)}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
             '<input type="hidden" name="status" value="rejected">'
             '<button type="submit">拒绝提交</button>'
             "</form>"
             f'<form method="post" action="{_e(action)}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
             '<p><input name="comment" placeholder="审核意见" size="60"></p>'
             '<input type="hidden" name="status" value="accepted">'
             '<button type="submit">接受提交</button>'
@@ -612,7 +721,7 @@ def _render_draft(payload: object, *, role: str) -> str:
     return _page("草稿", body, role=role)
 
 
-def _render_draft_file(payload: object, *, role: str, revision: object) -> str:
+def _render_draft_file(payload: object, *, role: str, revision: object, csrf: str) -> str:
     file_item = _as_mapping(payload)
     path = _text(file_item.get("path"))
     overview = _field_rows(
@@ -633,12 +742,14 @@ def _render_draft_file(payload: object, *, role: str, revision: object) -> str:
         actions = (
             "<h2>编辑</h2>"
             f'<form method="post" action="{_e(save_action)}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
             f'<textarea name="content">{_e(content)}</textarea>'
             f'<input type="hidden" name="expected_revision" value="{_e(revision)}">'
             '<p><button type="submit">保存文件</button></p>'
             "</form>"
             "<h2>删除</h2>"
             f'<form method="post" action="{_e(delete_action)}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
             f'<input type="hidden" name="expected_revision" value="{_e(revision)}">'
             '<button type="submit">删除文件</button>'
             "</form>"
@@ -730,6 +841,198 @@ def _render_node_detail(payload: object, *, role: str) -> str:
     return _page("节点分发详情", body, role=role)
 
 
+# --------------------------------------------------------------- 设备管理页
+
+
+_DEVICE_STATES = ("active", "reset_required", "disabled", "purged")
+
+
+def _days_text(value: object) -> str:
+    return "从未连接" if value is None else f"{_text(value)} 天"
+
+
+def _devices_url(*, sort: str, order: str, state: str) -> str:
+    query = f"sort={quote(sort, safe='')}&order={quote(order, safe='')}"
+    if state:
+        query += f"&state={quote(state, safe='')}"
+    return f"{PAGE_DEVICES_PATH}?{query}"
+
+
+def _render_quota(quota: Mapping[str, object]) -> str:
+    maximum = quota.get("devices_max")
+    used = quota.get("devices_used")
+    if _text(maximum) in ("", "0"):
+        return '<p class="muted">设备配额：不限</p>'
+    level = "已达水位（≥80%）" if quota.get("warning") is True else "正常"
+    css = "warn" if quota.get("warning") is True else "muted"
+    return f'<p class="{css}">设备配额：{_e(used)} / {_e(maximum)}（{_e(level)}）</p>'
+
+
+def _render_devices(
+    payload: object,
+    *,
+    role: str,
+    quota: Mapping[str, object],
+    sort: str,
+    order: str,
+    state: str,
+) -> str:
+    data = _as_mapping(payload)
+    rows: list[str] = []
+    for item in _items(data, "devices"):
+        device = _as_mapping(item)
+        device_id = _text(device.get("device_id"))
+        actions = ""
+        if role == _ROLE_ADMIN and _text(device.get("state")) != "purged":
+            href = PAGE_DEVICE_RESET_PATH.replace("{device_id}", _quote_segment(device_id))
+            actions = _link(href, "重置身份（需确认）")
+        rows.append(
+            "<tr>"
+            f"<td>{_e(device_id)}</td>"
+            f"<td>{_e(device.get('device_code'))}</td>"
+            f"<td>{_e(device.get('name'))}</td>"
+            f"<td>{_e(device.get('state'))}</td>"
+            f"<td>{_e('在线' if device.get('online') else '离线')}</td>"
+            f"<td>{_e(_days_text(device.get('days_since_seen')))}</td>"
+            f"<td>{_e(device.get('last_seen_at'))}</td>"
+            f"<td>{_e(device.get('created_at'))}</td>"
+            f"<td>{actions}</td>"
+            "</tr>"
+        )
+    if not rows:
+        rows.append('<tr><td colspan="9" class="muted">暂无设备</td></tr>')
+
+    filters = " ".join(
+        _link(
+            _devices_url(sort=sort, order=order, state=candidate),
+            "全部" if candidate == "" else candidate,
+        )
+        for candidate in ("", *_DEVICE_STATES)
+    )
+    purge = ""
+    if role == _ROLE_ADMIN:
+        purge = f"<p>{_link(PAGE_DEVICE_PURGE_PATH, '清理设备（两步：先看清单再执行）')}</p>"
+    body = (
+        f"{_render_quota(quota)}"
+        "<p>排序："
+        f"{_link(_devices_url(sort='last_seen_at', order='asc', state=state), '最久未连在前')} "
+        f"{_link(_devices_url(sort='last_seen_at', order='desc', state=state), '最近连接在前')}"
+        f"</p><p>状态过滤：{filters}</p>{purge}"
+        "<table><thead><tr><th>device_id</th><th>device_code</th><th>name</th>"
+        "<th>state</th><th>在线</th><th>days_since_seen</th><th>last_seen_at</th>"
+        "<th>created_at</th><th>操作</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    )
+    return _page("设备管理", body, role=role)
+
+
+def _render_device_reset(device_id: str, *, role: str, csrf: str) -> str:
+    action = PAGE_DEVICE_RESET_PATH.replace("{device_id}", _quote_segment(device_id))
+    body = (
+        f"<p>{_link(PAGE_DEVICES_PATH, '返回设备列表')}</p>"
+        f'<p class="warn">即将重置 {_e(device_id)} 的身份：该设备下次注册会收到 '
+        f"E_DEVICE_RESET，需要重新申领。</p>"
+        f'<form method="post" action="{_e(action)}">'
+        f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+        '<p><input name="reason" placeholder="重置原因（必填）" size="60" required></p>'
+        '<p><button type="submit">确认重置身份</button></p>'
+        "</form>"
+    )
+    return _page("重置设备身份", body, role=role)
+
+
+def _render_device_result(title: str, message: str, *, role: str) -> str:
+    body = f'<p>{_link(PAGE_DEVICES_PATH, "返回设备列表")}</p><p class="warn">{_e(message)}</p>'
+    return _page(title, body, role=role)
+
+
+def _render_purge_form(*, role: str, csrf: str) -> str:
+    options = "".join(
+        f'<option value="{_e(state)}">{_e(state)}</option>' for state in _DEVICE_STATES
+    )
+    body = (
+        f"<p>{_link(PAGE_DEVICES_PATH, '返回设备列表')}</p>"
+        "<p>第一步：按条件预览将被清理的设备清单；确认后才执行。</p>"
+        f'<form method="post" action="{PAGE_DEVICE_PURGE_PATH}">'
+        f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+        '<p>超过天数：<input name="older_than_days" type="number" min="1" value="90"></p>'
+        f'<p>状态：<select name="state">{options}</select></p>'
+        '<p><input name="reason" placeholder="清理原因（必填）" size="60" required></p>'
+        '<p><button type="submit" name="step" value="preview">预览清理清单</button></p>'
+        "</form>"
+    )
+    return _page("清理设备", body, role=role)
+
+
+def _render_purge_preview(
+    payload: object,
+    *,
+    role: str,
+    csrf: str,
+    older_than_days: str,
+    state: str,
+    reason: str,
+) -> str:
+    data = _as_mapping(payload)
+    rows: list[str] = []
+    for item in _items(data, "affected"):
+        affected = _as_mapping(item)
+        rows.append(
+            "<tr>"
+            f"<td>{_e(affected.get('device_code'))}</td>"
+            f"<td>{_e(affected.get('last_seen_at'))}</td>"
+            f"<td>{_e(_days_text(affected.get('days_since_seen')))}</td>"
+            "</tr>"
+        )
+    if not rows:
+        rows.append('<tr><td colspan="3" class="muted">没有命中设备</td></tr>')
+    summary = (
+        f"命中 {_e(data.get('matched'))} 台；在线跳过 {_e(data.get('skipped_online'))} 台；"
+        f"本页列出 {_e(len(_items(data, 'affected')))} 台。"
+    )
+    confirm = ""
+    if _items(data, "affected"):
+        confirm = (
+            "<h2>第二步：确认执行</h2>"
+            f'<form method="post" action="{PAGE_DEVICE_PURGE_PATH}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            f'<input type="hidden" name="older_than_days" value="{_e(older_than_days)}">'
+            f'<input type="hidden" name="state" value="{_e(state)}">'
+            f'<input type="hidden" name="reason" value="{_e(reason)}">'
+            '<input type="hidden" name="step" value="apply">'
+            '<p><button type="submit">确认执行清理</button></p>'
+            "</form>"
+        )
+    body = (
+        f"<p>{_link(PAGE_DEVICES_PATH, '返回设备列表')}</p>"
+        f'<p class="warn">{summary}</p>'
+        "<table><thead><tr><th>device_code</th><th>last_seen_at</th><th>days_since_seen</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        f"{confirm}"
+    )
+    return _page("清理预览", body, role=role)
+
+
+def _render_purge_result(payload: object, *, role: str) -> str:
+    data = _as_mapping(payload)
+    body = (
+        f"<p>{_link(PAGE_DEVICES_PATH, '返回设备列表')}</p>"
+        f'<p class="warn">已清理 {_e(data.get("purged"))} 台；'
+        f"在线跳过 {_e(data.get('skipped_online'))} 台。</p>"
+    )
+    return _page("清理结果", body, role=role)
+
+
+def _positive_int(raw: str | None, *, fallback: int) -> int | None:
+    if raw is None or raw == "":
+        return fallback
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= 1 else None
+
+
 # --------------------------------------------------------------- 页面写操作
 
 
@@ -768,8 +1071,46 @@ def build_pages_router() -> APIRouter:
     router = APIRouter()
 
     @router.get(PAGE_HOME_PATH)
-    async def home() -> RedirectResponse:
+    async def home(request: Request) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        status, _ = await client.get(ADMIN_ME_PATH, headers=_forward_headers(request))
+        if status == 401:
+            return RedirectResponse(_login_url(request), status_code=302)
         return RedirectResponse(PAGE_TASKS_PATH, status_code=302)
+
+    @router.get(PAGE_LOGIN_PATH, response_class=HTMLResponse)
+    async def login_page(request: Request, next: str | None = None) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        status, _ = await client.get(ADMIN_ME_PATH, headers=_forward_headers(request))
+        target = _safe_next(next)
+        if status == 200:
+            return RedirectResponse(target, status_code=303)
+        return HTMLResponse(_render_login(next_path=target))
+
+    @router.post(PAGE_LOGIN_PATH)
+    async def login_action(request: Request) -> Response:
+        form = await _form(request)
+        target = _safe_next(form.get("next"))
+        username = form.get("username", "")
+        password = form.get("password", "")
+        if not username or not password:
+            return HTMLResponse(
+                _render_login(next_path=target, username=username, error="用户名和密码不能为空"),
+                status_code=400,
+            )
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        status, payload, cookies = await client.login(username, password)
+        if status != 200:
+            error = _as_mapping(_as_mapping(payload).get("error"))
+            message = _text(error.get("message")) or "登录失败"
+            return HTMLResponse(
+                _render_login(next_path=target, username=username, error=message),
+                status_code=status,
+            )
+        response = RedirectResponse(target, status_code=303)
+        for cookie in cookies:
+            response.headers.append("set-cookie", cookie)
+        return response
 
     @router.get(PAGE_TASKS_PATH, response_class=HTMLResponse)
     async def tasks_page(request: Request) -> Response:
@@ -780,7 +1121,13 @@ def build_pages_router() -> APIRouter:
             params={"limit": "100"},
         )
         if status != 200:
-            return _error_page(status, payload)
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_TASKS_PATH,
+                back_label="返回任务列表",
+            )
         return HTMLResponse(_render_tasks(payload))
 
     @router.get(PAGE_TASK_DETAIL_PATH, response_class=HTMLResponse)
@@ -791,8 +1138,204 @@ def build_pages_router() -> APIRouter:
             headers=_forward_headers(request),
         )
         if status != 200:
-            return _error_page(status, payload)
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_TASKS_PATH,
+                back_label="返回任务列表",
+            )
         return HTMLResponse(_render_task_detail(payload))
+
+    # ------------------------------------------------------------ 设备页面
+
+    @router.get(PAGE_DEVICES_PATH, response_class=HTMLResponse)
+    async def devices_page(
+        request: Request,
+        sort: str = "last_seen_at",
+        order: str = "desc",
+        state: str | None = None,
+    ) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, status, payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_DEVICES_PATH,
+                back_label="返回设备列表",
+            )
+        params = {"sort": sort, "order": order, "limit": "200"}
+        if state:
+            params["state"] = state
+        data_status, data = await client.get(
+            ADMIN_DEVICES_PATH,
+            headers=_forward_headers(request),
+            params=params,
+        )
+        if data_status != 200:
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_DEVICES_PATH,
+                back_label="返回设备列表",
+            )
+        quota: Mapping[str, object] = {}
+        overview_status, overview = await client.get(
+            ADMIN_OVERVIEW_PATH, headers=_forward_headers(request)
+        )
+        if overview_status == 200:
+            quota = _as_mapping(_as_mapping(overview).get("quota"))
+        return HTMLResponse(
+            _render_devices(
+                data,
+                role=role,
+                quota=quota,
+                sort=sort,
+                order=order,
+                state=state or "",
+            )
+        )
+
+    @router.get(PAGE_DEVICE_RESET_PATH, response_class=HTMLResponse)
+    async def device_reset_page(device_id: str, request: Request) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, status, payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_DEVICES_PATH,
+                back_label="返回设备列表",
+            )
+        if role != _ROLE_ADMIN:
+            return _error_page(
+                403,
+                _synthetic_error("E_AUTH_FORBIDDEN", "只有 admin 可以重置设备身份"),
+                back_href=PAGE_DEVICES_PATH,
+                back_label="返回设备列表",
+            )
+        return HTMLResponse(_render_device_reset(device_id, role=role, csrf=_csrf_token(request)))
+
+    @router.post(PAGE_DEVICE_RESET_PATH)
+    async def device_reset_action(device_id: str, request: Request) -> Response:
+        form = await _form(request)
+        reason = form.get("reason", "").strip()
+        if not reason:
+            return _error_page(
+                400,
+                _synthetic_error("E_INVALID_PARAMS", "重置原因必填"),
+                back_href=PAGE_DEVICES_PATH,
+                back_label="返回设备列表",
+            )
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        api_path = ADMIN_DEVICE_RESET_PATH.replace("{device_id}", _quote_segment(device_id))
+        status, payload = await client.request(
+            "POST",
+            api_path,
+            headers=_forward_headers(request),
+            json_body={"reason": reason},
+        )
+        if not 200 <= status < 300:
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_DEVICES_PATH,
+                back_label="返回设备列表",
+            )
+        device_code = _text(_as_mapping(payload).get("device_code"))
+        return HTMLResponse(
+            _render_device_result(
+                "重置完成",
+                f"设备 {device_code or device_id} 已重置，下次注册需重新申领。",
+                role=_ROLE_ADMIN,
+            )
+        )
+
+    @router.get(PAGE_DEVICE_PURGE_PATH, response_class=HTMLResponse)
+    async def purge_page(request: Request) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, status, payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_DEVICES_PATH,
+                back_label="返回设备列表",
+            )
+        if role != _ROLE_ADMIN:
+            return _error_page(
+                403,
+                _synthetic_error("E_AUTH_FORBIDDEN", "只有 admin 可以清理设备"),
+                back_href=PAGE_DEVICES_PATH,
+                back_label="返回设备列表",
+            )
+        return HTMLResponse(_render_purge_form(role=role, csrf=_csrf_token(request)))
+
+    @router.post(PAGE_DEVICE_PURGE_PATH)
+    async def purge_action(request: Request) -> Response:
+        form = await _form(request)
+        older_raw = form.get("older_than_days", "90")
+        older = _positive_int(older_raw, fallback=90)
+        state = form.get("state", "active") or "active"
+        reason = form.get("reason", "").strip()
+        if older is None:
+            return _error_page(
+                400,
+                _synthetic_error("E_INVALID_PARAMS", "older_than_days 必须是 ≥1 的整数"),
+                back_href=PAGE_DEVICES_PATH,
+                back_label="返回设备列表",
+            )
+        if not reason:
+            return _error_page(
+                400,
+                _synthetic_error("E_INVALID_PARAMS", "清理原因必填"),
+                back_href=PAGE_DEVICES_PATH,
+                back_label="返回设备列表",
+            )
+        step = form.get("step", "preview")
+        cursor = form.get("cursor")
+        body: dict[str, object] = {
+            "older_than_days": older,
+            "state": [state],
+            "reason": reason,
+            "dry_run": step != "apply",
+        }
+        if cursor:
+            body["cursor"] = cursor
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        status, payload = await client.request(
+            "POST",
+            ADMIN_DEVICE_PURGE_PATH,
+            headers=_forward_headers(request),
+            json_body=body,
+        )
+        if not 200 <= status < 300:
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_DEVICES_PATH,
+                back_label="返回设备列表",
+            )
+        role, _, _ = await _current_role(client, request)
+        if step == "apply":
+            return HTMLResponse(_render_purge_result(payload, role=role or _ROLE_ADMIN))
+        return HTMLResponse(
+            _render_purge_preview(
+                payload,
+                role=role or _ROLE_ADMIN,
+                csrf=_csrf_token(request),
+                older_than_days=str(older),
+                state=state,
+                reason=reason,
+            )
+        )
 
     # ------------------------------------------------------------ 版本页面
 
@@ -801,8 +1344,12 @@ def build_pages_router() -> APIRouter:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, status, payload = await _current_role(client, request)
         if role is None:
-            return _error_page(
-                status, payload, back_href=PAGE_KB_RELEASES_PATH, back_label="返回版本列表"
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_KB_RELEASES_PATH,
+                back_label="返回版本列表",
             )
         data_status, data = await client.get(
             ADMIN_KB_RELEASES_PATH,
@@ -810,10 +1357,14 @@ def build_pages_router() -> APIRouter:
             params={"limit": "100"},
         )
         if data_status != 200:
-            return _error_page(
-                data_status, data, back_href=PAGE_KB_RELEASES_PATH, back_label="返回版本列表"
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_KB_RELEASES_PATH,
+                back_label="返回版本列表",
             )
-        return HTMLResponse(_render_releases(data, role=role))
+        return HTMLResponse(_render_releases(data, role=role, csrf=_csrf_token(request)))
 
     @router.get(PAGE_KB_RELEASE_DETAIL_PATH, response_class=HTMLResponse)
     async def release_detail(
@@ -822,16 +1373,21 @@ def build_pages_router() -> APIRouter:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, status, payload = await _current_role(client, request)
         if role is None:
-            return _error_page(
-                status, payload, back_href=PAGE_KB_RELEASES_PATH, back_label="返回版本列表"
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_KB_RELEASES_PATH,
+                back_label="返回版本列表",
             )
 
         detail_path = ADMIN_KB_RELEASE_DETAIL_PATH.format(version=_quote_segment(version))
         detail_status, detail = await client.get(detail_path, headers=_forward_headers(request))
         if detail_status != 200:
-            return _error_page(
+            return _auth_failure(
                 detail_status,
                 detail,
+                request,
                 back_href=PAGE_KB_RELEASES_PATH,
                 back_label="返回版本列表",
             )
@@ -891,8 +1447,12 @@ def build_pages_router() -> APIRouter:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, me_status, me_payload = await _current_role(client, request)
         if role is None:
-            return _error_page(
-                me_status, me_payload, back_href=PAGE_KB_SUBMISSIONS_PATH, back_label="返回提交列表"
+            return _auth_failure(
+                me_status,
+                me_payload,
+                request,
+                back_href=PAGE_KB_SUBMISSIONS_PATH,
+                back_label="返回提交列表",
             )
         data_status, data = await client.get(
             ADMIN_KB_SUBMISSIONS_PATH,
@@ -900,8 +1460,12 @@ def build_pages_router() -> APIRouter:
             params={"status": status, "limit": "100"},
         )
         if data_status != 200:
-            return _error_page(
-                data_status, data, back_href=PAGE_KB_SUBMISSIONS_PATH, back_label="返回提交列表"
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_KB_SUBMISSIONS_PATH,
+                back_label="返回提交列表",
             )
         return HTMLResponse(_render_submissions(data, role=role))
 
@@ -910,18 +1474,26 @@ def build_pages_router() -> APIRouter:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, me_status, me_payload = await _current_role(client, request)
         if role is None:
-            return _error_page(
-                me_status, me_payload, back_href=PAGE_KB_SUBMISSIONS_PATH, back_label="返回提交列表"
+            return _auth_failure(
+                me_status,
+                me_payload,
+                request,
+                back_href=PAGE_KB_SUBMISSIONS_PATH,
+                back_label="返回提交列表",
             )
         data_status, data = await client.get(
             ADMIN_KB_SUBMISSION_DETAIL_PATH.format(id=_quote_segment(submission_id)),
             headers=_forward_headers(request),
         )
         if data_status != 200:
-            return _error_page(
-                data_status, data, back_href=PAGE_KB_SUBMISSIONS_PATH, back_label="返回提交列表"
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_KB_SUBMISSIONS_PATH,
+                back_label="返回提交列表",
             )
-        return HTMLResponse(_render_submission_detail(data, role=role))
+        return HTMLResponse(_render_submission_detail(data, role=role, csrf=_csrf_token(request)))
 
     @router.post(PAGE_KB_REVIEW_ACTION_PATH)
     async def review_action(submission_id: str, request: Request) -> Response:
@@ -946,8 +1518,12 @@ def build_pages_router() -> APIRouter:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, me_status, me_payload = await _current_role(client, request)
         if role is None:
-            return _error_page(
-                me_status, me_payload, back_href=PAGE_DRAFT_PATH, back_label="返回草稿"
+            return _auth_failure(
+                me_status,
+                me_payload,
+                request,
+                back_href=PAGE_DRAFT_PATH,
+                back_label="返回草稿",
             )
         if role == _ROLE_VIEWER:
             # 注 9：viewer 不可读草稿。页面不请求草稿 API，也不渲染任何草稿内容。
@@ -959,8 +1535,12 @@ def build_pages_router() -> APIRouter:
             )
         data_status, data = await client.get(ADMIN_KB_DRAFT_PATH, headers=_forward_headers(request))
         if data_status != 200:
-            return _error_page(
-                data_status, data, back_href=PAGE_KB_RELEASES_PATH, back_label="返回版本列表"
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_KB_RELEASES_PATH,
+                back_label="返回版本列表",
             )
         return HTMLResponse(_render_draft(data, role=role))
 
@@ -969,8 +1549,12 @@ def build_pages_router() -> APIRouter:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, me_status, me_payload = await _current_role(client, request)
         if role is None:
-            return _error_page(
-                me_status, me_payload, back_href=PAGE_DRAFT_PATH, back_label="返回草稿"
+            return _auth_failure(
+                me_status,
+                me_payload,
+                request,
+                back_href=PAGE_DRAFT_PATH,
+                back_label="返回草稿",
             )
         if role == _ROLE_VIEWER:
             return _error_page(
@@ -984,14 +1568,22 @@ def build_pages_router() -> APIRouter:
             headers=_forward_headers(request),
         )
         if data_status != 200:
-            return _error_page(data_status, data, back_href=PAGE_DRAFT_PATH, back_label="返回草稿")
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_DRAFT_PATH,
+                back_label="返回草稿",
+            )
         draft_status, draft = await client.get(
             ADMIN_KB_DRAFT_PATH, headers=_forward_headers(request)
         )
         revision: object = None
         if draft_status == 200:
             revision = _as_mapping(draft).get("revision")
-        return HTMLResponse(_render_draft_file(data, role=role, revision=revision))
+        return HTMLResponse(
+            _render_draft_file(data, role=role, revision=revision, csrf=_csrf_token(request))
+        )
 
     # 先注册 `/delete`：路径里的 `{path:path}` 会吞掉后续段，顺序反了会把删除当成保存。
     @router.post(PAGE_DRAFT_FILE_DELETE_PATH)
@@ -1043,13 +1635,21 @@ def build_pages_router() -> APIRouter:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, me_status, me_payload = await _current_role(client, request)
         if role is None:
-            return _error_page(
-                me_status, me_payload, back_href=PAGE_KB_NODES_PATH, back_label="返回分发状态"
+            return _auth_failure(
+                me_status,
+                me_payload,
+                request,
+                back_href=PAGE_KB_NODES_PATH,
+                back_label="返回分发状态",
             )
         data_status, data = await client.get(ADMIN_KB_NODES_PATH, headers=_forward_headers(request))
         if data_status != 200:
-            return _error_page(
-                data_status, data, back_href=PAGE_KB_NODES_PATH, back_label="返回分发状态"
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_KB_NODES_PATH,
+                back_label="返回分发状态",
             )
         return HTMLResponse(_render_nodes(data, role=role))
 
@@ -1058,16 +1658,24 @@ def build_pages_router() -> APIRouter:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, me_status, me_payload = await _current_role(client, request)
         if role is None:
-            return _error_page(
-                me_status, me_payload, back_href=PAGE_KB_NODES_PATH, back_label="返回分发状态"
+            return _auth_failure(
+                me_status,
+                me_payload,
+                request,
+                back_href=PAGE_KB_NODES_PATH,
+                back_label="返回分发状态",
             )
         data_status, data = await client.get(
             ADMIN_KB_NODE_DETAIL_PATH.format(node_id=_quote_segment(node_id)),
             headers=_forward_headers(request),
         )
         if data_status != 200:
-            return _error_page(
-                data_status, data, back_href=PAGE_KB_NODES_PATH, back_label="返回分发状态"
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_KB_NODES_PATH,
+                back_label="返回分发状态",
             )
         return HTMLResponse(_render_node_detail(data, role=role))
 

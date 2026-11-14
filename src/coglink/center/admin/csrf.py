@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Request, Response
 
@@ -37,8 +38,28 @@ __all__ = ["install_csrf_middleware"]
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
+#: HTML 表单无法设置自定义请求头，页面用同名的隐藏字段携带同一个 token。
+CSRF_FORM_FIELD = "csrf_token"
+
 CSRF_FAILED_MESSAGE = "CSRF 校验失败"
 CSRF_FAILED_HINT = "cookie 鉴权的写请求必须在配置的头（默认 X-CSRF-Token）里带登录响应的 csrf_token"
+
+
+async def _form_token(request: Request) -> str | None:
+    """从 urlencoded 表单里取 CSRF 字段；不是表单请求时返回 None。
+
+    `await request.body()` 在 Starlette 1.10 的 `BaseHTTPMiddleware` 里会缓存并重放，
+    下游路由仍能读到同一份 body。
+    """
+    content_type = request.headers.get("content-type", "")
+    if not content_type.lower().startswith("application/x-www-form-urlencoded"):
+        return None
+    try:
+        decoded = (await request.body()).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    values = parse_qs(decoded, keep_blank_values=True).get(CSRF_FORM_FIELD)
+    return values[0] if values else None
 
 
 def install_csrf_middleware(
@@ -67,6 +88,8 @@ def install_csrf_middleware(
             return await call_next(request)
 
         provided = request.headers.get(header_name)
+        if provided is None:
+            provided = await _form_token(request)
         if provided is None or not constant_time_hash_match(record.csrf_hash, provided):
             return error_response(
                 CogLinkError(
@@ -76,4 +99,7 @@ def install_csrf_middleware(
                 ),
                 request_id=request_id_of(request),
             )
+        # 页面写操作还要把同一个 token 转给进程内 Admin API；放在 request.state
+        # 里，路由层不必再从表单/头里各解析一次。
+        request.state.csrf_token = provided
         return await call_next(request)

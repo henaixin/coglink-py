@@ -215,6 +215,39 @@ def test_cookie_write_with_valid_csrf_succeeds(https_center: TestClient) -> None
     assert response.status_code == 200, response.text
 
 
+def test_token_routes_403_go_through_gate_and_write_audit(
+    center: TestClient,
+    operator_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    admin_db: Path,
+) -> None:
+    """M-6：token 三条路由的非 admin 403 必须经 AdminGate 落审计（注 10）。"""
+    attempts = (
+        ("GET", TOKENS_PATH, None),
+        ("POST", TOKENS_PATH, {"name": "nope", "role": "viewer"}),
+        ("DELETE", f"{TOKENS_PATH}/tok-missing", None),
+    )
+    for headers in (operator_headers, viewer_headers):
+        for method, path, body in attempts:
+            response = center.request(method, path, headers=headers, json=body)
+            assert response.status_code == 403, (method, path, response.text)
+            assert response.json()["error"]["code"] == "E_AUTH_FORBIDDEN"
+
+    rows = _rows(
+        admin_db,
+        "SELECT action, result FROM admin_audit"
+        " WHERE error_code = 'E_AUTH_FORBIDDEN'"
+        " AND action IN ('admin.token.list', 'admin.token.create', 'admin.token.revoke')",
+    )
+    assert len(rows) == 6, rows
+    assert {action for action, _ in rows} == {
+        "admin.token.list",
+        "admin.token.create",
+        "admin.token.revoke",
+    }
+    assert all(result == "error" for _, result in rows)
+
+
 # --------------------------------------------------------------------- token
 
 

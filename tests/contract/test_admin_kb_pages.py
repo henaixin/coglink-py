@@ -14,10 +14,18 @@ from urllib.parse import quote
 import pytest
 from starlette.testclient import TestClient
 
+from coglink.common.credentials import Secret, hash_secret
 from coglink.common.ids import new_ulid
 from coglink.common.time import utc_now_rfc3339
 
 KB = "/api/v1/admin/kb"
+SESSION_PATH = "/api/v1/admin/session"
+ADMIN_USERNAME = "root"
+ADMIN_PASSWORD = "correct-horse-battery-staple"
+OPERATOR_USERNAME = "operator-page"
+OPERATOR_PASSWORD = "operator-page-password"
+VIEWER_USERNAME = "viewer-page"
+VIEWER_PASSWORD = "viewer-page-password"
 PAGE_RELEASES = "/admin/kb/releases"
 PAGE_RELEASE_DETAIL = "/admin/kb/releases/{version}"
 PAGE_SUBMISSIONS = "/admin/kb/submissions"
@@ -44,6 +52,33 @@ def _url_path(path: str) -> str:
 
 def _page_draft_file(path: str) -> str:
     return PAGE_DRAFT_FILE.replace("{path:path}", _url_path(path))
+
+
+def _seed_user(admin_db: Path, *, username: str, role: str, password: str) -> None:
+    """页面会话用例需要 operator / viewer 的真实登录用户。"""
+    conn = sqlite3.connect(admin_db, isolation_level=None)
+    try:
+        conn.execute(
+            "INSERT INTO admin_user (user_id, username, password_hash, role, enabled, created_at)"
+            " VALUES (?, ?, ?, ?, 1, ?)",
+            (
+                new_ulid(),
+                username,
+                hash_secret(Secret(password)),
+                role,
+                utc_now_rfc3339(),
+            ),
+        )
+    finally:
+        conn.close()
+
+
+def _login(client: TestClient, *, username: str, password: str) -> str:
+    response = client.post(SESSION_PATH, json={"username": username, "password": password})
+    assert response.status_code == 200, response.text
+    token = response.json()["csrf_token"]
+    assert isinstance(token, str) and token
+    return token
 
 
 def _put_file(
@@ -147,68 +182,76 @@ def test_release_list_and_detail_with_diff(
 
 
 def test_submission_pages_and_operator_review(
-    center: TestClient, admin_headers: dict[str, str], operator_headers: dict[str, str]
+    https_center: TestClient, admin_headers: dict[str, str], admin_db: Path
 ) -> None:
-    _bootstrap(center, admin_headers)
-    node = _create_node(center, admin_headers, name="node-review")
+    """真实浏览器路径：cookie 会话 + 表单隐藏 CSRF，operator 能完成审核。"""
+    _bootstrap(https_center, admin_headers)
+    node = _create_node(https_center, admin_headers, name="node-review")
     submission = _submit(
-        center,
+        https_center,
         node_id=str(node["node_id"]),
         token=str(node["client_token"]),
     )
     submission_id = str(submission["submission_id"])
 
-    listing = center.get(PAGE_SUBMISSIONS, headers=operator_headers)
+    _seed_user(
+        admin_db,
+        username=OPERATOR_USERNAME,
+        role="operator",
+        password=OPERATOR_PASSWORD,
+    )
+    csrf = _login(https_center, username=OPERATOR_USERNAME, password=OPERATOR_PASSWORD)
+
+    listing = https_center.get(PAGE_SUBMISSIONS)
     assert listing.status_code == 200, listing.text
     assert submission_id in listing.text
 
-    detail = center.get(
-        PAGE_SUBMISSION_DETAIL.format(submission_id=submission_id),
-        headers=operator_headers,
-    )
+    detail = https_center.get(PAGE_SUBMISSION_DETAIL.format(submission_id=submission_id))
     assert detail.status_code == 200, detail.text
     assert "docs/new.md" in detail.text
     assert _LABEL_ACCEPT in detail.text
     assert _LABEL_REJECT in detail.text
+    assert 'name="csrf_token"' in detail.text
 
-    accepted = center.post(
+    accepted = https_center.post(
         f"/admin/kb/submissions/{submission_id}/review",
-        headers=operator_headers,
-        data={"status": "accepted", "comment": "可以"},
+        data={"status": "accepted", "comment": "可以", "csrf_token": csrf},
         follow_redirects=False,
     )
     assert accepted.status_code == 303, accepted.text
 
-    after = center.get(
-        PAGE_SUBMISSION_DETAIL.format(submission_id=submission_id),
-        headers=operator_headers,
-    )
+    after = https_center.get(PAGE_SUBMISSION_DETAIL.format(submission_id=submission_id))
     assert "accepted" in after.text
 
 
 def test_viewer_cannot_review_from_page(
-    center: TestClient, admin_headers: dict[str, str], viewer_headers: dict[str, str]
+    https_center: TestClient, admin_headers: dict[str, str], admin_db: Path
 ) -> None:
-    _bootstrap(center, admin_headers)
-    node = _create_node(center, admin_headers, name="node-viewer")
+    _bootstrap(https_center, admin_headers)
+    node = _create_node(https_center, admin_headers, name="node-viewer")
     submission = _submit(
-        center,
+        https_center,
         node_id=str(node["node_id"]),
         token=str(node["client_token"]),
     )
     submission_id = str(submission["submission_id"])
 
-    detail = center.get(
-        PAGE_SUBMISSION_DETAIL.format(submission_id=submission_id), headers=viewer_headers
+    _seed_user(
+        admin_db,
+        username=VIEWER_USERNAME,
+        role="viewer",
+        password=VIEWER_PASSWORD,
     )
+    csrf = _login(https_center, username=VIEWER_USERNAME, password=VIEWER_PASSWORD)
+
+    detail = https_center.get(PAGE_SUBMISSION_DETAIL.format(submission_id=submission_id))
     assert detail.status_code == 200, detail.text
     assert _LABEL_ACCEPT not in detail.text
     assert _LABEL_REJECT not in detail.text
 
-    denied = center.post(
+    denied = https_center.post(
         f"/admin/kb/submissions/{submission_id}/review",
-        headers=viewer_headers,
-        data={"status": "accepted"},
+        data={"status": "accepted", "csrf_token": csrf},
         follow_redirects=False,
     )
     assert denied.status_code == 403, denied.text
@@ -219,75 +262,116 @@ def test_viewer_cannot_review_from_page(
 
 
 def test_draft_page_visibility_and_editing(
-    center: TestClient,
+    https_center: TestClient,
     admin_headers: dict[str, str],
     operator_headers: dict[str, str],
     viewer_headers: dict[str, str],
 ) -> None:
-    _bootstrap(center, admin_headers)
+    _bootstrap(https_center, admin_headers)
 
-    admin_view = center.get(PAGE_DRAFT, headers=admin_headers)
+    admin_view = https_center.get(PAGE_DRAFT, headers=admin_headers)
     assert admin_view.status_code == 200, admin_view.text
     assert "revision" in admin_view.text
 
-    operator_view = center.get(PAGE_DRAFT, headers=operator_headers)
+    operator_view = https_center.get(PAGE_DRAFT, headers=operator_headers)
     assert operator_view.status_code == 200, operator_view.text
     assert "revision" in operator_view.text
     assert _LABEL_SAVE not in operator_view.text
     assert _LABEL_DELETE not in operator_view.text
 
-    viewer_view = center.get(PAGE_DRAFT, headers=viewer_headers)
+    viewer_view = https_center.get(PAGE_DRAFT, headers=viewer_headers)
     assert viewer_view.status_code == 403, viewer_view.text
     assert "revision" not in viewer_view.text
 
     file_path = "docs/new.md"
     first_save = _put_file(
-        center, admin_headers, path=file_path, content="# 页面新增\n", revision=1
+        https_center, admin_headers, path=file_path, content="# 页面新增\n", revision=1
     )
     assert first_save.status_code == 200, first_save.text  # type: ignore[union-attr]
 
-    edit_page = center.get(_page_draft_file(file_path), headers=admin_headers)
+    edit_page = https_center.get(_page_draft_file(file_path), headers=admin_headers)
     assert edit_page.status_code == 200, edit_page.text
     assert _LABEL_SAVE in edit_page.text
     assert _LABEL_DELETE in edit_page.text
+    assert 'name="csrf_token"' in edit_page.text
 
-    saved = center.post(
+    csrf = _login(https_center, username=ADMIN_USERNAME, password=ADMIN_PASSWORD)
+    saved = https_center.post(
         _page_draft_file(file_path),
-        headers=admin_headers,
-        data={"content": "# 页面再次修改\n", "expected_revision": "2"},
+        data={
+            "content": "# 页面再次修改\n",
+            "expected_revision": "2",
+            "csrf_token": csrf,
+        },
         follow_redirects=False,
     )
     assert saved.status_code == 303, saved.text
 
-    draft = center.get(f"{KB}/draft", headers=admin_headers)
+    draft = https_center.get(f"{KB}/draft", headers=admin_headers)
     assert file_path in [item["path"] for item in draft.json()["files"]]
     assert draft.json()["revision"] == 3
 
-    removed = center.post(
+    removed = https_center.post(
         _page_draft_file(file_path) + "/delete",
-        headers=admin_headers,
-        data={"expected_revision": "3"},
+        data={"expected_revision": "3", "csrf_token": csrf},
         follow_redirects=False,
     )
     assert removed.status_code == 303, removed.text
 
-    draft_after = center.get(f"{KB}/draft", headers=admin_headers)
+    draft_after = https_center.get(f"{KB}/draft", headers=admin_headers)
     assert file_path not in [item["path"] for item in draft_after.json()["files"]]
 
 
 def test_viewer_cannot_write_draft_from_page(
-    center: TestClient, admin_headers: dict[str, str], viewer_headers: dict[str, str]
+    https_center: TestClient, admin_headers: dict[str, str], admin_db: Path
 ) -> None:
-    _bootstrap(center, admin_headers)
+    _bootstrap(https_center, admin_headers)
+    _seed_user(
+        admin_db,
+        username=VIEWER_USERNAME,
+        role="viewer",
+        password=VIEWER_PASSWORD,
+    )
+    csrf = _login(https_center, username=VIEWER_USERNAME, password=VIEWER_PASSWORD)
 
-    denied = center.post(
+    denied = https_center.post(
         _page_draft_file("docs/base.md"),
-        headers=viewer_headers,
-        data={"content": "# x\n", "expected_revision": "1"},
+        data={"content": "# x\n", "expected_revision": "1", "csrf_token": csrf},
         follow_redirects=False,
     )
     assert denied.status_code == 403, denied.text
     assert "E_AUTH_FORBIDDEN" in denied.text
+
+
+def test_page_form_without_csrf_is_rejected(
+    https_center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """cookie 会话的页面写请求缺隐藏字段 → 中间件 403（M-1 的负向面）。"""
+    _bootstrap(https_center, admin_headers)
+    _login(https_center, username=ADMIN_USERNAME, password=ADMIN_PASSWORD)
+
+    rejected = https_center.post(
+        _page_draft_file("docs/base.md"),
+        data={"content": "# 无 token\n", "expected_revision": "1"},
+        follow_redirects=False,
+    )
+    assert rejected.status_code == 403, rejected.text
+    assert "E_AUTH_FORBIDDEN" in rejected.text
+
+
+def test_page_write_with_bearer_skips_csrf(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """保留一条 Bearer 页面写用例：Bearer 命中注 3 的豁免，不需要 CSRF。"""
+    _bootstrap(center, admin_headers)
+
+    saved = center.post(
+        _page_draft_file("docs/base.md"),
+        headers=admin_headers,
+        data={"content": "# Bearer 写入\n", "expected_revision": "1"},
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303, saved.text
 
 
 def test_operator_sees_no_write_buttons(

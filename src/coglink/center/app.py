@@ -188,6 +188,7 @@ def create_app(config: CenterConfig) -> FastAPI:
     # P4-01：登录 / 注销 / 当前会话 / token 管理。
     app.include_router(
         build_auth_router(
+            gate=admin_gate,
             authenticator=AdminAuthenticator(runtime.admin_writer, signer=signer),
             sessions=sessions,
             login_service=login_service,

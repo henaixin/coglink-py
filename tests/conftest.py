@@ -107,7 +107,11 @@ def _insert_principal(database: Database, *, role: str, entity_id: str, secret: 
 
 
 def center_config(
-    tmp_path: Path, *, max_devices: int = 0, eviction: str = "evict_oldest"
+    tmp_path: Path,
+    *,
+    max_devices: int = 0,
+    eviction: str = "evict_oldest",
+    max_body_mb: int = 32,
 ) -> CenterConfig:
     """按 `11` §2.2 的最小必填项造配置；路径全落在 `tmp_path` 下。
 
@@ -122,7 +126,7 @@ def center_config(
     return CenterConfig.model_validate(
         {
             "version": 1,
-            "server": {"public_url": "https://coglink.test"},
+            "server": {"public_url": "https://coglink.test", "max_body_mb": max_body_mb},
             "storage": {
                 "admin_db": (tmp_path / "admin.db").as_posix(),
                 "forward_db": (tmp_path / "forward.db").as_posix(),
@@ -241,6 +245,13 @@ def center(forward_db: Path, admin_db: Path, tmp_path: Path) -> Iterator[TestCli
 
 
 @pytest.fixture
+def small_body_center(forward_db: Path, admin_db: Path, tmp_path: Path) -> Iterator[TestClient]:
+    """`server.max_body_mb=1` 的 app：SEC-009 不需要真的造 32MB 请求。"""
+    with TestClient(create_app(center_config(tmp_path, max_body_mb=1))) as client:
+        yield client
+
+
+@pytest.fixture
 def center_config_model(tmp_path: Path) -> CenterConfig:
     """`center_config()` 的夹具形态（供需要写 YAML 或起 https TestClient 的用例）。"""
     return center_config(tmp_path)
@@ -261,6 +272,16 @@ def https_center(
 def quota_center(forward_db: Path, admin_db: Path, tmp_path: Path) -> Iterator[TestClient]:
     """`edge.max_devices=100` 的 app：TOK-022/023/024a 的配额分支只在非 0 时可达。"""
     with TestClient(create_app(center_config(tmp_path, max_devices=100))) as client:
+        yield client
+
+
+@pytest.fixture
+def https_quota_center(forward_db: Path, admin_db: Path, tmp_path: Path) -> Iterator[TestClient]:
+    """`max_devices=2` 的 https app：设备页配额水位用 cookie 会话验收。"""
+    with TestClient(
+        create_app(center_config(tmp_path, max_devices=2)),
+        base_url="https://coglink.test",
+    ) as client:
         yield client
 
 

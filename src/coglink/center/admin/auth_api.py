@@ -18,10 +18,13 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from coglink.center.admin.auth import AdminAuthenticator
+from coglink.center.admin.audit import ACTION_TOKEN_CREATE, ACTION_TOKEN_REVOKE
+from coglink.center.admin.auth import ADMIN_ROLES, AdminAuthenticator
+from coglink.center.admin.gate import AdminGate
 from coglink.center.admin.login import LoginService
 from coglink.center.admin.sessions import (
     COOKIE_NAME,
+    CSRF_COOKIE_NAME,
     SESSION_SIGNATURE_COOKIE,
     SessionSigner,
     SessionStore,
@@ -56,7 +59,12 @@ def _user_agent(request: Request) -> str | None:
 
 
 def _set_session_cookie(
-    response: JSONResponse, session_id: str, *, signer: SessionSigner, session_hours: int
+    response: JSONResponse,
+    session_id: str,
+    csrf_token: str,
+    *,
+    signer: SessionSigner,
+    session_hours: int,
 ) -> None:
     response.set_cookie(
         key=COOKIE_NAME,
@@ -76,6 +84,15 @@ def _set_session_cookie(
         samesite="lax",
         path="/",
     )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=csrf_token,
+        max_age=session_hours * 3600,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
 
 
 def _clear_session_cookie(response: JSONResponse) -> None:
@@ -83,10 +100,14 @@ def _clear_session_cookie(response: JSONResponse) -> None:
     response.delete_cookie(
         key=SESSION_SIGNATURE_COOKIE, path="/", httponly=True, secure=True, samesite="lax"
     )
+    response.delete_cookie(
+        key=CSRF_COOKIE_NAME, path="/", httponly=True, secure=True, samesite="lax"
+    )
 
 
 def build_auth_router(
     *,
+    gate: AdminGate,
     authenticator: AdminAuthenticator,
     sessions: SessionStore,
     login_service: LoginService,
@@ -131,7 +152,11 @@ def build_auth_router(
                 request_id=request_id,
             )
             _set_session_cookie(
-                response, result.session_id, signer=signer, session_hours=session_hours
+                response,
+                result.session_id,
+                result.csrf_token,
+                signer=signer,
+                session_hours=session_hours,
             )
             return response
         except ValidationError as exc:
@@ -187,7 +212,7 @@ def build_auth_router(
     async def list_tokens(request: Request) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            await authenticator.require_admin_request(request, sessions)
+            await gate.require(request, ADMIN_ROLES, action="admin.token.list")
             payload = await tokens.list_tokens()
             return json_response(payload, status_code=200, request_id=request_id)
         except CogLinkError as exc:
@@ -197,7 +222,7 @@ def build_auth_router(
     async def create_token(request: Request) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            actor = await authenticator.require_admin_request(request, sessions)
+            actor = await gate.require(request, ADMIN_ROLES, action=ACTION_TOKEN_CREATE)
             body = await read_json_object(request)
             parsed = AdminTokenCreateRequest.model_validate(body)
             payload = await tokens.create(
@@ -218,7 +243,7 @@ def build_auth_router(
     async def revoke_token(token_id: str, request: Request) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            actor = await authenticator.require_admin_request(request, sessions)
+            actor = await gate.require(request, ADMIN_ROLES, action=ACTION_TOKEN_REVOKE)
             payload = await tokens.revoke(
                 token_id,
                 actor=actor,
