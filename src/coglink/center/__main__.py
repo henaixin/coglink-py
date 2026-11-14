@@ -18,8 +18,10 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import secrets
 import sqlite3
 import sys
+from datetime import timedelta
 from pathlib import Path
 from typing import Final
 
@@ -29,12 +31,17 @@ from coglink import __version__
 from coglink.center.app import create_app
 from coglink.center.backup import BackupError, create_backup, restore_backup
 from coglink.common.config import CenterConfig, ConfigError, load_center_config
-from coglink.common.credentials import PasswordPolicyError, hash_secret, validate_admin_password
+from coglink.common.credentials import (
+    PasswordPolicyError,
+    fingerprint_secret,
+    hash_secret,
+    validate_admin_password,
+)
 from coglink.common.db import Database, default_migrations_dir
 from coglink.common.ids import new_ulid
 from coglink.common.request_id import new_request_id
 from coglink.common.secret_key import SecretKeyError
-from coglink.common.time import utc_now_rfc3339
+from coglink.common.time import parse_rfc3339, to_rfc3339, utc_now, utc_now_rfc3339
 
 DEFAULT_CONFIG_PATH: Final = "/etc/coglink/config.yaml"
 
@@ -43,6 +50,10 @@ ADMIN_COMMANDS: Final = frozenset({"create-admin", "create-user", "admin"})
 #: P4-08 的整机迁移命令。`backup <dir>` / `restore <archive>` 是位置参数，
 #: 与 `08` §4 的命令表一致；`--out` 只是文档里出现过的别名，不另立一套行为。
 BACKUP_COMMANDS: Final = frozenset({"backup", "restore"})
+#: P5-PKG-06：签发被控端内置注册令牌（`08` §六、`12` §5.3）。
+ENROLL_TOKEN_COMMANDS: Final = frozenset({"create-enroll-token"})
+#: 内置 `edge_token` 与 `device_secret` 同口径：32 字节随机数（`05` §3.1）。
+ENROLL_TOKEN_BYTES: Final = 32
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -80,6 +91,8 @@ def main(argv: list[str] | None = None) -> int:
         if args_list[0] == "backup":
             return _backup_command(args_list[1:])
         return _restore_command(args_list[1:])
+    if args_list and args_list[0] in ENROLL_TOKEN_COMMANDS:
+        return _create_enroll_token(args_list[1:])
 
     # 兼容 `08` §四 的 `coglink-center serve`：serve 只是默认行为的显式写法。
     if args_list and args_list[0] == "serve":
@@ -127,6 +140,16 @@ def _admin_database(config: CenterConfig) -> Database:
     database = Database(
         path=Path(config.storage.admin_db),
         migrations_dir=default_migrations_dir("center_admin"),
+    )
+    database.migrate()
+    return database
+
+
+def _forward_database(config: CenterConfig) -> Database:
+    """打开并迁移 forward 库（`edge_enroll_token` 在这里，`11` §3.2）。"""
+    database = Database(
+        path=Path(config.storage.forward_db),
+        migrations_dir=default_migrations_dir("center_forward"),
     )
     database.migrate()
     return database
@@ -304,6 +327,83 @@ def _admin_command(argv: list[str]) -> int:
         print(f"已解锁：{args.username}")
     else:
         print(f"没有锁定记录：{args.username}")
+    return 0
+
+
+def _create_enroll_token(argv: list[str]) -> int:
+    """`coglink-center create-enroll-token`：签发被控端内置注册令牌（按批次）。
+
+    明文只在本次输出里出现一次；库里写 `fingerprint_secret()` 的 SHA-256 指纹
+    （`edge_enroll_token.token_hash` 需要按值检索，不能用加盐哈希，见
+    `common/credentials.py` 的分工说明）。
+    """
+    parser = argparse.ArgumentParser(
+        prog="coglink-center create-enroll-token",
+        description="签发被控端内置注册令牌：明文只显示一次，库里只存哈希。",
+    )
+    parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--batch", required=True, help="批次标签（打进设备包时用于对账）")
+    parser.add_argument(
+        "--max-uses",
+        type=int,
+        default=None,
+        help="该批次最多可登记的设备数；不传表示不限（`max_uses IS NULL`）",
+    )
+    expires = parser.add_mutually_exclusive_group()
+    expires.add_argument("--expires", default=None, help="到期时间（带时区的 RFC 3339）")
+    expires.add_argument("--expires-days", type=int, default=None, help="从今天起多少天后到期")
+    args = parser.parse_args(argv)
+
+    if args.max_uses is not None and args.max_uses <= 0:
+        parser.error("--max-uses 必须大于 0")
+    if args.expires_days is not None and args.expires_days <= 0:
+        parser.error("--expires-days 必须大于 0")
+
+    expires_at: str | None = None
+    if args.expires is not None:
+        try:
+            expires_at = to_rfc3339(parse_rfc3339(args.expires))
+        except ValueError as exc:
+            parser.error(f"--expires 必须是带时区的 RFC 3339：{exc}")
+    elif args.expires_days is not None:
+        expires_at = to_rfc3339(utc_now() + timedelta(days=args.expires_days))
+
+    config = _load_config(args.config)
+    if config is None:
+        return 2
+
+    token = secrets.token_urlsafe(ENROLL_TOKEN_BYTES)
+    enroll_id = new_ulid()
+    database = _forward_database(config)
+    conn = database.connect()
+    try:
+        conn.execute(
+            "INSERT INTO edge_enroll_token (enroll_id, token_hash, batch_label, enabled,"
+            " max_uses, used_count, expires_at, created_at)"
+            " VALUES (?, ?, ?, 1, ?, 0, ?, ?)",
+            (
+                enroll_id,
+                fingerprint_secret(token),
+                args.batch,
+                args.max_uses,
+                expires_at,
+                utc_now_rfc3339(),
+            ),
+        )
+    except sqlite3.IntegrityError as exc:
+        print(f"签发失败：{exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+    print(f"enroll_id: {enroll_id}")
+    print(f"batch: {args.batch}")
+    print(f"max_uses: {'unlimited' if args.max_uses is None else args.max_uses}")
+    print(f"expires_at: {'never' if expires_at is None else expires_at}")
+    # 明文只在这一刻打印一次：不进日志、不落库、不回显。
+    print(f"token: {token}")
+    print(f"inject: COGLINK_EDGE_TOKEN={token}")
+    print("注意：令牌明文只显示这一次，库里只保存哈希。", file=sys.stderr)
     return 0
 
 
