@@ -1864,3 +1864,37 @@ R3 §2 原文；用例在 `tests/contract/test_admin_kb_r3_debts.py`：
    `ldd` 无 `libpython3.12`；两个产物对 `device_secret` / `client_token` 与测试
    secret 值均 0 命中。
 
+
+## 三十八、R5-P5-PKG-07/09/10：安装器、清单三件套与安装落点
+
+1. **前缀口径**：root 用 `/opt/coglink-<kind>`，非 root 用
+   `~/.local/lib/coglink-<kind>`（`R5-P5.md` §1 / PKG-005 要求无 root 可用）。
+   `12` §4.4 的 `user_prefix` 原写 `~/.local/opt/...`，本批按已签规格取
+   `~/.local/lib/...`；`install.json` 同步登记这个值。安装时另在
+   `~/.local/bin/coglink-<kind>` 建软链接，让「装完就能敲命令」成立。
+2. **配置落点**：edge 的 root 口径严格按 `12` §4.4——配置
+   `/etc/coglink-edge/edge.yaml`、state `/var/lib/coglink-edge`。非 root 不能写
+   `/etc`，因此回退到 `~/.config/coglink-edge/edge.yaml` 与
+   `~/.local/state/coglink-edge`；回执里的 `config` / `state_dir` 给的是**实际**
+   路径，不假装写进了 `/etc`。client 始终是 `~/.config/coglink/client.yaml`。
+3. **包内布局 = 安装后布局**：`bin/`、`config/`、三件套、`install.sh` 原样复制到
+   `$prefix`，这样 `checksums.txt` 里的相对路径在包目录与安装目录下都能直接校验，
+   `--verify` 不需要第二套路径映射。
+4. **三件套的职责边界**：`checksums.txt` 覆盖 payload（二进制、安装器、配置样例、
+   `install.json`）；`manifest.json` 的文件清单 = payload + `checksums.txt`，不含
+   自身（自哈希不可解）；zip 内文件 = `manifest.json` + 清单文件，因此「解压后
+   文件集合 == manifest.json + 其 files」可机械比对。摘要只用 MD5（`12` §9.6）。
+5. **`install.json` 的 `error_codes`**：按 `R5-P5.md` 的要求，每一项是
+   `{next_action, message}`，`next_action` 只能取 `12` §4.3 的五个枚举值；
+   生成时断言，越界直接构建失败。
+6. **本批不做 A/B 布局与回滚**：`12` §4.5 的 `versions/<ver>/` + `current` 软链、
+   `--rollback` / `--uninstall` 不在本批范围（规格 §3 与评审建议 S-2），
+   `install.json` 的 `rollback` / `uninstall` 记 `null`，回执
+   `rollback_available: false`，不提供假入口。
+7. **服务**：默认只在 root + 有 `systemctl` 时写 unit 并 enable；否则装文件并在
+   回执 `warnings` / `next_steps` 里给出手动动作。`--no-service` 永远不写 unit。
+8. **不自动 enroll**：本批安装器只负责「装文件 + 配置 + 校验」，不读取也不索取
+   任何令牌；回执 `enroll.attempted=false`。自动注册与内置令牌属后续批次。
+9. **edge 默认配置路径**：`/etc/coglink-edge/edge.yaml`；旧路径
+   `/etc/coglink-agent/config.yaml` 仅在「旧存在且新不存在」时读取，并在 stderr
+   打 `DEPRECATED` 警告，不静默回退。
