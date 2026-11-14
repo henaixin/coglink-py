@@ -43,13 +43,37 @@ from coglink.protocol.ws import ConnectRequestMessage, ProgressMessage
 
 logger = get_logger(__name__)
 
-DEFAULT_CONFIG_PATH: Final = "/etc/coglink-agent/config.yaml"
+#: `12` §4.4 的安装落点：root 装到 `/etc/coglink-edge/edge.yaml`。
+DEFAULT_CONFIG_PATH: Final = "/etc/coglink-edge/edge.yaml"
+
+#: 旧落点。只在「旧存在且新不存在」时兜底读取，并且打一条可见的弃用警告。
+LEGACY_CONFIG_PATH: Final = "/etc/coglink-agent/config.yaml"
 
 #: 本版本的 agent 标识（`05` §3.2 的 `client_version`）。
 CLIENT_VERSION: Final = __version__
 
 #: 注册超时兜底；配置里 `center.register_timeout_seconds` 有意覆盖它。
 DEFAULT_REGISTER_TIMEOUT_S: Final = 60
+
+
+def resolve_default_config_path() -> Path:
+    """未显式给 `--config` 时选默认路径（P5-PKG-10）。
+
+    新路径优先；只有「旧存在且新不存在」才读旧路径，并在 stderr 打一条弃用警告。
+    不静默：否则装完新包后仍读旧配置，现场会以为新配置没生效。
+    """
+    current = Path(DEFAULT_CONFIG_PATH)
+    if current.exists():
+        return current
+    legacy = Path(LEGACY_CONFIG_PATH)
+    if legacy.exists():
+        print(
+            f"DEPRECATED: edge 默认配置路径已改为 {DEFAULT_CONFIG_PATH}；"
+            f"当前仍在使用旧路径 {legacy}，请迁移到新路径。",
+            file=sys.stderr,
+        )
+        return legacy
+    return current
 
 
 def build_registry() -> ActionRegistry:
@@ -304,12 +328,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--config",
         type=Path,
-        default=Path(DEFAULT_CONFIG_PATH),
-        help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
+        default=None,
+        help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}；旧路径兼容）",
     )
 
     enroll = sub.add_parser("enroll", help="用注册令牌申领设备身份（写 device.json，0600）")
-    enroll.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    enroll.add_argument("--config", type=Path, default=None)
     enroll.add_argument(
         "--token",
         default=None,
@@ -319,21 +343,22 @@ def build_parser() -> argparse.ArgumentParser:
     enroll.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
     doctor = sub.add_parser("doctor", help="逐项自检：device.json、连通性、注册")
-    doctor.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    doctor.add_argument("--config", type=Path, default=None)
     doctor.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
     status = sub.add_parser("status", help="查看注册状态与最近一次错误（只读）")
-    status.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    status.add_argument("--config", type=Path, default=None)
     status.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    config_path = args.config if args.config is not None else resolve_default_config_path()
     try:
-        config: EdgeConfig = load_edge_config(args.config)
+        config: EdgeConfig = load_edge_config(config_path)
     except ConfigError as exc:
-        print(f"配置无效：{args.config}", file=sys.stderr)
+        print(f"配置无效：{config_path}", file=sys.stderr)
         for field, reason in exc.errors:
             print(f"  {field}: {reason}", file=sys.stderr)
         return 2
