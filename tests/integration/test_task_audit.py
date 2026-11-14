@@ -130,47 +130,46 @@ def test_list_requires_admin(center: TestClient) -> None:
     assert "error" in body and "code" in body["error"]
 
 
-def test_list_rejects_operator(center: TestClient, operator_headers: dict[str, str]) -> None:
-    """`operator` 只读业务，不读审计：403。"""
+def test_list_allows_operator_read(center: TestClient, operator_headers: dict[str, str]) -> None:
+    """P4-02 起 operator 可读任务列表（`04` §7.4：viewer/operator 都能看业务列表）。"""
     response = _get(center, TASKS_PATH, operator_headers)
 
-    assert response.status_code == 403  # type: ignore[union-attr]
-    assert response.json()["error"]["code"] == "E_AUTH_FORBIDDEN"  # type: ignore[union-attr]
+    assert response.status_code == 200  # type: ignore[union-attr]
 
 
-def test_detail_requires_admin(center: TestClient) -> None:
+def test_detail_requires_authentication(center: TestClient) -> None:
     response = _get(center, DETAIL_PATH.format(task_id="t-1"), {})
 
     assert response.status_code == 401  # type: ignore[union-attr]
 
 
-# --------------------------------------------------------------------- 只读边界
+# --------------------------------------------------------------------- P4-02 注册
 
 
-def test_cancel_route_is_not_registered(center: TestClient, admin_headers: dict[str, str]) -> None:
-    """取消端点**本轮不存在**：`POST .../cancel` 必须 404/405，不能是「注册了但拒绝」。
-
-    这条钉的是「路由常量表里有 ≠ 本轮注册」。P2-08 只交最小只读面（§1 边界）。
-    """
+def test_cancel_route_is_registered(center: TestClient, admin_headers: dict[str, str]) -> None:
+    """P4-02 起取消端点存在；不存在的任务返回统一 404，而不是「路由不存在」。"""
     response = center.post(
-        "/api/v1/admin/tasks/t-1/cancel", headers=admin_headers, json={"reason": "x"}
+        "/api/v1/admin/tasks/t-missing/cancel", headers=admin_headers, json={"reason": "x"}
     )
 
-    assert response.status_code in (404, 405), f"取消端点不该存在，实际 {response.status_code}"
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "E_NOT_FOUND"
 
 
-def test_no_other_admin_write_route_is_registered(
+def test_p4_02_read_routes_are_registered(
     center: TestClient, admin_headers: dict[str, str]
 ) -> None:
-    """P4-02 的其它 Admin 业务路由同样不得提前出现。"""
-    for path, method in (
-        ("/api/v1/admin/overview", "get"),
-        ("/api/v1/admin/connections", "get"),
-        ("/api/v1/admin/devices", "get"),
-        ("/api/v1/admin/audit", "get"),
+    """P4-02 的只读业务路由已注册；P4-06 的审计查询仍不在本批。"""
+    for path in (
+        "/api/v1/admin/overview",
+        "/api/v1/admin/connections",
+        "/api/v1/admin/devices",
     ):
-        response = getattr(center, method)(path, headers=admin_headers)
-        assert response.status_code == 404, f"{path} 不该在本轮注册"
+        response = center.get(path, headers=admin_headers)
+        assert response.status_code == 200, f"{path} 应已注册"
+
+    audit = center.get("/api/v1/admin/audit", headers=admin_headers)
+    assert audit.status_code == 404, "审计查询属 P4-06，本批不注册"
 
 
 # --------------------------------------------------------------------- 列表

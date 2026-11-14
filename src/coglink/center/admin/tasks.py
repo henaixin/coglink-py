@@ -23,10 +23,13 @@ import binascii
 import json
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final
 
 from coglink.common.db import SingleWriter
 from coglink.common.errors import CogLinkError
+from coglink.common.redact import redact_text, redact_values
+from coglink.common.time import parse_rfc3339
 from coglink.protocol.errors import ErrorCode
 
 #: `05` §六：分页默认 50、最大 200。
@@ -108,6 +111,33 @@ def normalize_limit(limit: int | None) -> int:
     return limit
 
 
+def _non_empty(value: str, field: str) -> str:
+    """空串不是「不过滤」，是参数写错——明确报错，避免静默返回空页。"""
+    if not value:
+        raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"{field} 不能为空")
+    return value
+
+
+def _optional_time(value: str | None, field: str) -> datetime | None:
+    """RFC 3339 时间过滤；非法值明确 400，不猜、不静默忽略。"""
+    if value is None:
+        return None
+    try:
+        return parse_rfc3339(value)
+    except ValueError as exc:
+        raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"{field} 不是合法的 RFC 3339 时间") from exc
+
+
+def _validate_error_code(code: str) -> None:
+    """`code` 必须是码表里的错误码；拼错时明确报错，避免静默返回 0 条。"""
+    if not code:
+        raise CogLinkError(ErrorCode.E_INVALID_PARAMS, "code 不能为空")
+    try:
+        ErrorCode(code)
+    except ValueError as exc:
+        raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"未知 code：{code}") from exc
+
+
 # --------------------------------------------------------------------- 记录
 
 
@@ -187,28 +217,55 @@ class TaskAudit:
         *,
         limit: int | None = None,
         cursor: str | None = None,
-        status: str | None = None,
+        task_id: str | None = None,
         device_id: str | None = None,
+        action: str | None = None,
+        status: str | None = None,
+        code: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
     ) -> dict[str, object]:
         """`GET /api/v1/admin/tasks` 的返回体。
 
         排序固定 `created_at DESC, task_id DESC`——与索引 `idx_task_device_time`
         的方向一致，且**稳定**：没有稳定排序的 keyset 分页会漏页。
+
+        六维过滤（ADMIN-006）：`task_id` / `device_id` / `action` / `status` / `code`
+        / 时间范围。空串一律按参数错误处理，不降级为「不过滤」。
         """
         size = normalize_limit(limit)
         where: list[str] = []
         params: list[object] = []
 
+        if task_id is not None:
+            where.append("task_id = ?")
+            params.append(_non_empty(task_id, "task_id"))
+        if device_id is not None:
+            where.append("device_id = ?")
+            params.append(_non_empty(device_id, "device_id"))
+        if action is not None:
+            where.append("action = ?")
+            params.append(_non_empty(action, "action"))
         if status is not None:
             if status not in TASK_STATUSES:
                 raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"未知 status：{status}")
             where.append("status = ?")
             params.append(status)
-        if device_id is not None:
-            if not device_id:
-                raise CogLinkError(ErrorCode.E_INVALID_PARAMS, "device_id 不能为空")
-            where.append("device_id = ?")
-            params.append(device_id)
+        if code is not None:
+            _validate_error_code(code)
+            where.append("error_code = ?")
+            params.append(code)
+
+        start = _optional_time(since, "since")
+        end = _optional_time(until, "until")
+        if start is not None and end is not None and start > end:
+            raise CogLinkError(ErrorCode.E_INVALID_PARAMS, "until 不能早于 since")
+        if start is not None:
+            where.append("created_at >= ?")
+            params.append(start)
+        if end is not None:
+            where.append("created_at <= ?")
+            params.append(end)
 
         if cursor is not None:
             try:
@@ -243,11 +300,16 @@ class TaskAudit:
         }
 
     async def get_task(self, task_id: str) -> dict[str, object]:
-        """`GET /api/v1/admin/tasks/{task_id}`：含事件时间线。不存在 → `E_NOT_FOUND`。"""
+        """`GET /api/v1/admin/tasks/{task_id}`：含事件时间线、错误与输出摘要。
+
+        `error_json` / `task_output.head|tail` / 事件 `data_json` 都是**自由文本**，
+        出口按值脱敏（`redact_values`），不依赖键名。
+        """
         row = await self._writer.fetch_one(
             "SELECT task_id, request_id, client_id, device_id, conn_id, action, status, outcome,"
-            " error_code, exit_code, duration_ms, cancel_requested_at, created_at, dispatched_at,"
-            " started_at, last_progress_at, expires_at, finished_at, params_redacted_json"
+            " error_code, error_json, exit_code, duration_ms, cancel_requested_at, created_at,"
+            " dispatched_at, started_at, last_progress_at, expires_at, finished_at,"
+            " params_redacted_json"
             " FROM task WHERE task_id = ?",
             (task_id,),
         )
@@ -260,8 +322,27 @@ class TaskAudit:
         events = await self._events(task_id)
         payload = _row_to_record(row, events=events).to_detail_wire()
         # 已脱敏的参数是库里那一份，原样回传（它本来就是给排查看的投影）。
-        payload["params"] = json.loads(str(row["params_redacted_json"]))
+        payload["params"] = redact_values(json.loads(str(row["params_redacted_json"])))
+        error = _parse_redacted_json(row["error_json"])
+        payload["error"] = error
+        payload["error_json"] = error
+        payload["code"] = None if row["error_code"] is None else str(row["error_code"])
+        payload["output"] = await self._output(task_id)
         return payload
+
+    async def _output(self, task_id: str) -> dict[str, object] | None:
+        """输出摘要：head / tail 按值脱敏；size 与 md5 保留原始完整性元数据。"""
+        row = await self._writer.fetch_one(
+            "SELECT head, tail, md5, size FROM task_output WHERE task_id = ?", (task_id,)
+        )
+        if row is None:
+            return None
+        return {
+            "head": _blob_text(row["head"]),
+            "tail": _blob_text(row["tail"]),
+            "md5": None if row["md5"] is None else str(row["md5"]),
+            "size": int(row["size"]) if isinstance(row["size"], int) else 0,
+        }
 
     async def _events(self, task_id: str) -> list[dict[str, object]]:
         """事件时间线，按写入顺序升序。
@@ -280,17 +361,38 @@ class TaskAudit:
             try:
                 parsed: object = json.loads(raw)
             except json.JSONDecodeError:
-                parsed = {"raw": raw}
+                parsed = {"raw": redact_text(raw)}
             events.append(
                 {
                     "event_id": str(row["event_id"]),
                     "event_type": str(row["event_type"]),
                     "phase": row["phase"],
-                    "data": parsed,
+                    "data": redact_values(parsed),
                     "created_at": str(row["created_at"]),
                 }
             )
         return events
+
+
+def _parse_redacted_json(raw: object) -> object:
+    """把库里的自由文本 JSON 解析后按值脱敏；解析失败也保留脱敏后的原文。"""
+    if raw is None:
+        return None
+    text = str(raw)
+    try:
+        parsed: object = json.loads(text)
+    except json.JSONDecodeError:
+        return {"raw": redact_text(text)}
+    return redact_values(parsed)
+
+
+def _blob_text(value: object) -> str:
+    """BLOB → 文本 → 按值脱敏。非法 UTF-8 用替换字符，不让一条坏输出导致整次查询失败。"""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return redact_text(value.decode("utf-8", errors="replace"))
+    return redact_text(str(value))
 
 
 def _row_to_record(

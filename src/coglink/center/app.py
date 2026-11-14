@@ -15,10 +15,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from coglink import __version__
+from coglink.center.admin.api import AdminApiService, build_admin_router
 from coglink.center.admin.audit import AdminAudit, IdempotencyStore
 from coglink.center.admin.auth import AdminAuthenticator
 from coglink.center.admin.auth_api import build_auth_router
 from coglink.center.admin.csrf import install_csrf_middleware
+from coglink.center.admin.gate import AdminGate
 from coglink.center.admin.identity import DeviceAdminService, build_identity_router
 from coglink.center.admin.login import LoginService
 from coglink.center.admin.sessions import SessionStore
@@ -87,6 +89,17 @@ def create_app(config: CenterConfig) -> FastAPI:
         audit=audit,
         registry=runtime.registry,
         purge_batch_limit=config.edge.purge_batch_limit,
+    )
+    admin_gate = AdminGate(
+        authenticator=AdminAuthenticator(runtime.admin_writer),
+        sessions=sessions,
+        audit=audit,
+    )
+    admin_api = AdminApiService(
+        forward=runtime.forward_writer,
+        registry=runtime.registry,
+        audit=audit,
+        max_devices=config.edge.max_devices,
     )
 
     @asynccontextmanager
@@ -159,11 +172,10 @@ def create_app(config: CenterConfig) -> FastAPI:
             csrf_header=config.security.csrf_header,
         )
     )
-    app.include_router(
-        build_identity_router(AdminAuthenticator(runtime.admin_writer), device_admin, idempotency)
-    )
-    # P2-08：两条只读任务查询。鉴权复用同一个 AdminAuthenticator。
-    app.include_router(build_tasks_router(AdminAuthenticator(runtime.admin_writer), task_audit))
+    app.include_router(build_identity_router(admin_gate, device_admin, idempotency))
+    # P4-02：任务列表/详情/取消 + overview/devices/connections 与注 4 的 close。
+    app.include_router(build_tasks_router(admin_gate, task_audit, admin_api, idempotency))
+    app.include_router(build_admin_router(admin_gate, admin_api, idempotency))
     # P3-04：7 条 local-client 同步路由，独立用 client_token 鉴权（不碰 admin/edge 入口）。
     app.include_router(
         build_kb_router(
