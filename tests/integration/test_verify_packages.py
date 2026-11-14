@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
 import subprocess
 import sys
 import zipfile
@@ -22,6 +23,15 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 VERIFY = ROOT / "tools" / "verify_packages.py"
+
+
+def _load_verify_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("coglink_tools_verify", VERIFY)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _load_build_module() -> ModuleType:
@@ -113,3 +123,44 @@ def test_verify_reports_missing_package_file(build_module: ModuleType, tmp_path:
     assert failed, payload
     assert any("connect/coglink-admin.json" in item["detail"] for item in failed), failed
     assert "connect/coglink-admin.json" in result.stdout
+
+
+def test_mcp_probe_checks_kb_search_and_sync_status(tmp_path: Path) -> None:
+    """`R5-P5` §2 注 7：client 判据必须包含一次 `kb_search` 与一次 `sync_status`。"""
+    module = _load_verify_module()
+    binary = tmp_path / "coglink-client"
+    binary.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -m coglink.client \"$@\"\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    config = tmp_path / "client.json"
+    config.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "client": {"id": "client-verify", "name": "verify"},
+                "center": {
+                    "ws_url": "ws://127.0.0.1:1/ws/v1/client",
+                    "api_url": "http://127.0.0.1:1/api/v1",
+                    "tls_verify": False,
+                    "connect_timeout_ms": 500,
+                    "reconnect_min_ms": 200,
+                    "reconnect_max_ms": 1000,
+                },
+                "credentials": {"token_store": "inline", "token": "client-token-verify"},
+                "knowledge": {"node_id": "client-verify", "state_dir": state_dir.as_posix()},
+                "logging": {"file": (state_dir / "client.log").as_posix()},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    names, payloads = module.mcp_probe(binary, config, tmp_path / "mcp-stderr.log")
+    assert len(names) == module.EXPECTED_MCP_TOOLS
+    assert "error" not in payloads["kb_search"]
+    assert isinstance(payloads["kb_search"].get("total"), int)
+    assert payloads["sync_status"].get("blocked_reason") == "center_unreachable"

@@ -24,6 +24,7 @@ CHANGED=0
 WARN_JSON=""
 MCP_TARGET=""
 MCP_CONFIG=""
+TOKEN_FILE=""
 
 usage() {
     cat <<'EOF'
@@ -37,6 +38,7 @@ CogLink 安装器
                      /opt/coglink-admin 或 ~/.local/share/coglink/admin）
   --mcp-target <n>   显式客户端名（workbuddy/cursor/pi/...）或目录
   --mcp-config <p>   显式指定已存在的 MCP 配置文件
+  --token-file <f>   client 包：安装收尾用它初始化 client_token（成功即删除）
   -h, --help         显示本帮助
 EOF
 }
@@ -124,6 +126,12 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --mcp-config=*) MCP_CONFIG=${1#*=} ;;
+        --token-file)
+            [ $# -ge 2 ] || die "--token-file 需要一个路径参数"
+            TOKEN_FILE=$2
+            shift
+            ;;
+        --token-file=*) TOKEN_FILE=${1#*=} ;;
         -h|--help)
             usage
             exit 0
@@ -497,6 +505,18 @@ do_install() {
             echo "install: 修复上面点名的文件后重跑安装器" >&2
             exit "$_mcp_rc"
         fi
+    fi
+
+    # `12` §3.2：安装器收尾把 client_token 写进凭据链路；临时文件用完即删。
+    if [ "$KIND" = "client" ] && [ -n "$TOKEN_FILE" ]; then
+        if ! "$PREFIX/$BIN_REL" init --token-file "$TOKEN_FILE" --config "$CONFIG" >&2; then
+            rm -f -- "$TOKEN_FILE"
+            echo "install: client_token 初始化失败（coglink-client init）" >&2
+            exit 2
+        fi
+        rm -f -- "$TOKEN_FILE"
+    elif [ "$KIND" = "client" ]; then
+        add_warning "未提供 --token-file：client_token 未初始化，请运行 $PREFIX/$BIN_REL init --token-file <f>"
     fi
 
     if [ "$KIND" = "edge" ] && [ "$_service_installed" = false ]; then

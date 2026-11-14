@@ -11,7 +11,8 @@
 6. 连续安装两次，安装树文件数不变；
 7. edge：本地起一个真 center、签发 enroll token，装好的 `coglink-edge enroll`
    成功，`status --json` 不含 `device_secret`；
-8. client：`coglink-client mcp` 在 center 不可达时仍能列出 17 个工具；
+8. client：`coglink-client mcp` 在 center 不可达时仍能列出 17 个工具，且
+   `kb_search` 有返回、`sync_status` 返回 `center_unreachable`；
 9. admin：包内与安装树都没有任何 `mcp` 文件，也没有 `mcpServers` 文本。
 
 输出：
@@ -443,8 +444,32 @@ def _mcp_await(
             return {str(key): value for key, value in message.items()}
 
 
-def mcp_tool_names(binary: Path, config: Path, log_path: Path) -> list[str]:
-    """以最小 MCP 客户端走一遍 initialize → tools/list，返回工具名。"""
+def _tool_payload(response: dict[str, object]) -> dict[str, object]:
+    """从 `tools/call` 响应里取结构化 payload；两种承载取其一。"""
+    result = response.get("result")
+    if not isinstance(result, dict):
+        raise RuntimeError(f"tools/call 响应格式不对：{response}")
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        return {str(key): value for key, value in structured.items()}
+    content = result.get("content")
+    if isinstance(content, list) and content:
+        first = content[0]
+        if isinstance(first, dict) and isinstance(first.get("text"), str):
+            parsed = json.loads(first["text"])
+            if isinstance(parsed, dict):
+                return {str(key): value for key, value in parsed.items()}
+    raise RuntimeError(f"tools/call 结果没有结构化内容：{result}")
+
+
+def mcp_probe(
+    binary: Path, config: Path, log_path: Path
+) -> tuple[list[str], dict[str, dict[str, object]]]:
+    """以最小 MCP 客户端走 `initialize` → `tools/list` → 两次 `tools/call`。
+
+    `kb_search` / `sync_status` 是 `R5-P5` §2 注 7 对 PKG-005 的 client 判据：
+    center 不可达时 `sync_status` 必须返回 `center_unreachable`，而不是崩。
+    """
     lines: queue.Queue[str | None] = queue.Queue()
     with log_path.open("w", encoding="utf-8") as log:
         process = subprocess.Popen(
@@ -483,6 +508,23 @@ def mcp_tool_names(binary: Path, config: Path, log_path: Path) -> list[str]:
             send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             response = _mcp_await(lines, 2, timeout=30)
+
+            calls: tuple[tuple[str, dict[str, object]], ...] = (
+                ("kb_search", {"query": "verify-packages-probe", "limit": 1}),
+                ("sync_status", {}),
+            )
+            payloads: dict[str, dict[str, object]] = {}
+            for request_id, (name, arguments) in enumerate(calls, start=3):
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments},
+                    }
+                )
+                reply = _mcp_await(lines, request_id, timeout=30)
+                payloads[name] = _tool_payload(reply)
         finally:
             with contextlib.suppress(Exception):
                 process.stdin.close()
@@ -501,7 +543,7 @@ def mcp_tool_names(binary: Path, config: Path, log_path: Path) -> list[str]:
         if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
             raise RuntimeError(f"工具条目格式不对：{tool!r}")
         names.append(str(tool["name"]))
-    return sorted(names)
+    return sorted(names), payloads
 
 
 # ----------------------------------------------------------------------- 单包验证
@@ -768,19 +810,39 @@ def _special_client(
 
     binary = prefix / "bin" / "coglink-client"
     try:
-        names = mcp_tool_names(binary, config, work / "mcp-stderr.log")
+        names, payloads = mcp_probe(binary, config, work / "mcp-stderr.log")
     except Exception as exc:  # noqa: BLE001 - 启动失败要带 stderr 进报告
         stderr = ""
         log = work / "mcp-stderr.log"
         if log.is_file():
             stderr = " ".join(log.read_text(encoding="utf-8", errors="replace").split())[-300:]
-        report.add(kind, "mcp_tools", False, f"{exc}；stderr={stderr}")
+        detail = f"{exc}；stderr={stderr}"
+        report.add(kind, "mcp_tools", False, detail)
+        report.add(kind, "kb_search", False, detail)
+        report.add(kind, "sync_status", False, detail)
         return
     report.add(
         kind,
         "mcp_tools",
         len(names) == EXPECTED_MCP_TOOLS,
         f"工具数={len(names)}（期望 {EXPECTED_MCP_TOOLS}）：{', '.join(names)}",
+    )
+
+    search = payloads.get("kb_search", {})
+    search_ok = "error" not in search and isinstance(search.get("total"), int)
+    search_detail = f"total={search.get('total')} reason={search.get('reason')}"
+    if "error" in search:
+        search_detail += f" error={search['error']}"
+    report.add(kind, "kb_search", search_ok, search_detail)
+
+    status = payloads.get("sync_status", {})
+    blocked = status.get("blocked_reason")
+    status_ok = "error" not in status and blocked == "center_unreachable"
+    report.add(
+        kind,
+        "sync_status",
+        status_ok,
+        f"blocked_reason={blocked} can_download={status.get('can_download')}",
     )
 
 

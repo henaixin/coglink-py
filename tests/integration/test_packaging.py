@@ -231,6 +231,30 @@ def test_installer_uses_registered_permission_codes(package_factory, tmp_path: P
         assert not re.search(r"(?<![A-Z_])E_PERM(?![A-Z_])", result.stderr), result.stderr
 
 
+def test_client_install_runs_init_with_token_file(
+    build_module: ModuleType, tmp_path: Path
+) -> None:
+    """`12` §3.2：client 安装收尾必须调用 `init --token-file`，临时文件用完即删。"""
+    log = tmp_path / "args.log"
+    binary = tmp_path / "fake-client"
+    binary.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{log}"\nexit 0\n', encoding="utf-8")
+    binary.chmod(0o755)
+    package = build_module.assemble_package("client", binary, dist=tmp_path / "dist")
+
+    token_file = tmp_path / "client.token"
+    token_file.write_text("client-token-for-install-test", encoding="utf-8")
+    result = run_installer(
+        package, "--no-service", "--token-file", str(token_file), home=tmp_path / "home"
+    )
+    assert result.returncode == 0, result.stderr
+
+    args = log.read_text(encoding="utf-8").splitlines()
+    assert "init" in args
+    assert "--token-file" in args
+    assert str(token_file) in args
+    assert not token_file.exists()
+
+
 @pytest.fixture()
 def admin_package_factory(build_module: ModuleType, tmp_path: Path):
     def make() -> Path:
