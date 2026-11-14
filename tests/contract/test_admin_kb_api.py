@@ -19,8 +19,10 @@ from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote
 
+import pytest
 from starlette.testclient import TestClient
 
+from coglink.center.admin.audit import AdminAudit
 from coglink.common.credentials import verify_secret
 
 KB = "/api/v1/admin/kb"
@@ -252,6 +254,40 @@ def test_admin_004_admin_publish_succeeds_and_audits(
     assert detail["request_id"] == request_id
     assert "source_ip" in detail
     assert detail["version"] == "V1.0"
+
+
+# ------------------------------ 注 10：审计写失败时单库业务写必须整体回滚
+
+
+def test_publish_rolls_back_business_when_audit_fails(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    knowledge_db: Path,
+    query_db: Callable[..., list[tuple[object, ...]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审计插入失败时，发布事务整体回滚：不产生新版本，也不清空草稿。"""
+    _bootstrap(center, admin_headers)
+    added = _put_file(
+        center,
+        admin_headers,
+        path="docs/rollback.md",
+        content="# rollback\n",
+        expected_revision=1,
+    )
+    assert added.status_code == 200, added.text
+
+    async def fail_record(_self: AdminAudit, **_kwargs: object) -> None:
+        raise RuntimeError("admin_audit unavailable")
+
+    monkeypatch.setattr(AdminAudit, "record", fail_record)
+    with pytest.raises(RuntimeError, match="admin_audit unavailable"):
+        _publish(center, admin_headers, summary="audit down")
+
+    versions = query_db(knowledge_db, "SELECT version FROM kb_release ORDER BY major, minor")
+    assert [row[0] for row in versions] == ["V1.0"]
+    draft_files = query_db(knowledge_db, "SELECT path FROM kb_draft_file ORDER BY path")
+    assert draft_files == [("docs/rollback.md",)]
 
 
 # ------------------------------------------ ADMIN-012：查询-审核-草稿-发布闭环

@@ -1047,10 +1047,10 @@ async def test_r4_02_purge_skips_device_that_came_online_after_the_snapshot(
     try:
         original_apply = service._apply_purge
 
-        async def inject_then_apply(rows, *, stamped):  # type: ignore[no-untyped-def]
+        async def inject_then_apply(rows, *, stamped, before_commit=None):  # type: ignore[no-untyped-def]
             # 快照已经取完（此时 registry 里还没有这台设备），现在它连上来了。
             registry.online_ids.add(victim.device_id)
-            return await original_apply(rows, stamped=stamped)
+            return await original_apply(rows, stamped=stamped, before_commit=before_commit)
 
         monkeypatch.setattr(service, "_apply_purge", inject_then_apply)
 
@@ -1094,9 +1094,9 @@ async def test_r4_02_purge_skips_devices_online_before_and_after_the_snapshot(
     try:
         original_apply = service._apply_purge
 
-        async def inject_then_apply(rows, *, stamped):  # type: ignore[no-untyped-def]
+        async def inject_then_apply(rows, *, stamped, before_commit=None):  # type: ignore[no-untyped-def]
             registry.online_ids.add(late.device_id)
-            return await original_apply(rows, stamped=stamped)
+            return await original_apply(rows, stamped=stamped, before_commit=before_commit)
 
         monkeypatch.setattr(service, "_apply_purge", inject_then_apply)
 

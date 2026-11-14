@@ -428,8 +428,25 @@ class AdminApiService:
                 previous_status=status,
             )
 
+        async def audit(outcome: _CancelOutcome) -> None:
+            await self._audit.record(
+                action=ACTION_TASK_CANCEL,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=task_id,
+                resource_type=RESOURCE_ADMIN_TASK,
+                detail={
+                    "reason": reason,
+                    "previous_status": outcome.previous_status,
+                    "status": outcome.status,
+                    "conn_id": outcome.conn_id,
+                },
+            )
+
         try:
-            outcome = await self._forward.transaction(work)
+            outcome = await self._forward.transaction(work, before_commit=audit)
         except CogLinkError as exc:
             await self._audit_error(
                 action=ACTION_TASK_CANCEL,
@@ -442,21 +459,6 @@ class AdminApiService:
             )
             raise
         await self._notify_edge_cancel(outcome.conn_id, task_id, request_id)
-        await self._audit.record(
-            action=ACTION_TASK_CANCEL,
-            actor=actor,
-            request_id=request_id,
-            ip=ip,
-            result="ok",
-            resource_id=task_id,
-            resource_type=RESOURCE_ADMIN_TASK,
-            detail={
-                "reason": reason,
-                "previous_status": outcome.previous_status,
-                "status": outcome.status,
-                "conn_id": outcome.conn_id,
-            },
-        )
         return {
             "task_id": task_id,
             "status": outcome.status,

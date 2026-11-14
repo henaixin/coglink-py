@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeVar, cast
@@ -220,6 +220,9 @@ class Database:
 class _Job:
     fn: Callable[[sqlite3.Connection], object] | None
     future: asyncio.Future[object] | None = field(default=None)
+    #: `True` 时 `fn` 是协程函数，由消费者在事件循环上 `await`——事务要跨 `await`
+    #: 保持打开（审计在提交前写入），期间不再取下一个作业。
+    is_async: bool = field(default=False)
 
 
 _STOP = _Job(fn=None)
@@ -282,26 +285,64 @@ class SingleWriter:
 
         return cast(list[sqlite3.Row], await self._submit(run))
 
-    async def transaction(self, work: Callable[[sqlite3.Connection], _T]) -> _T:
-        """在单个 `BEGIN IMMEDIATE` 事务里执行 `work`；抛异常即整体回滚。"""
+    async def transaction(
+        self,
+        work: Callable[[sqlite3.Connection], _T],
+        *,
+        before_commit: Callable[[_T], Awaitable[None]] | None = None,
+    ) -> _T:
+        """在单个 `BEGIN IMMEDIATE` 事务里执行 `work`；抛异常即整体回滚。
 
-        def run(conn: sqlite3.Connection) -> object:
+        `before_commit` 用于把审计写在同一事务的提交之前（`specs/R4-P4.md` 注 10）：
+        业务语句已经执行、事务尚未提交，此时若审计抛错，整个业务事务回滚。
+        钩子可以 `await` 别的库（审计库与业务库不是同一个文件），期间消费者不会处理
+        下一个作业，因此这条连接上的事务边界仍然闭合。
+        """
+        if before_commit is None:
+
+            def run(conn: sqlite3.Connection) -> object:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    result = work(conn)
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+                conn.execute("COMMIT")
+                return result
+
+            return cast(_T, await self._submit(run))
+
+        async def run_async(conn: sqlite3.Connection) -> object:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                result = work(conn)
+                result = await asyncio.to_thread(work, conn)
+                await before_commit(result)
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
-            conn.execute("COMMIT")
+            try:
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
             return result
 
-        return cast(_T, await self._submit(run))
+        return cast(_T, await self._submit_async(run_async))
 
     async def _submit(self, fn: Callable[[sqlite3.Connection], object]) -> object:
         if self._queue is None or self._conn is None:
             raise RuntimeError(f"单写者 {self._name} 未启动，请先 await start()")
         future: asyncio.Future[object] = asyncio.get_running_loop().create_future()
         await self._queue.put(_Job(fn=fn, future=future))
+        return await future
+
+    async def _submit_async(self, fn: Callable[[sqlite3.Connection], Awaitable[object]]) -> object:
+        if self._queue is None or self._conn is None:
+            raise RuntimeError(f"单写者 {self._name} 未启动，请先 await start()")
+        future: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+        await self._queue.put(_Job(fn=fn, future=future, is_async=True))
         return await future
 
     async def _consume(self) -> None:
@@ -315,9 +356,15 @@ class SingleWriter:
                 if job.fn is None:
                     return
                 try:
-                    # sqlite3 是同步驱动；扔到默认线程池里跑，避免长事务卡住事件循环。
-                    # 串行化由本队列保证，连接不会同时被两个线程使用。
-                    result = await asyncio.to_thread(job.fn, conn)
+                    if job.is_async:
+                        # 事务跨 `await` 打开（见 `transaction(before_commit=...)`）：
+                        # 消费者在它完成前不取下一个作业，连接不会被别的作业插队使用。
+                        async_fn = cast(Callable[[sqlite3.Connection], Awaitable[object]], job.fn)
+                        result = await async_fn(conn)
+                    else:
+                        # sqlite3 是同步驱动；扔到默认线程池里跑，避免长事务卡住事件循环。
+                        # 串行化由本队列保证，连接不会同时被两个线程使用。
+                        result = await asyncio.to_thread(job.fn, conn)
                 except Exception as exc:
                     if job.future is not None and not job.future.done():
                         job.future.set_exception(exc)

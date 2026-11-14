@@ -207,7 +207,28 @@ class AdminAudit:
         detail: dict[str, object],
         error_code: str | None = None,
         resource_type: str = RESOURCE_EDGE_DEVICE,
+        conn: sqlite3.Connection | None = None,
     ) -> None:
+        """写一条审计。
+
+        `conn` 传入时在该连接上同步写（调用方负责把它放在业务事务里，S5：同一事务）；
+        不传时沿用独立的单写者事务，供跨库路径在业务事务提交前调用。
+        """
+        if conn is not None:
+            self.insert(
+                conn,
+                actor_type=actor.actor_type,
+                actor_id=actor.token_id,
+                action=action,
+                request_id=request_id,
+                ip=ip,
+                result=result,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                detail=detail,
+                error_code=error_code,
+            )
+            return
         await self._writer.execute(
             "INSERT INTO admin_audit (audit_id, actor_type, actor_id, action, resource_type,"
             " resource_id, request_id, ip, result, error_code, detail_json, created_at)"

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import cast
 
@@ -254,6 +254,7 @@ class SubmissionService:
         status: str,
         comment: str | None,
         reviewed_by: str,
+        before_commit: Callable[[Submission], Awaitable[None]] | None = None,
     ) -> Submission:
         if status not in _TERMINAL_STATUSES:
             raise CogLinkError(
@@ -291,7 +292,7 @@ class SubmissionService:
             )
             return self._load(conn, submission_id)
 
-        return cast(Submission, await self._writer.transaction(work))
+        return cast(Submission, await self._writer.transaction(work, before_commit=before_commit))
 
     # ------------------------------------------------------------------ 查询
 
@@ -384,6 +385,7 @@ class SubmissionService:
         *,
         expected_revision: int | None = None,
         updated_by: str,
+        before_commit: Callable[[Draft], Awaitable[None]] | None = None,
     ) -> Draft:
         submission = await self.get(submission_id)
         if submission.status != "accepted":
@@ -403,6 +405,7 @@ class SubmissionService:
             expected_revision=expected_revision,
             expected_base_version=submission.base_version,
             updated_by=updated_by,
+            before_commit=before_commit,
         )
 
     # -------------------------------------------------------------- 内部实现

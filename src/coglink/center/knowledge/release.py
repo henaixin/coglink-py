@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, cast
 
@@ -134,14 +134,26 @@ class ReleaseService:
         await self._writer.transaction(write)
         return BlobRef(md5=digest, size=len(content))
 
-    async def publish(self, *, summary: str, created_by: str) -> ReleaseRecord:
-        """把当前草稿发布成一个新版本；失败时库内状态不变。"""
+    async def publish(
+        self,
+        *,
+        summary: str,
+        created_by: str,
+        before_commit: Callable[[ReleaseRecord], Awaitable[None]] | None = None,
+    ) -> ReleaseRecord:
+        """把当前草稿发布成一个新版本；失败时库内状态不变。
+
+        `before_commit` 在发布事务提交前执行（管理面用它写审计）；抛错则整体回滚，
+        不会留下半个版本，也不会清空草稿。
+        """
         snapshot = await self._read_draft()
 
         def work(conn: sqlite3.Connection) -> ReleaseRecord:
             return self._publish_in_transaction(conn, snapshot, summary, created_by)
 
-        return cast(ReleaseRecord, await self._writer.transaction(work))
+        return cast(
+            ReleaseRecord, await self._writer.transaction(work, before_commit=before_commit)
+        )
 
     # ------------------------------------------------------------------ 读
 

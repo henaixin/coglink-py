@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
+from coglink.center.admin.audit import AdminAudit
 from coglink.common.time import to_rfc3339, utc_now
 
 #: 逐字使用 `04` §7.3 的路径，不从实现常量 import。
@@ -268,6 +269,36 @@ def test_reset_writes_audit(
     assert "凭据疑似泄露" in str(detail_json)
     assert response.json()["device_code"] in str(detail_json)
     assert ip in ("testclient", "127.0.0.1")
+
+
+def test_reset_rolls_back_business_when_audit_fails(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    forward_db: Path,
+    query_db: Callable[..., list[tuple[object, ...]]],
+    creds: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审计写失败时 `reset` 的 forward 事务整体回滚，设备状态不变。"""
+    device_id = creds["edge_id"]
+
+    async def fail_record(_self: AdminAudit, **_kwargs: object) -> None:
+        raise RuntimeError("admin_audit unavailable")
+
+    monkeypatch.setattr(AdminAudit, "record", fail_record)
+    with pytest.raises(RuntimeError, match="admin_audit unavailable"):
+        center.post(
+            RESET_PATH.format(device_id=device_id),
+            headers=admin_headers,
+            json={"reason": "audit down"},
+        )
+
+    rows = query_db(
+        forward_db,
+        "SELECT enabled, reenroll_required_at FROM principal WHERE role = 'edge' AND entity_id = ?",
+        (device_id,),
+    )
+    assert rows == [(1, None)]
 
 
 def test_reset_unknown_device_is_404(center: TestClient, admin_headers: dict[str, str]) -> None:

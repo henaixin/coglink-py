@@ -58,10 +58,10 @@ from coglink.center.http import (
     request_id_of,
 )
 from coglink.center.knowledge.bundle import change_wire
-from coglink.center.knowledge.draft import DraftService
+from coglink.center.knowledge.draft import Draft, DraftService
 from coglink.center.knowledge.paths import validate_relative_path
 from coglink.center.knowledge.release import ReleaseRecord, ReleaseService
-from coglink.center.knowledge.submission import SubmissionService
+from coglink.center.knowledge.submission import Submission, SubmissionService
 from coglink.center.knowledge.sync import NodeSyncService
 from coglink.common.config import CenterKnowledge
 from coglink.common.credentials import generate_secret, hash_secret
@@ -573,28 +573,31 @@ class AdminKbService:
         request_id: str,
         ip: str | None,
     ) -> dict[str, object]:
+        async def audit(draft: Draft) -> None:
+            await self._audit.record(
+                action=ACTION_KB_DRAFT_PUT,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=path,
+                resource_type=RESOURCE_KB_DRAFT,
+                detail={"reason": "manual_edit", "revision": draft.revision},
+            )
+
         try:
             draft = await self._draft.put_file(
                 path=path,
                 content=content,
                 expected_revision=expected_revision,
                 updated_by=_actor_id(actor),
+                before_commit=audit,
             )
         except CogLinkError as exc:
             await self._audit_error(
                 ACTION_KB_DRAFT_PUT, actor, request_id, ip, path, RESOURCE_KB_DRAFT, exc
             )
             raise
-        await self._audit.record(
-            action=ACTION_KB_DRAFT_PUT,
-            actor=actor,
-            request_id=request_id,
-            ip=ip,
-            result="ok",
-            resource_id=path,
-            resource_type=RESOURCE_KB_DRAFT,
-            detail={"reason": "manual_edit", "revision": draft.revision},
-        )
         return draft.to_wire()
 
     async def delete_draft_file(
@@ -606,27 +609,30 @@ class AdminKbService:
         request_id: str,
         ip: str | None,
     ) -> dict[str, object]:
+        async def audit(draft: Draft) -> None:
+            await self._audit.record(
+                action=ACTION_KB_DRAFT_DELETE,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=path,
+                resource_type=RESOURCE_KB_DRAFT,
+                detail={"reason": "manual_delete", "revision": draft.revision},
+            )
+
         try:
             draft = await self._draft.delete_file(
                 path=path,
                 expected_revision=expected_revision,
                 updated_by=_actor_id(actor),
+                before_commit=audit,
             )
         except CogLinkError as exc:
             await self._audit_error(
                 ACTION_KB_DRAFT_DELETE, actor, request_id, ip, path, RESOURCE_KB_DRAFT, exc
             )
             raise
-        await self._audit.record(
-            action=ACTION_KB_DRAFT_DELETE,
-            actor=actor,
-            request_id=request_id,
-            ip=ip,
-            result="ok",
-            resource_id=path,
-            resource_type=RESOURCE_KB_DRAFT,
-            detail={"reason": "manual_delete", "revision": draft.revision},
-        )
         return draft.to_wire()
 
     async def publish(
@@ -637,28 +643,32 @@ class AdminKbService:
         request_id: str,
         ip: str | None,
     ) -> dict[str, object]:
+        async def audit(record: ReleaseRecord) -> None:
+            await self._audit.record(
+                action=ACTION_KB_RELEASE,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=record.version,
+                resource_type=RESOURCE_KB_RELEASE,
+                detail={
+                    "reason": "manual_publish",
+                    "version": record.version,
+                    "summary": summary,
+                    "file_count": record.file_count,
+                },
+            )
+
         try:
-            record = await self._release.publish(summary=summary, created_by=_actor_id(actor))
+            record = await self._release.publish(
+                summary=summary, created_by=_actor_id(actor), before_commit=audit
+            )
         except CogLinkError as exc:
             await self._audit_error(
                 ACTION_KB_RELEASE, actor, request_id, ip, None, RESOURCE_KB_RELEASE, exc
             )
             raise
-        await self._audit.record(
-            action=ACTION_KB_RELEASE,
-            actor=actor,
-            request_id=request_id,
-            ip=ip,
-            result="ok",
-            resource_id=record.version,
-            resource_type=RESOURCE_KB_RELEASE,
-            detail={
-                "reason": "manual_publish",
-                "version": record.version,
-                "summary": summary,
-                "file_count": record.file_count,
-            },
-        )
         return _release_wire(record)
 
     async def review(
@@ -671,12 +681,25 @@ class AdminKbService:
         request_id: str,
         ip: str | None,
     ) -> dict[str, object]:
+        async def audit(submission: Submission) -> None:
+            await self._audit.record(
+                action=ACTION_KB_REVIEW,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=submission.submission_id,
+                resource_type=RESOURCE_KB_SUBMISSION,
+                detail={"reason": "submission_review", "status": status},
+            )
+
         try:
             submission = await self._submissions.review(
                 submission_id,
                 status=status,
                 comment=comment,
                 reviewed_by=_actor_id(actor),
+                before_commit=audit,
             )
         except CogLinkError as exc:
             await self._audit_error(
@@ -689,16 +712,6 @@ class AdminKbService:
                 exc,
             )
             raise
-        await self._audit.record(
-            action=ACTION_KB_REVIEW,
-            actor=actor,
-            request_id=request_id,
-            ip=ip,
-            result="ok",
-            resource_id=submission_id,
-            resource_type=RESOURCE_KB_SUBMISSION,
-            detail={"reason": "submission_review", "status": status},
-        )
         return submission.to_wire()
 
     async def apply_to_draft(
@@ -710,11 +723,24 @@ class AdminKbService:
         request_id: str,
         ip: str | None,
     ) -> dict[str, object]:
+        async def audit(draft: Draft) -> None:
+            await self._audit.record(
+                action=ACTION_KB_APPLY,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=submission_id,
+                resource_type=RESOURCE_KB_SUBMISSION,
+                detail={"reason": "apply_to_draft", "revision": draft.revision},
+            )
+
         try:
             draft = await self._submissions.apply_to_draft(
                 submission_id,
                 expected_revision=expected_revision,
                 updated_by=_actor_id(actor),
+                before_commit=audit,
             )
         except CogLinkError as exc:
             await self._audit_error(
@@ -727,16 +753,6 @@ class AdminKbService:
                 exc,
             )
             raise
-        await self._audit.record(
-            action=ACTION_KB_APPLY,
-            actor=actor,
-            request_id=request_id,
-            ip=ip,
-            result="ok",
-            resource_id=submission_id,
-            resource_type=RESOURCE_KB_SUBMISSION,
-            detail={"reason": "apply_to_draft", "revision": draft.revision},
-        )
         return draft.to_wire()
 
     async def create_node(
@@ -750,8 +766,9 @@ class AdminKbService:
         """一次生成 `node_id`，同时写 forward.principal 与 knowledge.kb_node。
 
         两个库不能共享事务，所以顺序是「forward 先、knowledge 后」；knowledge 失败时
-        把刚写入的 principal 置 `enabled=0` 作为补偿，绝不留一个「HTTP 能认证、
-        知识库却没有节点」的半身份。
+        把刚写入的 principal **删除**作为补偿，绝不留一个「HTTP 能认证、知识库却没有节点」
+        的半身份。审计绑定在**最后一笔**业务写（knowledge）的事务里：审计写失败时
+        knowledge 回滚，再补偿删除 forward 侧，整笔操作不留下成功痕迹。
         """
         node_id = new_ulid()
         token = generate_secret()
@@ -771,16 +788,20 @@ class AdminKbService:
                 (node_id, name, created_at),
             )
 
+        async def audit(_: None) -> None:
+            await self._audit.record(
+                action=ACTION_KB_NODE_CREATE,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=node_id,
+                resource_type=RESOURCE_KB_NODE,
+                detail={"reason": "node_create", "name": name},
+            )
+
         try:
             await self._forward.transaction(write_principal)
-            try:
-                await self._knowledge.transaction(write_node)
-            except Exception:
-                await self._forward.execute(
-                    "UPDATE principal SET enabled = 0 WHERE role = 'client' AND entity_id = ?",
-                    (node_id,),
-                )
-                raise
         except Exception:
             await self._audit.record(
                 action=ACTION_KB_NODE_CREATE,
@@ -795,16 +816,27 @@ class AdminKbService:
             )
             raise
 
-        await self._audit.record(
-            action=ACTION_KB_NODE_CREATE,
-            actor=actor,
-            request_id=request_id,
-            ip=ip,
-            result="ok",
-            resource_id=node_id,
-            resource_type=RESOURCE_KB_NODE,
-            detail={"reason": "node_create", "name": name},
-        )
+        try:
+            await self._knowledge.transaction(write_node, before_commit=audit)
+        except Exception:
+            # 第二个库失败（含审计写失败）：用补偿删除回滚 forward 侧的刚写入行。
+            await self._forward.execute(
+                "DELETE FROM principal WHERE role = 'client' AND entity_id = ?",
+                (node_id,),
+            )
+            await self._audit.record(
+                action=ACTION_KB_NODE_CREATE,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="error",
+                resource_id=None,
+                resource_type=RESOURCE_KB_NODE,
+                detail={"reason": "node_create_failed", "name": name},
+                error_code=str(ErrorCode.E_INTERNAL),
+            )
+            raise
+
         return {
             "node_id": node_id,
             "name": name,
@@ -830,16 +862,56 @@ class AdminKbService:
                 "知识库节点不存在",
                 details={"node_id": node_id},
             )
-        try:
-            await self._forward.execute(
+
+        def disable_principal(conn: sqlite3.Connection) -> None:
+            conn.execute(
                 "UPDATE principal SET enabled = 0 WHERE role = 'client' AND entity_id = ?",
                 (node_id,),
             )
-            await self._knowledge.execute(
-                "UPDATE kb_node SET enabled = 0 WHERE node_id = ?", (node_id,)
+
+        def disable_node(conn: sqlite3.Connection) -> None:
+            conn.execute("UPDATE kb_node SET enabled = 0 WHERE node_id = ?", (node_id,))
+
+        disconnected = False
+
+        async def audit(_: None) -> None:
+            nonlocal disconnected
+            disconnected = await self._registry.disconnect(node_id, reason="node_disabled")
+            await self._audit.record(
+                action=ACTION_KB_NODE_DISABLE,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=node_id,
+                resource_type=RESOURCE_KB_NODE,
+                detail={
+                    "reason": "node_disable",
+                    "client_token_revoked": True,
+                    "ws_disconnected": disconnected,
+                },
             )
+
+        try:
+            await self._forward.transaction(disable_principal)
         except Exception:
-            # 两个库没有共享事务：knowledge 失败时把 forward 侧恢复，避免半禁用。
+            await self._audit.record(
+                action=ACTION_KB_NODE_DISABLE,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="error",
+                resource_id=node_id,
+                resource_type=RESOURCE_KB_NODE,
+                detail={"reason": "node_disable_failed"},
+                error_code=str(ErrorCode.E_INTERNAL),
+            )
+            raise
+
+        try:
+            # 审计与 knowledge 侧禁用同事务；失败时回滚并恢复 forward 侧。
+            await self._knowledge.transaction(disable_node, before_commit=audit)
+        except Exception:
             await self._forward.execute(
                 "UPDATE principal SET enabled = 1 WHERE role = 'client' AND entity_id = ?",
                 (node_id,),
@@ -857,21 +929,6 @@ class AdminKbService:
             )
             raise
 
-        disconnected = await self._registry.disconnect(node_id, reason="node_disabled")
-        await self._audit.record(
-            action=ACTION_KB_NODE_DISABLE,
-            actor=actor,
-            request_id=request_id,
-            ip=ip,
-            result="ok",
-            resource_id=node_id,
-            resource_type=RESOURCE_KB_NODE,
-            detail={
-                "reason": "node_disable",
-                "client_token_revoked": True,
-                "ws_disconnected": disconnected,
-            },
-        )
         return {
             "node_id": node_id,
             "enabled": False,

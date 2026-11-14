@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import cast
@@ -152,22 +152,30 @@ class DeviceAdminService:
             )
             return str(row["device_code"])
 
+        disconnected = False
+
+        async def audit(device_code: str) -> None:
+            nonlocal disconnected
+            disconnected = await self._registry.disconnect(device_id, reason=IDENTITY_RESET_REASON)
+            await self._audit.record(
+                action=ACTION_RESET,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=device_id,
+                detail={
+                    "device_code": device_code,
+                    "reason": reason,
+                    "ws_disconnected": disconnected,
+                },
+            )
+
         try:
-            device_code = await self._forward.transaction(work)
+            device_code = await self._forward.transaction(work, before_commit=audit)
         except CogLinkError as exc:
             await self._audit_error(ACTION_RESET, actor, request_id, ip, device_id, reason, exc)
             raise
-
-        disconnected = await self._registry.disconnect(device_id, reason=IDENTITY_RESET_REASON)
-        await self._audit.record(
-            action=ACTION_RESET,
-            actor=actor,
-            request_id=request_id,
-            ip=ip,
-            result="ok",
-            resource_id=device_id,
-            detail={"device_code": device_code, "reason": reason, "ws_disconnected": disconnected},
-        )
         return DeviceResetResponse(
             device_id=device_id,
             device_code=device_code,
@@ -204,21 +212,23 @@ class DeviceAdminService:
             )
             return str(row["device_code"])
 
+        async def audit(device_code: str) -> None:
+            await self._audit.record(
+                action=ACTION_RESTORE,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=device_id,
+                detail={"device_code": device_code, "reason": reason},
+            )
+
         try:
-            device_code = await self._forward.transaction(work)
+            device_code = await self._forward.transaction(work, before_commit=audit)
         except CogLinkError as exc:
             await self._audit_error(ACTION_RESTORE, actor, request_id, ip, device_id, reason, exc)
             raise
 
-        await self._audit.record(
-            action=ACTION_RESTORE,
-            actor=actor,
-            request_id=request_id,
-            ip=ip,
-            result="ok",
-            resource_id=device_id,
-            detail={"device_code": device_code, "reason": reason},
-        )
         return DeviceRestoreResponse(
             device_id=device_id, device_code=device_code, state=DeviceState.ACTIVE
         ).to_wire()
@@ -278,11 +288,56 @@ class DeviceAdminService:
         # 「purged=0、skipped_online=0」，会以为这一页压根没匹配到设备。
         skipped_online = skipped
         skipped_entities: frozenset[str] = frozenset()
+
+        async def record_ok(
+            *,
+            purged_value: int | None,
+            skipped_online_value: int,
+            skipped_entity_ids: frozenset[str],
+        ) -> None:
+            affected_count = sum(
+                1 for row in rows if str(row["entity_id"]) not in skipped_entity_ids
+            )
+            await self._audit.record(
+                action=ACTION_PURGE,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=None,
+                detail={
+                    "reason": body.reason,
+                    "older_than_days": body.older_than_days,
+                    "states": [str(state) for state in body.state],
+                    "dry_run": body.dry_run,
+                    "matched": matched,
+                    "skipped_online": skipped_online_value,
+                    "affected": affected_count,
+                    "purged": purged_value,
+                },
+            )
+
         if not body.dry_run and rows:
-            outcome = await self._apply_purge(rows, stamped=now_text)
+
+            async def audit(outcome: _PurgeOutcome) -> None:
+                # 审计在写事务提交前执行：写不进去则本页的 UPDATE 整体回滚。
+                await record_ok(
+                    purged_value=outcome.purged,
+                    skipped_online_value=skipped + outcome.skipped_online,
+                    skipped_entity_ids=outcome.skipped_entity_ids,
+                )
+
+            outcome = await self._apply_purge(rows, stamped=now_text, before_commit=audit)
             purged = outcome.purged
             skipped_online += outcome.skipped_online
             skipped_entities = outcome.skipped_entity_ids
+        else:
+            # `dry_run` 或本页没有可清设备：没有业务写，按普通审计落库。
+            await record_ok(
+                purged_value=None,
+                skipped_online_value=skipped_online,
+                skipped_entity_ids=skipped_entities,
+            )
 
         effective = matched - skipped_online
         truncated = effective > self._purge_batch_limit
@@ -298,24 +353,6 @@ class DeviceAdminService:
             if str(row["entity_id"]) not in skipped_entities
         ]
 
-        await self._audit.record(
-            action=ACTION_PURGE,
-            actor=actor,
-            request_id=request_id,
-            ip=ip,
-            result="ok",
-            resource_id=None,
-            detail={
-                "reason": body.reason,
-                "older_than_days": body.older_than_days,
-                "states": [str(state) for state in body.state],
-                "dry_run": body.dry_run,
-                "matched": matched,
-                "skipped_online": skipped_online,
-                "affected": len(affected),
-                "purged": purged,
-            },
-        )
         return PurgeResponse(
             dry_run=body.dry_run,
             matched=matched,
@@ -326,7 +363,13 @@ class DeviceAdminService:
             next_cursor=next_cursor,
         ).to_wire()
 
-    async def _apply_purge(self, rows: Sequence[sqlite3.Row], *, stamped: str) -> _PurgeOutcome:
+    async def _apply_purge(
+        self,
+        rows: Sequence[sqlite3.Row],
+        *,
+        stamped: str,
+        before_commit: Callable[[_PurgeOutcome], Awaitable[None]] | None = None,
+    ) -> _PurgeOutcome:
         """把这一页置为 `enabled=0` + `purged_at` + `purge_reason='manual'`（不删行）。
 
         **在线判定在写事务内重查**（`self._registry.online()`），不靠调用方在事务外取的
@@ -369,7 +412,7 @@ class DeviceAdminService:
                 skipped_entity_ids=skipped_ids,
             )
 
-        return await self._forward.transaction(work)
+        return await self._forward.transaction(work, before_commit=before_commit)
 
     # ------------------------------------------------------------------ 内部
 

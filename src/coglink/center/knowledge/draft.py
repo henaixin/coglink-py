@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import cast
 
@@ -93,8 +93,12 @@ class DraftService:
         content: bytes,
         expected_revision: int,
         updated_by: str,
+        before_commit: Callable[[Draft], Awaitable[None]] | None = None,
     ) -> Draft:
-        """新增或覆盖一个草稿文件；动作按当前基线推导为 add/modify。"""
+        """新增或覆盖一个草稿文件；动作按当前基线推导为 add/modify。
+
+        `before_commit` 在业务事务提交前执行（管理面用它写审计）；抛错则整体回滚。
+        """
         validate_relative_path(path)
         blob = await self._release.store_blob(content)
 
@@ -114,7 +118,7 @@ class DraftService:
             self._bump(conn, revision, expected_revision, updated_by, now)
             return self._read_draft(conn)
 
-        return cast(Draft, await self._writer.transaction(work))
+        return cast(Draft, await self._writer.transaction(work, before_commit=before_commit))
 
     async def delete_file(
         self,
@@ -122,6 +126,7 @@ class DraftService:
         path: str,
         expected_revision: int,
         updated_by: str,
+        before_commit: Callable[[Draft], Awaitable[None]] | None = None,
     ) -> Draft:
         """从草稿删除：基线里没有的 add 直接撤销，基线里有的标 delete。"""
         validate_relative_path(path)
@@ -156,7 +161,7 @@ class DraftService:
             self._bump(conn, revision, expected_revision, updated_by, now)
             return self._read_draft(conn)
 
-        return cast(Draft, await self._writer.transaction(work))
+        return cast(Draft, await self._writer.transaction(work, before_commit=before_commit))
 
     async def apply_changes(
         self,
@@ -165,6 +170,7 @@ class DraftService:
         expected_revision: int | None,
         expected_base_version: str | None,
         updated_by: str,
+        before_commit: Callable[[Draft], Awaitable[None]] | None = None,
     ) -> Draft:
         """把一组变化原子地写入草稿；`expected_base_version` 用于 apply-to-draft 的基线检查。"""
 
@@ -228,7 +234,7 @@ class DraftService:
             )
             return self._read_draft(conn)
 
-        return cast(Draft, await self._writer.transaction(work))
+        return cast(Draft, await self._writer.transaction(work, before_commit=before_commit))
 
     # -------------------------------------------------------------- 内部实现
 

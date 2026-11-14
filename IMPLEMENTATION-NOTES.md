@@ -1735,7 +1735,7 @@ HTML 转换只保留标题/段落/列表的纯文本结构，不还原表格、�
 4. **建节点双 id 一致**（R3 401 的根因）：`POST /nodes` 只生成**一个** `node_id`，
    先写 `forward.principal(role='client', entity_id=node_id)`，再写
    `knowledge.kb_node(node_id=node_id)`；两个库没有共享事务，knowledge 写失败时把刚写
-   的 principal 置 `enabled=0` 作补偿。明文 `client_token` 只在 201 响应里出现一次，
+   的 principal **删除**作补偿（见 §三十五）。明文 `client_token` 只在 201 响应里出现一次，
    `principal.secret_hash` 存 argon2id 加盐哈希。
 5. **禁用节点**：`DELETE /nodes/{node_id}` 同时置 `principal.enabled=0` 与
    `kb_node.enabled=0`，并断开该节点现有 WS 连接；任一库写失败时恢复 forward 侧。
@@ -1787,3 +1787,35 @@ R3 §2 原文；用例在 `tests/contract/test_admin_kb_r3_debts.py`：
 本批三个文件的输出：`28 passed in 36.54s`；全量回归：`1409 passed, 3 warnings in 593.23s`。
 `ruff check .` / `ruff format --check .` / `mypy src` 均全绿（`Success: no issues found in
 84 source files`）。
+
+## 三十五、R4-P4 / P4-06 修复：审计与业务写同一事务（S5）
+
+注 10 要求「审计与业务写同一事务，业务成功审计失败则整体回滚」。修复前的
+`AdminAudit.record()` 自己走一条 admin 写事务，调用点都在业务事务提交之后；审计失败时
+业务已经落库。修复后的口径如下。
+
+1. **同库路径用 `record(conn=...)`**：`AdminAudit.record()` 新增可选 `conn`，传入时
+   委托给已有的同步 `insert()`，由调用方的业务事务负责提交/回滚。登录失败、登出、
+   token 创建/吊销本来就走 `AdminAudit.insert(conn, ...)`，本次未改。
+2. **跨库路径用「提交前审计」**：`SingleWriter.transaction(work, before_commit=...)`
+   把业务语句执行完、事务仍打开时 `await` 审计钩子（审计库是另一个文件，不能放进同一个
+   SQLite 事务）。钩子抛错即回滚业务事务，因此「业务成功、审计失败」不会发生。
+   钩子执行期间消费者不取下一个作业，连接上的事务边界不会被插队。覆盖的调用点：
+   `admin/kb.py` 的发布、审核、apply-to-draft、草稿文件增删、节点禁用；
+   `admin/identity.py` 的 reset / restore / purge；`admin/api.py` 的任务取消。
+   `delete_node` 的 `ws_disconnected` 在审计钩子内求值，以满足 detail 的既有字段。
+3. **`close_connection` 没有数据库事务**：它的业务写是进程内连接表，审计仍在关闭后
+   落库；这条路径不存在「业务已提交」的库状态。
+4. **跨库限制（create_node / delete_node）**：forward 与 knowledge 是两个库文件，
+   无法共享事务。审计绑定在**最后一笔**业务写（knowledge）的事务里，因此成功审计
+   一定对应最终状态已提交；若 knowledge 失败，再补偿删除/恢复 forward 侧（create_node
+   删除刚插入的 principal，delete_node 把 principal 重新置 `enabled=1`），并写一条
+   `result=error` 审计。仍有一个窗口：forward 已提交、knowledge 尚未提交时进程崩溃，
+   会留下一条孤立 principal；这是跨库写无法消除的限制。
+5. **审计先于业务 COMMIT 落库**：两个库文件之间做不到原子两阶段提交，所以极端情况下
+   （审计已提交、业务 COMMIT 失败）可能留下一条 `result=ok` 的审计而没有对应业务行。
+   本次只解决注 10 明确要求的反方向（审计失败 → 业务回滚），该窗口记在此处备查。
+6. **回归用例**：`test_admin_kb_api.py::test_publish_rolls_back_business_when_audit_fails`
+   与 `test_admin_identity.py::test_reset_rolls_back_business_when_audit_fails`：
+   注入 `AdminAudit.record` 异常后，分别断言 knowledge 的版本/草稿与 forward 的设备状态
+   没有变化。
