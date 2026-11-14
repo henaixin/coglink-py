@@ -87,3 +87,40 @@ def test_admin_unlock_clears_login_lock(tmp_path: Path) -> None:
 
     assert main(["admin", "unlock", "root", "--config", str(config_path)]) == 0
     assert _query(tmp_path / "admin.db", "SELECT COUNT(*) FROM admin_login_lock")[0][0] == 0
+
+
+def test_create_admin_bad_config_returns_2(tmp_path: Path) -> None:
+    assert main(["create-admin", "--config", str(tmp_path / "missing.yaml")]) == 2
+
+
+def test_create_admin_empty_password_returns_1(tmp_path: Path, monkeypatch) -> None:
+    config_path = _write_config(tmp_path)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n"))
+    assert main(["create-admin", "--config", str(config_path)]) == 1
+
+
+def test_create_admin_duplicate_username_returns_1(tmp_path: Path, monkeypatch) -> None:
+    config_path = _write_config(tmp_path)
+    database = Database(
+        path=tmp_path / "admin.db", migrations_dir=default_migrations_dir("center_admin")
+    )
+    database.migrate()
+    conn = database.connect()
+    try:
+        conn.execute(
+            "INSERT INTO admin_user (user_id, username, password_hash, role, enabled, created_at)"
+            " VALUES ('u-viewer', 'ops', 'x', 'viewer', 1, '2026-11-14T00:00:00.000Z')"
+        )
+    finally:
+        conn.close()
+    monkeypatch.setattr(sys, "stdin", io.StringIO("password\n"))
+    assert main(["create-admin", "--config", str(config_path), "--username", "ops"]) == 1
+
+
+def test_admin_unlock_without_lock_is_ok(tmp_path: Path) -> None:
+    config_path = _write_config(tmp_path)
+    assert main(["admin", "unlock", "nobody", "--config", str(config_path)]) == 0
+
+
+def test_admin_unlock_bad_config_returns_2(tmp_path: Path) -> None:
+    assert main(["admin", "unlock", "root", "--config", str(tmp_path / "missing.yaml")]) == 2
