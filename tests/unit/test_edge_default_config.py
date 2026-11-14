@@ -1,7 +1,7 @@
-"""P5-PKG-10：edge 默认配置路径与新旧的兼容规则（`12` §4.4）。
+"""P5-PKG-10：edge 默认配置路径只认新落点（`12` §4.4、`09` §3.1）。
 
-新路径 `/etc/coglink-edge/edge.yaml` 是默认值；旧路径 `/etc/coglink-agent/config.yaml`
-只在「旧存在且新不存在」时兜底读取，并且必须打一条可被看见的弃用警告——不静默。
+新路径 `/etc/coglink-edge/edge.yaml` 是唯一默认值。旧文件存在时只提示「请把
+配置移到新路径」并以非零码退出，**不读取旧文件**——本版本不实现旧版兼容。
 """
 
 from __future__ import annotations
@@ -15,36 +15,39 @@ from coglink.edge import __main__ as edge_main
 
 def _point_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
     current = tmp_path / "etc" / "coglink-edge" / "edge.yaml"
-    legacy = tmp_path / "etc" / "coglink-agent" / "config.yaml"
+    retired = tmp_path / "etc" / "coglink-agent" / "config.yaml"
     monkeypatch.setattr(edge_main, "DEFAULT_CONFIG_PATH", str(current))
-    monkeypatch.setattr(edge_main, "LEGACY_CONFIG_PATH", str(legacy))
-    return current, legacy
+    monkeypatch.setattr(edge_main, "RETIRED_CONFIG_PATH", str(retired))
+    return current, retired
 
 
 def test_new_path_wins(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    current, legacy = _point_paths(monkeypatch, tmp_path)
+    current, retired = _point_paths(monkeypatch, tmp_path)
     current.parent.mkdir(parents=True)
     current.write_text("version: 1\n", encoding="utf-8")
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text("version: 1\n", encoding="utf-8")
+    retired.parent.mkdir(parents=True)
+    retired.write_text("version: 1\n", encoding="utf-8")
 
     assert edge_main.resolve_default_config_path() == current
     assert capsys.readouterr().err == ""
 
 
-def test_legacy_path_falls_back_with_visible_warning(
+def test_retired_path_is_refused_and_never_read(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    current, legacy = _point_paths(monkeypatch, tmp_path)
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text("version: 1\n", encoding="utf-8")
+    current, retired = _point_paths(monkeypatch, tmp_path)
+    retired.parent.mkdir(parents=True)
+    retired.write_text("version: 1\n", encoding="utf-8")
 
-    assert edge_main.resolve_default_config_path() == legacy
+    with pytest.raises(SystemExit) as excinfo:
+        edge_main.resolve_default_config_path()
+    assert excinfo.value.code != 0
+
     err = capsys.readouterr().err
-    assert "DEPRECATED" in err
-    assert str(legacy) in err
+    assert "请把配置移到新路径" in err
+    assert str(retired) in err
     assert str(current) in err
 
 
@@ -58,4 +61,4 @@ def test_neither_exists_returns_new_default(
 
 def test_default_constant_matches_doc() -> None:
     assert edge_main.DEFAULT_CONFIG_PATH == "/etc/coglink-edge/edge.yaml"
-    assert edge_main.LEGACY_CONFIG_PATH == "/etc/coglink-agent/config.yaml"
+    assert edge_main.RETIRED_CONFIG_PATH == "/etc/coglink-agent/config.yaml"

@@ -46,8 +46,8 @@ logger = get_logger(__name__)
 #: `12` §4.4 的安装落点：root 装到 `/etc/coglink-edge/edge.yaml`。
 DEFAULT_CONFIG_PATH: Final = "/etc/coglink-edge/edge.yaml"
 
-#: 旧落点。只在「旧存在且新不存在」时兜底读取，并且打一条可见的弃用警告。
-LEGACY_CONFIG_PATH: Final = "/etc/coglink-agent/config.yaml"
+#: 已停用的旧落点。只用于检测并提示迁移，**不读取**（本版本不实现旧版兼容）。
+RETIRED_CONFIG_PATH: Final = "/etc/coglink-agent/config.yaml"
 
 #: 本版本的 agent 标识（`05` §3.2 的 `client_version`）。
 CLIENT_VERSION: Final = __version__
@@ -57,22 +57,21 @@ DEFAULT_REGISTER_TIMEOUT_S: Final = 60
 
 
 def resolve_default_config_path() -> Path:
-    """未显式给 `--config` 时选默认路径（P5-PKG-10）。
+    """未显式给 `--config` 时只返回新落点（P5-PKG-10）。
 
-    新路径优先；只有「旧存在且新不存在」才读旧路径，并在 stderr 打一条弃用警告。
-    不静默：否则装完新包后仍读旧配置，现场会以为新配置没生效。
+    本版本不实现旧版兼容（`09` §3.1）：旧文件存在时只提示一句「请把配置移到
+    新路径」，随后以非零码退出——绝不读取旧文件，也不静默回退。
     """
     current = Path(DEFAULT_CONFIG_PATH)
     if current.exists():
         return current
-    legacy = Path(LEGACY_CONFIG_PATH)
-    if legacy.exists():
+    retired = Path(RETIRED_CONFIG_PATH)
+    if retired.exists():
         print(
-            f"DEPRECATED: edge 默认配置路径已改为 {DEFAULT_CONFIG_PATH}；"
-            f"当前仍在使用旧路径 {legacy}，请迁移到新路径。",
+            f"检测到旧配置 {retired}；请把配置移到新路径 {DEFAULT_CONFIG_PATH} 后重试。",
             file=sys.stderr,
         )
-        return legacy
+        raise SystemExit(2)
     return current
 
 
@@ -329,7 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         default=None,
-        help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}；旧路径兼容）",
+        help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
     )
 
     enroll = sub.add_parser("enroll", help="用注册令牌申领设备身份（写 device.json，0600）")
