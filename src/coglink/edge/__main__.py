@@ -31,8 +31,12 @@ from coglink.actions.tcp_probe import tcp_probe
 from coglink.common.config import ConfigError, EdgeConfig, load_edge_config
 from coglink.common.ids import new_request_id
 from coglink.common.log import configure_logging, get_logger
+from coglink.edge.commands import doctor as doctor_command
+from coglink.edge.commands import enroll as enroll_command
+from coglink.edge.commands import status as status_command
 from coglink.edge.runner import ActionRegistry
 from coglink.edge.runner import Runner as EdgeRunner
+from coglink.edge.state import StateError, read_device, write_runtime
 from coglink.edge.ws import EdgeConnectionError, EdgeWs
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ConnectRequestMessage, ProgressMessage
@@ -147,6 +151,9 @@ def make_connect_handler(ws: EdgeWs) -> Callable[[dict[str, object]], Awaitable[
 
 async def serve_once(config: EdgeConfig, *, stop: asyncio.Event | None = None) -> None:
     """连一次、跑到断开（或 `stop` 被置位）为止。重连由 `run_forever` 决定。"""
+    # 身份必须在连之前取好：`entity_id` 只能来自 device.json（`05` L163），
+    # 不是 `agent.name`——那是页面上的显示名，center 侧 `principal.entity_id` 不认它。
+    entity_id, secret = agent_credentials(config)
     async with websockets.connect(
         config.center.ws_url,
         open_timeout=config.center.register_timeout_seconds,
@@ -182,12 +189,13 @@ async def serve_once(config: EdgeConfig, *, stop: asyncio.Event | None = None) -
         await runner.start()
         try:
             await ws.register(
-                entity_id=config.agent.name,
-                secret=agent_secret(config),
+                entity_id=entity_id,
+                secret=secret,
                 capabilities=capabilities(),
                 client_version=CLIENT_VERSION,
             )
-            logger.info("edge 已注册", entity_id=config.agent.name, ws_url=config.center.ws_url)
+            logger.info("edge 已注册", entity_id=entity_id, ws_url=config.center.ws_url)
+            _record_runtime(config, connection="connected", last_error=None)
             await _run_until(config, ws, stop)
         finally:
             await runner.stop()
@@ -213,26 +221,47 @@ async def _run_until(config: EdgeConfig, ws: EdgeWs, stop: asyncio.Event | None)
         await loop_task
 
 
-def agent_secret(config: EdgeConfig) -> str:
-    """取连接密码：优先 `state_dir/device.json`，其次 `COGLINK_EDGE_SECRET`。
+def agent_credentials(config: EdgeConfig) -> tuple[str, str]:
+    """返回 `(entity_id, device_secret)`：唯一来源是 `<state_dir>/device.json`。
 
-    `08` §六 的正式路径是 `enroll` 把密码写进 `device.json`（0600）后用到底；
-    enroll 链路属 P5，这里保留环境变量兜底，仅为端到端联调。
-    **配置文件里永远不出现明文密码**（`05` §二）。
+    **`entity_id` 必须是 `device_id`**（`05` L163）：center 侧的
+    `principal.entity_id` 就是 enroll 时生成的 `dev-…`，不是配置里的显示名。
+    R4 遗留的「凭据无效」正是把 `agent.name` 当身份用的结果。
+
+    环境变量 `COGLINK_EDGE_SECRET` / `COGLINK_EDGE_ENTITY_ID` 只作为端到端联调兜底；
+    两者必须同时给出——只给 secret 时没有可信的 `device_id`，不回退到显示名。
     """
     device_file = Path(config.agent.state_dir) / "device.json"
     if device_file.exists():
-        payload = json.loads(device_file.read_text(encoding="utf-8"))
-        secret = payload.get("device_secret")
-        if isinstance(secret, str) and secret:
-            return secret
+        try:
+            device = read_device(Path(config.agent.state_dir))
+        except StateError as exc:
+            raise SystemExit(f"device.json 不可用：{exc}") from exc
+        return device.device_id, device.device_secret.reveal()
     secret = os.environ.get("COGLINK_EDGE_SECRET", "")
-    if not secret:
-        raise SystemExit(
-            "缺少 edge 连接密码：请让 state_dir/device.json 提供 device_secret，"
-            "或设置环境变量 COGLINK_EDGE_SECRET"
-        )
-    return secret
+    entity_id = os.environ.get("COGLINK_EDGE_ENTITY_ID", "")
+    if secret and entity_id:
+        return entity_id, secret
+    raise SystemExit(
+        "缺少 edge 身份：请先运行 coglink-agent enroll --token <token> --center <url>，"
+        "它会写入 <state_dir>/device.json（含 device_id 与 device_secret）"
+    )
+
+
+def agent_secret(config: EdgeConfig) -> str:
+    """取连接密码（兼容旧调用点；身份来源见 `agent_credentials`）。"""
+    return agent_credentials(config)[1]
+
+
+def _record_runtime(config: EdgeConfig, *, connection: str, last_error: str | None) -> None:
+    """把连接结论写到 `<state_dir>/runtime.json`，供 `status` 读。
+
+    诊断文件写不进去不该拖垮 agent：记一条 warning 后继续。
+    """
+    try:
+        write_runtime(Path(config.agent.state_dir), connection=connection, last_error=last_error)
+    except OSError as exc:
+        logger.warning("运行状态写入失败", detail=str(exc))
 
 
 def capabilities() -> list[str]:
@@ -251,11 +280,14 @@ async def run_forever(config: EdgeConfig) -> None:
     while True:
         try:
             await serve_once(config)
+            _record_runtime(config, connection="disconnected", last_error=None)
         except asyncio.CancelledError:
             raise
         except (EdgeConnectionError, OSError, websockets.WebSocketException) as exc:
+            _record_runtime(config, connection="disconnected", last_error=str(exc))
             logger.warning("edge 连接结束，准备重连", detail=str(exc))
         except Exception:  # noqa: BLE001 - 任何异常都不该让 agent 直接退出
+            _record_runtime(config, connection="disconnected", last_error="运行期异常")
             logger.exception("edge 运行期异常，准备重连")
         await asyncio.sleep(delay_ms / 1000)
         delay_ms = min(delay_ms * 2, config.center.reconnect_max_ms)
@@ -267,6 +299,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
+
     run = sub.add_parser("run", help="前台运行（systemd 用这个）")
     run.add_argument(
         "--config",
@@ -274,13 +307,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path(DEFAULT_CONFIG_PATH),
         help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
     )
+
+    enroll = sub.add_parser("enroll", help="用注册令牌申领设备身份（写 device.json，0600）")
+    enroll.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    enroll.add_argument(
+        "--token",
+        default=None,
+        help="注册令牌明文；不传则读构建期注入的 COGLINK_EDGE_TOKEN",
+    )
+    enroll.add_argument("--center", default=None, help="center 基址（默认取 center.enroll_url）")
+    enroll.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
+
+    doctor = sub.add_parser("doctor", help="逐项自检：device.json、连通性、注册")
+    doctor.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    doctor.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
+
+    status = sub.add_parser("status", help="查看注册状态与最近一次错误（只读）")
+    status.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    status.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.command != "run":  # argparse 的 required=True 已挡住，这里只做类型收窄
-        return 2
     try:
         config: EdgeConfig = load_edge_config(args.config)
     except ConfigError as exc:
@@ -288,6 +337,13 @@ def main(argv: list[str] | None = None) -> int:
         for field, reason in exc.errors:
             print(f"  {field}: {reason}", file=sys.stderr)
         return 2
+
+    if args.command == "enroll":
+        return enroll_command(config, token=args.token, center=args.center, as_json=args.as_json)
+    if args.command == "doctor":
+        return doctor_command(config, as_json=args.as_json)
+    if args.command == "status":
+        return status_command(config, as_json=args.as_json)
 
     configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
     try:
@@ -305,6 +361,7 @@ if __name__ == "__main__":
 
 __all__ = [
     "CLIENT_VERSION",
+    "agent_credentials",
     "agent_secret",
     "build_parser",
     "build_registry",
