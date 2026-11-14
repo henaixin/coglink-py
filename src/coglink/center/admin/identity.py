@@ -31,9 +31,10 @@ from coglink.center.admin.audit import (
     ACTION_RESTORE,
     AdminAudit,
     IdempotencyStore,
-    request_fingerprint,
 )
-from coglink.center.admin.auth import AdminAuthenticator, AdminPrincipal
+from coglink.center.admin.auth import ADMIN_ROLES, AdminPrincipal
+from coglink.center.admin.gate import AdminGate, client_ip
+from coglink.center.admin.idempotent import remember_response, replay_response
 from coglink.center.forward.registry import IDENTITY_RESET_REASON, ConnectionRegistry
 from coglink.center.http import (
     error_response,
@@ -62,9 +63,6 @@ from coglink.protocol.routes import (
 )
 
 __all__ = ["DeviceAdminService", "build_identity_router"]
-
-#: `04` §7.5 写接口支持 `Idempotency-Key`（头名按 RFC 惯例，文档只给了名字没给大小写变体）。
-IDEMPOTENCY_HEADER = "Idempotency-Key"
 
 #: 幂等的 scope：同一把键在 reset / restore / purge 之间不互通（否则 reset 的缓存会喂给 purge）。
 SCOPE_RESET = "admin.edge.device.reset"
@@ -450,10 +448,6 @@ class DeviceAdminService:
         )
 
 
-def _client_ip(request: Request) -> str | None:
-    return None if request.client is None else request.client.host
-
-
 async def _optional_json(request: Request) -> dict[str, object]:
     """`restore` 没有必填项（`04` 只要求「点恢复」），空体按 `{}` 处理。"""
     raw = await request.body()
@@ -462,58 +456,28 @@ async def _optional_json(request: Request) -> dict[str, object]:
     return await read_json_object(request)
 
 
-async def _replay_or_none(
-    request: Request,
-    store: IdempotencyStore,
-    *,
-    scope: str,
-    body: object,
-    request_id: str,
-) -> JSONResponse | None:
-    key = request.headers.get(IDEMPOTENCY_HEADER)
-    if not key:
-        return None
-    cached = await store.lookup(key, scope=scope, request_hash=request_fingerprint(body))
-    if cached is None:
-        return None
-    return json_response(cached.body, status_code=cached.status_code, request_id=request_id)
-
-
-async def _remember(
-    request: Request,
-    store: IdempotencyStore,
-    *,
-    scope: str,
-    body: object,
-    status_code: int,
-    payload: Mapping[str, object],
-) -> None:
-    key = request.headers.get(IDEMPOTENCY_HEADER)
-    if not key:
-        return
-    await store.save(
-        key,
-        scope=scope,
-        request_hash=request_fingerprint(body),
-        status_code=status_code,
-        body=dict(payload),
-    )
-
-
 def build_identity_router(
-    authenticator: AdminAuthenticator, service: DeviceAdminService, store: IdempotencyStore
+    gate: AdminGate, service: DeviceAdminService, store: IdempotencyStore
 ) -> APIRouter:
-    """挂三个端点。路径取自 `protocol.routes` 的常量，不在这里另写一份字面量。"""
+    """挂三个端点。路径取自 `protocol.routes` 的常量，不在这里另写一份字面量。
+
+    角色门统一走 `AdminGate`：不是 admin 时先写 403 审计再抛错（ADMIN-016 / 注 10）。
+    """
     router = APIRouter()
 
     @router.post(ADMIN_DEVICE_RESET_PATH)
     async def reset_device(device_id: str, request: Request) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            actor = await authenticator.require_admin(request.headers.get("authorization"))
+            actor = await gate.require(
+                request,
+                ADMIN_ROLES,
+                action=ACTION_RESET,
+                resource_id=device_id,
+            )
             body = await read_json_object(request)
             parsed = DeviceResetRequest.model_validate(body)
-            replay = await _replay_or_none(
+            replay = await replay_response(
                 request, store, scope=SCOPE_RESET, body=body, request_id=request_id
             )
             if replay is not None:
@@ -523,9 +487,9 @@ def build_identity_router(
                 reason=parsed.reason,
                 actor=actor,
                 request_id=request_id,
-                ip=_client_ip(request),
+                ip=client_ip(request),
             )
-            await _remember(
+            await remember_response(
                 request, store, scope=SCOPE_RESET, body=body, status_code=200, payload=payload
             )
             return json_response(payload, status_code=200, request_id=request_id)
@@ -538,9 +502,14 @@ def build_identity_router(
     async def restore_device(device_id: str, request: Request) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            actor = await authenticator.require_admin(request.headers.get("authorization"))
+            actor = await gate.require(
+                request,
+                ADMIN_ROLES,
+                action=ACTION_RESTORE,
+                resource_id=device_id,
+            )
             body = await _optional_json(request)
-            replay = await _replay_or_none(
+            replay = await replay_response(
                 request, store, scope=SCOPE_RESTORE, body=body, request_id=request_id
             )
             if replay is not None:
@@ -551,9 +520,9 @@ def build_identity_router(
                 reason=reason if isinstance(reason, str) else None,
                 actor=actor,
                 request_id=request_id,
-                ip=_client_ip(request),
+                ip=client_ip(request),
             )
-            await _remember(
+            await remember_response(
                 request, store, scope=SCOPE_RESTORE, body=body, status_code=200, payload=payload
             )
             return json_response(payload, status_code=200, request_id=request_id)
@@ -564,18 +533,22 @@ def build_identity_router(
     async def purge_devices(request: Request) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            actor = await authenticator.require_admin(request.headers.get("authorization"))
+            actor = await gate.require(
+                request,
+                ADMIN_ROLES,
+                action=ACTION_PURGE,
+            )
             body = await read_json_object(request)
             parsed = PurgeRequest.model_validate(body)
-            replay = await _replay_or_none(
+            replay = await replay_response(
                 request, store, scope=SCOPE_PURGE, body=body, request_id=request_id
             )
             if replay is not None:
                 return replay
             payload = await service.purge(
-                parsed, actor=actor, request_id=request_id, ip=_client_ip(request)
+                parsed, actor=actor, request_id=request_id, ip=client_ip(request)
             )
-            await _remember(
+            await remember_response(
                 request, store, scope=SCOPE_PURGE, body=body, status_code=200, payload=payload
             )
             return json_response(payload, status_code=200, request_id=request_id)
