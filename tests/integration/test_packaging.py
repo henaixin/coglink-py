@@ -15,13 +15,20 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
+import time
+import zipfile
+from contextlib import suppress
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+import yaml
+
+from coglink.common.config import EdgeConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_BINARY = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
@@ -294,3 +301,255 @@ def test_admin_check_and_install_land_in_share(admin_package_factory, tmp_path: 
     receipt = receipt_of(result.stdout)
     assert receipt["prefix"] == str(prefix)
     assert receipt["mcp"] == "not_installed"
+
+
+# ------------------------------------------------------------------ TOK-011/012
+
+#: 测试自己的三枚凭据：只用于验证「文本面 0 命中、二进制内允许存在」。
+TOK_EDGE_TOKEN = "tok-011-builtin-token-0a1b2c3d"
+TOK_DEVICE_SECRET = "tok-011-device-secret-4e5f6071"
+TOK_CLIENT_TOKEN = "tok-011-client-token-8293a4b5"
+DEVICE_CODE = "7K2M-9QX4-RBDV"
+
+
+def _text_blob(root: Path) -> str:
+    """收集包内所有 UTF-8 文本文件；`bin/` 下的产物按二进制处理，不参与文本面断言。"""
+    blobs: list[str] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root).as_posix()
+        if relative.startswith("bin/"):
+            continue
+        data = path.read_bytes()
+        try:
+            blobs.append(data.decode("utf-8"))
+        except UnicodeDecodeError:
+            continue
+    return "\n".join(blobs)
+
+
+def _zip_text_blob(archive: Path) -> str:
+    blobs: list[str] = []
+    with zipfile.ZipFile(archive) as bundle:
+        for info in bundle.infolist():
+            if info.filename.startswith("bin/"):
+                continue
+            data = bundle.read(info)
+            try:
+                blobs.append(data.decode("utf-8"))
+            except UnicodeDecodeError:
+                continue
+    return "\n".join(blobs)
+
+
+def test_tok_011(build_module: ModuleType, tmp_path: Path) -> None:
+    """TOK-011：内置令牌只允许在二进制里，包内所有文本文件 0 命中。"""
+    secrets = {
+        "edge_token": TOK_EDGE_TOKEN,
+        "device_secret": TOK_DEVICE_SECRET,
+        "client_token": TOK_CLIENT_TOKEN,
+    }
+    binary = tmp_path / "edge-binary"
+    binary.write_bytes(
+        b"\x7fELF\x00" + b"\x00".join(value.encode("utf-8") for value in secrets.values())
+    )
+    package = build_module.assemble_package("edge", binary, dist=tmp_path / "dist")
+
+    packed_binary = (package / "bin" / "coglink-edge").read_bytes()
+    text = _text_blob(package)
+    archive = package.parent / f"{package.name}.zip"
+    zipped_text = _zip_text_blob(archive)
+
+    for name, value in secrets.items():
+        assert value.encode("utf-8") in packed_binary, f"夹具没有把 {name} 放进二进制"
+        assert value not in text, f"{name} 出现在包内文本文件里"
+        assert value not in zipped_text, f"{name} 出现在 zip 内文本成员里"
+
+
+def _edge_env(home: Path, resource_root: Path) -> dict[str, str]:
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TMPDIR": str(home.parent / "tmp"),
+        "NO_PROXY": "*",
+        "no_proxy": "*",
+        "COGLINK_RESOURCE_ROOT": str(resource_root),
+    }
+    Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
+    return env
+
+
+def _write_edge_config(tmp_path: Path, home: Path) -> tuple[Path, EdgeConfig]:
+    config = EdgeConfig.model_validate(
+        {
+            "version": 1,
+            "agent": {
+                "name": "edge-r5-tok-012",
+                "state_dir": (home / ".local" / "state" / "coglink-edge").as_posix(),
+            },
+            "center": {
+                "ws_url": "ws://127.0.0.1:1/ws/v1/edge",
+                "enroll_url": "http://127.0.0.1:1/api/v1/edge/enroll",
+                "tls_verify": False,
+            },
+            "logging": {"dir": (tmp_path / "edge-log").as_posix()},
+        }
+    )
+    path = home / ".config" / "coglink-edge" / "edge.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(config.model_dump(mode="json"), allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    return path, config
+
+
+def _wait_for_log(path: Path, needle: str, *, timeout: float = 10.0) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.is_file():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if needle in text:
+                return text
+        time.sleep(0.05)
+    raise AssertionError(f"日志里没有出现 {needle!r}：{path}")
+
+
+def _stop(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)
+
+
+@pytest.fixture(scope="module")
+def edge_binary() -> Path:
+    """真实 onefile 产物；CI 里没有 dist 时按同一入口补一次构建。"""
+    binary = ROOT / "dist" / "coglink-edge"
+    if binary.is_file():
+        return binary
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "tools" / "build.py"),
+            "--only",
+            "edge",
+            "--edge-token",
+            TOK_EDGE_TOKEN,
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert binary.is_file()
+    return binary
+
+
+def test_tok_012(edge_binary: Path, build_module: ModuleType, tmp_path: Path) -> None:
+    """TOK-012：帮助、status、doctor、日志、安装回执都不含内置令牌或 device_secret。"""
+    home = tmp_path / "home"
+    config_path, config = _write_edge_config(tmp_path, home)
+    state_dir = Path(config.agent.state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    device_file = state_dir / "device.json"
+    device_file.write_text(
+        json.dumps(
+            {
+                "device_id": "dev-0123456789abcdef0123456789abcdef",
+                "device_code": DEVICE_CODE,
+                "device_secret": TOK_DEVICE_SECRET,
+                "center_url": "http://127.0.0.1:1",
+                "enrolled_at": "2026-11-14T00:00:00.000Z",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    device_file.chmod(0o600)
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "edge_token.txt").write_text(TOK_EDGE_TOKEN, encoding="utf-8")
+    env = _edge_env(home, bundle)
+
+    help_run = subprocess.run(
+        [str(edge_binary), "--help"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert help_run.returncode == 0
+
+    status_run = subprocess.run(
+        [str(edge_binary), "status", "--config", str(config_path), "--json"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert status_run.returncode == 0, status_run.stderr
+    status_payload = json.loads(status_run.stdout)
+    assert status_payload["device_code"] == "7K2M-****-****"
+
+    doctor_run = subprocess.run(
+        [str(edge_binary), "doctor", "--config", str(config_path), "--json"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert doctor_run.returncode == 0, doctor_run.stderr
+    assert json.loads(doctor_run.stdout)["status"] == "blocked"
+
+    process = subprocess.Popen(
+        [str(edge_binary), "run", "--config", str(config_path)],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        log_text = _wait_for_log(Path(config.logging.dir) / "edge.log", "准备重连")
+    finally:
+        _stop(process)
+
+    package = build_module.assemble_package("edge", edge_binary, dist=tmp_path / "dist")
+    prefix = home / ".local" / "lib" / "coglink-edge"
+    installed = run_installer(package, "--no-service", "--prefix", str(prefix), home=home)
+    assert installed.returncode == 0, installed.stderr
+    receipt = receipt_of(installed.stdout)
+    assert receipt["result"] in {"installed", "unchanged", "repaired"}
+
+    surfaces = "\n".join(
+        [
+            help_run.stdout,
+            help_run.stderr,
+            status_run.stdout,
+            status_run.stderr,
+            doctor_run.stdout,
+            doctor_run.stderr,
+            log_text,
+            installed.stdout,
+            installed.stderr,
+        ]
+    )
+    assert TOK_EDGE_TOKEN not in surfaces
+    assert TOK_DEVICE_SECRET not in surfaces
+    assert "device_secret" not in surfaces
+    assert DEVICE_CODE not in surfaces
+    assert "7K2M-****-****" in status_run.stdout
