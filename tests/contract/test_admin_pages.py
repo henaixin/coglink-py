@@ -162,11 +162,11 @@ def test_admin_010_data_requests_only_hit_admin_api(
     assert response.status_code == 200, response.text
     assert "t-page-log" in response.text
 
-    paths = [
-        str(getattr(record, "coglink_fields", {}).get("path"))
-        for record in caplog.records
-        if hasattr(record, "coglink_fields")
-    ]
+    paths: list[str] = []
+    for record in caplog.records:
+        fields = getattr(record, "coglink_fields", None)
+        if isinstance(fields, dict) and "path" in fields:
+            paths.append(str(fields["path"]))
     assert "/api/v1/admin/tasks" in paths
     assert all(path.startswith("/api/v1/admin/") for path in paths)
 
