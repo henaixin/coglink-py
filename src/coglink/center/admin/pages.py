@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import html
 import json
+import secrets
+import time
 from collections.abc import Mapping
 from typing import cast
 from urllib.parse import parse_qs, quote
@@ -27,6 +29,8 @@ from starlette.types import ASGIApp
 
 from coglink.center.admin.csrf import CSRF_FORM_FIELD
 from coglink.center.admin.sessions import CSRF_COOKIE_NAME
+from coglink.center.knowledge.paths import validate_relative_path
+from coglink.common.errors import CogLinkError, http_status
 from coglink.common.log import get_logger
 from coglink.protocol.routes import (
     ADMIN_DEVICE_PURGE_PATH,
@@ -55,6 +59,7 @@ __all__ = [
     "PAGE_DEVICE_PURGE_PATH",
     "PAGE_DEVICE_RESET_PATH",
     "PAGE_DEVICES_PATH",
+    "PAGE_DRAFT_CREATE_PATH",
     "PAGE_DRAFT_FILE_PATH",
     "PAGE_DRAFT_PATH",
     "PAGE_KB_NODES_PATH",
@@ -83,6 +88,7 @@ PAGE_KB_RELEASE_DETAIL_PATH = "/admin/kb/releases/{version}"
 PAGE_KB_SUBMISSIONS_PATH = "/admin/kb/submissions"
 PAGE_KB_SUBMISSION_DETAIL_PATH = "/admin/kb/submissions/{submission_id}"
 PAGE_DRAFT_PATH = "/admin/kb/draft"
+PAGE_DRAFT_CREATE_PATH = "/admin/kb/draft/create"
 PAGE_DRAFT_FILE_PATH = "/admin/kb/draft/files/{path:path}"
 PAGE_KB_NODES_PATH = "/admin/kb/nodes"
 PAGE_KB_NODE_DETAIL_PATH = "/admin/kb/nodes/{node_id}"
@@ -102,6 +108,11 @@ _UNKNOWN_STATUSES = frozenset({"timeout_unknown", "timeout_not_started"})
 _ROLE_ADMIN = "admin"
 _ROLE_OPERATOR = "operator"
 _ROLE_VIEWER = "viewer"
+
+#: 清理确认令牌：预览签发、执行消费；只在页面侧短期保存，不落库（P4-02b）。
+_PURGE_CONFIRM_TTL_SECONDS = 600
+_PURGE_PENDING: dict[str, tuple[float, str]] = {}
+_PURGE_USED: dict[str, float] = {}
 
 _STYLE = (
     "body{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;margin:2rem;color:#1f2328}"
@@ -684,7 +695,7 @@ def _render_submission_detail(payload: object, *, role: str, csrf: str) -> str:
     return _page("提交详情", body, role=role)
 
 
-def _render_draft(payload: object, *, role: str) -> str:
+def _render_draft(payload: object, *, role: str, csrf: str) -> str:
     draft = _as_mapping(payload)
     revision = _text(draft.get("revision"))
     overview = _field_rows(
@@ -712,9 +723,20 @@ def _render_draft(payload: object, *, role: str) -> str:
     if not rows:
         rows.append('<tr><td colspan="4" class="muted">草稿为空</td></tr>')
 
+    create = (
+        "<h2>新建文件</h2>"
+        f'<form method="post" action="{PAGE_DRAFT_CREATE_PATH}">'
+        f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+        f'<input type="hidden" name="expected_revision" value="{_e(revision)}">'
+        '<p><input name="path" placeholder="docs/example.md" size="60" required></p>'
+        '<p><textarea name="content" placeholder="文件内容"></textarea></p>'
+        '<p><button type="submit">新建文件</button></p>'
+        "</form>"
+    )
     body = (
         '<p><a href="/admin/kb/draft">刷新草稿</a></p>'
         f"{overview}"
+        f"{create}"
         "<table><thead><tr><th>path</th><th>action</th><th>size</th><th>updated_at</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
     )
@@ -964,6 +986,56 @@ def _render_purge_form(*, role: str, csrf: str) -> str:
     return _page("清理设备", body, role=role)
 
 
+def _purge_fingerprint(*, older_than_days: str, state: str, reason: str, cursor: str | None) -> str:
+    return json.dumps(
+        {
+            "cursor": cursor or "",
+            "older_than_days": older_than_days,
+            "reason": reason,
+            "state": state,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _purge_gc(now: float) -> None:
+    expired = [token for token, (until, _) in _PURGE_PENDING.items() if until <= now]
+    for token in expired:
+        _PURGE_PENDING.pop(token, None)
+    used_expired = [token for token, until in _PURGE_USED.items() if until <= now]
+    for token in used_expired:
+        _PURGE_USED.pop(token, None)
+
+
+def _issue_purge_token(fingerprint: str) -> str:
+    now = time.monotonic()
+    _purge_gc(now)
+    token = secrets.token_urlsafe(32)
+    _PURGE_PENDING[token] = (now + _PURGE_CONFIRM_TTL_SECONDS, fingerprint)
+    return token
+
+
+def _consume_purge_token(token: str, fingerprint: str) -> tuple[bool, str | None]:
+    """消费一次性令牌。返回 (ok, error_code)。"""
+    now = time.monotonic()
+    _purge_gc(now)
+    if not token:
+        return False, "E_INVALID_PARAMS"
+    if token in _PURGE_USED:
+        return False, "E_AUTH_FORBIDDEN"
+    pending = _PURGE_PENDING.get(token)
+    if pending is None:
+        return False, "E_INVALID_PARAMS"
+    _PURGE_PENDING.pop(token, None)
+    until, expected = pending
+    _PURGE_USED[token] = until
+    if until <= now or expected != fingerprint:
+        return False, "E_INVALID_PARAMS"
+    return True, None
+
+
 def _render_purge_preview(
     payload: object,
     *,
@@ -972,6 +1044,8 @@ def _render_purge_preview(
     older_than_days: str,
     state: str,
     reason: str,
+    confirm_token: str | None,
+    cursor: str | None = None,
 ) -> str:
     data = _as_mapping(payload)
     rows: list[str] = []
@@ -991,7 +1065,8 @@ def _render_purge_preview(
         f"本页列出 {_e(len(_items(data, 'affected')))} 台。"
     )
     confirm = ""
-    if _items(data, "affected"):
+    if _items(data, "affected") and confirm_token:
+        cursor_field = f'<input type="hidden" name="cursor" value="{_e(cursor)}">' if cursor else ""
         confirm = (
             "<h2>第二步：确认执行</h2>"
             f'<form method="post" action="{PAGE_DEVICE_PURGE_PATH}">'
@@ -999,6 +1074,8 @@ def _render_purge_preview(
             f'<input type="hidden" name="older_than_days" value="{_e(older_than_days)}">'
             f'<input type="hidden" name="state" value="{_e(state)}">'
             f'<input type="hidden" name="reason" value="{_e(reason)}">'
+            f'<input type="hidden" name="confirm_token" value="{_e(confirm_token)}">'
+            f"{cursor_field}"
             '<input type="hidden" name="step" value="apply">'
             '<p><button type="submit">确认执行清理</button></p>'
             "</form>"
@@ -1299,7 +1376,25 @@ def build_pages_router() -> APIRouter:
                 back_label="返回设备列表",
             )
         step = form.get("step", "preview")
-        cursor = form.get("cursor")
+        cursor = form.get("cursor") or None
+        fingerprint = _purge_fingerprint(
+            older_than_days=str(older), state=state, reason=reason, cursor=cursor
+        )
+        if step == "apply":
+            ok, code = _consume_purge_token(form.get("confirm_token", ""), fingerprint)
+            if not ok:
+                status = 403 if code == "E_AUTH_FORBIDDEN" else 400
+                message = (
+                    "确认令牌无效、已过期或已使用"
+                    if status == 403
+                    else "缺少或无效的清理确认令牌，请先预览"
+                )
+                return _error_page(
+                    status,
+                    _synthetic_error(code or "E_INVALID_PARAMS", message),
+                    back_href=PAGE_DEVICES_PATH,
+                    back_label="返回设备列表",
+                )
         body: dict[str, object] = {
             "older_than_days": older,
             "state": [state],
@@ -1326,6 +1421,7 @@ def build_pages_router() -> APIRouter:
         role, _, _ = await _current_role(client, request)
         if step == "apply":
             return HTMLResponse(_render_purge_result(payload, role=role or _ROLE_ADMIN))
+        confirm_token = _issue_purge_token(fingerprint)
         return HTMLResponse(
             _render_purge_preview(
                 payload,
@@ -1334,6 +1430,8 @@ def build_pages_router() -> APIRouter:
                 older_than_days=str(older),
                 state=state,
                 reason=reason,
+                confirm_token=confirm_token,
+                cursor=cursor,
             )
         )
 
@@ -1542,7 +1640,7 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_KB_RELEASES_PATH,
                 back_label="返回版本列表",
             )
-        return HTMLResponse(_render_draft(data, role=role))
+        return HTMLResponse(_render_draft(data, role=role, csrf=_csrf_token(request)))
 
     @router.get(PAGE_DRAFT_FILE_PATH, response_class=HTMLResponse)
     async def draft_file_page(path: str, request: Request) -> Response:
@@ -1583,6 +1681,104 @@ def build_pages_router() -> APIRouter:
             revision = _as_mapping(draft).get("revision")
         return HTMLResponse(
             _render_draft_file(data, role=role, revision=revision, csrf=_csrf_token(request))
+        )
+
+    @router.get(PAGE_DRAFT_CREATE_PATH, response_class=HTMLResponse)
+    async def draft_create_page(request: Request) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, me_status, me_payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                me_status,
+                me_payload,
+                request,
+                back_href=PAGE_DRAFT_PATH,
+                back_label="返回草稿",
+            )
+        if role == _ROLE_VIEWER:
+            return _error_page(
+                403,
+                _synthetic_error("E_AUTH_FORBIDDEN", "viewer 不可读草稿"),
+                back_href=PAGE_KB_RELEASES_PATH,
+                back_label="返回版本列表",
+            )
+        data_status, data = await client.get(ADMIN_KB_DRAFT_PATH, headers=_forward_headers(request))
+        if data_status != 200:
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_KB_RELEASES_PATH,
+                back_label="返回版本列表",
+            )
+        revision = _text(_as_mapping(data).get("revision"))
+        csrf = _csrf_token(request)
+        body = (
+            f"<p>{_link(PAGE_DRAFT_PATH, '返回草稿')}</p>"
+            "<h2>新建文件</h2>"
+            f'<form method="post" action="{PAGE_DRAFT_CREATE_PATH}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            f'<input type="hidden" name="expected_revision" value="{_e(revision)}">'
+            '<p><input name="path" placeholder="docs/example.md" size="60" required></p>'
+            '<p><textarea name="content" placeholder="文件内容"></textarea></p>'
+            '<p><button type="submit">新建文件</button></p>'
+            "</form>"
+        )
+        return HTMLResponse(_page("新建草稿文件", body, role=role))
+
+    @router.post(PAGE_DRAFT_CREATE_PATH)
+    async def draft_create_action(request: Request) -> Response:
+        form = await _form(request)
+        path = form.get("path", "").strip()
+        revision = _required_revision(form)
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, me_status, me_payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                me_status,
+                me_payload,
+                request,
+                back_href=PAGE_DRAFT_PATH,
+                back_label="返回草稿",
+            )
+        if role == _ROLE_VIEWER:
+            return _error_page(
+                403,
+                _synthetic_error("E_AUTH_FORBIDDEN", "viewer 不可读草稿"),
+                back_href=PAGE_KB_RELEASES_PATH,
+                back_label="返回版本列表",
+            )
+        if not path:
+            return _error_page(
+                400,
+                _synthetic_error("E_INVALID_PARAMS", "path 必填"),
+                back_href=PAGE_DRAFT_PATH,
+                back_label="返回草稿",
+            )
+        try:
+            path = validate_relative_path(path)
+        except CogLinkError as exc:
+            return _error_page(
+                http_status(exc.code),
+                _synthetic_error(str(exc.code), exc.message),
+                back_href=PAGE_DRAFT_PATH,
+                back_label="返回草稿",
+            )
+        if revision is None:
+            return _error_page(
+                400,
+                _synthetic_error("E_INVALID_PARAMS", "expected_revision 必须是 ≥1 的整数"),
+                back_href=PAGE_DRAFT_PATH,
+                back_label="返回草稿",
+            )
+        return await _write_action(
+            request,
+            method="PUT",
+            api_path=_api_file_path(path),
+            body={"content": form.get("content", ""), "expected_revision": revision},
+            success_path=f"{PAGE_DRAFT_PATH}/files/{_quote_path(path)}",
+            back_href=PAGE_DRAFT_PATH,
+            back_label="返回草稿",
         )
 
     # 先注册 `/delete`：路径里的 `{path:path}` 会吞掉后续段，顺序反了会把删除当成保存。

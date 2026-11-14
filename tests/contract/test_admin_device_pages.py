@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
@@ -33,6 +34,15 @@ OPERATOR_USERNAME = "operator-device"
 OPERATOR_PASSWORD = "operator-device-password"
 
 DEVICE_SECRET = "device-secret-71ab54cd"
+
+_CONFIRM_TOKEN_RE = re.compile(r'name="confirm_token" value="([^"]+)"')
+
+
+def _confirm_token(html: str) -> str:
+    """从预览页的确认表单里取出一次性令牌（浏览器提交时读的也是它）。"""
+    match = _CONFIRM_TOKEN_RE.search(html)
+    assert match is not None, html
+    return match.group(1)
 
 
 def _seed_user(admin_db: Path, *, username: str, role: str, password: str) -> None:
@@ -173,6 +183,7 @@ def test_purge_is_two_step_and_requires_confirmation(
             "state": "active",
             "reason": "季度清理",
             "step": "apply",
+            "confirm_token": _confirm_token(preview.text),
             "csrf_token": csrf,
         },
     )
@@ -184,6 +195,96 @@ def test_purge_is_two_step_and_requires_confirmation(
         (stale.device_id,),
     )[0][0]
     assert purged_at is not None
+
+
+def test_purge_direct_apply_without_preview_is_rejected(
+    https_center: TestClient,
+    forward_db: Path,
+    seed_devices: Callable[..., list[object]],
+    query_db: Callable[..., list[tuple[object, ...]]],
+) -> None:
+    """跳过第一步直接 `step=apply`：没有一次性令牌，必须拒绝且不改库。"""
+    stale = seed_devices(count=1, last_seen_days_ago=100, created_days_ago=200)[0]
+    csrf = _login(https_center, username=ADMIN_USERNAME, password=ADMIN_PASSWORD)
+
+    denied = https_center.post(
+        PURGE_PAGE,
+        data={
+            "older_than_days": "90",
+            "state": "active",
+            "reason": "跳过预览",
+            "step": "apply",
+            "csrf_token": csrf,
+        },
+    )
+    assert denied.status_code == 400, denied.text
+    assert "E_INVALID_PARAMS" in denied.text
+
+    purged_at = query_db(
+        forward_db,
+        "SELECT purged_at FROM principal WHERE entity_id = ?",
+        (stale.device_id,),
+    )[0][0]
+    assert purged_at is None, "没有预览令牌的 apply 不得改库"
+
+
+def test_purge_replayed_confirm_token_is_rejected(
+    https_center: TestClient,
+    forward_db: Path,
+    seed_devices: Callable[..., list[object]],
+    query_db: Callable[..., list[tuple[object, ...]]],
+) -> None:
+    """一次性令牌用过即废：重放同一令牌必须 403，不重复执行清理。"""
+    stale = seed_devices(count=1, last_seen_days_ago=100, created_days_ago=200)[0]
+    csrf = _login(https_center, username=ADMIN_USERNAME, password=ADMIN_PASSWORD)
+
+    preview = https_center.post(
+        PURGE_PAGE,
+        data={
+            "older_than_days": "90",
+            "state": "active",
+            "reason": "重放测试",
+            "step": "preview",
+            "csrf_token": csrf,
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    token = _confirm_token(preview.text)
+
+    first = https_center.post(
+        PURGE_PAGE,
+        data={
+            "older_than_days": "90",
+            "state": "active",
+            "reason": "重放测试",
+            "step": "apply",
+            "confirm_token": token,
+            "csrf_token": csrf,
+        },
+    )
+    assert first.status_code == 200, first.text
+    assert (
+        query_db(
+            forward_db,
+            "SELECT purged_at FROM principal WHERE entity_id = ?",
+            (stale.device_id,),
+        )[0][0]
+        is not None
+    )
+
+    replay = https_center.post(
+        PURGE_PAGE,
+        data={
+            "older_than_days": "90",
+            "state": "active",
+            "reason": "重放测试",
+            "step": "apply",
+            "confirm_token": token,
+            "csrf_token": csrf,
+        },
+    )
+    assert replay.status_code == 403, replay.text
+    assert "E_AUTH_FORBIDDEN" in replay.text
 
 
 def test_operator_sees_no_device_actions_and_is_forbidden(
