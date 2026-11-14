@@ -267,7 +267,9 @@ def test_admin_006(
     ("params", "field"),
     [
         ({"status": "not-a-status"}, "status"),
-        ({"code": "E_NOT_A_CODE"}, "code"),
+        # 未知 code 不算坏参数：R4 验收 F-2 裁定按历史码过滤应返回空列表（200），
+        # 所以这里只保留「空 code」这类真正的坏参数。
+        ({"code": ""}, "code"),
         ({"since": "not-a-time"}, "since"),
         ({"until": "not-a-time"}, "until"),
         ({"since": _days_ago(1), "until": _days_ago(2)}, "until"),
