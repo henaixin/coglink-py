@@ -264,6 +264,39 @@ def test_list_filters_by_device(
     assert [item["task_id"] for item in body["tasks"]] == ["t-2"]
 
 
+def test_list_filters_by_historical_error_code(
+    center: TestClient, admin_headers: dict[str, str], write_db: Callable[..., int]
+) -> None:
+    """`code` 过滤只做非空/长度校验，不要求命中当前 `ErrorCode` 枚举。
+
+    库里真实存在历史码（如 `E_TIMEOUT`）——它不在本版本的码表里，但查询是参数化的，
+    未知值最多命中 0 条。把枚举当白名单会让这种最自然的 `failed + code` 查询变成 400。
+    """
+    base = utc_now()
+    _insert_task(
+        write_db,
+        task_id="t-timeout",
+        created_at=to_rfc3339(base),
+        status="failed",
+        outcome="failed",
+        error_code="E_TIMEOUT",
+    )
+    _insert_task(
+        write_db,
+        task_id="t-ok",
+        created_at=to_rfc3339(base + timedelta(seconds=1)),
+        status="succeeded",
+    )
+
+    hit = _get(center, TASKS_PATH, admin_headers, code="E_TIMEOUT")
+    assert hit.status_code == 200, hit.text  # type: ignore[union-attr]
+    assert [item["task_id"] for item in hit.json()["tasks"]] == ["t-timeout"]  # type: ignore[union-attr]
+
+    missing = _get(center, TASKS_PATH, admin_headers, code="E_NEVER_SEEN")
+    assert missing.status_code == 200, missing.text  # type: ignore[union-attr]
+    assert missing.json()["tasks"] == []  # type: ignore[union-attr]
+
+
 def test_list_rejects_unknown_status(center: TestClient, admin_headers: dict[str, str]) -> None:
     """未知 `status` 判参数非法，不静默返回空列表。"""
     response = _get(center, TASKS_PATH, admin_headers, status="bogus")

@@ -128,14 +128,22 @@ def _optional_time(value: str | None, field: str) -> datetime | None:
         raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"{field} 不是合法的 RFC 3339 时间") from exc
 
 
-def _validate_error_code(code: str) -> None:
-    """`code` 必须是码表里的错误码；拼错时明确报错，避免静默返回 0 条。"""
+#: `code` 过滤值的长度上限。库里可能有历史/上游码（例如 `E_TIMEOUT`），
+#: 不在当前 `ErrorCode` 枚举里也仍是合法的查询值；只挡住空串与异常长的垃圾输入。
+MAX_CODE_LENGTH: Final = 64
+
+
+def _validate_code_filter(code: str) -> None:
+    """`code` 只做非空 + 长度上限校验，不要求属于当前枚举。
+
+    查询走参数化 SQL，未知码只会命中 0 条，不存在注入风险。把枚举当白名单会把
+    库里真实存在的历史码（如 `E_TIMEOUT`）误判成参数错误，让 `failed + code` 这类
+    最自然的组合查询直接 400。
+    """
     if not code:
         raise CogLinkError(ErrorCode.E_INVALID_PARAMS, "code 不能为空")
-    try:
-        ErrorCode(code)
-    except ValueError as exc:
-        raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"未知 code：{code}") from exc
+    if len(code) > MAX_CODE_LENGTH:
+        raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"code 最长 {MAX_CODE_LENGTH} 字符")
 
 
 # --------------------------------------------------------------------- 记录
@@ -252,7 +260,7 @@ class TaskAudit:
             where.append("status = ?")
             params.append(status)
         if code is not None:
-            _validate_error_code(code)
+            _validate_code_filter(code)
             where.append("error_code = ?")
             params.append(code)
 
