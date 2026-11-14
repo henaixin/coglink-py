@@ -1898,3 +1898,39 @@ R3 §2 原文；用例在 `tests/contract/test_admin_kb_r3_debts.py`：
 9. **edge 默认配置路径**：`/etc/coglink-edge/edge.yaml`；旧路径
    `/etc/coglink-agent/config.yaml` 仅在「旧存在且新不存在」时读取，并在 stderr
    打 `DEPRECATED` 警告，不静默回退。
+
+
+## 三十九、R5-P5-PKG-04/09：client 的 MCP 条目合并与 admin 包
+
+1. **MCP 合并只改 `mcpServers.coglink` 一段文本**：先用 `json.loads` / `tomllib`
+   校验，再用只识别对象成员位置的小扫描器替换该值的字节区间；不重新序列化整个
+   文件，因此其它条目的缩进、键顺序与写法逐字节保留（MCPI-001）。替换后再解析一次
+   自检，解析失败或顶层键变化即拒绝（MCPI-002，原文件不动、非零退出）。
+2. **分派表**（`12` §7.1 / §7.3）：WorkBuddy → `~/.workbuddy/mcp.json`、
+   Claude Code → `~/.claude.json`、Claude Desktop →
+   `~/.config/Claude/claude_desktop_config.json`、Cursor → `~/.cursor/mcp.json`、
+   Codex CLI → `~/.codex/config.toml`（TOML）、Pi Agent → `~/.pi/agent/mcp.json`
+   （`timeout=3600` 秒 + `exposure=direct`）、TRAE Work → `~/.trae/mcp.json`
+   （只合并不存在的全局文件绝不创建，改出 `trae-work.snippet.json`）。显式
+   `--mcp-target` / `--mcp-config` 优先；`COGLINK_MCP_CONFIG` 次之；都没有则探测
+   已存在的文件。一个都没探测到或目录不在表里：只写
+   `<prefix>/share/coglink/mcp/`，`targets.kind=snippet`，回执给手动路径（MCPI-004/005）。
+3. **`command` 不含空格**：安装前缀含空格（如用户名 `zhang san`）时，在
+   `/opt/coglink/bin` 或 `/tmp/coglink-<uid>-<hash>/bin` 建无空格软链接，把软链接
+   写进 `command`，并在 `next_actions` / `warnings` 说明（MCPI-006）。绝不加引号。
+4. **`next_actions` 永远含「去 Settings > MCP 打开开关」**（MCPI-007）；TRAE 另给
+   「Settings > MCP > Add > Create Manually → 粘贴 → Confirm」三步。
+5. **`coglink-client init --token-file`**：唯一写 `client_token` 的入口。读文件后写入
+   `~/.config/coglink/client.yaml`（`token_store=inline`、0600、原子替换），成功后
+   删除临时文件；`--token <明文>` 直接拒绝且错误信息不回显值。配置文件不存在时从
+   包内 `config/client.example.yaml` 生成。
+6. **admin 包**（`12` §6）：`ops/packaging/admin/` 是纯内容树——`skills/coglink-admin/SKILL.md`
+   （frontmatter 带 `name`）、`skills/_shared/sync-flow.md`、`connect/coglink-admin.json`
+   （API base + 凭据引用，无 `mcpServers`）、`connect/targets.json`、`openapi/`、
+   `prompts/`、README/INSTALL。没有二进制、没有 `mcp/`、没有 MCP 子命令。
+7. **统一安装器**：同一份 `install.sh` 按 `install.json.kind` 分派。admin 的默认
+   前缀 root 为 `/opt/coglink-admin`、普通用户为 `~/.local/share/coglink/admin`；
+   `--check` / `--verify` / 清单三件套与其它包同口径。
+8. **包内模板**：client 包带 `mcp/` 片段模板（`coglink.mcp.json` / `.toml` /
+   `trae-work.snippet.json` / `targets.json`）；安装时由 `install-mcp` 用真实
+   绝对路径重写 `share/coglink/mcp/` 下的片段。
