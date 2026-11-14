@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Literal, TypeVar, cast
 
 from coglink.common.log import get_logger
+from coglink.common.resources import resource_root
 
 __all__ = [
     "ALL_DATABASES",
@@ -43,6 +44,7 @@ DbName = Literal[
     "center_forward",
     "center_knowledge",
     "client_knowledge",
+    "client_tasks",
 ]
 
 #: `04` §三：中心端三个独立库，不共享连接，也不共享迁移脚本。
@@ -75,12 +77,13 @@ class Migration:
 
 
 def default_migrations_dir(name: DbName) -> Path:
-    """仓库布局下的迁移目录（`07` §2.1：`migrations/<db>/`）。
+    """默认迁移目录（`07` §2.1：`migrations/<db>/`）。
 
-    发行包里迁移脚本的位置由打包阶段决定（P6）；打包前若目录不存在，
-    `migrate()` 会抛出带路径的错误，而不是静默跳过迁移。
+    位置由 `common.resources.resource_root()` 按四级优先级判定：环境变量覆盖、
+    PyInstaller 的 `_MEIPASS`、wheel 包内资源、仓库布局。打包形态差异不再渗进
+    每个调用点；目录不存在时 `migrate()` 会抛出带路径的错误，而不是静默跳过。
     """
-    return Path(__file__).resolve().parents[3] / "migrations" / name
+    return resource_root() / "migrations" / name
 
 
 def discover_migrations(directory: Path) -> list[Migration]:

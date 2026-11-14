@@ -24,7 +24,7 @@ from typing import Final
 
 from pydantic import BaseModel, ConfigDict
 
-from coglink.common.db import Database, SingleWriter
+from coglink.common.db import Database, SingleWriter, default_migrations_dir
 from coglink.common.log import get_logger
 from coglink.common.redact import sanitize
 from coglink.common.time import parse_rfc3339, to_rfc3339, utc_now
@@ -77,7 +77,7 @@ class LocalTaskStore:
         """`state/tasks.db`（`08` §3.1 的目录布局）。"""
         return Database(
             path=state_dir / "tasks.db",
-            migrations_dir=Path(__file__).resolve().parents[3] / "migrations" / "client_tasks",
+            migrations_dir=default_migrations_dir("client_tasks"),
         )
 
     # ---------------------------------------------------------------- 写

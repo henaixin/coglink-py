@@ -49,6 +49,12 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/coglink"]
 
+# P5-PKG-01：`migrations/` 的源目录留在仓库根（不改源码布局），构建期映射进 wheel 的
+# `coglink/migrations/`。装好后 `importlib.resources.files("coglink") / "migrations"`
+# 即可命中，`common/resources.py` 的第三优先级成立。
+[tool.hatch.build.targets.wheel.force-include]
+"migrations" = "coglink/migrations"
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

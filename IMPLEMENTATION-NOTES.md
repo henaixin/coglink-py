@@ -1829,3 +1829,18 @@ R3 §2 原文；用例在 `tests/contract/test_admin_kb_r3_debts.py`：
   `target=username`（CLI 写审计使用 `actor_type='system'`、`actor_id='coglink-center'`，不扩展冻结枚举）。
 - **未实现（R5 补）**：`create-client-token` / `create-enroll-token` 属部署链路（P5-08），
   R4 不留半成品。
+
+## 三十六、R5-P5-PKG-01：资源定位与 `migrations/` 入包
+
+1. **统一入口**：`common/resources.py::resource_root()` 按「`COGLINK_RESOURCE_ROOT` →
+   `sys._MEIPASS` → 包内 `coglink/migrations` → 仓库 `parents[3]`」四级返回资源根；
+   `default_migrations_dir()` 只做 `resource_root() / "migrations" / <db>`，center 三库与
+   client 两库共用同一份判定。
+2. **不改源码布局，构建期映射**：`migrations/` 的源目录仍在仓库根。`pyproject.toml` 的
+   `[tool.hatch.build.targets.wheel.force-include]` 把 `migrations` 映射到
+   `coglink/migrations`。理由：移动目录会改写既有测试夹具与开发路径，收益只是目录好看；
+   hatch 的 `force-include` 已能保证 wheel 内布局，且 `python -m` 直接从源码树运行时仍走
+   第四级回退，开发体验不变。
+3. **验证**：wheel 产物内实际存在 `coglink/migrations/<五个库>/...`；把 wheel 装到临时
+   目录后从该目录导入，`resource_root()` 命中包内资源，`Database(...).migrate()` 返回
+   `schema_version=2`（`center_admin`），不依赖仓库位置。
