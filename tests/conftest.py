@@ -200,6 +200,16 @@ def admin_db(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
+def knowledge_db(tmp_path: Path) -> Path:
+    """`center` 夹具使用的 knowledge 库路径。
+
+    只返回路径、不建库：库由 `center` 的 lifespan 迁移并打开；
+    需要造分发状态的用例在 app 启动后直接写这个文件。
+    """
+    return tmp_path / "knowledge.db"
+
+
+@pytest.fixture
 def admin_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {ADMIN_TOKEN}"}
 
