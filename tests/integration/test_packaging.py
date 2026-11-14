@@ -1,0 +1,217 @@
+"""P5-PKG-07/10：`install.sh` 的真跑验收（`12` §4.4 / §4.5）。
+
+用组装好的包目录 + 假 onefile 二进制跑安装器，不依赖 PyInstaller，也不联网：
+
+- `--check` 只读（不改一个字节），输出检查项；
+- 非 root 默认落到 `~/.local/lib/coglink-<pkg>`；
+- 重复安装文件数与配置条目不变；
+- 篡改文件后 `--verify` 非零退出并点名该文件。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+FAKE_BINARY = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
+
+
+def _load_build_module() -> ModuleType:
+    path = ROOT / "tools" / "build.py"
+    spec = importlib.util.spec_from_file_location("coglink_tools_build_it", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def build_module() -> ModuleType:
+    return _load_build_module()
+
+
+@pytest.fixture()
+def package_factory(build_module: ModuleType, tmp_path: Path):
+    def make(target: str) -> Path:
+        binary = tmp_path / f"fake-{target}"
+        binary.write_text(FAKE_BINARY, encoding="utf-8")
+        binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+        return build_module.assemble_package(target, binary, dist=tmp_path / "dist")
+
+    return make
+
+
+def run_installer(
+    package: Path, *args: str, home: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env.update(
+        {
+            "HOME": str(home or (package.parent / "home")),
+            "XDG_CONFIG_HOME": "",
+            "XDG_STATE_HOME": "",
+            # 停网语义：任何出站都指向黑洞端口（安装器本就不该发起请求）。
+            "http_proxy": "http://127.0.0.1:1",
+            "https_proxy": "http://127.0.0.1:1",
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "HTTPS_PROXY": "http://127.0.0.1:1",
+        }
+    )
+    return subprocess.run(
+        ["sh", str(package / "install.sh"), *args],
+        cwd=package,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def receipt_of(stdout: str) -> dict[str, object]:
+    """回执是输出末尾唯一的 JSON 对象（`12` §4.7）。"""
+    marker = stdout.rfind("\n{")
+    text = stdout[marker + 1 :] if marker >= 0 else stdout[stdout.find("{") :]
+    assert text.startswith("{"), stdout
+    return json.loads(text)
+
+
+def snapshot(root: Path) -> dict[str, str]:
+    return {
+        path.relative_to(root).as_posix(): hashlib.md5(path.read_bytes()).hexdigest()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def config_entries(path: Path) -> int:
+    return sum(
+        1
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+
+
+def test_pkg_001_install_without_network(
+    build_module: ModuleType, package_factory, tmp_path: Path
+) -> None:
+    package = package_factory("edge")
+    install_sh = (package / "install.sh").read_text(encoding="utf-8")
+    assert not re.search(r"\b(curl|wget)\b", install_sh)
+    assert "pip install" not in install_sh
+    assert "uv install" not in install_sh
+
+    prefix = tmp_path / "install"
+    result = run_installer(package, "--no-service", "--prefix", str(prefix))
+    assert result.returncode == 0, result.stderr
+    receipt = receipt_of(result.stdout)
+    assert receipt["result"] == "installed"
+    assert receipt["prefix"] == str(prefix)
+    assert receipt["mcp"] == "not_installed"
+    assert receipt["service"]["installed"] is False
+    assert receipt["next_step"]
+    for relative in (
+        "bin/coglink-edge",
+        "install.json",
+        "manifest.json",
+        "checksums.txt",
+        "install.sh",
+    ):
+        assert (prefix / relative).is_file(), relative
+    assert (prefix / "config" / "edge.example.yaml").is_file()
+
+
+def test_pkg_002_two_installs_are_idempotent(package_factory, tmp_path: Path) -> None:
+    package = package_factory("edge")
+    prefix = tmp_path / "install"
+    home = tmp_path / "home"
+
+    first = run_installer(package, "--no-service", "--prefix", str(prefix), home=home)
+    assert first.returncode == 0, first.stderr
+    config = home / ".config" / "coglink-edge" / "edge.yaml"
+    assert config.is_file()
+    before = snapshot(prefix)
+    entries = config_entries(config)
+
+    second = run_installer(package, "--no-service", "--prefix", str(prefix), home=home)
+    assert second.returncode == 0, second.stderr
+    assert snapshot(prefix) == before
+    assert config_entries(config) == entries
+    assert receipt_of(second.stdout)["result"] in {"unchanged", "repaired"}
+
+
+def test_pkg_003_verify_names_the_corrupted_file(package_factory, tmp_path: Path) -> None:
+    package = package_factory("edge")
+    prefix = tmp_path / "install"
+    assert run_installer(package, "--no-service", "--prefix", str(prefix)).returncode == 0
+
+    target = prefix / "bin" / "coglink-edge"
+    target.write_text(target.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+
+    result = subprocess.run(
+        ["sh", str(prefix / "install.sh"), "--verify", "--prefix", str(prefix)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0
+    output = result.stdout + result.stderr
+    assert "bin/coglink-edge" in output
+    assert "mismatch" in output.lower() or "不匹配" in output
+
+
+def test_pkg_005_non_root_install_lands_in_local(package_factory, tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root 环境无法验证非 root 默认前缀")
+    package = package_factory("edge")
+    home = tmp_path / "home"
+    root = tmp_path / "root"
+    root.mkdir()
+    # 包目录放到 HOME 之外，确保默认前缀只由 HOME 决定。
+    result = run_installer(package, "--no-service", home=home)
+    assert result.returncode == 0, result.stderr
+    prefix = home / ".local" / "lib" / "coglink-edge"
+    assert prefix.is_dir()
+    assert receipt_of(result.stdout)["prefix"] == str(prefix)
+    version = subprocess.run(
+        [str(prefix / "bin" / "coglink-edge"), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert version.returncode == 0
+    assert version.stdout.strip() == "1.0.0"
+    link = home / ".local" / "bin" / "coglink-edge"
+    assert link.is_symlink() and link.resolve() == prefix / "bin" / "coglink-edge"
+
+
+def test_check_is_read_only_and_reports_items(package_factory, tmp_path: Path) -> None:
+    package = package_factory("edge")
+    prefix = tmp_path / "not-yet"
+    before = snapshot(package.parent)
+    result = run_installer(package, "--check", "--prefix", str(prefix))
+    assert result.returncode == 0, result.stderr
+    assert snapshot(package.parent) == before
+    payload = json.loads(result.stdout[result.stdout.index("{") :])
+    assert payload["pack"] == "coglink-edge"
+    assert isinstance(payload["checks"], list) and payload["checks"]
+    assert payload["existing_install"] is False
+
+
+def test_pkg_006_edge_package_has_no_mcp(package_factory) -> None:
+    package = package_factory("edge")
+    assert not any(path.name == "mcp" for path in package.rglob("mcp"))
+    for path in package.rglob("*"):
+        if path.is_file() and path.suffix in {".json", ".yaml", ".sh", ".md"}:
+            assert "mcpServers" not in path.read_text(encoding="utf-8", errors="replace")

@@ -1,0 +1,143 @@
+"""P5-PKG-09：清单三件套与 zip 的一致性（`12` §4.4 / §9.4 / §9.7）。
+
+这些断言只碰组装出来的包目录，不跑 PyInstaller：用一个可执行的假二进制代替
+onefile 产物，验证清单的生成规则本身。真产物由 `tools/build.py` 的验收跑覆盖。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import re
+import stat
+import sys
+import zipfile
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+MD5_LINE = re.compile(r"^[0-9a-f]{32}  [^\s].*$")
+#: `12` §4.3 的 next_action 枚举；`install.json` 的映射只能取这五个值。
+NEXT_ACTIONS = {
+    "rerun_as_root",
+    "install_glibc",
+    "open_outbound",
+    "retry_later",
+    "abort_contact_vendor",
+}
+FAKE_BINARY = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
+
+
+def _load_build_module() -> ModuleType:
+    """`tools/` 不是包，按文件路径加载，避免与仓库根的 `build/` 目录重名。"""
+    path = ROOT / "tools" / "build.py"
+    spec = importlib.util.spec_from_file_location("coglink_tools_build", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture()
+def build_module() -> ModuleType:
+    return _load_build_module()
+
+
+@pytest.fixture()
+def fake_binary(tmp_path: Path) -> Path:
+    path = tmp_path / "fake-coglink"
+    path.write_text(FAKE_BINARY, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def _md5(path: Path) -> str:
+    return hashlib.md5(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("target", ["edge", "client"])
+def test_assemble_writes_consistent_manifest_checksums_and_zip(
+    build_module: ModuleType, fake_binary: Path, tmp_path: Path, target: str
+) -> None:
+    dist = tmp_path / "dist"
+    package = build_module.assemble_package(target, fake_binary, dist=dist)
+
+    install = json.loads((package / "install.json").read_text(encoding="utf-8"))
+    manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+    checksums = (package / "checksums.txt").read_text(encoding="utf-8").splitlines()
+
+    assert install["schema"] == "coglink.pack/v1"
+    assert install["kind"] == target
+    assert install["version"] == "1.0.0"
+    assert manifest["pack"] == f"coglink-{target}"
+    assert manifest["version"] == "1.0.0"
+    assert manifest["reproducible"] is False
+    assert manifest["build"]["commit"]
+
+    # checksums 只覆盖 payload，格式是 `md5  文件名`（32 位小写）。
+    listed = {}
+    for line in checksums:
+        assert MD5_LINE.match(line), line
+        digest, path = line.split("  ", 1)
+        listed[path] = digest
+        assert _md5(package / path) == digest
+
+    # manifest 的文件清单 = payload + checksums.txt，且逐条与实际一致。
+    manifest_files = {item["path"]: item for item in manifest["files"]}
+    assert set(manifest_files) == set(listed) | {"checksums.txt"}
+    assert "manifest.json" not in manifest_files
+    for path, item in manifest_files.items():
+        assert item["size"] == (package / path).stat().st_size
+        assert item["md5"] == _md5(package / path)
+
+    # install.json 的 artifacts[].md5 与实际二进制一致。
+    for artifact in install["artifacts"]:
+        assert artifact["md5"] == _md5(package / artifact["path"])
+
+    # install.json 的 error_codes → next_action 只能落在 §4.3 枚举内。
+    assert install["error_codes"]
+    for code, entry in install["error_codes"].items():
+        assert entry["next_action"] in NEXT_ACTIONS, code
+        assert entry["message"]
+
+    archive = dist / f"{package.name}.zip"
+    assert archive.is_file()
+    sidecar = dist / f"{package.name}.zip.md5"
+    assert sidecar.read_text(encoding="utf-8") == f"{_md5(archive)}  {archive.name}\n"
+
+    with zipfile.ZipFile(archive) as bundle:
+        names = {name for name in bundle.namelist() if not name.endswith("/")}
+    assert names == set(manifest_files) | {"manifest.json"}
+
+
+def test_checksums_use_only_md5(
+    build_module: ModuleType, fake_binary: Path, tmp_path: Path
+) -> None:
+    package = build_module.assemble_package("edge", fake_binary, dist=tmp_path / "dist")
+    text = (package / "checksums.txt").read_text(encoding="utf-8")
+    assert "sha256" not in text
+    assert "MD5:" not in text
+
+
+def test_assemble_is_idempotent(
+    build_module: ModuleType, fake_binary: Path, tmp_path: Path
+) -> None:
+    dist = tmp_path / "dist"
+    first = build_module.assemble_package("edge", fake_binary, dist=dist)
+    before = {
+        path.relative_to(first).as_posix(): _md5(path)
+        for path in first.rglob("*")
+        if path.is_file()
+    }
+    second = build_module.assemble_package("edge", fake_binary, dist=dist)
+    after = {
+        path.relative_to(second).as_posix(): _md5(path)
+        for path in second.rglob("*")
+        if path.is_file()
+    }
+    assert second.name == first.name
+    assert after == before
