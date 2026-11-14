@@ -173,6 +173,29 @@ def test_packaging_sources_do_not_invent_error_codes() -> None:
     assert found <= REGISTERED_ERROR_CODES, sorted(found - REGISTERED_ERROR_CODES)
 
 
+def test_installer_error_codes_are_subset_of_install_json(
+    build_module: ModuleType, fake_binary: Path, tmp_path: Path
+) -> None:
+    """安装器文本面出现的错误码必须 ⊆ 三包 `install.json` 的 `error_codes` 并集。
+
+    与验收命令同一口径（`grep -oE "E_[A-Z_]+"`，不加词边界），防止变量名
+    里的字符片段（如 `STATE_DIR`）被误认为新错误码后悄悄进包。
+    """
+    pattern = re.compile(r"E_[A-Z_]+")
+    found = set(
+        pattern.findall((ROOT / "ops" / "packaging" / "install.sh").read_text(encoding="utf-8"))
+    )
+
+    registered: set[str] = set()
+    for target in ("edge", "client", "admin"):
+        binary = None if target == "admin" else fake_binary
+        package = build_module.assemble_package(target, binary, dist=tmp_path / target)
+        install = json.loads((package / "install.json").read_text(encoding="utf-8"))
+        registered.update(install["error_codes"])
+
+    assert found <= registered, sorted(found - registered)
+
+
 def test_edge_token_injection_only_lives_in_binary(
     build_module: ModuleType,
     fake_binary: Path,

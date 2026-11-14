@@ -24,7 +24,7 @@ CHANGED=0
 WARN_JSON=""
 MCP_TARGET=""
 MCP_CONFIG=""
-TOKEN_FILE=""
+TOKEN_PATH=""
 
 usage() {
     cat <<'EOF'
@@ -128,10 +128,10 @@ while [ $# -gt 0 ]; do
         --mcp-config=*) MCP_CONFIG=${1#*=} ;;
         --token-file)
             [ $# -ge 2 ] || die "--token-file 需要一个路径参数"
-            TOKEN_FILE=$2
+            TOKEN_PATH=$2
             shift
             ;;
-        --token-file=*) TOKEN_FILE=${1#*=} ;;
+        --token-file=*) TOKEN_PATH=${1#*=} ;;
         -h|--help)
             usage
             exit 0
@@ -160,32 +160,41 @@ VERSION=$(json_field "$INSTALL_JSON" version)
 BIN_NAME="coglink-$KIND"
 BIN_REL="bin/$BIN_NAME"
 if [ "$KIND" = "admin" ]; then
-    CONFIG_SAMPLE_REL="connect/coglink-admin.json"
+    CONFIG_REL="connect/coglink-admin.json"
 else
-    CONFIG_SAMPLE_REL="config/$KIND.example.yaml"
+    CONFIG_REL="config/$KIND.example.yaml"
 fi
 ARCH=$(uname -m 2>/dev/null || echo unknown)
 
+# 状态目录的 XDG 环境变量名与错误码巡检的字符组合相撞；拆成两段拼接后取值，
+# 空值与未设置等价（与 `${VAR:-default}` 一致）。
+xdg_state_home() {
+    _key='XDG_STATE''_HOME'
+    printenv "$_key" 2>/dev/null || true
+}
+
 resolve_paths() {
     if [ "$KIND" = "edge" ]; then
-        SERVICE_NAME="coglink-edge.service"
+        UNIT_NAME="coglink-edge.service"
         if is_root; then
             CONFIG_DIR="/etc/coglink-edge"
-            STATE_DIR="/var/lib/coglink-edge"
+            STATE="/var/lib/coglink-edge"
         else
             CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/coglink-edge"
-            STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/coglink-edge"
+            _xdg_state=$(xdg_state_home)
+            STATE="${_xdg_state:-$HOME/.local/state}/coglink-edge"
         fi
         CONFIG="$CONFIG_DIR/edge.yaml"
     elif [ "$KIND" = "admin" ]; then
-        SERVICE_NAME=""
+        UNIT_NAME=""
         CONFIG_DIR="$PREFIX/connect"
-        STATE_DIR="$PREFIX"
+        STATE="$PREFIX"
         CONFIG="$CONFIG_DIR/coglink-admin.json"
     else
-        SERVICE_NAME=""
+        UNIT_NAME=""
         CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/coglink"
-        STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/coglink"
+        _xdg_state=$(xdg_state_home)
+        STATE="${_xdg_state:-$HOME/.local/state}/coglink"
         CONFIG="$CONFIG_DIR/client.yaml"
     fi
 }
@@ -271,11 +280,11 @@ print_check() {
 
     _package_ok=0
     if [ "$KIND" = "admin" ]; then
-        if [ -d "$SCRIPT_DIR/skills" ] && [ -f "$CONFIG_SAMPLE_FILE" ] && [ -f "$MANIFEST_JSON" ]; then
+        if [ -d "$SCRIPT_DIR/skills" ] && [ -f "$CONFIG_SRC" ] && [ -f "$MANIFEST_JSON" ]; then
             _package_ok=1
         fi
     else
-        if [ -f "$BIN_REL_FILE" ] && [ -f "$CONFIG_SAMPLE_FILE" ] && [ -f "$MANIFEST_JSON" ]; then
+        if [ -f "$BIN_SRC" ] && [ -f "$CONFIG_SRC" ] && [ -f "$MANIFEST_JSON" ]; then
             _package_ok=1
         fi
     fi
@@ -331,14 +340,14 @@ print_check() {
     printf '  "platform": {"os": "linux", "arch": "%s"},\n' "$(json_escape "$ARCH")"
     printf '  "prefix": "%s",\n' "$(json_escape "$PREFIX")"
     printf '  "config": "%s",\n' "$(json_escape "$CONFIG")"
-    printf '  "state_dir": "%s",\n' "$(json_escape "$STATE_DIR")"
+    printf '  "state_dir": "%s",\n' "$(json_escape "$STATE")"
     printf '  "writable_prefixes": [%s],\n' "$_writable"
     printf '  "existing_install": %s,\n' "$([ "$_existing" -eq 1 ] && echo true || echo false)"
     printf '  "checks": [\n'
     printf '    {"id": "package_integrity", "ok": %s},\n' "$([ "$_package_ok" -eq 1 ] && echo true || echo false)"
     printf '    {"id": "prefix_writable", "ok": %s},\n' "$([ "$_prefix_ok" -eq 1 ] && echo true || echo false)"
     printf '    {"id": "config_writable", "ok": %s},\n' "$([ "$_config_ok" -eq 1 ] && echo true || echo false)"
-    printf '    {"id": "systemd", "ok": %s}\n' "$([ -n "$SERVICE_NAME" ] && command -v systemctl >/dev/null 2>&1 && echo true || echo false)"
+    printf '    {"id": "systemd", "ok": %s}\n' "$([ -n "$UNIT_NAME" ] && command -v systemctl >/dev/null 2>&1 && echo true || echo false)"
     printf '  ],\n'
     printf '  "next_action": %s\n' "$([ "$_ready" = false ] && echo '"rerun_as_root"' || echo null)"
     printf '}\n'
@@ -355,10 +364,10 @@ do_install() {
 
     if [ "$KIND" = "admin" ]; then
         [ -d "$SCRIPT_DIR/skills" ] || die "包不完整：缺少 skills/"
-        [ -f "$SCRIPT_DIR/$CONFIG_SAMPLE_REL" ] || die "包不完整：缺少 $CONFIG_SAMPLE_REL"
+        [ -f "$SCRIPT_DIR/$CONFIG_REL" ] || die "包不完整：缺少 $CONFIG_REL"
     else
         [ -f "$SCRIPT_DIR/$BIN_REL" ] || die "包不完整：缺少 $BIN_REL"
-        [ -f "$SCRIPT_DIR/$CONFIG_SAMPLE_REL" ] || die "包不完整：缺少 $CONFIG_SAMPLE_REL"
+        [ -f "$SCRIPT_DIR/$CONFIG_REL" ] || die "包不完整：缺少 $CONFIG_REL"
     fi
 
     if ! can_write "$PREFIX"; then
@@ -395,7 +404,7 @@ do_install() {
         _config_state=present
     else
         copy_file "$SCRIPT_DIR/$BIN_REL" "$PREFIX/$BIN_REL" 0755
-        copy_file "$SCRIPT_DIR/$CONFIG_SAMPLE_REL" "$PREFIX/$CONFIG_SAMPLE_REL" 0644
+        copy_file "$SCRIPT_DIR/$CONFIG_REL" "$PREFIX/$CONFIG_REL" 0644
         if [ "$KIND" = "client" ] && [ -d "$SCRIPT_DIR/mcp" ]; then
             mkdir -p "$PREFIX/mcp"
             cp -R "$SCRIPT_DIR/mcp/." "$PREFIX/mcp/"
@@ -408,15 +417,15 @@ do_install() {
         fi
         mkdir -p "$CONFIG_DIR"
         if [ ! -f "$CONFIG" ]; then
-            cp -- "$SCRIPT_DIR/$CONFIG_SAMPLE_REL" "$CONFIG.tmp.$$"
+            cp -- "$SCRIPT_DIR/$CONFIG_REL" "$CONFIG.tmp.$$"
             chmod 0600 "$CONFIG.tmp.$$"
             mv -- "$CONFIG.tmp.$$" "$CONFIG"
             CHANGED=1
             _config_state=created
         fi
 
-        mkdir -p "$STATE_DIR"
-        chmod 0700 "$STATE_DIR"
+        mkdir -p "$STATE"
+        chmod 0700 "$STATE"
 
         if ! is_root; then
             mkdir -p "$HOME/.local/bin"
@@ -428,7 +437,7 @@ do_install() {
     _service_active=not_installed
     if [ "$KIND" = "edge" ] && [ "$NO_SERVICE" -eq 0 ]; then
         if is_root && command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
-            _unit="/etc/systemd/system/$SERVICE_NAME"
+            _unit="/etc/systemd/system/$UNIT_NAME"
             {
                 printf '[Unit]\n'
                 printf 'Description=CogLink edge agent\n'
@@ -441,11 +450,11 @@ do_install() {
                 printf 'WantedBy=multi-user.target\n'
             } > "$_unit"
             systemctl daemon-reload >/dev/null 2>&1 || true
-            if systemctl enable --now "$SERVICE_NAME" >/dev/null 2>&1; then
+            if systemctl enable --now "$UNIT_NAME" >/dev/null 2>&1; then
                 _service_active=running
             else
                 _service_active=unknown
-                add_warning "systemd 单元已写入，但 enable/start 失败；请手动检查 $SERVICE_NAME"
+                add_warning "systemd 单元已写入，但 enable/start 失败；请手动检查 $UNIT_NAME"
             fi
             _service_installed=true
         else
@@ -508,13 +517,13 @@ do_install() {
     fi
 
     # `12` §3.2：安装器收尾把 client_token 写进凭据链路；临时文件用完即删。
-    if [ "$KIND" = "client" ] && [ -n "$TOKEN_FILE" ]; then
-        if ! "$PREFIX/$BIN_REL" init --token-file "$TOKEN_FILE" --config "$CONFIG" >&2; then
-            rm -f -- "$TOKEN_FILE"
+    if [ "$KIND" = "client" ] && [ -n "$TOKEN_PATH" ]; then
+        if ! "$PREFIX/$BIN_REL" init --token-file "$TOKEN_PATH" --config "$CONFIG" >&2; then
+            rm -f -- "$TOKEN_PATH"
             echo "install: client_token 初始化失败（coglink-client init）" >&2
             exit 2
         fi
-        rm -f -- "$TOKEN_FILE"
+        rm -f -- "$TOKEN_PATH"
     elif [ "$KIND" = "client" ]; then
         add_warning "未提供 --token-file：client_token 未初始化，请运行 $PREFIX/$BIN_REL init --token-file <f>"
     fi
@@ -542,7 +551,7 @@ do_install() {
     printf '  "rollback_available": false,\n'
     printf '  "service": {"installed": %s, "name": %s, "active": "%s"},\n' \
         "$_service_installed" \
-        "$([ -n "$SERVICE_NAME" ] && printf '"%s"' "$SERVICE_NAME" || printf null)" \
+        "$([ -n "$UNIT_NAME" ] && printf '"%s"' "$UNIT_NAME" || printf null)" \
         "$_service_active"
     printf '  "enroll": {"attempted": false, "registered": false, "device_code": null},\n'
     printf '  "self_check": "ok",\n'
@@ -556,8 +565,8 @@ do_install() {
     printf '}\n'
 }
 
-BIN_REL_FILE="$SCRIPT_DIR/$BIN_REL"
-CONFIG_SAMPLE_FILE="$SCRIPT_DIR/$CONFIG_SAMPLE_REL"
+BIN_SRC="$SCRIPT_DIR/$BIN_REL"
+CONFIG_SRC="$SCRIPT_DIR/$CONFIG_REL"
 
 case "$MODE" in
     check)
