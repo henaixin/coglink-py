@@ -1,25 +1,38 @@
-"""Admin Bearer 校验（`04` §7.1/§7.4，本轮只做「读 `admin_token` 校验角色」）。
+"""Admin 鉴权：Bearer token 与浏览器会话（`04` §7.1/§7.4，`specs/R4-P4.md` 注 5/注 12b）。
 
-**只校验、不签发**：登录页、`POST /api/v1/admin/session`、令牌签发与 CSRF 都属 P4-01
-（`specs/R1-P0P1.md` §1 的冻结口径）。本轮能做的只有一件事——把 `Authorization: Bearer`
-换成一行 `admin_token` 记录，并按 `role` 决定能不能调 `reset`/`restore`/`purge`。
+两种凭据互不通用，但都收敛到同一个 `AdminPrincipal`：
+
+- `Authorization: Bearer <token>`：库里只存**加盐哈希**与 `prefix`（前 8 字符）。
+  先按前缀取候选行，再逐条用 argon2 恒定时间校验；查不到 / 已吊销 / 过期 / 禁用 → 401。
+- 浏览器 cookie：`admin_session` 里存会话指纹，`SessionStore.load` 负责过期与用户禁用判定。
+
+角色判断**只在服务端**（注 9）：`require_admin` / `require_admin_request` 对非 admin 一律
+403，不靠前端隐藏按钮。
 
 三条边界：
 
-- 查不到 / 已吊销 / `enabled=0` → 401，**不区分**这几种原因（不给令牌枚举器）；
+- 查不到 / 已吊销 / `enabled=0` / 已过期 → 401，**不区分**原因（不给令牌枚举器）；
 - 角色不是 `admin` → 403（`04` §7.4：`operator` 只读，不得降级放行）；
-- 令牌只以 `token_hash` 存储，且必须能**按值查找**，所以用无盐 SHA-256 指纹
-  （与 enroll 批次同口径）。
+- Bearer 校验走 argon2；cookie 会话走 SHA-256 指纹 + 常量时间比较。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import sqlite3
+from dataclasses import dataclass, field
 
-from coglink.common.credentials import fingerprint_secret
+from fastapi import Request
+
+from coglink.center.admin.sessions import (
+    COOKIE_NAME,
+    SessionRecord,
+    SessionStore,
+    is_bearer_authorization,
+)
+from coglink.common.credentials import verify_secret
 from coglink.common.db import SingleWriter
 from coglink.common.errors import CogLinkError
-from coglink.common.time import utc_now_rfc3339
+from coglink.common.time import parse_rfc3339, utc_now, utc_now_rfc3339
 from coglink.protocol.admin import AdminRole
 from coglink.protocol.errors import ErrorCode
 
@@ -37,10 +50,17 @@ FORBIDDEN_HINT = "设备重置 / 清理 / 恢复仅 admin 可调；operator 只�
 
 @dataclass(frozen=True, slots=True)
 class AdminPrincipal:
-    """一次成功的 admin 鉴权结果。`token_id` 进审计的 `actor_id`，`role` 决定授权。"""
+    """一次成功的 admin 鉴权结果。
+
+    `token_id` 保留原名供既有调用点使用：Bearer 时是 `admin_token.token_id`，
+    会话时是 `admin_user.user_id`。`actor_type` 决定审计的 `actor_type` 列。
+    """
 
     token_id: str
     role: AdminRole
+    actor_type: str = "token"
+    username: str | None = None
+    session: SessionRecord | None = field(default=None, compare=False)
 
 
 def _bearer_token(authorization: str | None) -> str | None:
@@ -54,34 +74,92 @@ def _bearer_token(authorization: str | None) -> str | None:
     return token or None
 
 
+def _unauthorized() -> CogLinkError:
+    return CogLinkError(ErrorCode.E_AUTH_UNAUTHORIZED, UNAUTHORIZED_MESSAGE, hint=UNAUTHORIZED_HINT)
+
+
+def _forbidden() -> CogLinkError:
+    return CogLinkError(ErrorCode.E_AUTH_FORBIDDEN, FORBIDDEN_MESSAGE, hint=FORBIDDEN_HINT)
+
+
 class AdminAuthenticator:
     def __init__(self, writer: SingleWriter) -> None:
         self._writer = writer
 
+    # ------------------------------------------------------------------ Bearer
+
     async def require_admin(self, authorization: str | None) -> AdminPrincipal:
         """校验 Bearer 并要求 `role=admin`；失败抛 401 / 403 的 `CogLinkError`。"""
+        principal = await self._principal_from_token(authorization)
+        if principal.role is not AdminRole.ADMIN:
+            raise _forbidden()
+        return principal
+
+    async def _principal_from_token(self, authorization: str | None) -> AdminPrincipal:
         token = _bearer_token(authorization)
         if token is None:
-            raise CogLinkError(
-                ErrorCode.E_AUTH_UNAUTHORIZED, UNAUTHORIZED_MESSAGE, hint=UNAUTHORIZED_HINT
-            )
+            raise _unauthorized()
 
-        row = await self._writer.fetch_one(
-            "SELECT token_id, role, revoked_at FROM admin_token"
-            " WHERE token_hash = ? AND enabled = 1",
-            (fingerprint_secret(token),),
+        # 只按前缀取候选，再用加盐哈希逐条常量时间校验。不能按 token_hash 直接查：
+        # argon2 的盐使同一个 token 每次哈希不同，哈希本身不可检索。
+        rows = await self._writer.fetch_all(
+            "SELECT token_id, role, token_hash, revoked_at, expires_at FROM admin_token"
+            " WHERE prefix = ? AND enabled = 1",
+            (token[:8],),
         )
-        if row is None or row["revoked_at"] is not None:
-            raise CogLinkError(
-                ErrorCode.E_AUTH_UNAUTHORIZED, UNAUTHORIZED_MESSAGE, hint=UNAUTHORIZED_HINT
-            )
+        matched: sqlite3.Row | None = None
+        for row in rows:
+            if verify_secret(str(row["token_hash"]), token):
+                matched = row
+        if matched is None:
+            raise _unauthorized()
 
-        principal = AdminPrincipal(token_id=str(row["token_id"]), role=AdminRole(str(row["role"])))
-        if principal.role is not AdminRole.ADMIN:
-            raise CogLinkError(ErrorCode.E_AUTH_FORBIDDEN, FORBIDDEN_MESSAGE, hint=FORBIDDEN_HINT)
+        token_id = str(matched["token_id"])
+        role = AdminRole(str(matched["role"]))
+        revoked_at = matched["revoked_at"]
+        expires_at = matched["expires_at"]
+        if revoked_at is not None:
+            raise _unauthorized()
+        if expires_at is not None and parse_rfc3339(str(expires_at)) <= utc_now():
+            raise _unauthorized()
 
         await self._writer.execute(
             "UPDATE admin_token SET last_used_at = ? WHERE token_id = ?",
-            (utc_now_rfc3339(), principal.token_id),
+            (utc_now_rfc3339(), token_id),
         )
+        return AdminPrincipal(token_id=token_id, role=role, actor_type="token")
+
+    # ----------------------------------------------------------------- 会话
+
+    async def _principal_from_session(self, session: SessionRecord) -> AdminPrincipal:
+        return AdminPrincipal(
+            token_id=session.user_id,
+            role=AdminRole(session.role),
+            actor_type="user",
+            username=session.username,
+            session=session,
+        )
+
+    async def require_authenticated_request(
+        self, request: Request, sessions: SessionStore
+    ) -> AdminPrincipal:
+        """Bearer 或 cookie 会话，只要求已认证（`/me`、注销用）。"""
+        authorization = request.headers.get("authorization")
+        if is_bearer_authorization(authorization):
+            return await self._principal_from_token(authorization)
+
+        session_id = request.cookies.get(COOKIE_NAME)
+        if session_id:
+            record = await sessions.load(session_id)
+            if record is not None:
+                return await self._principal_from_session(record)
+        raise _unauthorized()
+
+    async def require_admin_request(
+        self, request: Request, sessions: SessionStore
+    ) -> AdminPrincipal:
+        """Bearer 或 cookie 会话，并要求 `role=admin`。"""
+        principal = await self.require_authenticated_request(request, sessions)
+        if principal.role is not AdminRole.ADMIN:
+            raise _forbidden()
         return principal

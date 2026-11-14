@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -22,18 +23,26 @@ from coglink.common.db import SingleWriter
 from coglink.common.errors import CogLinkError
 from coglink.common.ids import new_ulid
 from coglink.common.log import get_logger
+from coglink.common.redact import sanitize
 from coglink.common.time import parse_rfc3339, to_rfc3339, utc_now, utc_now_rfc3339
 from coglink.protocol.errors import ErrorCode
 
 logger = get_logger(__name__)
 
 __all__ = [
+    "ACTION_LOGIN_FAILED",
+    "ACTION_LOGOUT",
     "ACTION_PURGE",
     "ACTION_RESET",
     "ACTION_RESTORE",
+    "ACTION_TOKEN_CREATE",
+    "ACTION_TOKEN_REVOKE",
     "AdminAudit",
     "IdempotencyStore",
     "REQUEST_HASH_LENGTH",
+    "RESOURCE_ADMIN_SESSION",
+    "RESOURCE_ADMIN_TOKEN",
+    "RESOURCE_EDGE_DEVICE",
 ]
 
 #: 审计 `action` 的取值。`04` 只给了中文动作名，没有给编码；这里取 `<resource>.<verb>` 形式，
@@ -42,7 +51,15 @@ ACTION_RESET = "edge.device.reset"
 ACTION_RESTORE = "edge.device.restore"
 ACTION_PURGE = "edge.device.purge"
 
+#: P4-01 的认证审计动作。登录失败是必写场景（`specs/R4-P4.md` 注 10）。
+ACTION_LOGIN_FAILED = "auth.login.failed"
+ACTION_LOGOUT = "auth.logout"
+ACTION_TOKEN_CREATE = "admin.token.create"
+ACTION_TOKEN_REVOKE = "admin.token.revoke"
+
 RESOURCE_EDGE_DEVICE = "edge_device"
+RESOURCE_ADMIN_SESSION = "admin_session"
+RESOURCE_ADMIN_TOKEN = "admin_token"
 
 #: 幂等记录的存活时间。`04` 没给 TTL，取 24 小时：足够覆盖客户端的重试窗口，
 #: 又不至于让键永久占着表（`admin_idempotency.expires_at` 就是为这件事而存在）。
@@ -63,6 +80,55 @@ class AdminAudit:
     def __init__(self, writer: SingleWriter) -> None:
         self._writer = writer
 
+    def insert(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        actor_type: str,
+        actor_id: str,
+        action: str,
+        request_id: str,
+        ip: str | None,
+        result: str,
+        resource_type: str,
+        resource_id: str | None,
+        detail: dict[str, object],
+        error_code: str | None = None,
+    ) -> None:
+        """同步写法，供业务事务内联调用（S5：审计与业务写同一事务）。
+
+        `detail` 先过 `sanitize`：按值脱敏，`Bearer …`、`token=`、`password=` 都会被抹掉。
+        """
+        conn.execute(
+            "INSERT INTO admin_audit (audit_id, actor_type, actor_id, action, resource_type,"
+            " resource_id, request_id, ip, result, error_code, detail_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_ulid(),
+                actor_type,
+                actor_id,
+                action,
+                resource_type,
+                resource_id,
+                request_id,
+                ip,
+                result,
+                error_code,
+                json.dumps(sanitize(detail), ensure_ascii=False, sort_keys=True),
+                utc_now_rfc3339(),
+            ),
+        )
+        # 审计表是给「事后追责」用的，日志是给「当场排障」用的：两处都要有。
+        # 成功与失败共用这一个出口（失败路径同样调 `record`，只是 `result='error'`）。
+        logger.info(
+            "管理操作已留痕",
+            request_id=request_id,
+            code=error_code,
+            action=action,
+            result=result,
+            resource_id=resource_id,
+        )
+
     async def record(
         self,
         *,
@@ -74,27 +140,27 @@ class AdminAudit:
         resource_id: str | None,
         detail: dict[str, object],
         error_code: str | None = None,
+        resource_type: str = RESOURCE_EDGE_DEVICE,
     ) -> None:
         await self._writer.execute(
             "INSERT INTO admin_audit (audit_id, actor_type, actor_id, action, resource_type,"
             " resource_id, request_id, ip, result, error_code, detail_json, created_at)"
-            " VALUES (?, 'token', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 new_ulid(),
+                actor.actor_type,
                 actor.token_id,
                 action,
-                RESOURCE_EDGE_DEVICE,
+                resource_type,
                 resource_id,
                 request_id,
                 ip,
                 result,
                 error_code,
-                json.dumps(detail, ensure_ascii=False, sort_keys=True),
+                json.dumps(sanitize(detail), ensure_ascii=False, sort_keys=True),
                 utc_now_rfc3339(),
             ),
         )
-        # 审计表是给「事后追责」用的，日志是给「当场排障」用的：两处都要有。
-        # 成功与失败共用这一个出口（失败路径同样调 `record`，只是 `result='error'`）。
         logger.info(
             "管理操作已留痕",
             request_id=request_id,
