@@ -215,3 +215,46 @@ def test_pkg_006_edge_package_has_no_mcp(package_factory) -> None:
     for path in package.rglob("*"):
         if path.is_file() and path.suffix in {".json", ".yaml", ".sh", ".md"}:
             assert "mcpServers" not in path.read_text(encoding="utf-8", errors="replace")
+
+
+@pytest.fixture()
+def admin_package_factory(build_module: ModuleType, tmp_path: Path):
+    def make() -> Path:
+        return build_module.assemble_package("admin", None, dist=tmp_path / "dist")
+
+    return make
+
+
+def test_pkg_006_admin_package_has_no_mcp(admin_package_factory) -> None:
+    """`12` §6.2：管理包只有 Skill + HTTP 连接配置，无代码、无 MCP。"""
+    package = admin_package_factory()
+    assert not any(path.name == "mcp" for path in package.rglob("mcp"))
+    for path in package.rglob("*"):
+        if path.is_file() and path.suffix in {".json", ".yaml", ".sh", ".md", ".py", ".toml"}:
+            assert "mcpServers" not in path.read_text(encoding="utf-8", errors="replace")
+    skill = package / "skills" / "coglink-admin" / "SKILL.md"
+    assert skill.is_file()
+    assert skill.read_text(encoding="utf-8").startswith("---\n")
+    assert "name: coglink-admin" in skill.read_text(encoding="utf-8")
+    connect = json.loads((package / "connect" / "coglink-admin.json").read_text(encoding="utf-8"))
+    assert "coglink" in connect and "api_base" in connect["coglink"]
+
+
+def test_admin_check_and_install_land_in_share(admin_package_factory, tmp_path: Path) -> None:
+    package = admin_package_factory()
+    check = run_installer(package, "--check")
+    assert check.returncode == 0, check.stderr
+    payload = json.loads(check.stdout[check.stdout.index("{") :])
+    assert payload["pack"] == "coglink-admin"
+    assert payload["ready"] is True
+
+    home = tmp_path / "home"
+    result = run_installer(package, home=home)
+    assert result.returncode == 0, result.stderr
+    prefix = home / ".local" / "share" / "coglink" / "admin"
+    assert (prefix / "skills" / "coglink-admin" / "SKILL.md").is_file()
+    assert (prefix / "connect" / "coglink-admin.json").is_file()
+    assert not any(path.name == "mcp" for path in prefix.rglob("mcp"))
+    receipt = receipt_of(result.stdout)
+    assert receipt["prefix"] == str(prefix)
+    assert receipt["mcp"] == "not_installed"
