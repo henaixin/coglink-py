@@ -28,6 +28,17 @@ NEXT_ACTIONS = {
     "retry_later",
     "abort_contact_vendor",
 }
+#: `12` §4.4 已登记的错误码（edge 六条 + client 权限一条）；
+#: 打包层不得再发明第三套码。
+REGISTERED_ERROR_CODES = {
+    "E_EDGE_GLIBC",
+    "E_EDGE_PERM",
+    "E_EDGE_NET",
+    "E_EDGE_TOKEN",
+    "E_EDGE_ENROLL_RATE",
+    "E_EDGE_ENROLL_CONFLICT",
+    "E_CLIENT_PERM",
+}
 FAKE_BINARY = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
 
 
@@ -121,6 +132,24 @@ def test_checksums_use_only_md5(
     text = (package / "checksums.txt").read_text(encoding="utf-8")
     assert "sha256" not in text
     assert "MD5:" not in text
+
+
+@pytest.mark.parametrize("target", ["edge", "client", "admin"])
+def test_install_json_only_registers_documented_error_codes(
+    build_module: ModuleType, fake_binary: Path, tmp_path: Path, target: str
+) -> None:
+    binary = None if target == "admin" else fake_binary
+    package = build_module.assemble_package(target, binary, dist=tmp_path / "dist")
+    install = json.loads((package / "install.json").read_text(encoding="utf-8"))
+    assert set(install["error_codes"]) <= REGISTERED_ERROR_CODES
+
+
+def test_packaging_sources_do_not_invent_error_codes() -> None:
+    pattern = re.compile(r"\bE_[A-Z][A-Z0-9_]*\b")
+    found: set[str] = set()
+    for path in (ROOT / "tools" / "build.py", ROOT / "ops" / "packaging" / "install.sh"):
+        found.update(pattern.findall(path.read_text(encoding="utf-8")))
+    assert found <= REGISTERED_ERROR_CODES, sorted(found - REGISTERED_ERROR_CODES)
 
 
 def test_assemble_is_idempotent(

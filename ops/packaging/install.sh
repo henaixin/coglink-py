@@ -67,6 +67,25 @@ is_root() {
     [ "$(id -u)" -eq 0 ]
 }
 
+# `12` §4.4 只登记 edge / client 两套权限码；admin 没有对应码，输出纯文本。
+perm_code() {
+    case "$KIND" in
+        edge) echo "E_EDGE_PERM" ;;
+        client) echo "E_CLIENT_PERM" ;;
+        *) echo "" ;;
+    esac
+}
+
+report_unwritable() {
+    _path=$1
+    _code=$(perm_code)
+    if [ -n "$_code" ]; then
+        echo "install: $_code 目标不可写：$_path" >&2
+    else
+        echo "install: 目标不可写：$_path" >&2
+    fi
+}
+
 can_write() {
     _p=$1
     while [ ! -e "$_p" ]; do
@@ -335,7 +354,7 @@ do_install() {
     fi
 
     if ! can_write "$PREFIX"; then
-        echo "install: E_PERM 目标目录不可写：$PREFIX" >&2
+        report_unwritable "$PREFIX"
         echo "install: next_action=rerun_as_root（或改用 --prefix 指定可写目录）" >&2
         exit 2
     fi
@@ -375,7 +394,7 @@ do_install() {
         fi
 
         if ! can_write "$CONFIG_DIR"; then
-            echo "install: E_PERM 配置目录不可写：$CONFIG_DIR" >&2
+            report_unwritable "$CONFIG_DIR"
             echo "install: next_action=rerun_as_root" >&2
             exit 2
         fi

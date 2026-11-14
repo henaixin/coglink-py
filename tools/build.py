@@ -241,14 +241,6 @@ def _install_payload(kind: str, built_at: str, binary_md5: str) -> dict[str, obj
                 "next_action": "abort_contact_vendor",
                 "message": "设备码连续撞码，联系供方重建批次",
             },
-            "E_PACKAGE": {
-                "next_action": "abort_contact_vendor",
-                "message": "包内文件缺失或清单损坏，请重新获取交付包",
-            },
-            "E_VERIFY": {
-                "next_action": "abort_contact_vendor",
-                "message": "安装后校验失败，按回执点名的文件排查或重新获取交付包",
-            },
         }
     elif kind == "admin":
         install = {
@@ -270,16 +262,7 @@ def _install_payload(kind: str, built_at: str, binary_md5: str) -> dict[str, obj
                 "expect": {"exists": True},
             },
         ]
-        error_codes = {
-            "E_PACKAGE": {
-                "next_action": "abort_contact_vendor",
-                "message": "包内文件缺失或清单损坏，请重新获取交付包",
-            },
-            "E_VERIFY": {
-                "next_action": "abort_contact_vendor",
-                "message": "安装后校验失败，按回执点名的文件排查或重新获取交付包",
-            },
-        }
+        error_codes = {}
     else:
         install = {
             "system_prefix": "/opt/coglink-client",
@@ -304,18 +287,6 @@ def _install_payload(kind: str, built_at: str, binary_md5: str) -> dict[str, obj
             "E_CLIENT_PERM": {
                 "next_action": "rerun_as_root",
                 "message": "目标目录不可写，改用 --prefix 指定可写目录",
-            },
-            "E_CLIENT_CONFIG": {
-                "next_action": "retry_later",
-                "message": "配置不可读或不可写，修正后重试",
-            },
-            "E_PACKAGE": {
-                "next_action": "abort_contact_vendor",
-                "message": "包内文件缺失或清单损坏，请重新获取交付包",
-            },
-            "E_VERIFY": {
-                "next_action": "abort_contact_vendor",
-                "message": "安装后校验失败，按回执点名的文件排查或重新获取交付包",
             },
         }
 

@@ -217,6 +217,20 @@ def test_pkg_006_edge_package_has_no_mcp(package_factory) -> None:
             assert "mcpServers" not in path.read_text(encoding="utf-8", errors="replace")
 
 
+def test_installer_uses_registered_permission_codes(package_factory, tmp_path: Path) -> None:
+    """`12` §4.4：安装器只能输出 install.json 登记过的码，不能自造 `E_PERM`。"""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    bad_prefix = blocker / "sub"
+
+    for target, code in (("edge", "E_EDGE_PERM"), ("client", "E_CLIENT_PERM")):
+        package = package_factory(target)
+        result = run_installer(package, "--no-service", "--prefix", str(bad_prefix))
+        assert result.returncode != 0
+        assert code in result.stderr, result.stderr
+        assert not re.search(r"(?<![A-Z_])E_PERM(?![A-Z_])", result.stderr), result.stderr
+
+
 @pytest.fixture()
 def admin_package_factory(build_module: ModuleType, tmp_path: Path):
     def make() -> Path:
