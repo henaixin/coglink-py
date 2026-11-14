@@ -183,6 +183,29 @@ def test_csrf_wrong_header_rejects_cookie_write(https_center: TestClient) -> Non
     assert response.json()["error"]["code"] == "E_AUTH_FORBIDDEN"
 
 
+def test_csrf_wrong_form_token_rejects_cookie_write(https_center: TestClient) -> None:
+    """cookie 会话 + urlencoded 表单里的错误 `csrf_token` 必须 403。
+
+    页面没有自定义请求头的能力，只能把同一个 token 放进隐藏字段。这条用例固定
+    「读表单字段并做常量时间比对」的行为：错值被拒，正确值能穿过中间件（随后由
+    端点按 JSON 体规则报 400——那是业务校验，不是 CSRF）。
+    """
+    csrf = _csrf(https_center)
+    wrong = https_center.post(
+        TOKENS_PATH,
+        data={"name": "agent", "role": "viewer", "csrf_token": "not-the-csrf-token"},
+    )
+    assert wrong.status_code == 403, wrong.text
+    assert wrong.json()["error"]["code"] == "E_AUTH_FORBIDDEN"
+
+    passed = https_center.post(
+        TOKENS_PATH,
+        data={"name": "agent", "role": "viewer", "csrf_token": csrf},
+    )
+    assert passed.status_code == 400, passed.text
+    assert passed.json()["error"]["code"] == "E_INVALID_PARAMS"
+
+
 def test_csrf_header_without_cookie_is_unauthenticated(https_center: TestClient) -> None:
     """只带 header 不带 cookie：没有身份，必须拒绝（而不是因为 header 存在就放行）。"""
     response = https_center.post(
