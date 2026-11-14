@@ -36,11 +36,15 @@ CLIENT_TOKEN = "client-token-9f3c1d2e"
 DEVICE_SECRET = "device-secret-71ab54cd"
 BUILTIN_EDGE_TOKEN = "edge-token-builtin-batch-01"
 
-#: P1-04c 的三个 admin 凭据。签发链路属 R4，本轮按 `specs/R1-P0P1.md` §1 的口径
-#: 「测试用夹具直接落库造 admin token」，只验「读 admin_token 校验角色」这一层。
+#: P1-04c 的三个 admin 凭据。P4-01 起 token 只存加盐哈希 + prefix；
+#: 夹具必须与生产口径一致，否则测的不是真实查询。
 ADMIN_TOKEN = "admin-token-4c1f7a2b"
 OPERATOR_TOKEN = "operator-token-9d3e5b80"
 VIEWER_TOKEN = "viewer-token-2a6c4f13"
+
+#: P4-01 的登录夹具。密码只用于测试；生产由 `coglink-center create-admin` 交互输入。
+ADMIN_USERNAME = "root"
+ADMIN_PASSWORD = "correct-horse-battery-staple"
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,25 +160,39 @@ def forward_db(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def admin_db(tmp_path: Path) -> Path:
-    """建好 admin 库并落三个 admin 凭据（admin / operator / viewer 各一枚）。
+    """建好 admin 库并落三个 admin 凭据（admin / operator / viewer 各一枚）与登录用户。
 
-    `admin_token.token_hash` 与 enroll 批次同口径：无盐 SHA-256（`fingerprint_secret`），
-    因为校验时必须按值查得到；不可逆性由 token 本身 32 字节随机保证。
+    `admin_token.token_hash` 是 argon2id 加盐哈希，另存 `prefix`（前 8 字符）；
+    校验时先按 prefix 取候选，再逐条恒定时间比对（`specs/R4-P4.md` 注 5）。
     """
     path = tmp_path / "admin.db"
     database = Database(path=path, migrations_dir=default_migrations_dir("center_admin"))
     database.migrate()
     conn = database.connect()
     try:
+        conn.execute(
+            "INSERT INTO admin_user (user_id, username, password_hash, role, enabled, created_at)"
+            " VALUES (?, ?, ?, 'admin', 1, ?)",
+            (new_ulid(), ADMIN_USERNAME, _hash(ADMIN_PASSWORD), utc_now_rfc3339()),
+        )
         for name, raw, role in (
             ("fixture-admin", ADMIN_TOKEN, "admin"),
             ("fixture-operator", OPERATOR_TOKEN, "operator"),
             ("fixture-viewer", VIEWER_TOKEN, "viewer"),
         ):
             conn.execute(
-                "INSERT INTO admin_token (token_id, name, token_hash, role, enabled, created_at)"
-                " VALUES (?, ?, ?, ?, 1, ?)",
-                (new_ulid(), name, fingerprint_secret(raw), role, utc_now_rfc3339()),
+                "INSERT INTO admin_token (token_id, name, token_hash, role, enabled,"
+                " created_at, prefix, expires_at)"
+                " VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
+                (
+                    new_ulid(),
+                    name,
+                    _hash(raw),
+                    role,
+                    utc_now_rfc3339(),
+                    raw[:8],
+                    "2099-01-01T00:00:00.000Z",
+                ),
             )
     finally:
         conn.close()
@@ -197,6 +215,23 @@ def center(forward_db: Path, admin_db: Path, tmp_path: Path) -> Iterator[TestCli
     assert forward_db.exists()
     assert admin_db.exists()
     with TestClient(create_app(center_config(tmp_path))) as client:
+        yield client
+
+
+@pytest.fixture
+def center_config_model(tmp_path: Path) -> CenterConfig:
+    """`center_config()` 的夹具形态（供需要写 YAML 或起 https TestClient 的用例）。"""
+    return center_config(tmp_path)
+
+
+@pytest.fixture
+def https_center(
+    forward_db: Path, admin_db: Path, center_config_model: CenterConfig
+) -> Iterator[TestClient]:
+    """https 基址的真实 app：`Secure` cookie 在 http 基址下不会被 httpx 回传。"""
+    assert forward_db.exists()
+    assert admin_db.exists()
+    with TestClient(create_app(center_config_model), base_url="https://coglink.test") as client:
         yield client
 
 

@@ -39,6 +39,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
         "admin_token",
         "admin_audit",
         "admin_idempotency",
+        "admin_login_lock",
     },
     "center_forward": {
         "schema_meta",
@@ -64,11 +65,19 @@ EXPECTED_TABLES: dict[str, set[str]] = {
     },
 }
 
+EXPECTED_SCHEMA_VERSION: dict[str, int] = {
+    "center_admin": 2,
+    "center_forward": 1,
+    "center_knowledge": 1,
+}
+
 EXPECTED_INDEXES: dict[str, set[str]] = {
     "center_admin": {
         "idx_admin_session_expiry",
         "idx_admin_audit_time",
         "idx_admin_audit_request",
+        "idx_admin_token_prefix",
+        "idx_admin_login_lock_locked_until",
     },
     "center_forward": {
         "uq_principal_device_code",
@@ -115,14 +124,14 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
 def test_db_001(tmp_path: Path, name: str) -> None:
     """空目录启动：三库均建为 schema v1，表集合与 `11` §3.1/3.2/3.3 全量一致。"""
     database = _db(tmp_path, name)
-    assert database.migrate() == 1
+    assert database.migrate() == EXPECTED_SCHEMA_VERSION[name]
 
     conn = database.connect()
     try:
         assert _tables(conn) == EXPECTED_TABLES[name]
         assert EXPECTED_INDEXES[name] <= _indexes(conn)
         stored = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'")
-        assert stored.fetchone()[0] == "1"
+        assert stored.fetchone()[0] == str(EXPECTED_SCHEMA_VERSION[name])
         # 通用 PRAGMA：WAL 落盘，其余按连接生效。
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
@@ -174,9 +183,10 @@ def test_db_001_foreign_keys_are_enforced(tmp_path: Path) -> None:
 def test_db_002(tmp_path: Path, name: str) -> None:
     """重复执行迁移：幂等，无重复表、`schema_meta` 只有一行。"""
     database = _db(tmp_path, name)
-    assert database.migrate() == 1
-    assert database.migrate() == 1
-    assert database.migrate() == 1
+    expected = EXPECTED_SCHEMA_VERSION[name]
+    assert database.migrate() == expected
+    assert database.migrate() == expected
+    assert database.migrate() == expected
 
     conn = database.connect()
     try:
@@ -433,8 +443,8 @@ async def test_transaction_rolls_back_on_exception(tmp_path: Path) -> None:
 def test_schema_version_of_fresh_file_is_zero(tmp_path: Path) -> None:
     database = _db(tmp_path, "center_admin")
     assert database.schema_version() == 0
-    assert database.migrate() == 1
-    assert database.schema_version() == 1
+    assert database.migrate() == EXPECTED_SCHEMA_VERSION["center_admin"]
+    assert database.schema_version() == EXPECTED_SCHEMA_VERSION["center_admin"]
 
 
 def test_schema_version_without_row_is_zero(tmp_path: Path) -> None:
@@ -515,6 +525,25 @@ def test_db_001_center_start_builds_all_three_databases(tmp_path: Path) -> None:
             stored = conn.execute(
                 "SELECT value FROM schema_meta WHERE key = 'schema_version'"
             ).fetchone()
-            assert stored[0] == "1"
+            assert stored[0] == str(EXPECTED_SCHEMA_VERSION[name])
         finally:
             conn.close()
+
+
+def test_db_001_admin_token_prefix_and_expiry_columns(tmp_path: Path) -> None:
+    """P4-01 注 5：`admin_token` 新增 `prefix` 与 `expires_at` 两列，旧迁移不被改写。"""
+    database = _db(tmp_path, "center_admin")
+    assert database.migrate() == EXPECTED_SCHEMA_VERSION["center_admin"]
+    conn = database.connect()
+    try:
+        columns = _columns(conn, "admin_token")
+        assert {"prefix", "expires_at"} <= columns
+        assert _columns(conn, "admin_login_lock") >= {
+            "username",
+            "failure_count",
+            "window_started_at",
+            "locked_until",
+            "last_failed_at",
+        }
+    finally:
+        conn.close()

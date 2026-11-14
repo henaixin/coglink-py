@@ -16,6 +16,8 @@ watchdog 全在 `app.py` 的 lifespan 里，入口不重复实现，也不做「
 from __future__ import annotations
 
 import argparse
+import getpass
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Final
@@ -24,8 +26,15 @@ import uvicorn
 
 from coglink.center.app import create_app
 from coglink.common.config import CenterConfig, ConfigError, load_center_config
+from coglink.common.credentials import hash_secret
+from coglink.common.db import Database, default_migrations_dir
+from coglink.common.ids import new_ulid
+from coglink.common.time import utc_now_rfc3339
 
 DEFAULT_CONFIG_PATH: Final = "/etc/coglink/config.yaml"
+
+#: `08` §四 的管理员命令。密码只从终端/标准输入读，不接受命令行明文。
+ADMIN_COMMANDS: Final = frozenset({"create-admin", "admin"})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -51,15 +60,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    try:
-        config: CenterConfig = load_center_config(args.config)
-    except ConfigError as exc:
-        # 配置错误按行打出来：现场排障最需要的是「哪一行、错在哪」，
-        # 而不是一句被包了五层的 pydantic 报错。
-        print(f"配置无效：{args.config}", file=sys.stderr)
-        for field, reason in exc.errors:
-            print(f"  {field}: {reason}", file=sys.stderr)
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] in ADMIN_COMMANDS:
+        if args_list[0] == "create-admin":
+            return _create_admin(args_list[1:])
+        return _admin_command(args_list[1:])
+
+    # 兼容 `08` §四 的 `coglink-center serve`：serve 只是默认行为的显式写法。
+    if args_list and args_list[0] == "serve":
+        args_list = args_list[1:]
+
+    args = build_parser().parse_args(args_list)
+    config = _load_config(args.config)
+    if config is None:
         return 2
 
     host = args.host or config.server.host
@@ -73,6 +86,112 @@ def main(argv: list[str] | None = None) -> int:
         # `request_id` 记日志（ERR-002），两套输出并存只会让排障时对不上号。
         access_log=False,
     )
+    return 0
+
+
+def _load_config(path: Path) -> CenterConfig | None:
+    try:
+        return load_center_config(path)
+    except ConfigError as exc:
+        # 配置错误按行打出来：现场排障最需要的是「哪一行、错在哪」，
+        # 而不是一句被包了五层的 pydantic 报错。
+        print(f"配置无效：{path}", file=sys.stderr)
+        for field, reason in exc.errors:
+            print(f"  {field}: {reason}", file=sys.stderr)
+        return None
+
+
+def _admin_database(config: CenterConfig) -> Database:
+    """打开并迁移 admin 库。CLI 不启动服务，因此直接用一次性连接。"""
+    database = Database(
+        path=Path(config.storage.admin_db),
+        migrations_dir=default_migrations_dir("center_admin"),
+    )
+    database.migrate()
+    return database
+
+
+def _read_password() -> str | None:
+    """交互终端读两遍；非交互环境（部署脚本/测试）从 stdin 读一行。
+
+    **不接受命令行参数传密码**（`08` §四 明确要求），避免密码进入 shell history
+    与进程列表。
+    """
+    if sys.stdin.isatty():
+        first = getpass.getpass("密码: ")
+        second = getpass.getpass("再次输入: ")
+        if first != second:
+            print("两次输入不一致", file=sys.stderr)
+            return None
+        return first or None
+    line = sys.stdin.readline()
+    return line.rstrip("\r\n") or None
+
+
+def _create_admin(argv: list[str]) -> int:
+    """`coglink-center create-admin`：仅在没有任何 admin 时创建首个管理员。"""
+    parser = argparse.ArgumentParser(
+        prog="coglink-center create-admin",
+        description="创建首个管理员（交互输入密码；已有 admin 时拒绝）。",
+    )
+    parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--username", default="admin")
+    args = parser.parse_args(argv)
+
+    config = _load_config(args.config)
+    if config is None:
+        return 2
+    database = _admin_database(config)
+    conn = database.connect()
+    try:
+        existing = conn.execute("SELECT 1 FROM admin_user WHERE role = 'admin' LIMIT 1").fetchone()
+        if existing is not None:
+            print("已存在管理员，拒绝重复初始化", file=sys.stderr)
+            return 1
+        password = _read_password()
+        if password is None:
+            print("密码不能为空", file=sys.stderr)
+            return 1
+        conn.execute(
+            "INSERT INTO admin_user (user_id, username, password_hash, role, enabled, created_at)"
+            " VALUES (?, ?, ?, 'admin', 1, ?)",
+            (new_ulid(), args.username, hash_secret(password), utc_now_rfc3339()),
+        )
+    except sqlite3.IntegrityError as exc:
+        print(f"创建管理员失败：{exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    print(f"管理员已创建：{args.username}")
+    return 0
+
+
+def _admin_command(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="coglink-center admin", description="管理已创建的管理员账号。"
+    )
+    parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    sub = parser.add_subparsers(dest="command", required=True)
+    unlock = sub.add_parser("unlock", help="清除登录失败锁定（按用户名）")
+    unlock.add_argument("username")
+    unlock.add_argument("--config", type=Path, default=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    config = _load_config(args.config)
+    if config is None:
+        return 2
+    database = _admin_database(config)
+    conn = database.connect()
+    try:
+        deleted = conn.execute(
+            "DELETE FROM admin_login_lock WHERE username = ?", (args.username,)
+        ).rowcount
+    finally:
+        conn.close()
+    if deleted:
+        print(f"已解锁：{args.username}")
+    else:
+        print(f"没有锁定记录：{args.username}")
     return 0
 
 
