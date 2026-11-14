@@ -1,0 +1,6 @@
+[mcp_servers.coglink]
+command = "/home/alice/.local/bin/coglink-client"
+args = ["mcp"]
+
+[mcp_servers.coglink.env]
+COGLINK_CONFIG = "/home/alice/.config/coglink/client.yaml"

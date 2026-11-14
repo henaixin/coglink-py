@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "coglink": {
+      "command": "/home/alice/.local/bin/coglink-client",
+      "args": ["mcp"],
+      "env": {
+        "COGLINK_CONFIG": "/home/alice/.config/coglink/client.yaml"
+      }
+    }
+  }
+}

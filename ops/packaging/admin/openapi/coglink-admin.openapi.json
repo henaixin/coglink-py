@@ -1,0 +1,45 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "CogLink Admin API",
+    "version": "1.0.0",
+    "description": "与 center 管理页面相同的 /api/v1/admin/* 接口快照。"
+  },
+  "servers": [
+    {
+      "url": "https://center.example.com/api/v1"
+    }
+  ],
+  "paths": {
+    "/admin/kb/submissions": {
+      "get": {
+        "summary": "列出知识库提交",
+        "responses": {
+          "200": {
+            "description": "提交列表"
+          }
+        }
+      }
+    },
+    "/admin/kb/releases": {
+      "post": {
+        "summary": "发布新版本",
+        "responses": {
+          "201": {
+            "description": "发布成功"
+          }
+        }
+      }
+    },
+    "/admin/edge/devices": {
+      "get": {
+        "summary": "查看被控端设备",
+        "responses": {
+          "200": {
+            "description": "设备列表（只有 device_code）"
+          }
+        }
+      }
+    }
+  }
+}

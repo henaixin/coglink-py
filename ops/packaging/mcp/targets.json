@@ -1,0 +1,13 @@
+{
+  "schema": "coglink.mcp-targets/v1",
+  "clients": [
+    {"client": "workbuddy", "user": "~/.workbuddy/mcp.json", "format": "json"},
+    {"client": "claude-code", "user": "~/.claude.json", "format": "json"},
+    {"client": "claude-desktop", "user": "~/.config/Claude/claude_desktop_config.json", "format": "json"},
+    {"client": "cursor", "user": "~/.cursor/mcp.json", "format": "json"},
+    {"client": "codex", "user": "~/.codex/config.toml", "format": "toml"},
+    {"client": "pi", "user": "~/.pi/agent/mcp.json", "format": "json"},
+    {"client": "trae-work", "user": "~/.trae/mcp.json", "format": "json"}
+  ],
+  "manual": "~/.local/lib/coglink-client/share/coglink/mcp"
+}

@@ -1,0 +1,21 @@
+{
+  "schema": "coglink.admin-targets/v1",
+  "clients": [
+    {
+      "client": "workbuddy",
+      "credentials": "~/.workbuddy/credentials/coglink-admin.token",
+      "format": "json"
+    },
+    {
+      "client": "cursor",
+      "credentials": "~/.cursor/credentials/coglink-admin.token",
+      "format": "json"
+    },
+    {
+      "client": "claude-code",
+      "credentials": "~/.claude/credentials/coglink-admin.token",
+      "format": "json"
+    }
+  ],
+  "note": "管理包只声明 HTTP 连接与凭据落点，不注册任何本地服务。"
+}

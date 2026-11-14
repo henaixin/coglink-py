@@ -1,0 +1,10 @@
+{
+  "coglink": {
+    "api_base": "https://center.example.com",
+    "api_version": "v1",
+    "auth": {
+      "token_ref": "keyring:coglink/admin-token"
+    },
+    "openapi": "openapi/coglink-admin.openapi.json"
+  }
+}

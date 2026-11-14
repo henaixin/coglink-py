@@ -53,6 +53,14 @@ TARGETS: Final[dict[str, str]] = {
     "client": "src/coglink/client/__main__.py",
 }
 
+#: 可组装的包：`admin` 是纯 Skill + HTTP 配置，没有二进制（`12` §6）。
+ASSEMBLY_TARGETS: Final[tuple[str, ...]] = ("edge", "client", "admin")
+
+#: client 包内的 MCP 片段模板（安装时由 `coglink-client install-mcp` 重写为真实路径）。
+MCP_SOURCE: Final = PACKAGING / "mcp"
+#: admin 包的内容根：Skill 目录 + HTTP 连接配置样例，无代码、无 MCP。
+ADMIN_SOURCE: Final = PACKAGING / "admin"
+
 #: 产物可执行文件名。edge 对外叫 `coglink-edge`（`12` §一 的交付物命名），
 #: 内部 console script 仍是 `coglink-agent`——两者都只是同一个 `main()` 的壳。
 BINARY_NAMES: Final[dict[str, str]] = {
@@ -141,6 +149,9 @@ def _pyinstaller_version() -> str:
 
 
 def package_dir_name(kind: str) -> str:
+    # `12` §6.1：admin 是跨平台目录包，不带 `-linux-<arch>` 后缀。
+    if kind == "admin":
+        return f"coglink-admin-{__version__}"
     return f"coglink-{kind}-{__version__}-linux-{_arch()}"
 
 
@@ -173,7 +184,6 @@ def _service_block(kind: str) -> tuple[dict[str, object] | None, str | None]:
 
 
 def _install_payload(kind: str, built_at: str, binary_md5: str) -> dict[str, object]:
-    binary = BINARY_NAMES[kind]
     service_block, service_name = _service_block(kind)
     platform_block: dict[str, object]
     requires: dict[str, object]
@@ -240,6 +250,36 @@ def _install_payload(kind: str, built_at: str, binary_md5: str) -> dict[str, obj
                 "message": "安装后校验失败，按回执点名的文件排查或重新获取交付包",
             },
         }
+    elif kind == "admin":
+        install = {
+            "system_prefix": "/opt/coglink-admin",
+            "user_prefix": "~/.local/share/coglink/admin",
+            "state_dir": "~/.local/share/coglink/admin",
+            "config": "~/.local/share/coglink/admin/connect/coglink-admin.json",
+            "service": None,
+        }
+        requires = {"python": False, "root": False, "outbound": ["tcp/443"]}
+        platform_block = {"os": "linux", "arch": _arch()}
+        steps = [
+            {"id": "check", "cmd": "./install.sh --check", "expect": {"ready": True}},
+            {"id": "install", "cmd": "./install.sh"},
+            {"id": "verify", "cmd": "./install.sh --verify", "expect": {"ok": True}},
+            {
+                "id": "read_skill",
+                "cmd": "<prefix>/skills/coglink-admin/SKILL.md",
+                "expect": {"exists": True},
+            },
+        ]
+        error_codes = {
+            "E_PACKAGE": {
+                "next_action": "abort_contact_vendor",
+                "message": "包内文件缺失或清单损坏，请重新获取交付包",
+            },
+            "E_VERIFY": {
+                "next_action": "abort_contact_vendor",
+                "message": "安装后校验失败，按回执点名的文件排查或重新获取交付包",
+            },
+        }
     else:
         install = {
             "system_prefix": "/opt/coglink-client",
@@ -285,6 +325,10 @@ def _install_payload(kind: str, built_at: str, binary_md5: str) -> dict[str, obj
         if action not in NEXT_ACTION_ENUM:
             raise SystemExit(f"{code} 的 next_action 不在 `12` §4.3 枚举内：{action}")
 
+    artifacts: list[dict[str, object]] = []
+    if kind != "admin":
+        artifacts.append({"path": f"bin/{BINARY_NAMES[kind]}", "md5": binary_md5, "mode": "0755"})
+
     return {
         "schema": "coglink.pack/v1",
         "kind": kind,
@@ -292,7 +336,7 @@ def _install_payload(kind: str, built_at: str, binary_md5: str) -> dict[str, obj
         "built_at": built_at,
         "platform": platform_block,
         "requires": requires,
-        "artifacts": [{"path": f"bin/{binary}", "md5": binary_md5, "mode": "0755"}],
+        "artifacts": artifacts,
         "install": install,
         "service": service_block,
         "steps": steps,
@@ -303,16 +347,29 @@ def _install_payload(kind: str, built_at: str, binary_md5: str) -> dict[str, obj
     }
 
 
-def assemble_package(target: str, binary: Path, *, dist: Path | None = None) -> Path:
-    """把二进制、安装器、配置样例与三件套组装成一个可解压即装的目录。"""
+def _copy_tree(source: Path, target: Path) -> list[str]:
+    """把一棵只读资源树拷进包，返回相对路径列表（保留可执行位）。"""
+    copied: list[str] = []
+    for path in sorted(source.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(source)
+        destination = target / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, destination)
+        copied.append(relative.as_posix())
+    return copied
+
+
+def assemble_package(target: str, binary: Path | None, *, dist: Path | None = None) -> Path:
+    """把二进制、安装器、配置样例与三件套组装成一个可解压即装的目录。
+
+    `admin` 没有二进制（纯 Skill + HTTP 连接配置），`binary` 传 `None`。
+    """
     kind = target
-    binary_name = BINARY_NAMES[kind]
-    sample = CONFIG_SAMPLES[kind]
+    if kind not in ASSEMBLY_TARGETS:
+        raise SystemExit(f"未知包类型：{kind}")
     install_sh = PACKAGING / "install.sh"
-    if not binary.is_file():
-        raise SystemExit(f"找不到二进制：{binary}")
-    if not sample.is_file():
-        raise SystemExit(f"找不到配置样例：{sample}")
     if not install_sh.is_file():
         raise SystemExit(f"找不到安装器：{install_sh}")
 
@@ -320,30 +377,49 @@ def assemble_package(target: str, binary: Path, *, dist: Path | None = None) -> 
     package = dist_dir / package_dir_name(kind)
     if package.exists():
         shutil.rmtree(package)
-    (package / "bin").mkdir(parents=True)
-    (package / "config").mkdir()
+    package.mkdir(parents=True)
 
-    bin_target = package / "bin" / binary_name
-    shutil.copy2(binary, bin_target)
-    bin_target.chmod(0o755)
+    payload: list[str]
+    binary_md5 = ""
+    if kind == "admin":
+        if not ADMIN_SOURCE.is_dir():
+            raise SystemExit(f"找不到 admin 包内容：{ADMIN_SOURCE}")
+        payload = _copy_tree(ADMIN_SOURCE, package)
+    else:
+        binary_name = BINARY_NAMES[kind]
+        sample = CONFIG_SAMPLES[kind]
+        if binary is None or not binary.is_file():
+            raise SystemExit(f"找不到二进制：{binary}")
+        if not sample.is_file():
+            raise SystemExit(f"找不到配置样例：{sample}")
+        payload = []
+        (package / "bin").mkdir()
+        (package / "config").mkdir()
+        bin_target = package / "bin" / binary_name
+        shutil.copy2(binary, bin_target)
+        bin_target.chmod(0o755)
+        payload.append(f"bin/{binary_name}")
+        sample_target = package / "config" / f"{kind}.example.yaml"
+        shutil.copy2(sample, sample_target)
+        sample_target.chmod(0o644)
+        payload.append(f"config/{kind}.example.yaml")
+        if kind == "client":
+            if not MCP_SOURCE.is_dir():
+                raise SystemExit(f"找不到 MCP 片段模板：{MCP_SOURCE}")
+            payload.extend(
+                f"mcp/{relative}" for relative in _copy_tree(MCP_SOURCE, package / "mcp")
+            )
+        binary_md5 = md5_file(bin_target)
 
     installer_target = package / "install.sh"
     shutil.copy2(install_sh, installer_target)
     installer_target.chmod(0o755)
-
-    sample_target = package / "config" / f"{kind}.example.yaml"
-    shutil.copy2(sample, sample_target)
-    sample_target.chmod(0o644)
+    payload.append("install.sh")
 
     built_at = _git_commit_time()
-    _write_json(package / "install.json", _install_payload(kind, built_at, md5_file(bin_target)))
+    _write_json(package / "install.json", _install_payload(kind, built_at, binary_md5))
+    payload.append("install.json")
 
-    payload = [
-        f"bin/{binary_name}",
-        "install.sh",
-        f"config/{kind}.example.yaml",
-        "install.json",
-    ]
     write_checksums(package, payload)
 
     manifest_files = payload + ["checksums.txt"]
@@ -473,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="构建 CogLink 的 onefile 产物并组装交付包")
     parser.add_argument(
         "--only",
-        choices=sorted(TARGETS),
+        choices=sorted(ASSEMBLY_TARGETS),
         action="append",
         help="只构建指定产物（可重复给），默认全部",
     )
@@ -484,10 +560,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    targets = args.only or list(TARGETS)
+    targets = args.only or list(ASSEMBLY_TARGETS)
     artifacts: list[dict[str, object]] = []
 
     for target in targets:
+        if target == "admin":
+            package = assemble_package(target, None)
+            print(f"[build] 包目录：{package.relative_to(ROOT)}", flush=True)
+            print(
+                f"[build] zip：{package.name}.zip + .md5  "
+                f"({(package.parent / (package.name + '.zip')).stat().st_size} bytes)",
+                flush=True,
+            )
+            continue
         path = DIST / BINARY_NAMES[target] if args.assemble_only else build_one(target)
         if not path.is_file():
             raise SystemExit(f"找不到已有产物：{path}（先跑一次完整构建）")
@@ -529,6 +614,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.assemble_only:
         for target in targets:
+            if target == "admin":
+                continue
             warn_file, warnings = _warnings_for(target)
             label = BINARY_NAMES[target]
             if warnings:

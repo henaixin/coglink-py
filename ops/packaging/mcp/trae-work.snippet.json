@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "coglink": {
+      "command": "/home/alice/.local/bin/coglink-client",
+      "args": ["mcp"],
+      "env": {
+        "COGLINK_CONFIG": "/home/alice/.config/coglink/client.yaml",
+        "START_MCP_TIMEOUT_MS": "60000",
+        "RUN_MCP_TIMEOUT_MS": "3600000"
+      }
+    }
+  }
+}
