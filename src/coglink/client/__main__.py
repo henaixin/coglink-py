@@ -18,22 +18,37 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import os
 import sys
+import tempfile
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
+
+import yaml
+from pydantic import ValidationError
 
 from coglink import __version__
+from coglink.client.mcp_install import (
+    InstallResult,
+    emit_result,
+    find_unknown_client_dirs,
+    install_mcp,
+)
 from coglink.client.mcp_server import build_server
 from coglink.client.runtime import connect
-from coglink.common.config import ClientConfig, ConfigError, load_client_config
+from coglink.common.config import ClientConfig, ConfigError, load_client_layers
 from coglink.common.log import configure_logging
+from coglink.common.resources import resource_root
 
 DEFAULT_CONFIG_PATH: Final = "~/.config/coglink/client.yaml"
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="coglink-client", description="CogLink 本地控制端：MCP 工具面 + WS 连接。"
+        prog="coglink-client",
+        description="CogLink 本地控制端：MCP 工具面 + WS 连接。",
+        allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -41,20 +56,50 @@ def build_parser() -> argparse.ArgumentParser:
         ("mcp", "以 stdio MCP server 方式运行（给 Agent 用）"),
         ("run", "不带 MCP，只跑 WS 连接（排障用）"),
     ):
-        child = sub.add_parser(name, help=help_text)
+        child = sub.add_parser(name, help=help_text, allow_abbrev=False)
         child.add_argument(
             "--config",
             type=Path,
             default=Path(DEFAULT_CONFIG_PATH).expanduser(),
             help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
         )
-    doctor = sub.add_parser("doctor", help="启动前自检")
+    doctor = sub.add_parser("doctor", help="启动前自检", allow_abbrev=False)
     doctor.add_argument(
         "--config",
         type=Path,
         default=Path(DEFAULT_CONFIG_PATH).expanduser(),
         help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
     )
+    init = sub.add_parser("init", help="把 client_token 写入配置（安装器收尾）", allow_abbrev=False)
+    init.add_argument(
+        "--token-file",
+        type=Path,
+        required=True,
+        help="含 client_token 的临时文件；写入成功后删除（不接受命令行明文）",
+    )
+    init.add_argument(
+        "--config",
+        type=Path,
+        default=Path(DEFAULT_CONFIG_PATH).expanduser(),
+        help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
+    )
+    install_mcp_cmd = sub.add_parser(
+        "install-mcp", help="合并 MCP 条目（安装器内部使用）", allow_abbrev=False
+    )
+    install_mcp_cmd.add_argument("--prefix", type=Path, required=True, help="安装前缀")
+    install_mcp_cmd.add_argument("--binary", type=Path, required=True, help="实际可执行文件路径")
+    install_mcp_cmd.add_argument(
+        "--config",
+        type=Path,
+        default=Path(DEFAULT_CONFIG_PATH).expanduser(),
+        help=f"client.yaml 路径（默认 {DEFAULT_CONFIG_PATH}）",
+    )
+    install_mcp_cmd.add_argument(
+        "--home", type=Path, default=None, help="用户 HOME（默认环境变量）"
+    )
+    install_mcp_cmd.add_argument("--target", default=None, help="显式客户端名或目录")
+    install_mcp_cmd.add_argument("--mcp-config", default=None, help="显式配置文件路径")
+    install_mcp_cmd.add_argument("--result-dir", type=Path, required=True, help="回执片段输出目录")
     return parser
 
 
@@ -114,15 +159,140 @@ async def _doctor(config: ClientConfig) -> int:
     return 0 if failures == 0 else 1
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+def _client_sample(config: Path) -> Path | None:
+    """在装好的包里找 `config/client.example.yaml`，开发环境退回仓库样例。"""
+    executable = Path(sys.argv[0]).resolve()
+    candidates = (
+        executable.parent.parent / "config" / "client.example.yaml",
+        resource_root() / "ops" / "examples" / "client.yaml",
+        Path(__file__).resolve().parents[3] / "ops" / "examples" / "client.yaml",
+    )
+    for candidate in candidates:
+        if candidate.is_file() and candidate != config:
+            return candidate
+    return None
+
+
+def _write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    temporary = Path(name)
     try:
-        config: ClientConfig = load_client_config(args.config)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        temporary.chmod(0o600)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _init(args: argparse.Namespace) -> int:
+    """`coglink-client init --token-file`：唯一写 `client_token` 的入口。"""
+    token_path = args.token_file.expanduser()
+    config_path = args.config.expanduser()
+    try:
+        token = token_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        print(f"无法读取 token 文件：{token_path}（{exc}）", file=sys.stderr)
+        return 2
+    if not token:
+        print(f"token 文件为空：{token_path}", file=sys.stderr)
+        return 2
+
+    if config_path.is_file():
+        try:
+            loaded = cast(object, yaml.safe_load(config_path.read_text(encoding="utf-8")))
+        except (OSError, yaml.YAMLError) as exc:
+            print(f"无法读取配置：{config_path}（{exc}）", file=sys.stderr)
+            return 2
+        if not isinstance(loaded, dict):
+            print(f"配置顶层必须是对象：{config_path}", file=sys.stderr)
+            return 2
+        raw = {str(key): value for key, value in loaded.items()}
+    else:
+        sample = _client_sample(config_path)
+        if sample is None:
+            print("找不到配置样例；请先安装 client 包或手动创建 client.yaml", file=sys.stderr)
+            return 2
+        sample_data = cast(object, yaml.safe_load(sample.read_text(encoding="utf-8")))
+        if not isinstance(sample_data, dict):
+            print(f"配置样例顶层不是对象：{sample}", file=sys.stderr)
+            return 2
+        raw = {str(key): value for key, value in sample_data.items()}
+
+    credentials = raw.get("credentials")
+    if not isinstance(credentials, dict):
+        credentials = {}
+    else:
+        credentials = {str(key): value for key, value in credentials.items()}
+    credentials["token_store"] = "inline"
+    credentials["token"] = token
+    credentials.pop("client_token_ref", None)
+    raw["credentials"] = credentials
+
+    try:
+        ClientConfig.model_validate(raw)
+    except ValidationError as exc:
+        print(f"配置校验失败：{config_path}", file=sys.stderr)
+        for error in exc.errors():
+            print(
+                f"  {'.'.join(str(part) for part in error['loc'])}: {error['msg']}", file=sys.stderr
+            )
+        return 2
+
+    text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False)
+    _write_private(config_path, text)
+    token_path.unlink(missing_ok=True)
+    print(
+        json.dumps(
+            {"ok": True, "config": str(config_path), "token_store": "inline"},
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _install_mcp(args: argparse.Namespace) -> int:
+    home = (args.home or Path(os.environ.get("HOME", "~"))).expanduser()
+    result: InstallResult = install_mcp(
+        home=home,
+        prefix=args.prefix.expanduser(),
+        binary=args.binary.expanduser(),
+        config=args.config.expanduser(),
+        explicit_target=args.target,
+        explicit_config=args.mcp_config,
+        env_config=os.environ.get("COGLINK_MCP_CONFIG"),
+        unknown_dirs=find_unknown_client_dirs(home),
+    )
+    emit_result(result, args.result_dir.expanduser())
+    for warning in result.warnings:
+        print(f"install-mcp: {warning}", file=sys.stderr)
+    return 2 if result.status == "failed" else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    # 不接受命令行明文 token；错误信息里也不回显它。
+    if any(item == "--token" or item.startswith("--token=") for item in arguments):
+        print(
+            "不接受命令行明文 token；请使用 coglink-client init --token-file <path>",
+            file=sys.stderr,
+        )
+        return 2
+    args = build_parser().parse_args(arguments)
+    if args.command == "init":
+        return _init(args)
+    if args.command == "install-mcp":
+        return _install_mcp(args)
+
+    try:
+        loaded = load_client_layers(args.config)
     except ConfigError as exc:
         print(f"配置无效：{args.config}", file=sys.stderr)
         for field, reason in exc.errors:
             print(f"  {field}: {reason}", file=sys.stderr)
         return 2
+    config = loaded.config
 
     configure_logging(
         component="client",
