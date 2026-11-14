@@ -1844,3 +1844,23 @@ R3 §2 原文；用例在 `tests/contract/test_admin_kb_r3_debts.py`：
 3. **验证**：wheel 产物内实际存在 `coglink/migrations/<五个库>/...`；把 wheel 装到临时
    目录后从该目录导入，`resource_root()` 命中包内资源，`Database(...).migrate()` 返回
    `schema_version=2`（`center_admin`），不依赖仓库位置。
+
+## 三十七、R5-P5-PKG-03/04：edge / client 的 onefile 产物
+
+1. **依赖变化（注 5 登记的例外）**：`pyinstaller>=6.22.3` 只进
+   `[dependency-groups].dev`，不进 `[project].dependencies`。理由是它只在
+   `tools/build.py` 里被调用（构建期），运行时不 import。`09` §四「仅 edge 用
+   PyInstaller」的例外按 `R5-P5.md` 注 5 扩大为 **edge + client**：client 要交付
+   一个不要求目标机装 Python 的可执行文件，与 edge 是同一个交付形态。
+2. **构建口径**：两个 target 都用 `--onefile`，`--add-data migrations:migrations`
+   把仓库根的五个迁移库带到解包根；`common/resources.py` 的四态判定未改，打包形态
+   自然命中第二优先级 `sys._MEIPASS`。
+3. **可重复性**：同一 commit 产出同名文件与同一份 `dist/manifest.json`，但 onefile
+   的字节不承诺一致（自解压头与 C 扩展的构建期信息），因此清单固定写
+   `reproducible: false`（`R5-P5.md` §3、`12` §9.7）。
+4. **验证**：打包后 `coglink-edge enroll` 对假 center 成功并写出 0600 的
+   `device.json`；`coglink-client mcp` 真启动并列出 17 个工具，启动期
+   `tasks.db` 迁移成功（证明 `resource_root()` 命中的是 `_MEIPASS/migrations`）；
+   `ldd` 无 `libpython3.12`；两个产物对 `device_secret` / `client_token` 与测试
+   secret 值均 0 命中。
+
