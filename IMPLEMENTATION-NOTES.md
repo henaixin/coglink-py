@@ -1674,3 +1674,116 @@ HTML 转换只保留标题/段落/列表的纯文本结构，不还原表格、�
 4. **`sync_download` 的索引重建是「切换镜像后全量重建」**，不是与镜像同一事务的
    原子切换；镜像本身仍由 `MirrorStore` 的暂存 + rename 保证原子。重建失败不回滚镜像，
    下次 `kb_reindex` 会重建。
+
+## 三十四、R4-P4 / P4-03、P4-04：任务页面与 Admin KB API
+
+### 34.1 P4-03 任务列表/详情页
+
+1. **页面入口不进 `routes.py`**（`specs/R4-P4.md` 注 2）：`GET /admin` 302 到
+   `/admin/tasks`，另有 `GET /admin/tasks` 与 `GET /admin/tasks/{task_id}` 两条渲染路由。
+   页面路径常量只出现在 `center/admin/pages.py` 与测试里。
+2. **数据只从 Admin API 拿**：页面模块不含 SQL、不 import 数据库层；每次取数通过
+   `httpx.ASGITransport` 对同进程的 `/api/v1/admin/tasks*` 发一次真实 ASGI 请求，并写
+   一行 `管理页面取数` 日志（`path` / `status`）。ADMIN-010 的两条证据因此都可复现：
+   源码 grep 无数据库痕迹，请求日志只出现 `/api/v1/admin/*`。
+3. **没有模板引擎、没有新依赖**：HTML 全手写；唯一的动态插值出口是 `_e()`，
+   内部 `html.escape(..., quote=True)`。任务 `action` / `device_id` 等自由文本一律转义
+   （SEC-008）。
+4. **未知结果页**：`status` 为 `timeout_unknown` / `timeout_not_started` 或
+   `outcome=unknown` 时显示「命令可能已执行」，不渲染任何操作按钮；页面与代码里都不出现
+   「重试」，也不存在 `/retry` 路由（ADMIN-007）。
+5. **页面不展示自由文本正文**：详情只显示结构化字段、错误 `code` / `retryable`、
+   输出摘要（`md5` / `size`）与事件类型；不把 `hint`、错误 `message`、任务输出正文
+   拼进 HTML，既减少敏感信息面，也避免任意文本里出现「重试」字样。
+
+### 34.2 P4-04 Admin KB API 的 19 条路由
+
+19 条全部来自 `protocol.routes._ADMIN_KB_ROUTES`，本批只把字面量提成命名常量，路径与
+方法未增删：
+
+| 类别 | 方法与路径 |
+|---|---|
+| 版本 | `GET /api/v1/admin/kb/releases`、`GET .../releases/{version}`、`GET .../releases/{version}/diff?from=`、`POST .../releases` |
+| 文档 | `GET .../documents?version=`、`GET .../documents/{path:path}?version=`、`GET .../search?q=&scope=` |
+| 草稿 | `GET .../draft`、`GET / PUT / DELETE .../draft/files/{path:path}` |
+| 提交 | `GET .../submissions`、`GET .../submissions/{id}`、`POST .../submissions/{id}/review`、`POST .../submissions/{id}/apply-to-draft` |
+| 节点 | `GET .../nodes`、`POST .../nodes`、`GET .../nodes/{node_id}`、`DELETE .../nodes/{node_id}` |
+
+**角色矩阵**（注 9，服务端判定；403 由 `AdminGate` 先写审计再抛）：
+
+| 操作 | viewer | operator | admin |
+|---|---|---|---|
+| releases / documents / search / submissions / nodes 只读 | 200 | 200 | 200 |
+| `GET draft` / `GET draft/files` | 403 | 200 | 200 |
+| `PUT / DELETE draft/files`（改草稿） | 403 | 403 | 200 |
+| `POST releases`（发布） | 403 | **403** | 201 |
+| `review` / `apply-to-draft` | 403 | 200 | 200 |
+| `POST / DELETE nodes` | 403 | 403 | 201 / 200 |
+
+**实现取舍**：
+
+1. **业务全部委托 R3 服务**：版本/草稿/提交/分发沿用 `ReleaseService`、
+   `DraftService`、`SubmissionService`、`NodeSyncService`；管理面只新增聚合读
+   （版本列表、文档列表、跨节点提交列表、节点列表）与节点身份管理。
+2. **发布幂等**：`POST releases` 支持 `Idempotency-Key`，复用 `admin_idempotency`；
+   同键同体重放首次响应，同键不同体返回 `E_IDEMPOTENCY_CONFLICT`。
+3. **审计**：写操作成功与业务失败都写 `admin_audit`，动作名为
+   `admin.kb.draft.put|delete`、`admin.kb.release`、`admin.kb.submission.review|apply`、
+   `admin.kb.node.create|disable`；`detail_json` 至少含 `reason`、`target`、
+   `source_ip`、`request_id`，发布额外记 `version`、`summary`、`file_count`。
+   审计不写草稿正文、不写 `client_token`。
+4. **建节点双 id 一致**（R3 401 的根因）：`POST /nodes` 只生成**一个** `node_id`，
+   先写 `forward.principal(role='client', entity_id=node_id)`，再写
+   `knowledge.kb_node(node_id=node_id)`；两个库没有共享事务，knowledge 写失败时把刚写
+   的 principal 置 `enabled=0` 作补偿。明文 `client_token` 只在 201 响应里出现一次，
+   `principal.secret_hash` 存 argon2id 加盐哈希。
+5. **禁用节点**：`DELETE /nodes/{node_id}` 同时置 `principal.enabled=0` 与
+   `kb_node.enabled=0`，并断开该节点现有 WS 连接；任一库写失败时恢复 forward 侧。
+6. **读接口边界**：`documents` 默认取最新发布版本；`search` 的 `scope=release|draft`
+   只返回路径、命中次数与片段，不返回整篇正文；`submissions` 默认 `status=pending`
+   （`04` §7.3），`pending_total` 照 R3 口径统计全局 pending 数。
+7. **脱敏/转义位置**：Admin KB 响应不回显任何 secret/hash；节点列表与详情不查询
+   `secret_hash`；审计出口走 `AdminAudit.record` 的 `sanitize`（按名 + 按值）；
+   页面出口走 `pages._e()` 的 `html.escape`。
+
+### 34.3 R3 §4.3 承接项，已复跑
+
+`specs/R3-P3.md` §4.1 登记的三组「HTTP 契约面留 P4」，本轮用真 HTTP 复跑，判据沿用
+R3 §2 原文；用例在 `tests/contract/test_admin_kb_r3_debts.py`：
+
+| R3 判据 | 本轮 HTTP 用例 | 结果 |
+|---|---|---|
+| KB-001 | `test_kb_001_http_first_release_has_complete_manifest` | 通过 |
+| KB-002 | `test_kb_002_http_continuous_releases_do_not_skip_or_reuse` | 通过 |
+| KB-004 / PUB-002 | `test_kb_004_and_pub_002_http_failed_release_leaves_no_partial_version` | 通过 |
+| KB-005 | `test_kb_005_http_base_conflict` | 通过 |
+| PUB-001 | `test_pub_001_http_publish_creates_version_and_clears_draft` | 通过 |
+| PUB-003 | `test_pub_003_http_publish_is_a_consistent_snapshot` | 通过 |
+| SUB-004 | `test_sub_004_http_pending_cannot_be_applied` | 通过 |
+| SUB-005 | `test_sub_005_http_accepted_cannot_be_rejected` | 通过 |
+| SUB-006 | `test_sub_006_http_overlong_review_comment_is_rejected` | 通过 |
+| SUB-007 | `test_sub_007_http_stale_draft_revision_conflicts` | 通过 |
+| SUB-008 后半句 | `test_sub_008_publish_only_via_admin_release` | 通过 |
+| P3-06 HTTP 面 | `test_p3_06_admin_nodes_http_face`、`test_p3_06_admin_nodes_hides_token` | 通过 |
+
+- **SUB-008**：`POST /api/v1/admin/kb/releases` 存在且可发布；`POST /api/v1/kb/publish`
+  与任何其它 `publish` 路由都不存在。
+- **P3-06**：先用节点自己的 `client_token` 走 `current → bundle → applied`，再从
+  `GET /api/v1/admin/kb/nodes` 读到同一个 `applied_version`，证明管理面看到的是真实
+  下载/applied 链的结果，不是另算一份。
+
+### 34.4 本批验收映射与测试输出
+
+| 验收项 | 用例 |
+|---|---|
+| ADMIN-003 | `test_admin_kb_api.py::test_admin_003_operator_cannot_publish` |
+| ADMIN-004 | `test_admin_kb_api.py::test_admin_004_admin_publish_succeeds_and_audits` |
+| ADMIN-007 | `test_admin_pages.py::test_admin_007_unknown_task_is_marked_without_retry` |
+| ADMIN-010 | `test_admin_pages.py::test_admin_010_page_module_has_no_database_access`、`test_admin_010_data_requests_only_hit_admin_api` |
+| ADMIN-012 | `test_admin_kb_api.py::test_admin_012_review_draft_publish_closed_loop` |
+| SEC-008（页面） | `test_admin_pages.py::test_sec_008_task_fields_are_escaped` |
+
+统一环境：`TMPDIR=$PWD/.review-tmp/r4 .venv/bin/python -m pytest -q ...`。
+本批三个文件的输出：`28 passed in 36.54s`；全量回归：`1409 passed, 3 warnings in 593.23s`。
+`ruff check .` / `ruff format --check .` / `mypy src` 均全绿（`Success: no issues found in
+84 source files`）。
