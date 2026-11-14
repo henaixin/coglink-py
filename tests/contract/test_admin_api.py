@@ -100,6 +100,47 @@ def _task_ids(payload: object) -> list[str]:
     return [str(task["task_id"]) for task in tasks]
 
 
+# ------------------------------------------------------------------ ADMIN-001
+
+
+def test_admin_001(center: TestClient, forward_db: Path) -> None:
+    """未登录访问页面跳登录，不返回业务数据；登录页本身可访问。"""
+    _insert_task(forward_db, task_id="t-unauth-secret", action="secret-action")
+
+    for path in ("/admin", "/admin/tasks", "/admin/tasks/t-unauth-secret"):
+        response = center.get(path, follow_redirects=False)
+        assert response.status_code == 302, (path, response.text)
+        location = response.headers["location"]
+        assert location.startswith("/admin/login?next="), (path, location)
+        assert "t-unauth-secret" not in response.text
+        assert "secret-action" not in response.text
+
+    login = center.get("/admin/login")
+    assert login.status_code == 200, login.text
+    assert "登录" in login.text
+    assert 'name="password"' in login.text
+    assert "secret-action" not in login.text
+
+
+def test_admin_001_login_form_starts_cookie_session(https_center: TestClient) -> None:
+    """登录页表单真实走 cookie 会话：POST 后 `/me` 可用，回跳目标受限在 `/admin`。"""
+    response = https_center.post(
+        "/admin/login",
+        data={
+            "username": "root",
+            "password": "correct-horse-battery-staple",
+            "next": "/admin/tasks",
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 303, response.text
+    assert response.headers["location"] == "/admin/tasks"
+
+    me = https_center.get("/api/v1/admin/me")
+    assert me.status_code == 200, me.text
+    assert me.json()["role"] == "admin"
+
+
 @pytest.fixture
 def write_forward(forward_db: Path) -> Iterator[Callable[..., int]]:
     def write(sql: str, params: tuple[object, ...] = ()) -> int:
@@ -249,6 +290,25 @@ def test_admin_006_rejects_bad_filter(
     assert field in body["error"]["message"]
 
 
+def test_admin_006_only_frozen_task_query_params(center: TestClient) -> None:
+    """M-8：`04` §7.2 只定义这一组参数；别名不得出现在 OpenAPI。"""
+    schema = center.get("/openapi.json").json()
+    parameters = schema["paths"][TASKS_PATH]["get"]["parameters"]
+    names = {parameter["name"] for parameter in parameters}
+
+    assert names == {
+        "limit",
+        "cursor",
+        "task_id",
+        "device_id",
+        "action",
+        "status",
+        "code",
+        "since",
+        "until",
+    }
+
+
 # ------------------------------------------------------------------ ADMIN-009
 
 
@@ -365,6 +425,55 @@ def test_admin_014(center: TestClient, admin_headers: dict[str, str]) -> None:
         response = center.get(TASKS_PATH, headers=admin_headers, params=params)
         assert response.status_code == 400, (params, response.text)
         assert response.json()["error"]["code"] == "E_INVALID_PARAMS"
+
+
+# ------------------------------------------------------------------ SEC-009
+
+
+def _oversized_body() -> bytes:
+    return b'{"reason":"' + b"x" * (1024 * 1024 + 32) + b'"}'
+
+
+def _oversized_stream() -> Iterator[bytes]:
+    yield b"x" * (600 * 1024)
+    yield b"x" * (600 * 1024)
+
+
+def test_sec_009_oversized_body_is_413(
+    small_body_center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """SEC-009：超过 `max_body_mb` 返回 413 + 统一错误体，不进入业务。"""
+    response = small_body_center.post(
+        CANCEL_PATH.format(task_id="t-oversized"),
+        headers=admin_headers,
+        content=_oversized_body(),
+    )
+    assert response.status_code == 413, response.text
+    error = response.json()["error"]
+    assert error["code"] == "E_PAYLOAD_TOO_LARGE"
+    assert error["retryable"] is False
+    assert response.headers.get("X-Request-ID")
+
+    chunked = small_body_center.post(
+        CANCEL_PATH.format(task_id="t-oversized"),
+        headers=admin_headers,
+        content=_oversized_stream(),
+    )
+    assert chunked.status_code == 413, chunked.text
+    assert chunked.json()["error"]["code"] == "E_PAYLOAD_TOO_LARGE"
+
+
+def test_sec_009_small_body_still_reaches_business(
+    small_body_center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """上限只拦超限体；正常大小的请求照常进入业务（这里是 404 任务不存在）。"""
+    response = small_body_center.post(
+        CANCEL_PATH.format(task_id="t-missing"),
+        headers=admin_headers,
+        content=b'{"reason":"x"}',
+    )
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["code"] == "E_NOT_FOUND"
 
 
 # ------------------------------------------------------------------ ADMIN-015

@@ -14,18 +14,23 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from coglink.common.errors import CogLinkError, error_body, http_status
 from coglink.common.request_id import REQUEST_ID_HEADER, coerce_request_id
 from coglink.protocol.errors import ErrorCode, ErrorSource
 
 __all__ = [
+    "BODY_TOO_LARGE_MESSAGE",
+    "BodyLimitMiddleware",
     "JSON_OBJECT_REQUIRED",
     "error_response",
+    "install_body_limit_middleware",
     "json_response",
     "params_error",
     "read_json_object",
@@ -34,6 +39,9 @@ __all__ = [
 
 #: `05` §六：请求/响应都是 `application/json`，body 必须是 JSON 对象。
 JSON_OBJECT_REQUIRED = "请求体必须是 JSON 对象"
+
+#: `10` SEC-009：超过 `server.max_body_mb` 返回 413。
+BODY_TOO_LARGE_MESSAGE = "请求体超过上限"
 
 
 def request_id_of(request: Request) -> str:
@@ -55,6 +63,85 @@ def error_response(error: CogLinkError, *, request_id: str) -> JSONResponse:
     """把业务异常压成对外错误体；`source` 固定为 `center`（只有 center 会这样回包）。"""
     body = error_body(error.to_object(source=ErrorSource.CENTER, request_id=request_id))
     return json_response(body, status_code=http_status(error.code), request_id=request_id)
+
+
+def _declared_length(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+class BodyLimitMiddleware:
+    """`SEC-009`：在进入业务前挡住超大请求，返回统一错误体的 413。
+
+    两层判定：
+
+    1. `Content-Length` 已声明超限 → 直接拒绝，不读 body；
+    2. 分块传输（没有 `Content-Length`）→ 包一层 `receive` 计数，超限后停止向
+       下游继续供体，并在下游响应开始时用 413 替换。两层都不把超限内容留在内存里。
+    """
+
+    def __init__(self, app: ASGIApp, *, max_bytes: int) -> None:
+        self._app = app
+        self._max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        declared = _declared_length(Headers(scope=scope).get("content-length"))
+        if declared is not None and declared > self._max_bytes:
+            await self._reject(scope, receive, send)
+            return
+
+        total = 0
+        too_large = False
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal total, too_large
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body", b""))
+                if total > self._max_bytes:
+                    too_large = True
+                    # 不再把后续块交给下游，避免无界缓冲。
+                    return {"type": "http.request", "body": b"", "more_body": False}
+            return message
+
+        async def limited_send(message: Message) -> None:
+            nonlocal response_started
+            if too_large:
+                if not response_started:
+                    response_started = True
+                    await self._reject(scope, receive, send)
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        await self._app(scope, limited_receive, limited_send)
+
+    async def _reject(self, scope: Scope, receive: Receive, send: Send) -> None:
+        response = error_response(
+            CogLinkError(
+                ErrorCode.E_PAYLOAD_TOO_LARGE,
+                BODY_TOO_LARGE_MESSAGE,
+                hint=f"请求体不得超过 {self._max_bytes // (1024 * 1024)} MiB",
+            ),
+            request_id=request_id_of(Request(scope)),
+        )
+        await response(scope, receive, send)
+
+
+def install_body_limit_middleware(app: FastAPI, *, max_bytes: int) -> None:
+    """挂唯一的请求体上限中间件（`server.max_body_mb` 的唯一读取点）。"""
+    app.add_middleware(BodyLimitMiddleware, max_bytes=max_bytes)
 
 
 def _invalid_params(message: str, *, field: str | None = None) -> CogLinkError:

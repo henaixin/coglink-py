@@ -36,7 +36,12 @@ from coglink.center.forward.hub import ForwardHub
 from coglink.center.forward.tasks import TaskManager
 from coglink.center.forward.watchdog import Watchdog
 from coglink.center.forward.ws import build_router
-from coglink.center.http import error_response, params_error, request_id_of
+from coglink.center.http import (
+    error_response,
+    install_body_limit_middleware,
+    params_error,
+    request_id_of,
+)
 from coglink.center.knowledge.api import build_kb_router
 from coglink.center.openapi import install_openapi
 from coglink.center.runtime import CenterRuntime
@@ -163,6 +168,9 @@ def create_app(config: CenterConfig) -> FastAPI:
     install_csrf_middleware(
         app, sessions=sessions, signer=signer, header_name=config.security.csrf_header
     )
+
+    # P4-02/SEC-009：请求体上限。最后挂载 → 最外层，先于 CSRF 读表单之前挡住超大请求。
+    install_body_limit_middleware(app, max_bytes=config.server.max_body_mb * 1024 * 1024)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_failure(request: Request, exc: RequestValidationError) -> JSONResponse:
