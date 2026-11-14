@@ -839,3 +839,75 @@ def test_devices_bad_cursor_is_400(center: TestClient, admin_headers: dict[str, 
         response = center.get(DEVICES_PATH, headers=admin_headers, params={"cursor": cursor})
         assert response.status_code == 400, (cursor, response.text)
         assert response.json()["error"]["code"] == "E_INVALID_PARAMS"
+
+
+# ------------------------------------------------------------------ ADMIN-011
+
+#: `protocol.routes.HTTP_ROUTES` 里登记、但 R4 明确不挂的条目。
+#:
+#: - `GET /api/v1/admin/edge/devices`：注 7 把设备清单唯一端点定在
+#:   `GET /api/v1/admin/devices`，不允许再开第二个清单面；
+#: - 其余五个（enroll-token 批次 CRUD、enroll-events、禁用设备）不属于
+#:   P4-01~P4-08 任一工作包，本轮保持「已登记未挂载」，与 R3 §4.1 的 19 条
+#:   KB 路由当时的状态同性质。
+#: 这不是放水：下面的 `documented - frozen` 必须为空，任何多出来的路由都会红。
+_OPENAPI_DEFERRED: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/api/v1/admin/edge/devices"),
+        ("DELETE", "/api/v1/admin/edge/devices/{}"),
+        ("GET", "/api/v1/admin/edge/enroll-tokens"),
+        ("POST", "/api/v1/admin/edge/enroll-tokens"),
+        ("DELETE", "/api/v1/admin/edge/enroll-tokens/{}"),
+        ("GET", "/api/v1/admin/edge/enroll-events"),
+    }
+)
+
+
+def _route_shape(path: str) -> str:
+    """路径参数名可以不同（`{id}` vs `{submission_id}`），比对时统一成 `{}`。"""
+    import re
+
+    return re.sub(r"\{[^}]+\}", "{}", path)
+
+
+def test_admin_011(center: TestClient) -> None:
+    """ADMIN-011：`/openapi.json` 可解析，且路由与真实注册表逐条一致。"""
+    response = center.get("/openapi.json")
+    assert response.status_code == 200, response.text
+    schema = response.json()
+
+    assert isinstance(schema, dict)
+    assert str(schema.get("openapi", "")).startswith("3.1")
+    assert schema["info"]["title"] == "coglink-center"
+    paths = schema["paths"]
+    assert isinstance(paths, dict)
+
+    documented: set[tuple[str, str]] = {
+        (method.upper(), _route_shape(path))
+        for path, operations in paths.items()
+        if path.startswith("/api/")
+        for method in operations
+    }
+    from coglink.protocol.routes import HTTP_ROUTES
+
+    frozen: set[tuple[str, str]] = {
+        (route.method.value, _route_shape(route.path)) for route in HTTP_ROUTES
+    }
+
+    # 多出来的 API 路由 = 绕过冻结路由表的私货；少掉的必须正是上面登记的延迟项。
+    assert documented - frozen == set()
+    assert frozen - documented == set(_OPENAPI_DEFERRED)
+
+    # 文档由 `app.openapi()` 生成，而不是手抄：两者必须逐字节同构。
+    assert schema == center.app.openapi()
+
+    # 本批新增的 19 条 Admin KB 路由必须逐条可发现。
+    documented_paths = {_route_shape(path) for path in paths}
+    for path in (
+        "/api/v1/admin/kb/releases",
+        "/api/v1/admin/kb/documents/{}",
+        "/api/v1/admin/kb/draft/files/{}",
+        "/api/v1/admin/kb/submissions/{}",
+        "/api/v1/admin/kb/nodes/{}",
+    ):
+        assert path in documented_paths, path

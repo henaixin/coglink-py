@@ -2,7 +2,7 @@
 
 本轮挂两个 WS 端点、`POST /api/v1/edge/enroll` 与三个 Admin 设备身份端点
 （`reset`/`restore`/`purge`）。其余 `/api/v1/*` 与 `/admin` 按轮次逐步接入；
-`/openapi.json`、`/docs` 属 R4（`specs/R1-P0P1.md` §3），这里显式关掉，避免多出契约外的路由。
+`/openapi.json` 由 P4-07 从真实路由生成，`/docs` 仍未开放。
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from coglink.center.forward.watchdog import Watchdog
 from coglink.center.forward.ws import build_router
 from coglink.center.http import error_response, params_error, request_id_of
 from coglink.center.knowledge.api import build_kb_router
+from coglink.center.openapi import install_openapi
 from coglink.center.runtime import CenterRuntime
 from coglink.common.config import CenterConfig
 from coglink.common.log import bind_context
@@ -134,6 +135,9 @@ def create_app(config: CenterConfig) -> FastAPI:
         redoc_url=None,
         lifespan=lifespan,
     )
+
+    # P4-07：文档从真实路由与模型生成，不手写（ADMIN-011）。
+    install_openapi(app)
 
     @app.middleware("http")
     async def _bind_request_id(
