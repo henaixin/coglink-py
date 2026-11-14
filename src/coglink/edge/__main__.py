@@ -326,7 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     enroll.add_argument(
         "--token",
         default=None,
-        help="注册令牌明文；不传则读构建期注入的 COGLINK_EDGE_TOKEN",
+        help="注册令牌明文；不传则读构建期内置令牌",
     )
     enroll.add_argument("--center", default=None, help="center 基址（默认取 center.enroll_url）")
     enroll.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")

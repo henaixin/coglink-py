@@ -9,8 +9,10 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import stat
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -169,6 +171,52 @@ def test_packaging_sources_do_not_invent_error_codes() -> None:
     for path in (ROOT / "tools" / "build.py", ROOT / "ops" / "packaging" / "install.sh"):
         found.update(pattern.findall(path.read_text(encoding="utf-8")))
     assert found <= REGISTERED_ERROR_CODES, sorted(found - REGISTERED_ERROR_CODES)
+
+
+def test_edge_token_injection_only_lives_in_binary(
+    build_module: ModuleType,
+    fake_binary: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5-04：令牌只在构建期临时文件与二进制里，交付文本面零命中。"""
+    token = "edge-token-build-only-4f8a2c"
+    dist = tmp_path / "dist"
+    build = tmp_path / "build"
+    monkeypatch.setattr(build_module, "DIST", dist)
+    monkeypatch.setattr(build_module, "BUILD", build)
+
+    seen: dict[str, object] = {}
+
+    def fake_pyinstaller(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        for index, item in enumerate(command):
+            if item != "--add-data":
+                continue
+            source = Path(command[index + 1].split(os.pathsep, 1)[0])
+            if source.name == build_module.EDGE_TOKEN_FILENAME:
+                seen["path"] = source
+                seen["content"] = source.read_text(encoding="utf-8")
+        artifact = dist / "coglink-edge"
+        artifact.write_bytes(b"\x7fELF\x00" + token.encode("utf-8"))
+        artifact.chmod(0o755)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(build_module.subprocess, "run", fake_pyinstaller)
+        artifact = build_module.build_one("edge", edge_token=token)
+
+    staged = seen["path"]
+    assert isinstance(staged, Path)
+    assert seen["content"] == token
+    assert not staged.exists(), "构建结束后临时令牌文件必须删除"
+    assert token.encode() in artifact.read_bytes(), "令牌应被打进二进制"
+
+    package = build_module.assemble_package("edge", artifact, dist=dist)
+    assert not (package / build_module.EDGE_TOKEN_FILENAME).exists()
+    for path in package.rglob("*"):
+        if path.is_file() and path.suffix in {".json", ".txt", ".yaml", ".yml", ".sh", ".md"}:
+            assert token.encode() not in path.read_bytes(), path
+
 
 
 def test_assemble_is_idempotent(

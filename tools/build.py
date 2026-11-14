@@ -20,6 +20,8 @@ C 扩展的构建期路径等），因此包内 `manifest.json` 固定写 `repro
     .venv/bin/python tools/build.py              # 两个产物都打并组装
     .venv/bin/python tools/build.py --only edge  # 只打 edge
     .venv/bin/python tools/build.py --assemble-only  # 跳过 PyInstaller，用 dist/ 已有二进制组装
+    COGLINK_EDGE_TOKEN=<token> .venv/bin/python tools/build.py --only edge
+    .venv/bin/python tools/build.py --only edge --edge-token <token>
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from pathlib import Path
 from typing import Final
 
 from coglink import __version__
+from coglink.edge.bundled import EDGE_TOKEN_FILENAME
 
 ROOT: Final = Path(__file__).resolve().parents[1]
 SRC: Final = ROOT / "src"
@@ -434,8 +437,12 @@ def _write_zip(package: Path) -> tuple[Path, Path]:
     return archive, sidecar
 
 
-def build_one(target: str) -> Path:
-    """跑一次 PyInstaller，返回产物路径。构建日志留在 `build/<name>.log`。"""
+def build_one(target: str, *, edge_token: str | None = None) -> Path:
+    """跑一次 PyInstaller，返回产物路径。构建日志留在 `build/<name>.log`。
+
+    `edge` 的 `edge_token` 只作为构建期临时资源注入：写入 `BUILD/edge_token.txt`，
+    通过 `--add-data` 打进 onefile，构建结束立即删除；它不会进入任何交付文本文件。
+    """
     name = BINARY_NAMES[target]
     entry = ROOT / TARGETS[target]
     if not entry.is_file():
@@ -444,6 +451,12 @@ def build_one(target: str) -> Path:
     DIST.mkdir(parents=True, exist_ok=True)
     BUILD.mkdir(parents=True, exist_ok=True)
     log_path = BUILD / f"{name}.log"
+
+    staged_token: Path | None = None
+    if target == "edge" and edge_token:
+        staged_token = BUILD / EDGE_TOKEN_FILENAME
+        staged_token.write_text(edge_token, encoding="utf-8")
+        staged_token.chmod(0o600)
 
     command = [
         sys.executable,
@@ -466,13 +479,17 @@ def build_one(target: str) -> Path:
         # `migrations`，`resource_root()` 的 `_MEIPASS` 分支返回的就是解包根。
         "--add-data",
         f"{MIGRATIONS}{os.pathsep}migrations",
-        "--log-level",
-        "WARN",
-        str(entry),
     ]
+    if staged_token is not None:
+        command.extend(["--add-data", f"{staged_token}{os.pathsep}."])
+    command.extend(["--log-level", "WARN", str(entry)])
 
     print(f"[build] {' '.join(command)}", flush=True)
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    try:
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    finally:
+        if staged_token is not None:
+            staged_token.unlink(missing_ok=True)
     log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
     if result.returncode != 0:
         sys.stderr.write(result.stdout)
@@ -521,9 +538,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="跳过 PyInstaller，用 dist/ 里已有的二进制组装包目录与 zip",
     )
+    parser.add_argument(
+        "--edge-token",
+        default=None,
+        help="构建期注入 coglink-edge 的注册令牌（默认读 COGLINK_EDGE_TOKEN）",
+    )
     args = parser.parse_args(argv)
 
     targets = args.only or list(ASSEMBLY_TARGETS)
+    edge_token = args.edge_token or os.environ.get("COGLINK_EDGE_TOKEN") or None
     artifacts: list[dict[str, object]] = []
 
     for target in targets:
@@ -536,7 +559,11 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
             continue
-        path = DIST / BINARY_NAMES[target] if args.assemble_only else build_one(target)
+        path = (
+            DIST / BINARY_NAMES[target]
+            if args.assemble_only
+            else build_one(target, edge_token=edge_token if target == "edge" else None)
+        )
         if not path.is_file():
             raise SystemExit(f"找不到已有产物：{path}（先跑一次完整构建）")
         size = path.stat().st_size
