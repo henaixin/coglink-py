@@ -30,6 +30,7 @@ from coglink.protocol.errors import ErrorCode
 logger = get_logger(__name__)
 
 __all__ = [
+    "ACTION_AUDIT_QUERY",
     "ACTION_CONNECTION_CLOSE",
     "ACTION_KB_APPLY",
     "ACTION_KB_DRAFT_DELETE",
@@ -50,6 +51,7 @@ __all__ = [
     "IdempotencyStore",
     "IDEMPOTENCY_HEADER",
     "REQUEST_HASH_LENGTH",
+    "RESOURCE_ADMIN_AUDIT",
     "RESOURCE_ADMIN_CONNECTION",
     "RESOURCE_ADMIN_SESSION",
     "RESOURCE_ADMIN_TASK",
@@ -72,6 +74,8 @@ ACTION_LOGIN_FAILED = "auth.login.failed"
 ACTION_LOGOUT = "auth.logout"
 ACTION_TOKEN_CREATE = "admin.token.create"
 ACTION_TOKEN_REVOKE = "admin.token.revoke"
+#: 审计查询自身也要留痕（注 10 的必写场景）。
+ACTION_AUDIT_QUERY = "admin.audit.query"
 
 #: P4-02 的任务取消与连接断开。两者都是 operator 可调、必须留痕的写操作。
 ACTION_TASK_CANCEL = "admin.task.cancel"
@@ -96,6 +100,7 @@ RESOURCE_KB_DRAFT = "kb_draft"
 RESOURCE_KB_RELEASE = "kb_release"
 RESOURCE_KB_SUBMISSION = "kb_submission"
 RESOURCE_KB_NODE = "kb_node"
+RESOURCE_ADMIN_AUDIT = "admin_audit"
 
 #: `04` §7.5 写接口支持 `Idempotency-Key`（头名按 RFC 惯例，文档只给了名字没给大小写变体）。
 IDEMPOTENCY_HEADER = "Idempotency-Key"

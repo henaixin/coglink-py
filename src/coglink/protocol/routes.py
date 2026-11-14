@@ -139,7 +139,8 @@ _ADMIN_EDGE_ROUTES: tuple[Route, ...] = (
 )
 
 #: `04` §7.3 管理操作审计
-_ADMIN_AUDIT_ROUTES: tuple[Route, ...] = (Route(HttpMethod.GET, "/api/v1/admin/audit"),)
+ADMIN_AUDIT_PATH = "/api/v1/admin/audit"
+_ADMIN_AUDIT_ROUTES: tuple[Route, ...] = (Route(HttpMethod.GET, ADMIN_AUDIT_PATH),)
 
 #: 全部 HTTP 路由。注册实现在 R2 之后按轮次逐步加，本表先冻结路径。
 HTTP_ROUTES: tuple[Route, ...] = (

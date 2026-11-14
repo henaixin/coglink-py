@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from coglink import __version__
 from coglink.center.admin.api import AdminApiService, build_admin_router
 from coglink.center.admin.audit import AdminAudit, IdempotencyStore
+from coglink.center.admin.audit_api import AuditQueryService, build_audit_router
 from coglink.center.admin.auth import AdminAuthenticator
 from coglink.center.admin.auth_api import build_auth_router
 from coglink.center.admin.csrf import install_csrf_middleware
@@ -110,6 +111,7 @@ def create_app(config: CenterConfig) -> FastAPI:
         registry=runtime.registry,
         config=config.knowledge,
     )
+    audit_query = AuditQueryService(runtime.admin_writer, audit)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -189,6 +191,8 @@ def create_app(config: CenterConfig) -> FastAPI:
     app.include_router(build_pages_router())
     # P4-04：`04` §7.3 KB 段的 19 条管理路由（全部来自冻结路由表）。
     app.include_router(build_admin_kb_router(admin_gate, admin_kb, idempotency))
+    # P4-06：管理操作审计查询（冻结路由表里已有的 GET /api/v1/admin/audit）。
+    app.include_router(build_audit_router(admin_gate, audit_query))
     # P3-04：7 条 local-client 同步路由，独立用 client_token 鉴权（不碰 admin/edge 入口）。
     app.include_router(
         build_kb_router(
