@@ -1934,3 +1934,58 @@ R3 §2 原文；用例在 `tests/contract/test_admin_kb_r3_debts.py`：
 8. **包内模板**：client 包带 `mcp/` 片段模板（`coglink.mcp.json` / `.toml` /
    `trae-work.snippet.json` / `targets.json`）；安装时由 `install-mcp` 用真实
    绝对路径重写 `share/coglink/mcp/` 下的片段。
+
+
+## 四十、R5 打包（P5-PKG-08）
+
+### 40.1 产物清单
+
+`tools/build.py` 当前产出的交付物（字节数与 sha256 按本机这次构建的实际文件）：
+
+| 文件 | 字节 | sha256 |
+|---|---:|---|
+| `dist/coglink-edge` | 40,924,528 | `ec249c2237e3c8c8ab45743f032fc5b1187f45b35d1620d6e56c7ed2e042f563` |
+| `dist/coglink-client` | 51,109,176 | `b79aa792bceb7de2a535e7770436e84da6c01bb06701475c3edf410dfca6fc2d` |
+| `dist/coglink-edge-1.0.0-linux-x86_64.zip` | 40,493,319 | `22fcdae8cad304c0394d8776999e576b1aef019a1be5b72eff6ccd5416f3f192` |
+| `dist/coglink-client-1.0.0-linux-x86_64.zip` | 50,593,676 | `90f74e6f2430dbeede50c590a015685d8cf1591981c454aa36992692631db668` |
+| `dist/coglink-admin-1.0.0.zip` | 11,337 | `7fd14b107ac59fa7fac7ce2b2c1437ae849ede79dda811f7959f8e5098dce4d6` |
+
+每个 zip 另有同名 `.zip.md5`（MD5 是 `12` §9.6 要求的包内摘要；sha256 只用于本表
+标识构建产物）。`coglink-admin` 是纯 Skill + HTTP 连接配置目录包，没有二进制；
+`coglink-edge` / `coglink-client` 是 PyInstaller onefile 可执行文件。
+
+### 40.2 构建与验证命令
+
+```sh
+# 完整构建：两个 onefile 产物 + 三个包的组装、zip 与 .zip.md5
+.venv/bin/python tools/build.py
+
+# 只打某一侧 / 复用 dist 里已有的二进制重新组装
+.venv/bin/python tools/build.py --only edge
+.venv/bin/python tools/build.py --assemble-only
+
+# P5-PKG-08：对 dist/ 已有产物做真解压、真安装、真注册验证
+.venv/bin/python tools/verify_packages.py
+.venv/bin/python tools/verify_packages.py --only edge --only client
+.venv/bin/python tools/verify_packages.py --json dist/verify-report.json
+```
+
+验证脚本默认在临时目录自起一个真 center（签发 enroll token 后停掉），不依赖
+`172.17.0.1:8080`；也可以 `--center <base> --center-config <path>` 复用已运行的
+center（两者必须指向同一个数据库）。JSON 报告默认写 `dist/verify-report.json`，
+stdout 同时打印按包分组的可读摘要；任一检查失败进程退出码为 1。
+
+### 40.3 已知限制
+
+1. **onefile 不可重复构建**：同一 commit 只保证文件名与 `manifest.json` 清单同源，
+   不保证二进制字节一致（PyInstaller 自解压头、C 扩展构建期信息）；包内
+   `manifest.json` 固定写 `reproducible: false`（`R5-P5.md` §3、`12` §9.7）。
+2. **center 镜像需要 docker**：`ops/packaging/center/Dockerfile` + `compose.yaml`
+   已产出，但本机无 docker/podman，`docker build` 未执行，镜像构建记「未验证」；
+   center 的服务行为用同一份源码在本机真跑来验证。
+3. **systemd 不做注册与自启**：本机无 systemd，安装器一律走 `--no-service`，
+   只装文件与配置；AGT-008 的「服务照装」分句登记为环境缺口（`R5-P5.md` 注 8）。
+4. **admin 包无代码、无 MCP**：只有 Skill、连接配置样例、OpenAPI 与提示词；
+   `--version` 对它不适用，验证脚本明确跳过并记为通过。
+5. **验证脚本不替代真机验收**：Windows/macOS/ARM64、glibc 2.17、无 Python 目标机、
+   真断电与 500 台在线压测仍需真机或专门环境。
