@@ -1,0 +1,38 @@
+# CogLink edge 配置样例（`11` §2.3，落点按 `12` §4.4）
+# 安装位置：/etc/coglink-edge/edge.yaml（root）
+#           ~/.config/coglink-edge/edge.yaml（非 root）
+version: 1
+agent:
+  name: "edge-01"
+  state_dir: "/var/lib/coglink-edge"     # 内含 install_id 与 device.json（均 0600）
+
+center:
+  ws_url: "wss://coglink.example.com/ws/v1/edge"
+  enroll_url: "https://coglink.example.com/api/v1/edge/enroll"
+  tls_verify: true
+  reconnect_min_ms: 1000
+  reconnect_max_ms: 60000
+  register_timeout_seconds: 60
+
+# 没有 credentials 段：设备码与连接密码由首启 enroll 写入 <state_dir>/device.json，
+# 不从配置读取。配置里出现 device_id / device_secret / secret_ref 即启动失败——
+# 否则「只生成一次」会被手工覆盖破坏，也会让明文散落在配置文件里。
+
+runtime:
+  fast_lane: 8
+  slow_lane: 2
+  queue_size: 32
+  max_output_bytes: 1048576
+  heartbeat_interval_ms: 30000
+  default_deadline_ms: 1800000
+
+upgrade:
+  enabled: true
+  releases_dir: "/opt/coglink-edge/releases"
+  current_link: "/opt/coglink-edge/current"
+  previous_link: "/opt/coglink-edge/previous"
+  self_check_seconds: 60
+
+logging:
+  level: "info"
+  dir: "/var/log/coglink-edge"
