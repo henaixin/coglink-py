@@ -88,14 +88,6 @@ _ARCH_ALIASES: Final[dict[str, str]] = {
 }
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def md5_file(path: Path) -> str:
     """`12` §9.6：交付包只用 MD5（32 位小写 hex）。"""
     return hashlib.md5(path.read_bytes()).hexdigest()
@@ -548,16 +540,16 @@ def main(argv: list[str] | None = None) -> int:
         if not path.is_file():
             raise SystemExit(f"找不到已有产物：{path}（先跑一次完整构建）")
         size = path.stat().st_size
-        digest = _sha256(path)
+        digest = md5_file(path)
         artifacts.append(
             {
                 "name": BINARY_NAMES[target],
                 "file": str(path.relative_to(ROOT)),
                 "bytes": size,
-                "sha256": digest,
+                "md5": digest,
             }
         )
-        print(f"[build] {BINARY_NAMES[target]}  {size} bytes  sha256={digest}", flush=True)
+        print(f"[build] {BINARY_NAMES[target]}  {size} bytes  md5={digest}", flush=True)
 
         package = assemble_package(target, path)
         print(f"[build] 包目录：{package.relative_to(ROOT)}", flush=True)

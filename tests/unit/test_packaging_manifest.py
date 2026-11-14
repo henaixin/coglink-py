@@ -134,6 +134,25 @@ def test_checksums_use_only_md5(
     assert "MD5:" not in text
 
 
+def test_global_manifest_uses_only_md5(
+    build_module: ModuleType, fake_binary: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`12` §9.4 / §9.6：全局 `dist/manifest.json` 也只用 32 位小写 MD5。"""
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    artifact = dist / "coglink-edge"
+    artifact.write_bytes(fake_binary.read_bytes())
+    artifact.chmod(0o755)
+    monkeypatch.setattr(build_module, "DIST", dist)
+    monkeypatch.setattr(build_module, "BUILD", tmp_path / "build")
+
+    assert build_module.main(["--only", "edge", "--assemble-only"]) == 0
+    manifest = json.loads((dist / "manifest.json").read_text(encoding="utf-8"))
+    assert "sha256" not in json.dumps(manifest)
+    assert manifest["artifacts"][0]["md5"] == _md5(artifact)
+    assert re.fullmatch(r"[0-9a-f]{32}", manifest["artifacts"][0]["md5"])
+
+
 @pytest.mark.parametrize("target", ["edge", "client", "admin"])
 def test_install_json_only_registers_documented_error_codes(
     build_module: ModuleType, fake_binary: Path, tmp_path: Path, target: str
