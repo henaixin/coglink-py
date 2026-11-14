@@ -210,6 +210,11 @@ def operator_headers() -> dict[str, str]:
 
 
 @pytest.fixture
+def viewer_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {VIEWER_TOKEN}"}
+
+
+@pytest.fixture
 def center(forward_db: Path, admin_db: Path, tmp_path: Path) -> Iterator[TestClient]:
     """起一个真实 app（含 lifespan：迁移 + 单写者），用完关闭。"""
     assert forward_db.exists()
