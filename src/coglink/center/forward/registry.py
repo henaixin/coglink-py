@@ -208,3 +208,25 @@ class ConnectionRegistry:
     def all_sessions(self) -> tuple[Session, ...]:
         with self._lock:
             return tuple(self._sessions.values())
+
+    async def close_session(self, conn_id: str) -> Session | None:
+        """按 `conn_id` 断开一条会话（Admin 的「断开会话」，`04` §6/§7.4）。
+
+        先摘表再 `await`，锁不跨 await；两端都发正常关闭（1000），
+        连接表由各 WS 循环的 finally 自行清理。
+        """
+        with self._lock:
+            session = self._sessions.pop(conn_id, None)
+        if session is None:
+            return None
+        sockets = (session.client_ws, session.edge_ws)
+        seen: set[int] = set()
+        for socket in sockets:
+            if id(socket) in seen:
+                continue
+            seen.add(id(socket))
+            try:
+                await socket.close(code=1000, reason="session_closed")
+            except Exception:  # noqa: BLE001 - 对端可能已断开，断开操作本身仍算成功
+                logger.exception("关闭会话 WS 失败", conn_id=conn_id)
+        return session

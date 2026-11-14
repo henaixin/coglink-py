@@ -65,14 +65,23 @@ _ADMIN_AUTH_ROUTES: tuple[Route, ...] = (
     Route(HttpMethod.DELETE, ADMIN_TOKEN_DETAIL_PATH),
 )
 
-#: `04` §7.2 任务与连接
+#: `04` §7.2 任务与连接。注 4 的 `connections/{id}/close` 是本轮唯一新增路由
+#: （裁定 3「表遗漏的补登记」）；其余路径在 P4-02 前已冻结。
+ADMIN_OVERVIEW_PATH = "/api/v1/admin/overview"
+ADMIN_TASKS_PATH = "/api/v1/admin/tasks"
+ADMIN_TASK_DETAIL_PATH = "/api/v1/admin/tasks/{task_id}"
+ADMIN_TASK_CANCEL_PATH = "/api/v1/admin/tasks/{task_id}/cancel"
+ADMIN_DEVICES_PATH = "/api/v1/admin/devices"
+ADMIN_CONNECTIONS_PATH = "/api/v1/admin/connections"
+ADMIN_CONNECTION_CLOSE_PATH = "/api/v1/admin/connections/{connection_id}/close"
 _ADMIN_TASK_ROUTES: tuple[Route, ...] = (
-    Route(HttpMethod.GET, "/api/v1/admin/overview"),
-    Route(HttpMethod.GET, "/api/v1/admin/tasks"),
-    Route(HttpMethod.GET, "/api/v1/admin/tasks/{task_id}"),
-    Route(HttpMethod.POST, "/api/v1/admin/tasks/{task_id}/cancel"),
-    Route(HttpMethod.GET, "/api/v1/admin/devices"),
-    Route(HttpMethod.GET, "/api/v1/admin/connections"),
+    Route(HttpMethod.GET, ADMIN_OVERVIEW_PATH),
+    Route(HttpMethod.GET, ADMIN_TASKS_PATH),
+    Route(HttpMethod.GET, ADMIN_TASK_DETAIL_PATH),
+    Route(HttpMethod.POST, ADMIN_TASK_CANCEL_PATH),
+    Route(HttpMethod.GET, ADMIN_DEVICES_PATH),
+    Route(HttpMethod.GET, ADMIN_CONNECTIONS_PATH),
+    Route(HttpMethod.POST, ADMIN_CONNECTION_CLOSE_PATH),
 )
 
 #: `04` §7.3 知识库维护与分布
@@ -114,10 +123,6 @@ _ADMIN_EDGE_ROUTES: tuple[Route, ...] = (
     Route(HttpMethod.GET, "/api/v1/admin/edge/enroll-events"),
     Route(HttpMethod.DELETE, "/api/v1/admin/edge/devices/{device_id}"),
 )
-
-#: `04` §7.3 任务查询（P2-08 的两条只读端点）。取消端点属 P4-02，不在此登记。
-ADMIN_TASKS_PATH = "/api/v1/admin/tasks"
-ADMIN_TASK_DETAIL_PATH = "/api/v1/admin/tasks/{task_id}"
 
 #: `04` §7.3 管理操作审计
 _ADMIN_AUDIT_ROUTES: tuple[Route, ...] = (Route(HttpMethod.GET, "/api/v1/admin/audit"),)

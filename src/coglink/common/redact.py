@@ -22,7 +22,7 @@ from typing import Final
 
 from pydantic import SecretStr
 
-__all__ = ["MASK", "is_sensitive_key", "redact", "redact_text", "sanitize"]
+__all__ = ["MASK", "is_sensitive_key", "redact", "redact_text", "redact_values", "sanitize"]
 
 #: 掩码形态。选固定串而不是「保留前 4 位」：前缀本身也可能是凭据的一部分。
 MASK: Final = "******"
@@ -129,3 +129,19 @@ def redact(value: object, *, key: str | None = None) -> object:
 def sanitize(mapping: Mapping[str, object]) -> dict[str, object]:
     """字典级脱敏：键名判敏感、值递归处理。日志字段与错误 `details` 都走这里。"""
     return {str(key): redact(value, key=str(key)) for key, value in mapping.items()}
+
+
+def redact_values(value: object) -> object:
+    """按值脱敏，**不看键名**：只把字符串里的内联凭据换掉。
+
+    `head` / `tail` / `error_json` / `detail_json` 这类自由文本没有稳定的键名语义，
+    按名掩码会漏（例如键叫 `message`、值里却是 `Bearer xxx`）。审计 `detail_json`
+    走 `sanitize`（按名 + 按值），任务输出这类「已经是正文」的投影只走这里。
+    """
+    if isinstance(value, Mapping):
+        return {str(key): redact_values(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [redact_values(item) for item in value]
+    if isinstance(value, str):
+        return redact_text(value)
+    return value

@@ -30,17 +30,22 @@ from coglink.protocol.errors import ErrorCode
 logger = get_logger(__name__)
 
 __all__ = [
+    "ACTION_CONNECTION_CLOSE",
     "ACTION_LOGIN_FAILED",
     "ACTION_LOGOUT",
     "ACTION_PURGE",
     "ACTION_RESET",
     "ACTION_RESTORE",
+    "ACTION_TASK_CANCEL",
     "ACTION_TOKEN_CREATE",
     "ACTION_TOKEN_REVOKE",
     "AdminAudit",
     "IdempotencyStore",
+    "IDEMPOTENCY_HEADER",
     "REQUEST_HASH_LENGTH",
+    "RESOURCE_ADMIN_CONNECTION",
     "RESOURCE_ADMIN_SESSION",
+    "RESOURCE_ADMIN_TASK",
     "RESOURCE_ADMIN_TOKEN",
     "RESOURCE_EDGE_DEVICE",
 ]
@@ -57,9 +62,18 @@ ACTION_LOGOUT = "auth.logout"
 ACTION_TOKEN_CREATE = "admin.token.create"
 ACTION_TOKEN_REVOKE = "admin.token.revoke"
 
+#: P4-02 的任务取消与连接断开。两者都是 operator 可调、必须留痕的写操作。
+ACTION_TASK_CANCEL = "admin.task.cancel"
+ACTION_CONNECTION_CLOSE = "admin.connection.close"
+
 RESOURCE_EDGE_DEVICE = "edge_device"
 RESOURCE_ADMIN_SESSION = "admin_session"
 RESOURCE_ADMIN_TOKEN = "admin_token"
+RESOURCE_ADMIN_TASK = "admin_task"
+RESOURCE_ADMIN_CONNECTION = "admin_connection"
+
+#: `04` §7.5 写接口支持 `Idempotency-Key`（头名按 RFC 惯例，文档只给了名字没给大小写变体）。
+IDEMPOTENCY_HEADER = "Idempotency-Key"
 
 #: 幂等记录的存活时间。`04` 没给 TTL，取 24 小时：足够覆盖客户端的重试窗口，
 #: 又不至于让键永久占着表（`admin_idempotency.expires_at` 就是为这件事而存在）。
@@ -72,6 +86,24 @@ def request_fingerprint(body: object) -> str:
     """请求体的指纹：同一个 `Idempotency-Key` 配不同请求体必须被识别出来（否则会返回错的缓存）。"""
     canonical = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _audit_detail(
+    detail: dict[str, object], *, resource_id: str | None, ip: str | None, request_id: str
+) -> dict[str, object]:
+    """注 10：`detail_json` 至少含 `reason`、`target`、`source_ip`、`request_id`。
+
+    调用方给的字段优先（例如真实 reason），缺省项补空值；最后整体过 `sanitize`，
+    键名敏感与文本内联凭据两条都拦。
+    """
+    merged: dict[str, object] = {
+        "reason": None,
+        "target": resource_id,
+        "source_ip": ip,
+        "request_id": request_id,
+    }
+    merged.update(detail)
+    return sanitize(merged)
 
 
 class AdminAudit:
@@ -114,7 +146,11 @@ class AdminAudit:
                 ip,
                 result,
                 error_code,
-                json.dumps(sanitize(detail), ensure_ascii=False, sort_keys=True),
+                json.dumps(
+                    _audit_detail(detail, resource_id=resource_id, ip=ip, request_id=request_id),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
                 utc_now_rfc3339(),
             ),
         )
@@ -157,7 +193,11 @@ class AdminAudit:
                 ip,
                 result,
                 error_code,
-                json.dumps(sanitize(detail), ensure_ascii=False, sort_keys=True),
+                json.dumps(
+                    _audit_detail(detail, resource_id=resource_id, ip=ip, request_id=request_id),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
                 utc_now_rfc3339(),
             ),
         )

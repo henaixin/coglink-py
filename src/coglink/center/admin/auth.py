@@ -36,7 +36,15 @@ from coglink.common.time import parse_rfc3339, utc_now, utc_now_rfc3339
 from coglink.protocol.admin import AdminRole
 from coglink.protocol.errors import ErrorCode
 
-__all__ = ["AdminAuthenticator", "AdminPrincipal", "BEARER_SCHEME"]
+__all__ = [
+    "ADMIN_ROLES",
+    "ALL_ADMIN_ROLES",
+    "AdminAuthenticator",
+    "AdminPrincipal",
+    "BEARER_SCHEME",
+    "OPERATOR_ROLES",
+    "forbidden_error",
+]
 
 BEARER_SCHEME = "bearer"
 
@@ -46,6 +54,15 @@ UNAUTHORIZED_HINT = (
 )
 FORBIDDEN_MESSAGE = "当前角色无权执行该操作"
 FORBIDDEN_HINT = "设备重置 / 清理 / 恢复仅 admin 可调；operator 只读"
+
+#: 读面：三种角色都能看（viewer 只读、不可读草稿是 KB 面的细分，见注 9）。
+ALL_ADMIN_ROLES: frozenset[AdminRole] = frozenset(
+    {AdminRole.VIEWER, AdminRole.OPERATOR, AdminRole.ADMIN}
+)
+#: 写面：取消任务、断开会话（`04` §7.4「operator = viewer + 取消任务、断开会话」）。
+OPERATOR_ROLES: frozenset[AdminRole] = frozenset({AdminRole.OPERATOR, AdminRole.ADMIN})
+#: 设备重置 / 清理 / 恢复：仅 admin（ADMIN-016）。
+ADMIN_ROLES: frozenset[AdminRole] = frozenset({AdminRole.ADMIN})
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +97,11 @@ def _unauthorized() -> CogLinkError:
 
 def _forbidden() -> CogLinkError:
     return CogLinkError(ErrorCode.E_AUTH_FORBIDDEN, FORBIDDEN_MESSAGE, hint=FORBIDDEN_HINT)
+
+
+def forbidden_error() -> CogLinkError:
+    """公开的角色拒绝异常：路由层需要在抛出前先写审计（注 10「403 必写」）。"""
+    return _forbidden()
 
 
 class AdminAuthenticator:
