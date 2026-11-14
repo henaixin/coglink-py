@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import sqlite3
 import sys
 from pathlib import Path
@@ -27,16 +28,17 @@ import uvicorn
 from coglink.center.app import create_app
 from coglink.center.backup import BackupError, create_backup, restore_backup
 from coglink.common.config import CenterConfig, ConfigError, load_center_config
-from coglink.common.credentials import hash_secret
+from coglink.common.credentials import PasswordPolicyError, hash_secret, validate_admin_password
 from coglink.common.db import Database, default_migrations_dir
 from coglink.common.ids import new_ulid
+from coglink.common.request_id import new_request_id
 from coglink.common.secret_key import SecretKeyError
 from coglink.common.time import utc_now_rfc3339
 
 DEFAULT_CONFIG_PATH: Final = "/etc/coglink/config.yaml"
 
 #: `08` §四 的管理员命令。密码只从终端/标准输入读，不接受命令行明文。
-ADMIN_COMMANDS: Final = frozenset({"create-admin", "admin"})
+ADMIN_COMMANDS: Final = frozenset({"create-admin", "create-user", "admin"})
 #: P4-08 的整机迁移命令。`backup <dir>` / `restore <archive>` 是位置参数，
 #: 与 `08` §4 的命令表一致；`--out` 只是文档里出现过的别名，不另立一套行为。
 BACKUP_COMMANDS: Final = frozenset({"backup", "restore"})
@@ -69,6 +71,8 @@ def main(argv: list[str] | None = None) -> int:
     if args_list and args_list[0] in ADMIN_COMMANDS:
         if args_list[0] == "create-admin":
             return _create_admin(args_list[1:])
+        if args_list[0] == "create-user":
+            return _create_user(args_list[1:])
         return _admin_command(args_list[1:])
     if args_list and args_list[0] in BACKUP_COMMANDS:
         if args_list[0] == "backup":
@@ -178,6 +182,97 @@ def _create_admin(argv: list[str]) -> int:
     finally:
         conn.close()
     print(f"管理员已创建：{args.username}")
+    return 0
+
+
+def _read_user_password(*, password_stdin: bool) -> str | None:
+    """读取 create-user 口令：交互不回显并确认；非交互或显式 stdin 读一行。"""
+    if password_stdin or not sys.stdin.isatty():
+        line = sys.stdin.readline()
+        return line.rstrip("\r\n") or None
+    first = getpass.getpass("密码: ")
+    second = getpass.getpass("再次输入: ")
+    if first != second:
+        print("两次输入不一致", file=sys.stderr)
+        return None
+    return first or None
+
+
+def _create_user(argv: list[str]) -> int:
+    """`coglink-center create-user`：创建指定角色的管理员用户。"""
+    parser = argparse.ArgumentParser(
+        prog="coglink-center create-user",
+        description="创建管理员用户（密码交互不回显；非交互或 --password-stdin 从 stdin 读取）。",
+    )
+    parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--username", required=True)
+    parser.add_argument("--role", required=True, choices=("viewer", "operator", "admin"))
+    parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="从标准输入读取密码（不提示、不回显）",
+    )
+    args = parser.parse_args(argv)
+
+    config = _load_config(args.config)
+    if config is None:
+        return 2
+
+    password = _read_user_password(password_stdin=args.password_stdin)
+    if password is None:
+        print("密码不能为空", file=sys.stderr)
+        return 1
+    try:
+        validate_admin_password(password)
+    except PasswordPolicyError as exc:
+        print(f"密码强度不足：{exc.message}", file=sys.stderr)
+        return 1
+
+    database = _admin_database(config)
+    conn = database.connect()
+    user_id = new_ulid()
+    request_id = new_request_id()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO admin_user"
+                " (user_id, username, password_hash, role, enabled, created_at)"
+                " VALUES (?, ?, ?, ?, 1, ?)",
+                (user_id, args.username, hash_secret(password), args.role, utc_now_rfc3339()),
+            )
+            conn.execute(
+                "INSERT INTO admin_audit"
+                " (audit_id, actor_type, actor_id, action, resource_type, resource_id,"
+                " request_id, ip, result, error_code, detail_json, created_at)"
+                " VALUES (?, 'cli', 'cli', 'create_user', 'admin_user',"
+                " ?, ?, NULL, 'ok', NULL, ?, ?)",
+                (
+                    new_ulid(),
+                    args.username,
+                    request_id,
+                    json.dumps(
+                        {
+                            "reason": "create_user",
+                            "target": args.username,
+                            "source_ip": None,
+                            "request_id": request_id,
+                            "role": args.role,
+                            "user_id": user_id,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ),
+                    utc_now_rfc3339(),
+                ),
+            )
+    except sqlite3.IntegrityError:
+        print(f"用户名已存在：{args.username}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+    print(f"user_id: {user_id}")
+    print(f"role: {args.role}")
     return 0
 
 

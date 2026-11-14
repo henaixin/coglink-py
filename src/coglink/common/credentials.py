@@ -37,6 +37,7 @@ __all__ = [
     "InlineTokenStore",
     "KeyringTokenStore",
     "MemoryTokenStore",
+    "PasswordPolicyError",
     "Secret",
     "TokenStore",
     "fingerprint_secret",
@@ -44,6 +45,7 @@ __all__ = [
     "hash_secret",
     "load_client_token",
     "open_token_store",
+    "validate_admin_password",
     "verify_secret",
 ]
 
@@ -55,6 +57,8 @@ TOKEN_FILE_MODE = 0o600
 SECRET_BYTES = 32
 #: `11` §2.1 的条目名没有 user 段时的兜底。
 _DEFAULT_KEYRING_USER = "client-token"
+#: 管理员口令最小长度（复用同一处规则，避免 CLI/API 各自造校验）。
+MIN_ADMIN_PASSWORD_LENGTH = 8
 
 
 class CredentialError(Exception):
@@ -64,6 +68,20 @@ class CredentialError(Exception):
         super().__init__(f"{message}；{hint}" if hint else message)
         self.message = message
         self.hint = hint
+
+
+class PasswordPolicyError(ValueError):
+    """管理员口令不满足强度规则。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+def validate_admin_password(password: str) -> None:
+    """校验管理员口令强度；不满足时抛出 `PasswordPolicyError`。"""
+    if len(password) < MIN_ADMIN_PASSWORD_LENGTH:
+        raise PasswordPolicyError(f"密码长度至少 {MIN_ADMIN_PASSWORD_LENGTH} 位")
 
 
 class Secret:

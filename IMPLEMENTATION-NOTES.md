@@ -1819,3 +1819,13 @@ R3 §2 原文；用例在 `tests/contract/test_admin_kb_r3_debts.py`：
    与 `test_admin_identity.py::test_reset_rolls_back_business_when_audit_fails`：
    注入 `AdminAudit.record` 异常后，分别断言 knowledge 的版本/草稿与 forward 的设备状态
    没有变化。
+
+## 八、R4 create-user 补位
+
+- **已实现**：`coglink-center create-user --username <name> --role viewer|operator|admin`。
+  口令交互不回显；非交互（无 tty）或 `--password-stdin` 从 stdin 读取；强度校验复用
+  `src/coglink/common/credentials.py` 的 `validate_admin_password`；重复用户名明确报错并返回
+  非 0；成功仅输出 `user_id` 与 `role`；落审计 `actor_type=cli`、`action=create_user`、
+  `target=username`（`admin_audit` 通过 `0003_p4_create_user.sql` 扩展 actor 类型）。
+- **未实现（R5 补）**：`create-client-token` / `create-enroll-token` 属部署链路（P5-08），
+  R4 不留半成品。
