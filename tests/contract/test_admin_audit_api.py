@@ -3,7 +3,8 @@
 判据：
 
 - ADMIN-013：返回操作者、`request_id`、目标、结果完整；
-- 角色：admin 看完整敏感审计，operator/viewer 只读脱敏版（`04:276`）；
+- 角色：`04` §7.4 只给 admin「完整敏感审计」；operator/viewer 访问一律 403，
+  且 403 由 `AdminGate` 落审计；
 - 注 10：**按值脱敏**——`detail_json` 里的 `Bearer …`、`token=`、`password=`
   即使键名无害也必须抹掉；
 - 审计查询自身必须落审计；
@@ -189,27 +190,26 @@ def test_admin_gets_full_sensitive_audit_but_values_are_still_masked(
     assert "Bearer ******" in str(item["detail"]["note"])
 
 
-def test_operator_and_viewer_get_redacted_audit(
+def test_operator_and_viewer_are_forbidden(
     center: TestClient,
     operator_headers: dict[str, str],
     viewer_headers: dict[str, str],
     admin_db: Path,
+    query_db: Callable[..., list[tuple[object, ...]]],
 ) -> None:
-    """非 admin 只读脱敏版：来源 IP 不出现，detail 走按名 + 按值双重脱敏。"""
-    _insert_raw_audit(admin_db)
-
+    """M-7/M-9：非 admin 访问审计查询 → 403，且 403 自身落审计。"""
     for headers in (operator_headers, viewer_headers):
         response = center.get(AUDIT_PATH, headers=headers, params={"action": "admin.leaky"})
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body["sensitive"] is False
-        item = _audits(body)[0]
+        assert response.status_code == 403, response.text
+        assert response.json()["error"]["code"] == "E_AUTH_FORBIDDEN"
 
-        assert item["source_ip"] == "******"
-        text = json.dumps(body, ensure_ascii=False)
-        assert "203.0.113.9" not in text
-        for leaked in ("leaked-bearer-value", "leaked-token-value", "leaked-password-value"):
-            assert leaked not in text
+    rows = query_db(
+        admin_db,
+        "SELECT result, error_code FROM admin_audit"
+        " WHERE action = 'admin.audit.query' AND error_code = 'E_AUTH_FORBIDDEN'",
+    )
+    assert len(rows) == 2, rows
+    assert all(result == "error" for result, _ in rows)
 
 
 # ------------------------------------------------------- 审计查询自身留痕

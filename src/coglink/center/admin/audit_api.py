@@ -4,10 +4,10 @@
 
 1. **查询**：按时间倒序分页返回 `admin_audit`，字段覆盖操作者、`request_id`、
    目标、结果、`source_ip`、时间与 `detail_json` 里的 `reason`；
-2. **角色**：admin 看完整敏感审计；operator/viewer 只读脱敏版（`04:276`）。
-   「脱敏版」把来源 IP 抹掉，并对 `detail_json` 额外做按名脱敏；
-3. **按值脱敏**：无论角色，`detail_json` 里的 `Bearer …`、`token=`、`password=`
-   一律抹掉——这是注 10 的硬要求，不因为 admin 而放宽。
+2. **角色**：`04` §7.4 只给 admin「查看完整敏感审计」；operator/viewer 没有审计
+   查询权限，一律 403（403 本身由 `AdminGate` 落审计）；
+3. **按值脱敏**：admin 的 `detail_json` 里的 `Bearer …`、`token=`、`password=`
+   仍一律抹掉——这是注 10 的硬要求，不因为 admin 而放宽。
 
 审计查询自身也落审计（注 10 的必写场景之一），动作名 `admin.audit.query`。
 查询本身只读；`admin_audit` 的写入仍走 `AdminAudit`，不在这里拼第二条 SQL。
@@ -25,7 +25,7 @@ from coglink.center.admin.audit import (
     RESOURCE_ADMIN_AUDIT,
     AdminAudit,
 )
-from coglink.center.admin.auth import ALL_ADMIN_ROLES, AdminPrincipal
+from coglink.center.admin.auth import ADMIN_ROLES, AdminPrincipal
 from coglink.center.admin.gate import AdminGate, client_ip
 from coglink.center.admin.tasks import (
     CursorError,
@@ -238,7 +238,7 @@ def build_audit_router(gate: AdminGate, service: AuditQueryService) -> APIRouter
     ) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            actor = await gate.require(request, ALL_ADMIN_ROLES, action=ACTION_AUDIT_QUERY)
+            actor = await gate.require(request, ADMIN_ROLES, action=ACTION_AUDIT_QUERY)
             payload = await service.query(
                 actor=actor,
                 request_id=request_id,
