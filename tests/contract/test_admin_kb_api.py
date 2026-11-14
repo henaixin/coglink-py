@@ -1,0 +1,511 @@
+"""P4-04：Admin KB API 的 19 条路由、角色矩阵与 ADMIN-003/004/012。
+
+路由全集照 `04` §7.3 的 KB 段（`specs/R4-P4.md` 注 9）：
+
+- 只读 12 条：releases / releases/{version} / releases/{version}/diff / documents /
+  documents/{path} / search / draft / draft/files/{path} / submissions /
+  submissions/{id} / nodes / nodes/{node_id}；
+- 写 7 条：PUT|DELETE draft/files/{path}、POST releases、submissions/{id}/review、
+  submissions/{id}/apply-to-draft、POST nodes、DELETE nodes/{node_id}。
+
+角色口径（注 9）：viewer 只读且不可读草稿；operator 可读草稿、可审核、可 apply-to-draft，
+**不可发布**、不可改草稿、不可管节点；admin 全权。所有写操作落审计。
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+from urllib.parse import quote
+
+from starlette.testclient import TestClient
+
+from coglink.common.credentials import verify_secret
+
+KB = "/api/v1/admin/kb"
+
+#: 19 条路由的冻结全集（与 `protocol.routes` 的 `_ADMIN_KB_ROUTES` 一一对应）。
+EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", f"{KB}/releases"),
+        ("GET", f"{KB}/releases/{{version}}"),
+        ("GET", f"{KB}/releases/{{version}}/diff"),
+        ("GET", f"{KB}/documents"),
+        ("GET", f"{KB}/documents/{{path}}"),
+        ("GET", f"{KB}/search"),
+        ("GET", f"{KB}/draft"),
+        ("GET", f"{KB}/draft/files/{{path}}"),
+        ("PUT", f"{KB}/draft/files/{{path}}"),
+        ("DELETE", f"{KB}/draft/files/{{path}}"),
+        ("POST", f"{KB}/releases"),
+        ("GET", f"{KB}/submissions"),
+        ("GET", f"{KB}/submissions/{{id}}"),
+        ("POST", f"{KB}/submissions/{{id}}/review"),
+        ("POST", f"{KB}/submissions/{{id}}/apply-to-draft"),
+        ("GET", f"{KB}/nodes"),
+        ("POST", f"{KB}/nodes"),
+        ("GET", f"{KB}/nodes/{{node_id}}"),
+        ("DELETE", f"{KB}/nodes/{{node_id}}"),
+    }
+)
+
+
+def _url_path(path: str) -> str:
+    return quote(path, safe="/")
+
+
+def _put_file(
+    client: TestClient,
+    headers: dict[str, str],
+    *,
+    path: str,
+    content: str,
+    expected_revision: int,
+) -> object:
+    return client.put(
+        f"{KB}/draft/files/{_url_path(path)}",
+        headers=headers,
+        json={"content": content, "expected_revision": expected_revision},
+    )
+
+
+def _publish(
+    client: TestClient,
+    headers: dict[str, str],
+    *,
+    summary: str = "发布",
+    key: str | None = None,
+) -> object:
+    extra = {} if key is None else {"Idempotency-Key": key}
+    return client.post(f"{KB}/releases", headers={**headers, **extra}, json={"summary": summary})
+
+
+def _bootstrap(client: TestClient, headers: dict[str, str]) -> None:
+    """建一个最小 V1.0，供后续发布/提交用例使用。"""
+    response = _put_file(
+        client,
+        headers,
+        path="docs/base.md",
+        content="# base\n",
+        expected_revision=1,
+    )
+    assert response.status_code == 200, response.text  # type: ignore[union-attr]
+    created = _publish(client, headers, summary="bootstrap")
+    assert created.status_code == 201, created.text  # type: ignore[union-attr]
+    assert created.json()["version"] == "V1.0"  # type: ignore[union-attr]
+
+
+def _create_node(client: TestClient, headers: dict[str, str], *, name: str = "node-a") -> dict:
+    response = client.post(f"{KB}/nodes", headers=headers, json={"name": name})
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert isinstance(body, dict)
+    return body
+
+
+def _submit(
+    client: TestClient,
+    *,
+    node_id: str,
+    token: str,
+    path: str = "docs/new.md",
+    content: str = "# new\n",
+    base_version: str = "V1.0",
+) -> dict:
+    response = client.post(
+        "/api/v1/kb/submissions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "node_id": node_id,
+            "base_version": base_version,
+            "summary": "提交",
+            "changes": [{"path": path, "action": "add", "content": content}],
+        },
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert isinstance(body, dict)
+    return body
+
+
+def _audit_rows(
+    query_db: Callable[..., list[tuple[object, ...]]], admin_db: Path, *, action: str
+) -> list[tuple[object, ...]]:
+    return query_db(
+        admin_db,
+        "SELECT actor_type, actor_id, action, resource_type, resource_id, request_id, ip,"
+        " result, error_code, detail_json FROM admin_audit WHERE action = ? ORDER BY rowid",
+        (action,),
+    )
+
+
+# ------------------------------------------------------------------ 路由全集
+
+
+def test_all_19_admin_kb_routes_are_mounted(center: TestClient) -> None:
+    mounted = {
+        (method, route.path)
+        for route in center.app.routes
+        for method in getattr(route, "methods", set())
+    }
+    missing = sorted(EXPECTED_ROUTES - mounted)
+    assert missing == [], f"未挂载的 Admin KB 路由：{missing}"
+    # 不允许出现冻结表之外的 Admin KB 路由。
+    extra = sorted(
+        (method, path)
+        for method, path in mounted
+        if path.startswith(f"{KB}/") and (method, path) not in EXPECTED_ROUTES
+    )
+    assert extra == []
+
+
+# -------------------------------------------------- ADMIN-003：operator 不能发布
+
+
+def test_admin_003_operator_cannot_publish(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    operator_headers: dict[str, str],
+    admin_db: Path,
+    query_db: Callable[..., list[tuple[object, ...]]],
+) -> None:
+    """operator 发布 → 403 + `E_AUTH_FORBIDDEN`，且 403 落审计。"""
+    assert (
+        _put_file(
+            center, admin_headers, path="docs/a.md", content="# a\n", expected_revision=1
+        ).status_code
+        == 200
+    )
+
+    response = _publish(center, operator_headers)
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "E_AUTH_FORBIDDEN"
+
+    rows = _audit_rows(query_db, admin_db, action="admin.kb.release")
+    denied = [row for row in rows if row[7] == "error"]
+    assert denied, "operator 的 403 没有落审计"
+    assert denied[-1][8] == "E_AUTH_FORBIDDEN"
+    detail = json.loads(str(denied[-1][9]))
+    assert detail["reason"] == "role_denied"
+    assert detail["request_id"]
+    assert detail["source_ip"] is not None
+
+
+# --------------------------------------- ADMIN-004：admin 发布成功 + 审计完整
+
+
+def test_admin_004_admin_publish_succeeds_and_audits(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    admin_db: Path,
+    query_db: Callable[..., list[tuple[object, ...]]],
+) -> None:
+    """admin 发布成功，审计记录操作者、request_id、目标与结果。"""
+    assert (
+        _put_file(
+            center, admin_headers, path="docs/a.md", content="# a\n", expected_revision=1
+        ).status_code
+        == 200
+    )
+
+    response = _publish(center, admin_headers, summary="首个版本")
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["version"] == "V1.0"
+    assert body["file_count"] == 1
+
+    rows = _audit_rows(query_db, admin_db, action="admin.kb.release")
+    succeeded = [row for row in rows if row[7] == "ok"]
+    assert succeeded, "发布成功没有落审计"
+    (
+        actor_type,
+        _actor_id,
+        _action,
+        resource_type,
+        resource_id,
+        request_id,
+        _ip,
+        _result,
+        _code,
+        detail_json,
+    ) = succeeded[-1]
+    assert actor_type == "token"
+    assert resource_type == "kb_release"
+    assert resource_id == "V1.0"
+    assert request_id == response.headers["X-Request-ID"]
+    detail = json.loads(str(detail_json))
+    assert detail["target"] == "V1.0"
+    assert detail["reason"]
+    assert detail["request_id"] == request_id
+    assert "source_ip" in detail
+    assert detail["version"] == "V1.0"
+
+
+# ------------------------------------------ ADMIN-012：查询-审核-草稿-发布闭环
+
+
+def test_admin_012_review_draft_publish_closed_loop(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    operator_headers: dict[str, str],
+) -> None:
+    """查询、审核、草稿、发布四段闭合；发布后客户端能看到新版本。"""
+    _bootstrap(center, admin_headers)
+    node = _create_node(center, admin_headers)
+    submission = _submit(center, node_id=str(node["node_id"]), token=str(node["client_token"]))
+    submission_id = str(submission["submission_id"])
+
+    listed = center.get(f"{KB}/submissions", headers=operator_headers, params={"status": "pending"})
+    assert listed.status_code == 200, listed.text
+    assert submission_id in [item["submission_id"] for item in listed.json()["submissions"]]
+
+    detail = center.get(f"{KB}/submissions/{submission_id}", headers=operator_headers)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["status"] == "pending"
+
+    reviewed = center.post(
+        f"{KB}/submissions/{submission_id}/review",
+        headers=operator_headers,
+        json={"status": "accepted", "comment": "可以"},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["status"] == "accepted"
+
+    applied = center.post(
+        f"{KB}/submissions/{submission_id}/apply-to-draft",
+        headers=operator_headers,
+        json={},
+    )
+    assert applied.status_code == 200, applied.text
+    assert "docs/new.md" in [item["path"] for item in applied.json()["files"]]
+
+    published = _publish(center, admin_headers, summary="纳入提交")
+    assert published.status_code == 201, published.text
+    assert published.json()["version"] == "V1.1"
+
+    current = center.get(
+        "/api/v1/kb/releases/current",
+        headers={"Authorization": f"Bearer {node['client_token']}"},
+    )
+    assert current.status_code == 200, current.text
+    assert current.json()["version"] == "V1.1"
+
+
+# ---------------------------------------------------------- 角色矩阵（注 9）
+
+
+def test_viewer_cannot_read_draft_or_write(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+) -> None:
+    _bootstrap(center, admin_headers)
+    node = _create_node(center, admin_headers)
+
+    assert center.get(f"{KB}/releases", headers=viewer_headers).status_code == 200
+    assert center.get(f"{KB}/documents", headers=viewer_headers).status_code == 200
+    assert center.get(f"{KB}/submissions", headers=viewer_headers).status_code == 200
+    assert center.get(f"{KB}/nodes", headers=viewer_headers).status_code == 200
+
+    assert center.get(f"{KB}/draft", headers=viewer_headers).status_code == 403
+    assert center.get(f"{KB}/draft/files/docs/base.md", headers=viewer_headers).status_code == 403
+    assert (
+        _put_file(
+            center, viewer_headers, path="docs/x.md", content="# x\n", expected_revision=1
+        ).status_code
+        == 403
+    )
+    assert (
+        center.delete(
+            f"{KB}/draft/files/docs/x.md", headers=viewer_headers, json={"expected_revision": 1}
+        ).status_code
+        == 403
+    )
+    assert _publish(center, viewer_headers).status_code == 403
+    assert center.post(f"{KB}/nodes", headers=viewer_headers, json={"name": "n"}).status_code == 403
+    assert center.delete(f"{KB}/nodes/{node['node_id']}", headers=viewer_headers).status_code == 403
+
+
+def test_operator_can_read_draft_and_review_but_not_edit_or_publish(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    operator_headers: dict[str, str],
+) -> None:
+    _bootstrap(center, admin_headers)
+    node = _create_node(center, admin_headers)
+    submission = _submit(center, node_id=str(node["node_id"]), token=str(node["client_token"]))
+    submission_id = str(submission["submission_id"])
+
+    assert center.get(f"{KB}/draft", headers=operator_headers).status_code == 200
+    assert (
+        _put_file(
+            center, operator_headers, path="docs/x.md", content="# x\n", expected_revision=1
+        ).status_code
+        == 403
+    )
+    assert _publish(center, operator_headers).status_code == 403
+
+    assert (
+        center.post(
+            f"{KB}/submissions/{submission_id}/review",
+            headers=operator_headers,
+            json={"status": "accepted"},
+        ).status_code
+        == 200
+    )
+    assert (
+        center.post(
+            f"{KB}/submissions/{submission_id}/apply-to-draft",
+            headers=operator_headers,
+            json={},
+        ).status_code
+        == 200
+    )
+    # 管节点仍属 admin。
+    assert (
+        center.post(f"{KB}/nodes", headers=operator_headers, json={"name": "n"}).status_code == 403
+    )
+
+
+# ------------------------------------------- 节点创建：双 id 一致 + token 一次性
+
+
+def test_post_nodes_uses_one_id_for_both_databases_and_returns_token_once(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    forward_db: Path,
+    query_db: Callable[..., list[tuple[object, ...]]],
+) -> None:
+    """`client.id` 与 `knowledge.node_id` 必须同一个值；明文 token 只返回一次。"""
+    body = _create_node(center, admin_headers, name="节点甲")
+    node_id = str(body["node_id"])
+    token = str(body["client_token"])
+    assert node_id and token
+
+    forward_rows = query_db(
+        forward_db,
+        "SELECT entity_id, secret_hash, enabled FROM principal"
+        " WHERE role = 'client' AND entity_id = ?",
+        (node_id,),
+    )
+    assert len(forward_rows) == 1
+    entity_id, secret_hash, enabled = forward_rows[0]
+    assert entity_id == node_id
+    assert int(enabled) == 1
+    assert secret_hash != token
+    assert verify_secret(str(secret_hash), token)
+
+    status = center.get(
+        f"/api/v1/kb/nodes/{node_id}/status",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert status.status_code == 200, status.text
+    assert status.json()["node_id"] == node_id
+
+    listed = center.get(f"{KB}/nodes", headers=admin_headers)
+    assert listed.status_code == 200, listed.text
+    assert "client_token" not in listed.text
+    assert token not in listed.text
+
+
+def test_delete_node_disables_http_token(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    forward_db: Path,
+    query_db: Callable[..., list[tuple[object, ...]]],
+) -> None:
+    body = _create_node(center, admin_headers)
+    node_id = str(body["node_id"])
+    token = str(body["client_token"])
+
+    deleted = center.delete(f"{KB}/nodes/{node_id}", headers=admin_headers)
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["enabled"] is False
+
+    denied = center.get(
+        f"/api/v1/kb/nodes/{node_id}/status",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert denied.status_code == 401
+
+    rows = query_db(
+        forward_db,
+        "SELECT enabled FROM principal WHERE role = 'client' AND entity_id = ?",
+        (node_id,),
+    )
+    assert rows == [(0,)]
+
+
+# ------------------------------------------------------- 读接口的形状（抽样）
+
+
+def test_release_document_and_search_reads(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    second = _put_file(
+        center,
+        admin_headers,
+        path="docs/b.md",
+        content="# 板卡说明\n网络端口\n",
+        expected_revision=1,
+    )
+    assert second.status_code == 200, second.text
+    assert _publish(center, admin_headers, summary="V1.1").status_code == 201
+
+    releases = center.get(f"{KB}/releases", headers=admin_headers)
+    assert releases.status_code == 200, releases.text
+    assert [item["version"] for item in releases.json()["releases"]] == ["V1.1", "V1.0"]
+
+    detail = center.get(f"{KB}/releases/V1.1", headers=admin_headers)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["file_count"] == 2
+
+    diff = center.get(f"{KB}/releases/V1.1/diff", headers=admin_headers, params={"from": "V1.0"})
+    assert diff.status_code == 200, diff.text
+    changes = diff.json()["changes"]
+    assert [(item["path"], item["action"]) for item in changes] == [("docs/b.md", "add")]
+
+    documents = center.get(f"{KB}/documents", headers=admin_headers, params={"version": "V1.1"})
+    assert documents.status_code == 200, documents.text
+    assert {item["path"] for item in documents.json()["documents"]} == {
+        "docs/base.md",
+        "docs/b.md",
+    }
+
+    document = center.get(
+        f"{KB}/documents/docs/b.md", headers=admin_headers, params={"version": "V1.1"}
+    )
+    assert document.status_code == 200, document.text
+    assert document.json()["content"] == "# 板卡说明\n网络端口\n"
+
+    search = center.get(f"{KB}/search", headers=admin_headers, params={"q": "网络"})
+    assert search.status_code == 200, search.text
+    assert [hit["path"] for hit in search.json()["hits"]] == ["docs/b.md"]
+
+
+def test_draft_file_roundtrip_and_publish_idempotency(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    put = _put_file(center, admin_headers, path="docs/c.md", content="# c\n", expected_revision=1)
+    assert put.status_code == 200, put.text
+    assert put.json()["revision"] == 2
+
+    read = center.get(f"{KB}/draft/files/docs/c.md", headers=admin_headers)
+    assert read.status_code == 200, read.text
+    assert read.json()["content"] == "# c\n"
+
+    published = _publish(center, admin_headers, key="publish-1")
+    assert published.status_code == 201, published.text
+    replay = _publish(center, admin_headers, key="publish-1")
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["version"] == published.json()["version"]
+
+    deleted = center.delete(
+        f"{KB}/draft/files/docs/missing.md",
+        headers=admin_headers,
+        json={"expected_revision": 1},
+    )
+    assert deleted.status_code == 404
+    assert deleted.json()["error"]["code"] == "E_KB_PATH_MISSING"
