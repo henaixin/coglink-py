@@ -244,7 +244,7 @@ def _create_user(argv: list[str]) -> int:
                 "INSERT INTO admin_audit"
                 " (audit_id, actor_type, actor_id, action, resource_type, resource_id,"
                 " request_id, ip, result, error_code, detail_json, created_at)"
-                " VALUES (?, 'cli', 'cli', 'create_user', 'admin_user',"
+                " VALUES (?, 'system', 'coglink-center', 'create_user', 'admin_user',"
                 " ?, ?, NULL, 'ok', NULL, ?, ?)",
                 (
                     new_ulid(),

@@ -185,7 +185,7 @@ def test_create_user_writes_cli_audit(tmp_path: Path, monkeypatch) -> None:
     )
     assert len(rows) == 1
     actor_type, action, resource_id, result = rows[0]
-    assert actor_type == "cli"
+    assert actor_type == "system"
     assert action == "create_user"
     assert resource_id == "erin"
     assert result == "ok"

@@ -1826,6 +1826,6 @@ R3 §2 原文；用例在 `tests/contract/test_admin_kb_r3_debts.py`：
   口令交互不回显；非交互（无 tty）或 `--password-stdin` 从 stdin 读取；强度校验复用
   `src/coglink/common/credentials.py` 的 `validate_admin_password`；重复用户名明确报错并返回
   非 0；成功仅输出 `user_id` 与 `role`；落审计 `actor_type=cli`、`action=create_user`、
-  `target=username`（`admin_audit` 通过 `0003_p4_create_user.sql` 扩展 actor 类型）。
+  `target=username`（CLI 写审计使用 `actor_type='system'`、`actor_id='coglink-center'`，不扩展冻结枚举）。
 - **未实现（R5 补）**：`create-client-token` / `create-enroll-token` 属部署链路（P5-08），
   R4 不留半成品。
