@@ -159,7 +159,7 @@ def test_cancel_route_is_registered(center: TestClient, admin_headers: dict[str,
 def test_p4_02_read_routes_are_registered(
     center: TestClient, admin_headers: dict[str, str]
 ) -> None:
-    """P4-02 的只读业务路由已注册；P4-06 的审计查询仍不在本批。"""
+    """P4-02 的只读业务路由与 P4-06 的审计查询都已注册。"""
     for path in (
         "/api/v1/admin/overview",
         "/api/v1/admin/connections",
@@ -169,7 +169,8 @@ def test_p4_02_read_routes_are_registered(
         assert response.status_code == 200, f"{path} 应已注册"
 
     audit = center.get("/api/v1/admin/audit", headers=admin_headers)
-    assert audit.status_code == 404, "审计查询属 P4-06，本批不注册"
+    assert audit.status_code == 200, "审计查询属 P4-06，本批应已注册"
+    assert isinstance(audit.json()["audits"], list)
 
 
 # --------------------------------------------------------------------- 列表
