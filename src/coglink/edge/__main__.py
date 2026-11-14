@@ -17,7 +17,6 @@ import argparse
 import asyncio
 import contextlib
 import json
-import os
 import platform
 import sys
 from collections.abc import Awaitable, Callable, Mapping
@@ -251,29 +250,20 @@ def agent_credentials(config: EdgeConfig) -> tuple[str, str]:
     `principal.entity_id` 就是 enroll 时生成的 `dev-…`，不是配置里的显示名。
     R4 遗留的「凭据无效」正是把 `agent.name` 当身份用的结果。
 
-    环境变量 `COGLINK_EDGE_SECRET` / `COGLINK_EDGE_ENTITY_ID` 只作为端到端联调兜底；
-    两者必须同时给出——只给 secret 时没有可信的 `device_id`，不回退到显示名。
+    身份只能来自 `device.json`（`06` S19）：环境变量与配置文件都不能提供或覆盖
+    身份；写盘成功前不建立 WS 连接。
     """
     device_file = Path(config.agent.state_dir) / "device.json"
-    if device_file.exists():
-        try:
-            device = read_device(Path(config.agent.state_dir))
-        except StateError as exc:
-            raise SystemExit(f"device.json 不可用：{exc}") from exc
-        return device.device_id, device.device_secret.reveal()
-    secret = os.environ.get("COGLINK_EDGE_SECRET", "")
-    entity_id = os.environ.get("COGLINK_EDGE_ENTITY_ID", "")
-    if secret and entity_id:
-        return entity_id, secret
-    raise SystemExit(
-        "缺少 edge 身份：请先运行 coglink-agent enroll --token <token> --center <url>，"
-        "它会写入 <state_dir>/device.json（含 device_id 与 device_secret）"
-    )
-
-
-def agent_secret(config: EdgeConfig) -> str:
-    """取连接密码（兼容旧调用点；身份来源见 `agent_credentials`）。"""
-    return agent_credentials(config)[1]
+    if not device_file.exists():
+        raise SystemExit(
+            "缺少 edge 身份：请先运行 coglink-agent enroll --token <token> --center <url>，"
+            "它会写入 <state_dir>/device.json（含 device_id 与 device_secret）"
+        )
+    try:
+        device = read_device(Path(config.agent.state_dir))
+    except StateError as exc:
+        raise SystemExit(f"device.json 不可用：{exc}") from exc
+    return device.device_id, device.device_secret.reveal()
 
 
 def _record_runtime(config: EdgeConfig, *, connection: str, last_error: str | None) -> None:
@@ -386,7 +376,6 @@ if __name__ == "__main__":
 __all__ = [
     "CLIENT_VERSION",
     "agent_credentials",
-    "agent_secret",
     "build_parser",
     "build_registry",
     "capabilities",

@@ -269,9 +269,8 @@ async def _running_center(tmp_path: Path) -> AsyncIterator[str]:
 def _write_device_file(state_dir: Path) -> None:
     """按 `08` §六 的正式路径落 `device.json`（0600）。
 
-    `agent_secret()` 的第一来源就是它——enroll 在 P5 才做，但「密码来自
-    `device.json`」这条路径现在就是产品路径，夹具必须走它，不能靠
-    `COGLINK_EDGE_SECRET` 环境变量绕过（那样测的就不是出厂形态了）。
+    `agent_credentials()` 的唯一来源就是它——enroll 在 P5 才做，但「密码来自
+    `device.json`」这条路径现在就是产品路径，夹具必须走它，不提供任何环境变量旁路。
     """
     state_dir.mkdir(parents=True, exist_ok=True)
     device_file = state_dir / "device.json"
