@@ -130,7 +130,7 @@ def test_mcp_probe_checks_kb_search_and_sync_status(tmp_path: Path) -> None:
     module = _load_verify_module()
     binary = tmp_path / "coglink-client"
     binary.write_text(
-        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -m coglink.client \"$@\"\n",
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m coglink.client "$@"\n',
         encoding="utf-8",
     )
     binary.chmod(0o755)

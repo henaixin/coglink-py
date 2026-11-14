@@ -231,9 +231,7 @@ def test_installer_uses_registered_permission_codes(package_factory, tmp_path: P
         assert not re.search(r"(?<![A-Z_])E_PERM(?![A-Z_])", result.stderr), result.stderr
 
 
-def test_client_install_runs_init_with_token_file(
-    build_module: ModuleType, tmp_path: Path
-) -> None:
+def test_client_install_runs_init_with_token_file(build_module: ModuleType, tmp_path: Path) -> None:
     """`12` §3.2：client 安装收尾必须调用 `init --token-file`，临时文件用完即删。"""
     log = tmp_path / "args.log"
     binary = tmp_path / "fake-client"

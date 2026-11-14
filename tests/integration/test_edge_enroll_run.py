@@ -203,12 +203,7 @@ def test_enroll_uses_and_removes_bundled_token(
         monkeypatch.setenv("COGLINK_RESOURCE_ROOT", str(resource_root))
         monkeypatch.delenv("COGLINK_EDGE_TOKEN", raising=False)
 
-        assert (
-            edge_main(
-                ["enroll", "--config", str(edge_path), "--center", base, "--json"]
-            )
-            == 0
-        )
+        assert edge_main(["enroll", "--config", str(edge_path), "--center", base, "--json"]) == 0
         captured = capsys.readouterr()
         assert json.loads(captured.out)["registered"] is True
         assert not token_file.exists(), "内置令牌文件必须在读完后删除"

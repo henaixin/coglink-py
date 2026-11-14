@@ -86,9 +86,7 @@ def test_run_without_device_file_fails_without_ws_connect(
     assert connects == []
 
 
-def test_env_cannot_supply_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_env_cannot_supply_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config_path, _ = write_edge_config(tmp_path)
     monkeypatch.setenv("COGLINK_EDGE_SECRET", DEVICE_SECRET)
     monkeypatch.setenv("COGLINK_EDGE_ENTITY_ID", DEVICE_ID)

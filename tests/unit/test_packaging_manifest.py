@@ -218,7 +218,6 @@ def test_edge_token_injection_only_lives_in_binary(
             assert token.encode() not in path.read_bytes(), path
 
 
-
 def test_assemble_is_idempotent(
     build_module: ModuleType, fake_binary: Path, tmp_path: Path
 ) -> None:
