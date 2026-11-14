@@ -85,26 +85,40 @@ _ADMIN_TASK_ROUTES: tuple[Route, ...] = (
 )
 
 #: `04` §7.3 知识库维护与分布
+ADMIN_KB_RELEASES_PATH = "/api/v1/admin/kb/releases"
+ADMIN_KB_RELEASE_DETAIL_PATH = "/api/v1/admin/kb/releases/{version}"
+ADMIN_KB_RELEASE_DIFF_PATH = "/api/v1/admin/kb/releases/{version}/diff"
+ADMIN_KB_DOCUMENTS_PATH = "/api/v1/admin/kb/documents"
+ADMIN_KB_DOCUMENT_DETAIL_PATH = "/api/v1/admin/kb/documents/{path:path}"
+ADMIN_KB_SEARCH_PATH = "/api/v1/admin/kb/search"
+ADMIN_KB_DRAFT_PATH = "/api/v1/admin/kb/draft"
+ADMIN_KB_DRAFT_FILE_PATH = "/api/v1/admin/kb/draft/files/{path:path}"
+ADMIN_KB_SUBMISSIONS_PATH = "/api/v1/admin/kb/submissions"
+ADMIN_KB_SUBMISSION_DETAIL_PATH = "/api/v1/admin/kb/submissions/{id}"
+ADMIN_KB_SUBMISSION_REVIEW_PATH = "/api/v1/admin/kb/submissions/{id}/review"
+ADMIN_KB_SUBMISSION_APPLY_PATH = "/api/v1/admin/kb/submissions/{id}/apply-to-draft"
+ADMIN_KB_NODES_PATH = "/api/v1/admin/kb/nodes"
+ADMIN_KB_NODE_DETAIL_PATH = "/api/v1/admin/kb/nodes/{node_id}"
 _ADMIN_KB_ROUTES: tuple[Route, ...] = (
-    Route(HttpMethod.GET, "/api/v1/admin/kb/releases"),
-    Route(HttpMethod.GET, "/api/v1/admin/kb/releases/{version}"),
-    Route(HttpMethod.GET, "/api/v1/admin/kb/releases/{version}/diff"),
-    Route(HttpMethod.GET, "/api/v1/admin/kb/documents"),
-    Route(HttpMethod.GET, "/api/v1/admin/kb/documents/{path:path}"),
-    Route(HttpMethod.GET, "/api/v1/admin/kb/search"),
-    Route(HttpMethod.GET, "/api/v1/admin/kb/draft"),
-    Route(HttpMethod.GET, "/api/v1/admin/kb/draft/files/{path:path}"),
-    Route(HttpMethod.PUT, "/api/v1/admin/kb/draft/files/{path:path}"),
-    Route(HttpMethod.DELETE, "/api/v1/admin/kb/draft/files/{path:path}"),
-    Route(HttpMethod.POST, "/api/v1/admin/kb/releases"),
-    Route(HttpMethod.GET, "/api/v1/admin/kb/submissions"),
-    Route(HttpMethod.GET, "/api/v1/admin/kb/submissions/{id}"),
-    Route(HttpMethod.POST, "/api/v1/admin/kb/submissions/{id}/review"),
-    Route(HttpMethod.POST, "/api/v1/admin/kb/submissions/{id}/apply-to-draft"),
-    Route(HttpMethod.GET, "/api/v1/admin/kb/nodes"),
-    Route(HttpMethod.POST, "/api/v1/admin/kb/nodes"),
-    Route(HttpMethod.GET, "/api/v1/admin/kb/nodes/{node_id}"),
-    Route(HttpMethod.DELETE, "/api/v1/admin/kb/nodes/{node_id}"),
+    Route(HttpMethod.GET, ADMIN_KB_RELEASES_PATH),
+    Route(HttpMethod.GET, ADMIN_KB_RELEASE_DETAIL_PATH),
+    Route(HttpMethod.GET, ADMIN_KB_RELEASE_DIFF_PATH),
+    Route(HttpMethod.GET, ADMIN_KB_DOCUMENTS_PATH),
+    Route(HttpMethod.GET, ADMIN_KB_DOCUMENT_DETAIL_PATH),
+    Route(HttpMethod.GET, ADMIN_KB_SEARCH_PATH),
+    Route(HttpMethod.GET, ADMIN_KB_DRAFT_PATH),
+    Route(HttpMethod.GET, ADMIN_KB_DRAFT_FILE_PATH),
+    Route(HttpMethod.PUT, ADMIN_KB_DRAFT_FILE_PATH),
+    Route(HttpMethod.DELETE, ADMIN_KB_DRAFT_FILE_PATH),
+    Route(HttpMethod.POST, ADMIN_KB_RELEASES_PATH),
+    Route(HttpMethod.GET, ADMIN_KB_SUBMISSIONS_PATH),
+    Route(HttpMethod.GET, ADMIN_KB_SUBMISSION_DETAIL_PATH),
+    Route(HttpMethod.POST, ADMIN_KB_SUBMISSION_REVIEW_PATH),
+    Route(HttpMethod.POST, ADMIN_KB_SUBMISSION_APPLY_PATH),
+    Route(HttpMethod.GET, ADMIN_KB_NODES_PATH),
+    Route(HttpMethod.POST, ADMIN_KB_NODES_PATH),
+    Route(HttpMethod.GET, ADMIN_KB_NODE_DETAIL_PATH),
+    Route(HttpMethod.DELETE, ADMIN_KB_NODE_DETAIL_PATH),
 )
 
 #: `04` §7.3 / §7.5 被控端设备与登记令牌批次

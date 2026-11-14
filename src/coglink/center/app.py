@@ -22,6 +22,7 @@ from coglink.center.admin.auth_api import build_auth_router
 from coglink.center.admin.csrf import install_csrf_middleware
 from coglink.center.admin.gate import AdminGate
 from coglink.center.admin.identity import DeviceAdminService, build_identity_router
+from coglink.center.admin.kb import AdminKbService, build_admin_kb_router
 from coglink.center.admin.login import LoginService
 from coglink.center.admin.pages import build_pages_router
 from coglink.center.admin.sessions import SessionStore
@@ -102,6 +103,13 @@ def create_app(config: CenterConfig) -> FastAPI:
         audit=audit,
         max_devices=config.edge.max_devices,
     )
+    admin_kb = AdminKbService(
+        knowledge=runtime.knowledge_writer,
+        forward=runtime.forward_writer,
+        audit=audit,
+        registry=runtime.registry,
+        config=config.knowledge,
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -179,6 +187,8 @@ def create_app(config: CenterConfig) -> FastAPI:
     app.include_router(build_admin_router(admin_gate, admin_api, idempotency))
     # P4-03：任务列表/详情页。页面只渲染，数据经进程内 ASGI 请求打上面的 Admin API。
     app.include_router(build_pages_router())
+    # P4-04：`04` §7.3 KB 段的 19 条管理路由（全部来自冻结路由表）。
+    app.include_router(build_admin_kb_router(admin_gate, admin_kb, idempotency))
     # P3-04：7 条 local-client 同步路由，独立用 client_token 鉴权（不碰 admin/edge 入口）。
     app.include_router(
         build_kb_router(

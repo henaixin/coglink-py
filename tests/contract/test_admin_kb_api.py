@@ -32,12 +32,12 @@ EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("GET", f"{KB}/releases/{{version}}"),
         ("GET", f"{KB}/releases/{{version}}/diff"),
         ("GET", f"{KB}/documents"),
-        ("GET", f"{KB}/documents/{{path}}"),
+        ("GET", f"{KB}/documents/{{path:path}}"),
         ("GET", f"{KB}/search"),
         ("GET", f"{KB}/draft"),
-        ("GET", f"{KB}/draft/files/{{path}}"),
-        ("PUT", f"{KB}/draft/files/{{path}}"),
-        ("DELETE", f"{KB}/draft/files/{{path}}"),
+        ("GET", f"{KB}/draft/files/{{path:path}}"),
+        ("PUT", f"{KB}/draft/files/{{path:path}}"),
+        ("DELETE", f"{KB}/draft/files/{{path:path}}"),
         ("POST", f"{KB}/releases"),
         ("GET", f"{KB}/submissions"),
         ("GET", f"{KB}/submissions/{{id}}"),
@@ -49,6 +49,18 @@ EXPECTED_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("DELETE", f"{KB}/nodes/{{node_id}}"),
     }
 )
+
+
+def _mounted_routes(app: object) -> list[object]:
+    """本版 FastAPI 的 `include_router` 是惰性的：展开 `_IncludedRouter` 才能看到真实路由。"""
+    flattened: list[object] = []
+    for route in getattr(app, "routes", []):
+        original = getattr(route, "original_router", None)
+        if original is None:
+            flattened.append(route)
+        else:
+            flattened.extend(getattr(original, "routes", []))
+    return flattened
 
 
 def _url_path(path: str) -> str:
@@ -146,7 +158,7 @@ def _audit_rows(
 def test_all_19_admin_kb_routes_are_mounted(center: TestClient) -> None:
     mounted = {
         (method, route.path)
-        for route in center.app.routes
+        for route in _mounted_routes(center.app)
         for method in getattr(route, "methods", set())
     }
     missing = sorted(EXPECTED_ROUTES - mounted)
@@ -317,8 +329,11 @@ def test_viewer_cannot_read_draft_or_write(
         == 403
     )
     assert (
-        center.delete(
-            f"{KB}/draft/files/docs/x.md", headers=viewer_headers, json={"expected_revision": 1}
+        center.request(
+            "DELETE",
+            f"{KB}/draft/files/docs/x.md",
+            headers=viewer_headers,
+            json={"expected_revision": 1},
         ).status_code
         == 403
     )
@@ -502,7 +517,8 @@ def test_draft_file_roundtrip_and_publish_idempotency(
     assert replay.status_code == 201, replay.text
     assert replay.json()["version"] == published.json()["version"]
 
-    deleted = center.delete(
+    deleted = center.request(
+        "DELETE",
         f"{KB}/draft/files/docs/missing.md",
         headers=admin_headers,
         json={"expected_revision": 1},

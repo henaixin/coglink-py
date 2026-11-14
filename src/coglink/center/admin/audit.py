@@ -31,6 +31,13 @@ logger = get_logger(__name__)
 
 __all__ = [
     "ACTION_CONNECTION_CLOSE",
+    "ACTION_KB_APPLY",
+    "ACTION_KB_DRAFT_DELETE",
+    "ACTION_KB_DRAFT_PUT",
+    "ACTION_KB_NODE_CREATE",
+    "ACTION_KB_NODE_DISABLE",
+    "ACTION_KB_RELEASE",
+    "ACTION_KB_REVIEW",
     "ACTION_LOGIN_FAILED",
     "ACTION_LOGOUT",
     "ACTION_PURGE",
@@ -48,6 +55,10 @@ __all__ = [
     "RESOURCE_ADMIN_TASK",
     "RESOURCE_ADMIN_TOKEN",
     "RESOURCE_EDGE_DEVICE",
+    "RESOURCE_KB_DRAFT",
+    "RESOURCE_KB_NODE",
+    "RESOURCE_KB_RELEASE",
+    "RESOURCE_KB_SUBMISSION",
 ]
 
 #: 审计 `action` 的取值。`04` 只给了中文动作名，没有给编码；这里取 `<resource>.<verb>` 形式，
@@ -66,11 +77,25 @@ ACTION_TOKEN_REVOKE = "admin.token.revoke"
 ACTION_TASK_CANCEL = "admin.task.cancel"
 ACTION_CONNECTION_CLOSE = "admin.connection.close"
 
+#: P4-04 的知识库写操作（`04` §7.3 KB 段）。审核/apply-to-draft 是 operator 可调，
+#: 草稿编辑/发布/节点管理仅 admin；动作名按 `<resource>.<verb>` 口径。
+ACTION_KB_DRAFT_PUT = "admin.kb.draft.put"
+ACTION_KB_DRAFT_DELETE = "admin.kb.draft.delete"
+ACTION_KB_RELEASE = "admin.kb.release"
+ACTION_KB_REVIEW = "admin.kb.submission.review"
+ACTION_KB_APPLY = "admin.kb.submission.apply"
+ACTION_KB_NODE_CREATE = "admin.kb.node.create"
+ACTION_KB_NODE_DISABLE = "admin.kb.node.disable"
+
 RESOURCE_EDGE_DEVICE = "edge_device"
 RESOURCE_ADMIN_SESSION = "admin_session"
 RESOURCE_ADMIN_TOKEN = "admin_token"
 RESOURCE_ADMIN_TASK = "admin_task"
 RESOURCE_ADMIN_CONNECTION = "admin_connection"
+RESOURCE_KB_DRAFT = "kb_draft"
+RESOURCE_KB_RELEASE = "kb_release"
+RESOURCE_KB_SUBMISSION = "kb_submission"
+RESOURCE_KB_NODE = "kb_node"
 
 #: `04` §7.5 写接口支持 `Idempotency-Key`（头名按 RFC 惯例，文档只给了名字没给大小写变体）。
 IDEMPOTENCY_HEADER = "Idempotency-Key"

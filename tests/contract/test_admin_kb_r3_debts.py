@@ -26,6 +26,18 @@ from coglink.common.config import CenterConfig
 KB = "/api/v1/admin/kb"
 
 
+def _mounted_routes(app: object) -> list[object]:
+    """本版 FastAPI 的 `include_router` 是惰性的：展开 `_IncludedRouter` 才能看到真实路由。"""
+    flattened: list[object] = []
+    for route in getattr(app, "routes", []):
+        original = getattr(route, "original_router", None)
+        if original is None:
+            flattened.append(route)
+        else:
+            flattened.extend(getattr(original, "routes", []))
+    return flattened
+
+
 def _url_path(path: str) -> str:
     return quote(path, safe="/")
 
@@ -327,7 +339,7 @@ def test_sub_008_publish_only_via_admin_release(
     """发布入口只有 `POST /api/v1/admin/kb/releases`；不存在 `sync_publish` 或 KB 侧发布路由。"""
     mounted = {
         (method, route.path)
-        for route in center.app.routes
+        for route in _mounted_routes(center.app)
         for method in getattr(route, "methods", set())
     }
     assert ("POST", f"{KB}/releases") in mounted

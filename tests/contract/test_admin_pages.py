@@ -97,6 +97,18 @@ def _insert_task(
 # --------------------------------------------------------------- ADMIN-007
 
 
+def _mounted_routes(app: object) -> list[object]:
+    """本版 FastAPI 的 `include_router` 是惰性的：展开 `_IncludedRouter` 才能看到真实路由。"""
+    flattened: list[object] = []
+    for route in getattr(app, "routes", []):
+        original = getattr(route, "original_router", None)
+        if original is None:
+            flattened.append(route)
+        else:
+            flattened.extend(getattr(original, "routes", []))
+    return flattened
+
+
 def test_admin_007_unknown_task_is_marked_without_retry(
     center: TestClient,
     admin_headers: dict[str, str],
@@ -122,7 +134,9 @@ def test_admin_007_unknown_task_is_marked_without_retry(
         "/api/v1/admin/tasks/t-unknown/retry", headers=admin_headers, json={"reason": "x"}
     )
     assert retry.status_code == 404
-    assert all("retry" not in getattr(route, "path", "").lower() for route in center.app.routes)
+    assert all(
+        "retry" not in getattr(route, "path", "").lower() for route in _mounted_routes(center.app)
+    )
 
 
 # --------------------------------------------------------------- ADMIN-010
