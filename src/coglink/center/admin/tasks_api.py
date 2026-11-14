@@ -10,7 +10,7 @@ P2-08 只交两条只读查询；P4-02 补齐本批的写端点 `POST .../tasks/
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from coglink.center.admin.api import SCOPE_TASK_CANCEL, AdminApiService
@@ -49,11 +49,6 @@ def build_tasks_router(
         code: str | None = None,
         since: str | None = None,
         until: str | None = None,
-        from_: str | None = Query(default=None, alias="from", description="since 的别名"),
-        to: str | None = Query(default=None, description="until 的别名"),
-        error_code: str | None = Query(default=None, description="code 的别名"),
-        task: str | None = Query(default=None, description="task_id 的别名"),
-        device: str | None = Query(default=None, description="device_id 的别名"),
     ) -> JSONResponse:
         """任务列表。`limit` 默认 50、最大 200；`cursor` 为不透明字符串。"""
         request_id = request_id_of(request)
@@ -62,13 +57,13 @@ def build_tasks_router(
             payload = await audit.list_tasks(
                 limit=limit,
                 cursor=cursor,
-                task_id=task_id if task_id is not None else task,
-                device_id=device_id if device_id is not None else device,
+                task_id=task_id,
+                device_id=device_id,
                 action=action,
                 status=status,
-                code=code if code is not None else error_code,
-                since=since if since is not None else from_,
-                until=until if until is not None else to,
+                code=code,
+                since=since,
+                until=until,
             )
             return json_response(payload, status_code=200, request_id=request_id)
         except CogLinkError as exc:
