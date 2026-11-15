@@ -1,0 +1,191 @@
+"""R6 P6-06：四个 Skill、专有 LICENSE 与安装器 Skill 落点。
+
+四条判据来自 `specs/R6-P6.md` §1/§2（注 5、注 8）与 `12` §8：
+
+- 四包解压前（包目录）都带 `LICENSE`；
+- client / edge 带 `skills/`，`coglink/SKILL.md` 含「验证流程」；
+- 每个 `SKILL.md` 的 frontmatter 可解析，`name` 与目录名一致、`description` 非空；
+- `install.sh --skills-dir <tmp>` 落四个 Skill；同名目录旧内容先备份（路径带 `.bak`）。
+
+全部用假 onefile 二进制装配包，不跑 PyInstaller、不联网。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+from tools import assemble as assemble_mod
+
+FAKE_BINARY = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
+FOUR_SKILLS = ("coglink", "ask", "remote", "sync-data")
+SHARED_DOCS = ("knowledge-flow.md", "remote-flow.md", "sync-flow.md")
+
+
+@pytest.fixture()
+def fake_binary(tmp_path: Path) -> Path:
+    path = tmp_path / "fake-coglink"
+    path.write_text(FAKE_BINARY, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def assemble(kind: str, fake_binary: Path, tmp_path: Path) -> Path:
+    binary = fake_binary if kind in {"client", "edge"} else None
+    return assemble_mod.assemble_pack(kind, binary=binary, output_root=tmp_path / "packs")
+
+
+def frontmatter(path: Path) -> dict[str, object]:
+    text = path.read_text(encoding="utf-8")
+    match = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n", text, re.DOTALL)
+    assert match is not None, f"{path} 没有 YAML frontmatter"
+    loaded = yaml.safe_load(match.group(1))
+    assert isinstance(loaded, dict), f"{path} 的 frontmatter 不是对象"
+    return {str(key): value for key, value in loaded.items()}
+
+
+@pytest.mark.parametrize("kind", ["client", "edge", "center", "admin"])
+def test_license_ships_in_every_pack(kind: str, fake_binary: Path, tmp_path: Path) -> None:
+    package = assemble(kind, fake_binary, tmp_path)
+    license_file = package / "LICENSE"
+    assert license_file.is_file(), f"{kind} 包缺 LICENSE"
+    text = license_file.read_text(encoding="utf-8")
+    assert "Proprietary" in text or "专有" in text
+    assert "All rights reserved" in text or "保留所有权利" in text
+    assert "reverse engineer" in text.lower() or "反向工程" in text
+
+
+@pytest.mark.parametrize("kind", ["client", "edge"])
+def test_client_and_edge_ship_four_skills_and_verify_flow(
+    kind: str, fake_binary: Path, tmp_path: Path
+) -> None:
+    package = assemble(kind, fake_binary, tmp_path)
+    skills = package / "skills"
+    assert skills.is_dir(), f"{kind} 包缺 skills/"
+    for name in FOUR_SKILLS:
+        assert (skills / name / "SKILL.md").is_file(), f"{kind} 缺 skills/{name}/SKILL.md"
+    for doc in SHARED_DOCS:
+        assert (skills / "_shared" / doc).is_file(), f"{kind} 缺 skills/_shared/{doc}"
+
+    entry = (skills / "coglink" / "SKILL.md").read_text(encoding="utf-8")
+    assert "验证流程" in entry
+    for step in ("doctor", "17", "kb_search", "sync_status", "ljb_devices"):
+        assert step in entry, f"coglink/SKILL.md 的验证流程缺 {step}"
+
+
+@pytest.mark.parametrize("kind", ["client", "edge"])
+def test_every_skill_frontmatter_is_parseable(kind: str, fake_binary: Path, tmp_path: Path) -> None:
+    package = assemble(kind, fake_binary, tmp_path)
+    for name in FOUR_SKILLS:
+        path = package / "skills" / name / "SKILL.md"
+        meta = frontmatter(path)
+        assert meta.get("name") == name, f"{path} 的 name 与目录名不一致"
+        description = meta.get("description")
+        assert isinstance(description, str) and description.strip(), f"{path} 缺 description"
+
+
+def run_installer(package: Path, *args: str, home: Path) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env.update(
+        {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": "",
+            "XDG_STATE_HOME": "",
+            "COGLINK_SKILLS_DIR": "",
+            "http_proxy": "http://127.0.0.1:1",
+            "https_proxy": "http://127.0.0.1:1",
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "HTTPS_PROXY": "http://127.0.0.1:1",
+        }
+    )
+    return subprocess.run(
+        ["sh", str(package / "install.sh"), *args],
+        cwd=package,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def receipt_of(stdout: str) -> dict[str, object]:
+    marker = stdout.rfind("\n{")
+    text = stdout[marker + 1 :] if marker >= 0 else stdout[stdout.find("{") :]
+    assert text.startswith("{"), stdout
+    return json.loads(text)
+
+
+def test_install_skills_dir_lands_four_skills(fake_binary: Path, tmp_path: Path) -> None:
+    package = assemble("client", fake_binary, tmp_path)
+    home = tmp_path / "home"
+    skills_dir = tmp_path / "custom-skills"
+
+    result = run_installer(
+        package,
+        "--no-service",
+        "--prefix",
+        str(tmp_path / "install"),
+        "--skills-dir",
+        str(skills_dir),
+        home=home,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name in FOUR_SKILLS:
+        assert (skills_dir / name / "SKILL.md").is_file(), name
+    assert (skills_dir / "_shared" / "knowledge-flow.md").is_file()
+
+    receipt = receipt_of(result.stdout)
+    assert receipt["skills_targets"] == [str(skills_dir)]
+    installed = {item["name"] for item in receipt["skills"]}
+    assert set(FOUR_SKILLS) <= installed
+
+
+def test_install_skills_dir_backs_up_existing(fake_binary: Path, tmp_path: Path) -> None:
+    package = assemble("client", fake_binary, tmp_path)
+    home = tmp_path / "home"
+    skills_dir = tmp_path / "custom-skills"
+    (skills_dir / "coglink").mkdir(parents=True)
+    (skills_dir / "coglink" / "SKILL.md").write_text("旧内容\n", encoding="utf-8")
+    (skills_dir / "coglink" / "notes.md").write_text("旧笔记\n", encoding="utf-8")
+
+    result = run_installer(
+        package,
+        "--no-service",
+        "--prefix",
+        str(tmp_path / "install"),
+        "--skills-dir",
+        str(skills_dir),
+        home=home,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    installed = (skills_dir / "coglink" / "SKILL.md").read_text(encoding="utf-8")
+    assert "旧内容" not in installed
+    backups = [path for path in (skills_dir / ".backup").rglob("*") if path.is_file()]
+    assert backups, "旧 Skill 目录没有备份"
+    assert any(".bak" in path.as_posix() for path in backups), backups
+    assert any(path.read_text(encoding="utf-8") == "旧内容\n" for path in backups)
+
+
+def test_install_rejects_bad_frontmatter(fake_binary: Path, tmp_path: Path) -> None:
+    package = assemble("client", fake_binary, tmp_path)
+    broken = package / "skills" / "ask" / "SKILL.md"
+    broken.write_text("---\nname: wrong-name\ndescription: x\n---\n", encoding="utf-8")
+
+    result = run_installer(
+        package,
+        "--no-service",
+        "--prefix",
+        str(tmp_path / "install"),
+        "--skills-dir",
+        str(tmp_path / "custom-skills"),
+        home=tmp_path / "home",
+    )
+    assert result.returncode != 0
+    assert not (tmp_path / "custom-skills" / "ask").exists()
