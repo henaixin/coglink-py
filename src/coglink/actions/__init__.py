@@ -1,8 +1,8 @@
 """edge 动作实现（P2-06 起）。
 
-目前只有 `tcp_probe` 一条。**未实现的动作不在这里挂空壳**：`ActionRegistry` 里没有它，
-`Runner.handle()` 会明确回 `E_TASK_NOT_STARTED`（TASK-017）。`exec` / `ssh_exec` /
-`http_request` 的实现属 P5-01，本轮不开占位入口。
+`tcp_probe` 在本包内；`exec` / `ssh_exec` / `http_request` 因带子进程与流式读取，
+放在 `coglink.edge` 下。**未实现的动作不在这里挂空壳**：`ActionRegistry` 里没有它，
+`Runner.handle()` 会明确回 `E_TASK_NOT_STARTED`（TASK-017）。
 """
 
 from __future__ import annotations

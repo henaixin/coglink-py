@@ -10,10 +10,10 @@
 3. **进度上报**（`05` §4.3）。按 `heartbeat_interval_ms` 主动发 `progress`，不依赖动作
    是否产生输出。这是 center 判死的重要输入：有心跳的长任务不该被误杀（TASK-007）。
 
-**当前已实现的 action**：`tcp_probe`（P2-06）与 `exec`（R7 / P7-01）。其余 action 先
-保留车道归属，未注册即由 `Runner.handle()` 明确回「不支持」，不为它们写假实现。
-TASK-008 的判定方式仍是**注入阻塞 handler 占满慢车道**（§2 注 5b），不比较绝对延迟，
-只判「没被慢车道堵住」。
+**当前已实现的 action**：`tcp_probe`（P2-06）、`exec`（P7-01）、`ssh_exec` 与
+`http_request`（P7-02）。未注册的 action 由 `Runner.handle()` 明确回「不支持」，
+不为它们写假实现。TASK-008 的判定方式仍是**注入阻塞 handler 占满慢车道**（§2 注 5b），
+不比较绝对延迟，只判「没被慢车道堵住」。
 
 **不做的事**：断线补传（P5-03）、解析命令输出。进程组终止由 `edge/exec.py` 负责。
 

@@ -15,7 +15,7 @@
 - 命令退出码非零是**执行结果**，不是任务失败（与 `tcp_probe` 的 `connected=false` 同口径）；
 - `command` 不得以明文进日志（`05` §二 末条），只记长度与 SHA-256。
 
-平台差异全部收在本模块：`_argv`、`_spawn`、`_kill_process_group` 三处。
+平台差异全部收在 `edge/process.py`：本模块只组装 argv。
 runner / 协议层不认识 `/bin/sh`、`cmd.exe` 或 `taskkill`。
 """
 
@@ -26,13 +26,19 @@ import contextlib
 import hashlib
 import os
 import shlex
-import signal
-import subprocess
 import time
 from dataclasses import dataclass
 from typing import Final
 
 from coglink.common.log import get_logger
+from coglink.edge.process import (
+    IS_WINDOWS,
+    StreamCapture,
+    capture,
+    decode,
+    kill_process_group,
+    spawn,
+)
 from coglink.edge.runner import ProgressSink
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
@@ -48,16 +54,6 @@ MAX_TIMEOUT_MS: Final = 600_000
 
 #: 每个输出流最多回传的字节数（stdout 与 stderr 各自计算）。
 OUTPUT_LIMIT_BYTES: Final = 64 * 1024
-
-#: 读管道时每次取多少；与输出上限一致，既不会一次读爆内存，也不会频繁唤醒。
-_READ_CHUNK_BYTES: Final = 64 * 1024
-
-#: 平台分支只在这里判一次；`_spawn` / `_kill_process_group` 共用。
-_IS_WINDOWS: Final = os.name == "nt"
-
-#: `subprocess.CREATE_NEW_PROCESS_GROUP` 只在 Windows 的 typeshed/运行时里存在，
-#: 用 `getattr` 取值让同一条 mypy 检查也能在 Linux 上通过。
-_CREATE_NEW_PROCESS_GROUP: Final = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
 
 
 # --------------------------------------------------------------------- 参数
@@ -162,107 +158,16 @@ def _argv(params: ExecParams) -> list[str]:
     """
     try:
         if params.shell:
-            if _IS_WINDOWS:
+            if IS_WINDOWS:
                 comspec = os.environ.get("COMSPEC") or "cmd.exe"
                 return [comspec, "/c", params.command]
             return ["/bin/sh", "-c", params.command]
-        argv = shlex.split(params.command, posix=not _IS_WINDOWS)
+        argv = shlex.split(params.command, posix=not IS_WINDOWS)
     except ValueError as exc:
         raise ParamError(f"shell=false 时命令无法解析：{exc}") from exc
     if not argv:
         raise ParamError("shell=false 时命令不能为空")
     return argv
-
-
-async def _spawn(argv: list[str], cwd: str | None) -> asyncio.subprocess.Process:
-    """起子进程。POSIX 建新会话（= 新进程组），Windows 建新进程组。"""
-    if _IS_WINDOWS:
-        return await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=cwd,
-            creationflags=_CREATE_NEW_PROCESS_GROUP,
-        )
-    return await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=cwd,
-        start_new_session=True,
-    )
-
-
-async def _kill_process_group(process: asyncio.subprocess.Process) -> None:
-    """超时后的最后手段：连子进程带孙进程一起杀掉。
-
-    POSIX 用 `os.killpg(process.pid, …)`：`start_new_session=True` 保证 pid 就是
-    进程组 id，即使组长已经先退出，组里活着的成员仍能被找到。
-    Windows 用 `taskkill /T /F` 才不会漏掉 `cmd.exe` 下面的进程树。
-    """
-    if _IS_WINDOWS:
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill",
-                "/T",
-                "/F",
-                "/PID",
-                str(process.pid),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await killer.wait()
-        except OSError:
-            # taskkill 不存在或启动失败：退化为只杀直接子进程，至少不留本进程。
-            with contextlib.suppress(ProcessLookupError):
-                process.kill()
-        return
-
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        # 进程/进程组已经消失：没有可杀的，不是错误。
-        os.killpg(process.pid, signal.SIGKILL)
-
-
-# --------------------------------------------------------------------- 输出捕获
-
-
-@dataclass(frozen=True, slots=True)
-class StreamCapture:
-    """一个输出流的截断结果。`data` 是前 `OUTPUT_LIMIT_BYTES` 字节。"""
-
-    data: bytes
-    truncated: bool
-
-
-async def _capture(stream: asyncio.StreamReader | None, limit: int) -> StreamCapture:
-    """读干一个管道，只留前 `limit` 字节。
-
-    **必须继续读到底**：只读够就停会让子进程在写满管道后阻塞，任务永远不结束。
-    超出部分直接丢弃，但 `truncated` 要置真——不静默丢。
-    """
-    if stream is None:  # pragma: no cover - PIPE 已保证两个流都存在
-        return StreamCapture(data=b"", truncated=False)
-
-    kept = bytearray()
-    truncated = False
-    while True:
-        chunk = await stream.read(_READ_CHUNK_BYTES)
-        if not chunk:
-            break
-        remaining = limit - len(kept)
-        if remaining > 0:
-            kept.extend(chunk[:remaining])
-        if len(chunk) > max(remaining, 0):
-            truncated = True
-    return StreamCapture(data=bytes(kept), truncated=truncated)
-
-
-def _decode(data: bytes) -> str:
-    """按 UTF-8 解码；截断可能切开多字节字符，用替换符而不是抛异常。"""
-    return data.decode("utf-8", errors="replace")
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,13 +185,13 @@ async def _execute(params: ExecParams) -> ExecOutcome:
     """起进程 → 读两个流 → 到点杀进程组 → 返回结果。"""
     argv = _argv(params)
     started = time.monotonic()
-    process = await _spawn(argv, params.cwd)
+    process = await spawn(argv, cwd=params.cwd)
 
     stdout_task = asyncio.create_task(
-        _capture(process.stdout, OUTPUT_LIMIT_BYTES), name="coglink-exec-stdout"
+        capture(process.stdout, OUTPUT_LIMIT_BYTES), name="coglink-exec-stdout"
     )
     stderr_task = asyncio.create_task(
-        _capture(process.stderr, OUTPUT_LIMIT_BYTES), name="coglink-exec-stderr"
+        capture(process.stderr, OUTPUT_LIMIT_BYTES), name="coglink-exec-stderr"
     )
 
     timed_out = False
@@ -294,12 +199,12 @@ async def _execute(params: ExecParams) -> ExecOutcome:
         await asyncio.wait_for(process.wait(), timeout=params.timeout_ms / 1000)
     except TimeoutError:
         timed_out = True
-        await _kill_process_group(process)
+        await kill_process_group(process)
         # 杀完必须回收，避免留下僵尸进程。
         await process.wait()
     except asyncio.CancelledError:
         # runner/进程收尾时取消任务：同样要带走整个进程组，不能留孤儿。
-        await _kill_process_group(process)
+        await kill_process_group(process)
         with contextlib.suppress(ProcessLookupError):
             await process.wait()
         stdout_task.cancel()
@@ -324,8 +229,8 @@ async def _execute(params: ExecParams) -> ExecOutcome:
 def _result_data(outcome: ExecOutcome) -> dict[str, object]:
     return {
         "exit_code": outcome.exit_code,
-        "stdout": _decode(outcome.stdout.data),
-        "stderr": _decode(outcome.stderr.data),
+        "stdout": decode(outcome.stdout.data),
+        "stderr": decode(outcome.stderr.data),
         "stdout_truncated": outcome.stdout.truncated,
         "stderr_truncated": outcome.stderr.truncated,
         "duration_ms": outcome.duration_ms,

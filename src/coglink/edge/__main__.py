@@ -42,8 +42,10 @@ from coglink.edge.commands import doctor as doctor_command
 from coglink.edge.commands import enroll as enroll_command
 from coglink.edge.commands import status as status_command
 from coglink.edge.exec import exec_action
+from coglink.edge.http_request import http_request_action
 from coglink.edge.runner import ActionRegistry
 from coglink.edge.runner import Runner as EdgeRunner
+from coglink.edge.ssh_exec import ssh_exec_action
 from coglink.edge.state import StateError, read_device, write_runtime
 from coglink.edge.ws import EdgeConnectionError, EdgeWs
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
@@ -85,14 +87,16 @@ def resolve_default_config_path() -> Path:
 
 
 def build_registry() -> ActionRegistry:
-    """注册已实现的 action：`tcp_probe` 与 `exec`（`specs/R2-P2.md` §1、R7 / P7-01）。
+    """注册已实现的 action：`tcp_probe`、`exec`、`ssh_exec`、`http_request`。
 
-    `exec` 与 `tcp_probe` 共用同一张注册表；未登记的动作仍由 `Runner.handle()` 回
-    `E_TASK_NOT_STARTED`（明确失败、不假装成功）。
+    四个都是 `ljb_call` 的 action，共用同一张注册表；未登记的动作仍由
+    `Runner.handle()` 回 `E_TASK_NOT_STARTED`（明确失败、不假装成功）。
     """
     registry = ActionRegistry()
     registry.register("tcp_probe", tcp_probe)
     registry.register("exec", exec_action)
+    registry.register("ssh_exec", ssh_exec_action)
+    registry.register("http_request", http_request_action)
     return registry
 
 
