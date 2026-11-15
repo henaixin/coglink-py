@@ -1,0 +1,244 @@
+"""P6-05：`release.yaml` 的读取、白名单匹配与发布层公共工具。
+
+四个流水线脚本（build / assemble / verify_pack / package）共用这一份定义，
+避免「包内容清单」在脚本里再抄一遍。这里不导入 `coglink`，只依赖标准库 + pyyaml，
+因此可以在没有安装业务包的环境里单独跑校验。
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import platform
+import subprocess
+import sys
+import sysconfig
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+import yaml
+
+ROOT: Final = Path(__file__).resolve().parents[1]
+RELEASE_PATH: Final = ROOT / "release.yaml"
+PACKS: Final = ROOT / "packs"
+DIST: Final = ROOT / "dist"
+BUILD: Final = ROOT / "build"
+
+#: 产物名后缀：只有带二进制/平台差异的包才带 `-linux-x86_64`（`12` §一）。
+_PLATFORM_SUFFIXED: Final[frozenset[str]] = frozenset({"client", "edge"})
+
+_ARCH_ALIASES: Final[dict[str, str]] = {
+    "x86_64": "x86_64",
+    "amd64": "x86_64",
+    "aarch64": "aarch64",
+    "arm64": "aarch64",
+}
+
+#: 四包都必须有的结构件；缺一个就说明装配不完整。
+REQUIRED_COMMON: Final[tuple[str, ...]] = (
+    "install.sh",
+    "install.json",
+    "checksums.txt",
+    "manifest.json",
+)
+
+#: 各包的额外必填项。镜像本身不入包（`12` §5 / R6 注 7）。
+REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
+    "client": (
+        "bin/coglink-client",
+        "config/client.example.yaml",
+        "mcp/coglink.mcp.json",
+        "mcp/coglink.mcp.toml",
+        "mcp/targets.json",
+        "mcp/trae-work.snippet.json",
+    ),
+    "edge": ("bin/coglink-edge", "config/edge.example.yaml"),
+    "center": ("Dockerfile", "compose.yaml", "center.yaml", "README.md"),
+    "admin": ("connect/coglink-admin.json", "skills/coglink-admin/SKILL.md"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class PackSpec:
+    """一个交付包在 `release.yaml` 里的声明。"""
+
+    name: str
+    platforms: tuple[str, ...]
+    include: tuple[str, ...]
+    exclude: tuple[str, ...]
+
+    @property
+    def kind(self) -> str:
+        return self.name.removeprefix("coglink-")
+
+
+@dataclass(frozen=True, slots=True)
+class Release:
+    version: str
+    packs: dict[str, PackSpec]
+
+    def spec(self, kind_or_name: str) -> PackSpec:
+        key = kind_or_name if kind_or_name.startswith("coglink-") else f"coglink-{kind_or_name}"
+        try:
+            return self.packs[key]
+        except KeyError as exc:
+            raise SystemExit(f"release.yaml 里没有包：{kind_or_name}") from exc
+
+    @property
+    def kinds(self) -> tuple[str, ...]:
+        return tuple(spec.kind for spec in self.packs.values())
+
+
+def load_release(path: Path | None = None) -> Release:
+    source = path or RELEASE_PATH
+    try:
+        loaded = yaml.safe_load(source.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise SystemExit(f"读不到 release.yaml：{source}（{exc}）") from exc
+    if not isinstance(loaded, dict):
+        raise SystemExit(f"release.yaml 顶层不是对象：{source}")
+
+    version = loaded.get("version")
+    if not isinstance(version, str) or not version:
+        raise SystemExit("release.yaml 缺少非空 version")
+
+    raw_packs = loaded.get("packs")
+    if not isinstance(raw_packs, dict) or not raw_packs:
+        raise SystemExit("release.yaml 缺少 packs 段")
+
+    packs: dict[str, PackSpec] = {}
+    for name, raw in raw_packs.items():
+        if not isinstance(name, str) or not name.startswith("coglink-"):
+            raise SystemExit(f"release.yaml 的包名不规范：{name!r}")
+        if not isinstance(raw, dict):
+            raise SystemExit(f"release.yaml 的 {name} 不是对象")
+        platforms = _string_list(raw.get("platforms"), f"{name}.platforms")
+        include = _string_list(raw.get("include"), f"{name}.include")
+        exclude = _string_list(raw.get("exclude"), f"{name}.exclude", allow_empty=True)
+        if not platforms:
+            raise SystemExit(f"release.yaml 的 {name}.platforms 不能为空")
+        packs[name] = PackSpec(
+            name=name,
+            platforms=tuple(platforms),
+            include=tuple(include),
+            exclude=tuple(exclude),
+        )
+    return Release(version=version, packs=packs)
+
+
+def _string_list(value: object, label: str, *, allow_empty: bool = False) -> list[str]:
+    if value is None and allow_empty:
+        return []
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise SystemExit(f"release.yaml 的 {label} 必须是字符串列表")
+    if not value and not allow_empty:
+        raise SystemExit(f"release.yaml 的 {label} 不能为空")
+    return list(value)
+
+
+def matches_any(relative: str, patterns: tuple[str, ...]) -> bool:
+    return any(fnmatch.fnmatchcase(relative, pattern) for pattern in patterns)
+
+
+def is_allowed(relative: str, spec: PackSpec) -> bool:
+    """`exclude` 优先于 `include`（`12` §9.3 / §9.4 白名单）。"""
+    if matches_any(relative, spec.exclude):
+        return False
+    return matches_any(relative, spec.include)
+
+
+def platform_for(spec: PackSpec) -> str:
+    return spec.platforms[0]
+
+
+def pack_dir_name(spec: PackSpec, version: str) -> str:
+    if spec.kind in _PLATFORM_SUFFIXED:
+        return f"{spec.name}-{version}-{platform_for(spec)}"
+    return f"{spec.name}-{version}"
+
+
+def artifact_name(spec: PackSpec, version: str) -> str:
+    suffix = ".tar.gz" if spec.kind == "center" else ".zip"
+    return f"{pack_dir_name(spec, version)}{suffix}"
+
+
+def md5_file(path: Path) -> str:
+    """`12` §9.6：交付包只用 MD5（32 位小写 hex）。"""
+    digest = hashlib.md5()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_json(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def iter_files(root: Path) -> list[str]:
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+
+
+def write_checksums(package: Path, files: list[str]) -> Path:
+    """`12` §9.4：`md5  文件名`，32 位小写，两空格分隔。"""
+    path = package / "checksums.txt"
+    lines = [f"{md5_file(package / relative)}  {relative}" for relative in sorted(files)]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def git_commit() -> str:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return result.stdout.strip()
+
+
+def git_commit_time() -> str:
+    """用 commit 时间做 `built_at`：同一 commit 的清单不随口喊「现在」而漂移。"""
+    try:
+        result = subprocess.run(
+            ["git", "show", "-s", "--format=%cI", "HEAD"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return result.stdout.strip()
+
+
+def pyinstaller_version() -> str:
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "PyInstaller", "--version"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return result.stdout.strip()
+
+
+def arch() -> str:
+    machine = platform.machine().lower()
+    return _ARCH_ALIASES.get(machine, machine or "unknown")
+
+
+def python_version() -> str:
+    return sysconfig.get_python_version()
