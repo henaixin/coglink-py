@@ -1989,3 +1989,19 @@ stdout 同时打印按包分组的可读摘要；任一检查失败进程退出�
    `--version` 对它不适用，验证脚本明确跳过并记为通过。
 5. **验证脚本不替代真机验收**：Windows/macOS/ARM64、glibc 2.17、无 Python 目标机、
    真断电与 500 台在线压测仍需真机或专门环境。
+
+## 四十一、R6-05：任务列表排序索引
+
+1. **迁移文件**：`migrations/center_forward/0003_p6_task_index.sql`，只新增
+   `idx_task_created_at ON task(created_at DESC, task_id DESC)`，与
+   `TaskAudit.list_tasks` 的 `ORDER BY created_at DESC, task_id DESC` 同向。
+   0001 的表定义、既有索引与数据都不改。
+2. **幂等**：索引使用 `CREATE INDEX IF NOT EXISTS`；迁移器只应用 `version > current`
+   的脚本，重复启动不会重复建索引。`tests/integration/test_migrations.py::test_db_002`
+   连续三次 `migrate()` 断言表/索引无重复。
+3. **回滚**：本迁移只加索引，回滚不需要改数据，执行
+   `DROP INDEX IF EXISTS idx_task_created_at;` 并把 `schema_meta.schema_version`
+   回退到 `2` 即可。降级后查询仍能返回正确结果，只是重新回到
+   `SCAN task` + 临时 B-Tree 排序。
+4. **验证**：`tests/performance/test_perf.py::test_perf_006` 断言
+   `EXPLAIN QUERY PLAN` 不含 `SCAN task` 且包含 `USING INDEX`。

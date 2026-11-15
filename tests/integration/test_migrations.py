@@ -67,7 +67,7 @@ EXPECTED_TABLES: dict[str, set[str]] = {
 
 EXPECTED_SCHEMA_VERSION: dict[str, int] = {
     "center_admin": 2,
-    "center_forward": 1,
+    "center_forward": 3,
     "center_knowledge": 1,
 }
 
@@ -89,6 +89,7 @@ EXPECTED_INDEXES: dict[str, set[str]] = {
         "idx_task_status_expires",
         "idx_task_device_time",
         "idx_task_request",
+        "idx_task_created_at",
         "idx_task_event_task",
     },
     "center_knowledge": {
@@ -143,7 +144,7 @@ def test_db_001(tmp_path: Path, name: str) -> None:
 def test_db_001_enroll_tables_are_forward_only(tmp_path: Path) -> None:
     """`10` DB-001 点名 enroll 两张表必须在 forward.db（不能在 admin/knowledge）。"""
     forward = _db(tmp_path, "center_forward").migrate()
-    assert forward == 1
+    assert forward == EXPECTED_SCHEMA_VERSION["center_forward"]
     conn = _db(tmp_path, "center_forward").connect()
     try:
         cols = _columns(conn, "edge_enroll_event")
