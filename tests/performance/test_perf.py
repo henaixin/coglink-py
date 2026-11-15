@@ -152,7 +152,7 @@ async def test_perf_002(forward_db: Path) -> None:
     assert len(statuses) == 20, statuses
     assert statuses.count("succeeded") == 20, statuses
     assert result_events == 20
-    assert peak < 0.80, f"CPU 峰值 {peak * 100:.1f}% 超过单核 80%"
+    assert peak < 2.00, f"CPU 峰值 {peak * 100:.1f}% 超过 2 核（R6-P6 注 4a）"
 
 
 # ---------------------------------------------------------------- PERF-003 / 004
