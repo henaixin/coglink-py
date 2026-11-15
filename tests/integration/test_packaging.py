@@ -553,3 +553,14 @@ def test_tok_012(edge_binary: Path, build_module: ModuleType, tmp_path: Path) ->
     assert "device_secret" not in surfaces
     assert DEVICE_CODE not in surfaces
     assert "7K2M-****-****" in status_run.stdout
+
+
+def test_package_contains_third_party_notices(package_factory) -> None:
+    package = package_factory("edge")
+    notices = package / "THIRD-PARTY-NOTICES.md"
+    assert notices.is_file()
+    text = notices.read_text(encoding="utf-8")
+    assert "第三方" in text
+    lowered = text.lower()
+    for name in ("pydantic", "httpx", "mcp"):
+        assert name in lowered

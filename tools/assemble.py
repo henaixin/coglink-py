@@ -21,9 +21,12 @@ from pathlib import Path
 from typing import Final
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+SRC = ROOT / "src"
+for _path in (ROOT, SRC):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
+from coglink.common.licenses import render_notices  # noqa: E402
 from tools import release_common as rc  # noqa: E402
 
 PACKAGING: Final = ROOT / "ops" / "packaging"
@@ -90,16 +93,27 @@ def _admin_sources() -> dict[str, Path]:
     return files
 
 
+def _notices_source() -> Path:
+    """把当前环境的依赖清单写成包内 `THIRD-PARTY-NOTICES.md`（同一份数据供 CLI）。"""
+    rc.BUILD.mkdir(parents=True, exist_ok=True)
+    path = rc.BUILD / "THIRD-PARTY-NOTICES.md"
+    path.write_text(render_notices(), encoding="utf-8")
+    return path
+
+
 def _sources(kind: str, binary: Path | None) -> dict[str, Path]:
     if kind == "client":
-        return _client_sources(binary)
-    if kind == "edge":
-        return _edge_sources(binary)
-    if kind == "center":
-        return _center_sources()
-    if kind == "admin":
-        return _admin_sources()
-    raise SystemExit(f"未知包类型：{kind}")
+        files = _client_sources(binary)
+    elif kind == "edge":
+        files = _edge_sources(binary)
+    elif kind == "center":
+        files = _center_sources()
+    elif kind == "admin":
+        files = _admin_sources()
+    else:
+        raise SystemExit(f"未知包类型：{kind}")
+    files["THIRD-PARTY-NOTICES.md"] = _notices_source()
+    return files
 
 
 def _service_block(kind: str) -> tuple[dict[str, object] | None, str | None]:

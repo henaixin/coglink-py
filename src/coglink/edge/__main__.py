@@ -29,6 +29,7 @@ from coglink import __version__
 from coglink.actions.tcp_probe import tcp_probe
 from coglink.common.config import ConfigError, EdgeConfig, load_edge_config
 from coglink.common.ids import new_request_id
+from coglink.common.licenses import print_licenses
 from coglink.common.log import configure_logging, get_logger
 from coglink.edge.commands import doctor as doctor_command
 from coglink.edge.commands import enroll as enroll_command
@@ -338,11 +339,17 @@ def build_parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="查看注册状态与最近一次错误（只读）")
     status.add_argument("--config", type=Path, default=None)
     status.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
+
+    licenses = sub.add_parser("licenses", help="列出内置第三方依赖及许可证（离线，读已安装元数据）")
+    licenses.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "licenses":
+        return print_licenses("edge", as_json=args.as_json)
+
     config_path = args.config if args.config is not None else resolve_default_config_path()
     try:
         config: EdgeConfig = load_edge_config(config_path)

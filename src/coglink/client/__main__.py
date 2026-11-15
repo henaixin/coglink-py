@@ -38,6 +38,7 @@ from coglink.client.mcp_install import (
 from coglink.client.mcp_server import build_server
 from coglink.client.runtime import connect
 from coglink.common.config import ClientConfig, ConfigError, load_client_layers
+from coglink.common.licenses import print_licenses
 from coglink.common.log import configure_logging
 from coglink.common.resources import resource_root
 
@@ -100,6 +101,10 @@ def build_parser() -> argparse.ArgumentParser:
     install_mcp_cmd.add_argument("--target", default=None, help="显式客户端名或目录")
     install_mcp_cmd.add_argument("--mcp-config", default=None, help="显式配置文件路径")
     install_mcp_cmd.add_argument("--result-dir", type=Path, required=True, help="回执片段输出目录")
+    licenses = sub.add_parser(
+        "licenses", help="列出内置第三方依赖及许可证（离线，读已安装元数据）", allow_abbrev=False
+    )
+    licenses.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
     return parser
 
 
@@ -280,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     args = build_parser().parse_args(arguments)
+    if args.command == "licenses":
+        return print_licenses("client", as_json=args.as_json)
     if args.command == "init":
         return _init(args)
     if args.command == "install-mcp":

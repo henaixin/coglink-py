@@ -122,6 +122,10 @@ def build_one(target: str, *, edge_token: str | None = None) -> Path:
         str(BUILD / "spec"),
         "--paths",
         str(SRC),
+        # `licenses` 读的是 `importlib.metadata`；onefile 默认只带部分 dist-info。
+        # 以本发行版为根递归复制，冻结产物才能列出完整依赖清单（不联网）。
+        "--recursive-copy-metadata",
+        "coglink",
         # PyInstaller 的 add-data 用 os.pathsep 分隔源与目标；目标名必须是
         # `migrations`，`resource_root()` 的 `_MEIPASS` 分支返回的就是解包根。
         "--add-data",
