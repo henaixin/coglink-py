@@ -551,11 +551,10 @@ async def test_e2e_2_tcp_probe_refuses_and_still_counts_as_executed(tmp_path: Pa
 @pytest.mark.parametrize(
     ("case_name", "action", "params", "expected_code"),
     [
-        # 本地 `CALL_ACTIONS` 含 `http_request`（`03` §二 的枚举），center 的
-        # `SUPPORTED_ACTIONS` 目前只有 `tcp_probe` / `exec`——正是「center 在入口拒绝」。
-        # 不能用 `ljb_exec` 之类的非法 action：那种在本地就被白名单挡掉了，
-        # 根本走不到 center，测出来的 `source` 是 local-client。
-        ("illegal_action", "http_request", {"url": "http://127.0.0.1/"}, "E_INVALID_PARAMS"),
+        # 本地 `CALL_ACTIONS` 四项都已实现，不能再拿「center 不支持的 action」来测
+        # 入口拒绝；改用只有 center 才判的非法参数：`file://` 在本地放行，
+        # center 的 `_validate_http_params` 按 http/https 拒。
+        ("illegal_url", "http_request", {"url": "file:///etc/passwd"}, "E_INVALID_PARAMS"),
         # 参数用例也必须挑**center 才能判**的：`port=0` 本地放行，center 的
         # `_validate_probe_params` 按 1..65535 拒。
         ("illegal_params", "tcp_probe", {"host": "127.0.0.1", "port": 0}, "E_INVALID_PARAMS"),

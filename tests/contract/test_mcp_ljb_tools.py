@@ -7,7 +7,8 @@
 - `MCP-LJB-CONNECT` 的 `env.shell` / `env.encoding`：`05` §二 无承载帧，加帧＝新增
   WS 消息类型（§3 禁止）。测试断言「**不返回** `env`」，把「缺字段」钉成明确行为，
   而不是让实现随手塞一个猜出来的 `env`。
-- `MCP-LJB-CALL` 的 `exec` / `ssh_exec` / `http_request` 三种 action：实现属 P5-01。
+- `MCP-LJB-CALL` 的 `exec` / `ssh_exec` / `http_request` 三种 action：P2 时未实现，
+  R7 / P7-01、P7-02 已补齐（本文件只判 action 枚举与本地校验，执行语义在 edge 单测）。
 - `MCP-LJB-DEVICES` 的「`query` 命中备注」：`principal` 无备注列（§5 第 2 条）。
 
 每个工具都覆盖 `10` §3.2 的通用五项：正常、缺参、非法枚举、资源不存在、权限不足（如适用）。

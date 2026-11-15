@@ -139,7 +139,7 @@ def test_task_017_illegal_action_fails_explicitly(
     connected_session: tuple[WebSocketTestSession, WebSocketTestSession, str],
     forward_db: Path,
 ) -> None:
-    """TASK-017：本轮只有 `tcp_probe`，其余 action 明确失败、不落库为成功。"""
+    """TASK-017：未注册的 action 明确失败、不落库为成功（`ljb_exec` 不是合法 action）。"""
     cws, _, conn_id = connected_session
     task_id, _ = _send_task(cws, conn_id=conn_id, action="ljb_exec")
     reply = cws.receive_json()
@@ -486,6 +486,65 @@ def test_task_017_probe_params_are_validated_before_persisting(
 
     # edge 队列里必须什么都没有：紧跟一跳 ping，下一帧只能是 pong。
     ews.send_json({"type": "ping", "request_id": new_request_id(), "ts": "ts-params"})
+    assert ews.receive_json()["type"] == "pong", "不得把非法任务下发到 edge"
+
+
+@pytest.mark.parametrize(
+    ("action", "params", "field"),
+    [
+        ("ssh_exec", {"host": "10.0.0.20", "command": "id"}, "params.username"),
+        ("ssh_exec", {"host": "10.0.0.20", "username": "admin"}, "params.command"),
+        (
+            "ssh_exec",
+            {"host": "10.0.0.20", "username": "admin", "command": "id", "port": 0},
+            "params.port",
+        ),
+        (
+            "ssh_exec",
+            {
+                "host": "10.0.0.20",
+                "username": "admin",
+                "command": "id",
+                "auth": {"password": "p", "private_key_path": "/k"},
+            },
+            "params.auth",
+        ),
+        (
+            "ssh_exec",
+            {"host": "10.0.0.20", "username": "admin", "command": "id", "auth": "password"},
+            "params.auth",
+        ),
+        ("http_request", {"url": "file:///etc/passwd"}, "params.url"),
+        ("http_request", {}, "params.url"),
+        (
+            "http_request",
+            {"url": "http://10.0.0.20/", "headers": ["Accept: */*"]},
+            "params.headers",
+        ),
+        (
+            "http_request",
+            {"url": "http://10.0.0.20/", "tls_verify": "yes"},
+            "params.tls_verify",
+        ),
+    ],
+)
+def test_r7_ssh_and_http_params_are_validated_before_persisting(
+    connected_session: tuple[WebSocketTestSession, WebSocketTestSession, str],
+    forward_db: Path,
+    action: str,
+    params: dict[str, object],
+    field: str,
+) -> None:
+    """R7 / P7-02：`ssh_exec` 与 `http_request` 的非法参数同样在落库前拒绝。"""
+    cws, ews, conn_id = connected_session
+    task_id, _ = _send_task(cws, conn_id=conn_id, action=action, params=params)
+    reply = cws.receive_json()
+    assert reply["type"] == "error", reply
+    assert reply["error"]["code"] == "E_INVALID_PARAMS"
+    assert reply["error"]["details"]["field"] == field, reply["error"]
+    assert _row(forward_db, task_id) is None, "非法参数不得落库"
+
+    ews.send_json({"type": "ping", "request_id": new_request_id(), "ts": "ts-r7-params"})
     assert ews.receive_json()["type"] == "pong", "不得把非法任务下发到 edge"
 
 

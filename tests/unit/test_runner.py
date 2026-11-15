@@ -3,11 +3,11 @@
 本文件只用真实的 `Runner` + 真实的 `asyncio` 并发：车道隔离、队列有界、背压立即
 这三件事都是并发行为，mock 掉调度就什么也没证明。
 
-TASK-008 的证据范围（`specs/R2-P2.md` §2 注 5b）：产品内本轮只有 `tcp_probe` 一条
-action，慢车道没有真实负载，因此**注入一个阻塞 handler 占满慢车道**，判据写死为
+TASK-008 的证据范围（`specs/R2-P2.md` §2 注 5b）：不依赖真实慢动作的耗时，
+因此**注入一个阻塞 handler 占满慢车道**，判据写死为
 「`tcp_probe` 仍返回 `connected` 字段的结果（不是排队超时 / 不是 `E_BUSY`），且耗时
 不超过该任务的 `deadline_ms`」——不比较绝对延迟。这条只覆盖「车道隔离与背压不互相
-饿死」，不覆盖真实慢动作（`exec` / `ssh_exec` 属 P5-01）。
+饿死」，不比较真实慢动作（`exec` / `ssh_exec`）的绝对耗时。
 """
 
 from __future__ import annotations
@@ -104,11 +104,21 @@ def test_lane_mapping_follows_the_frozen_table() -> None:
     assert DEFAULT_QUEUE_SIZE == 32, "`11` §2.2 默认队列 32"
 
 
+def test_build_registry_registers_all_four_actions() -> None:
+    """产品入口把四个 action 都接上；少接一个就等于没实现（17 工具面不变）。"""
+    from coglink.edge.__main__ import build_registry
+
+    registry = build_registry()
+    for action in ("tcp_probe", "exec", "ssh_exec", "http_request"):
+        assert registry.get(action) is not None, f"{action} 没有注册"
+        assert registry.lane_of(action) is LANE_BY_ACTION[action]
+
+
 def test_unregistered_action_has_no_lane() -> None:
     """未登记的动作连车道都没有——直接判「不支持」，不占车道资源。"""
     registry = ActionRegistry({"tcp_probe": _fast_probe})
     assert registry.lane_of("nonexistent") is None
-    assert registry.lane_of("exec") is None, "exec 未实现，本轮不认"
+    assert registry.lane_of("exec") is None, "未登记的动作不认"
     assert registry.lane_of("tcp_probe") is Lane.FAST
 
 
