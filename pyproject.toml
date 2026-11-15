@@ -87,6 +87,9 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra --strict-markers"
+markers = [
+    "known_defect: 本轮已知缺陷（不修，按缺陷记档；与 xfail 配合，可通过 -m known_defect 统计）",
+]
 
 [tool.coverage.run]
 source = ["coglink"]

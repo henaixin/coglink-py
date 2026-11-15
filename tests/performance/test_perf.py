@@ -289,6 +289,14 @@ def _free_port() -> int:
     return port
 
 
+@pytest.mark.known_defect
+@pytest.mark.xfail(
+    reason=(
+        "PERF-005 已知缺陷（R6-04）：sync_download 走 response.content，"
+        "100MB 整包读入内存，RSS 增长超过 64MB；判据不改，按缺陷记档"
+    ),
+    strict=False,
+)
 def test_perf_005(tmp_path: Path) -> None:
     """PERF-005：100 MB 增量包流式下载，峰值 RSS 有界（不一次性读入）。
 
@@ -448,7 +456,10 @@ def test_perf_005(tmp_path: Path) -> None:
         f"delta={delta:.1f}MB"
     )
     if delta >= 64.0:
-        pytest.xfail(f"sync_download 把 100MB 整包读入内存：RSS 增长 {delta:.1f}MB（阈值 64MB）")
+        pytest.fail(
+            f"PERF-005 已知缺陷（R6-04）：sync_download 把 100MB 整包读入内存，"
+            f"RSS 增长 {delta:.1f}MB（阈值 64MB）"
+        )
 
 
 # ---------------------------------------------------------------- PERF-006
@@ -534,6 +545,12 @@ async def test_perf_006(million_task_db: Path) -> None:
     assert len(second["tasks"]) == 50
     assert first_ms < 1000.0
     assert second_ms < 1000.0
+    # PERF-006 判据要求「有索引」：无 WHERE 的首页查询允许有序索引扫描，
+    # 但必须命中排序索引且不再额外建临时 B-Tree。
+    plan_text = "\n".join(plan)
+    assert ("SCAN task" not in plan_text) or ("USING INDEX" in plan_text), f"仍是裸扫描：{plan}"
+    assert "USING INDEX" in plan_text, f"没有走索引：{plan}"
+    assert "TEMP B-TREE" not in plan_text, f"仍在临时排序：{plan}"
 
 
 __all__ = [
