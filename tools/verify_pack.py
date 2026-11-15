@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, TextIO
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -80,11 +82,22 @@ SHARED_SKILL_DOCS: Final[tuple[str, ...]] = (
 class Check:
     pack: str
     id: str
-    ok: bool
+    status: str
     detail: str
 
+    @property
+    def ok(self) -> bool:
+        """只有 `passed` 才算 ok；`skipped` 明确不计为通过。"""
+        return self.status == "passed"
+
     def as_dict(self) -> dict[str, object]:
-        return {"pack": self.pack, "id": self.id, "ok": self.ok, "detail": self.detail}
+        return {
+            "pack": self.pack,
+            "id": self.id,
+            "status": self.status,
+            "ok": self.ok,
+            "detail": self.detail,
+        }
 
 
 class Report:
@@ -93,28 +106,49 @@ class Report:
         self.checks: list[Check] = []
         self.packages: dict[str, list[Check]] = {}
 
-    def add(self, pack: str, check_id: str, ok: bool, detail: str) -> None:
-        item = Check(pack=pack, id=check_id, ok=ok, detail=detail)
+    def add(self, pack: str, check_id: str, ok: bool | str, detail: str) -> None:
+        if isinstance(ok, bool):
+            status = "passed" if ok else "failed"
+        else:
+            if ok not in {"passed", "failed", "skipped"}:
+                raise ValueError(f"未知检查状态：{ok}")
+            status = ok
+        item = Check(pack=pack, id=check_id, status=status, detail=detail)
         self.checks.append(item)
         self.packages.setdefault(pack, []).append(item)
 
     @property
+    def failed(self) -> int:
+        return sum(1 for item in self.checks if item.status == "failed")
+
+    @property
+    def skipped(self) -> int:
+        return sum(1 for item in self.checks if item.status == "skipped")
+
+    @property
     def ok(self) -> bool:
-        return all(item.ok for item in self.checks)
+        """门禁通过 = 没有 failed。`skipped` 单独计数并显式告警，不混入 passed。"""
+        return self.failed == 0
+
+    @property
+    def fully_passed(self) -> bool:
+        return all(item.status == "passed" for item in self.checks)
 
     def package_ok(self, pack: str) -> bool:
-        return all(item.ok for item in self.packages.get(pack, []))
+        return all(item.status != "failed" for item in self.packages.get(pack, []))
 
     def payload(self) -> dict[str, object]:
-        passed = sum(1 for item in self.checks if item.ok)
+        passed = sum(1 for item in self.checks if item.status == "passed")
         return {
             "schema": "coglink.verify-pack/v1",
             "version": self.version,
             "ok": self.ok,
+            "full": self.fully_passed,
             "summary": {
                 "total": len(self.checks),
                 "passed": passed,
-                "failed": len(self.checks) - passed,
+                "failed": self.failed,
+                "skipped": self.skipped,
             },
             "packages": {
                 pack: {
@@ -497,6 +531,76 @@ def _check_skills(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
     )
 
 
+def _check_declared(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
+    """R6-01：`release.yaml` 里声明的 include 项必须在包里有落点。
+
+    白名单只能证明「包里没有多余文件」，不能证明「声明的东西真的进包」。
+    这一条把后者补上：`service/**` 这类只写在 yaml、装配器却静默跳过的声明会点名失败。
+    """
+    actual = rc.iter_files(pack_dir)
+    missing = [
+        pattern
+        for pattern in spec.include
+        if not any(rc.matches_any(relative, (pattern,)) for relative in actual)
+    ]
+    report.add(
+        spec.kind,
+        "declared",
+        not missing,
+        "声明项均已落包" if not missing else f"声明了但包里没有：{', '.join(missing)}",
+    )
+
+
+def _check_center_context(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
+    """R6-02：center 包自包含——构建上下文不越出包根、不引用开发机绝对路径。"""
+    if spec.kind != "center":
+        return
+
+    problems: list[str] = []
+    for name in ("Dockerfile", "compose.yaml", "README.md"):
+        text = _read_text(pack_dir / name)
+        if "/home/" in text:
+            problems.append(f"{name} 含 /home/ 绝对路径")
+        if name != "README.md" and "../" in text:
+            problems.append(f"{name} 含 ../ 越界引用")
+
+    compose_path = pack_dir / "compose.yaml"
+    try:
+        compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        problems.append(f"compose.yaml 不可解析：{exc}")
+        compose = None
+    if isinstance(compose, dict):
+        services = compose.get("services")
+        center = services.get("center") if isinstance(services, dict) else None
+        build = center.get("build") if isinstance(center, dict) else None
+        if not isinstance(build, dict):
+            problems.append("compose.yaml 缺少 services.center.build")
+        else:
+            if build.get("context") != ".":
+                problems.append(f"build.context={build.get('context')!r}，应为 '.'")
+            if build.get("dockerfile") != "Dockerfile":
+                problems.append(f"build.dockerfile={build.get('dockerfile')!r}，应为 'Dockerfile'")
+
+    for raw in _read_text(pack_dir / "Dockerfile").splitlines():
+        line = raw.strip()
+        if not line.upper().startswith("COPY "):
+            continue
+        parts = [part for part in line.split()[1:] if not part.startswith("--")]
+        if len(parts) < 2:
+            continue
+        for source in parts[:-1]:
+            if not (pack_dir / source).exists():
+                problems.append(f"Dockerfile COPY 源不在包内：{source}")
+
+    report.add(
+        spec.kind,
+        "center_context",
+        not problems,
+        "构建上下文自包含" if not problems else "；".join(problems[:8]),
+    )
+
+
 def _check_edge_token(
     pack_dir: Path,
     spec: rc.PackSpec,
@@ -504,14 +608,20 @@ def _check_edge_token(
     edge_token: str | None,
 ) -> None:
     if spec.kind != "edge":
-        hits: list[str] = []
-        if edge_token:
-            needle = edge_token.encode("utf-8")
-            hits = [
-                path.relative_to(pack_dir).as_posix()
-                for path in pack_dir.rglob("*")
-                if path.is_file() and needle in path.read_bytes()
-            ]
+        if not edge_token:
+            report.add(
+                spec.kind,
+                "edge_token",
+                "skipped",
+                "未提供 COGLINK_EDGE_TOKEN，无法扫描是否混入 token（本轮未验证）",
+            )
+            return
+        needle = edge_token.encode("utf-8")
+        hits = [
+            path.relative_to(pack_dir).as_posix()
+            for path in pack_dir.rglob("*")
+            if path.is_file() and needle in path.read_bytes()
+        ]
         report.add(
             spec.kind,
             "edge_token",
@@ -520,7 +630,6 @@ def _check_edge_token(
         )
         return
 
-    problems: list[str] = []
     text_hits: list[str] = []
     for path in _text_files(pack_dir):
         text = _read_text(path)
@@ -529,19 +638,28 @@ def _check_edge_token(
         match = EDGE_TOKEN_ASSIGNMENT.search(text)
         if match is not None:
             text_hits.append(f"{path.relative_to(pack_dir).as_posix()}（{match.group(0)[:40]}）")
+
+    problems: list[str] = []
     if text_hits:
         problems.append(f"文本面命中 token：{', '.join(text_hits[:8])}")
-
     binary = pack_dir / "bin" / "coglink-edge"
     if edge_token:
         if not binary.is_file():
             problems.append("缺 edge 二进制，无法确认 token 注入")
         elif edge_token.encode("utf-8") not in binary.read_bytes():
             problems.append("二进制里没有找到内置 token")
-    detail = "令牌只在二进制" if not problems else "；".join(problems[:8])
-    if not edge_token:
-        detail += "（未提供 COGLINK_EDGE_TOKEN，仅扫描文本面键名）"
-    report.add(spec.kind, "edge_token", not problems, detail)
+
+    if problems:
+        report.add(spec.kind, "edge_token", "failed", "；".join(problems[:8]))
+    elif not edge_token:
+        report.add(
+            spec.kind,
+            "edge_token",
+            "skipped",
+            "未提供 COGLINK_EDGE_TOKEN，二进制注入与文本面均未验证（本轮未验证）",
+        )
+    else:
+        report.add(spec.kind, "edge_token", "passed", "令牌只在二进制")
 
 
 def verify(
@@ -565,6 +683,7 @@ def verify(
         report.add(spec.kind, "discover", True, str(pack_dir))
         actual = set(rc.iter_files(pack_dir))
         _check_required(pack_dir, spec, report)
+        _check_declared(pack_dir, spec, report)
         _check_whitelist(pack_dir, spec, report)
         _check_manifest_and_checksums(pack_dir, spec, report, actual)
         _check_install_json(pack_dir, spec, report)
@@ -572,6 +691,7 @@ def verify(
         _check_sensitive_files(pack_dir, spec, report)
         _check_mcp(pack_dir, spec, report)
         _check_skills(pack_dir, spec, report)
+        _check_center_context(pack_dir, spec, report)
         _check_edge_token(pack_dir, spec, report, edge_token)
     return report
 
@@ -581,13 +701,26 @@ def _print_summary(report: Report, json_path: str, *, file: TextIO = sys.stdout)
     for pack, items in report.packages.items():
         print(f"\n[{pack}]", file=file)
         for item in items:
-            status = "ok  " if item.ok else "FAIL"
+            status = {"passed": "ok  ", "failed": "FAIL", "skipped": "SKIP"}[item.status]
             detail = " ".join(item.detail.split())
             print(f"  [{status}] {item.id:<14} {detail}", file=file)
-    passed = sum(1 for item in report.checks if item.ok)
+    passed = sum(1 for item in report.checks if item.status == "passed")
     verdict = "PASS" if report.ok else "FAIL"
+    suffix = ""
+    if report.skipped:
+        suffix = f"，{report.skipped} skipped（不计为 ok）"
     print(f"\nJSON: {json_path}", file=file)
-    print(f"RESULT: {verdict}  {passed}/{len(report.checks)} checks passed", file=file)
+    print(
+        f"RESULT: {verdict}  {passed}/{len(report.checks)} checks passed"
+        f"，{report.failed} failed{suffix}",
+        file=file,
+    )
+    if report.skipped:
+        print(
+            f"WARNING: {report.skipped} 项未验证（skipped）。"
+            "设置 COGLINK_EDGE_TOKEN 后重跑，才能确认 edge token 门禁成立。",
+            file=file,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

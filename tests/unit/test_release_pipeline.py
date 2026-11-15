@@ -14,6 +14,7 @@ import stat
 import sys
 import tarfile
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 
@@ -25,7 +26,14 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+#: 假二进制里带一个 token 字面量，供 verify_pack 的「token 只在二进制」分支通过。
+EDGE_TOKEN = "test-edge-token-4f8a2c"
 FAKE_BINARY = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
+EDGE_FAKE_BINARY = (
+    "#!/bin/sh\n# build token: "
+    + EDGE_TOKEN
+    + '\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
+)
 PACK_NAMES = ("coglink-client", "coglink-edge", "coglink-center", "coglink-admin")
 
 
@@ -74,10 +82,13 @@ def _md5(path: Path) -> str:
 def _assemble_all(
     assemble_module: ModuleType, fake_binary: Path, tmp_path: Path
 ) -> dict[str, Path]:
+    edge_binary = tmp_path / "fake-edge"
+    edge_binary.write_text(EDGE_FAKE_BINARY, encoding="utf-8")
+    edge_binary.chmod(edge_binary.stat().st_mode | stat.S_IXUSR)
     packs: dict[str, Path] = {}
     for name in PACK_NAMES:
         kind = name.removeprefix("coglink-")
-        binary = fake_binary if kind in {"client", "edge"} else None
+        binary = fake_binary if kind == "client" else edge_binary if kind == "edge" else None
         packs[kind] = assemble_module.assemble_pack(
             kind, binary=binary, output_root=tmp_path / "packs"
         )
@@ -92,6 +103,34 @@ def test_release_yaml_is_the_single_source_of_four_packs(release_common: ModuleT
         assert spec.platforms == ("linux-x86_64",), name
         assert spec.include, name
         assert spec.exclude, name
+        assert spec.sources, f"{name} 没有声明包内容来源"
+
+
+def test_release_yaml_sources_exist_or_are_generated(release_common: ModuleType) -> None:
+    """R6-01：yaml 里写下的源必须真存在，不能靠装配器静默跳过。"""
+    release = release_common.load_release()
+    for name, spec in release.packs.items():
+        for source in spec.sources:
+            if source.generated:
+                continue
+            assert (ROOT / source.source).exists(), f"{name} 的源不存在：{source.source}"
+
+
+def test_verify_pack_reports_declared_but_absent_include(
+    assemble_module: ModuleType, verify_module: ModuleType, fake_binary: Path, tmp_path: Path
+) -> None:
+    """R6-01：release.yaml 声明了 `service/**` 但包里没有 → 门禁点名失败。"""
+    _assemble_all(assemble_module, fake_binary, tmp_path)
+    release = verify_module.rc.load_release()
+    edge = release.spec("edge")
+    patched = replace(edge, include=(*edge.include, "service/**"))
+    custom = replace(release, packs={**release.packs, "coglink-edge": patched})
+
+    report = verify_module.verify(tmp_path / "packs", release=custom)
+    failures = [check for check in report.checks if check.status == "failed"]
+    assert report.packages["edge"] and failures, "声明了但没落包应判失败"
+    details = "\n".join(check.detail for check in failures)
+    assert "service/**" in details, details
 
 
 @pytest.mark.parametrize("kind", ["client", "edge", "admin", "center"])
@@ -164,10 +203,27 @@ def test_verify_pack_passes_for_all_four(
     assemble_module: ModuleType, verify_module: ModuleType, fake_binary: Path, tmp_path: Path
 ) -> None:
     packs = _assemble_all(assemble_module, fake_binary, tmp_path)
-    report = verify_module.verify(tmp_path / "packs")
+    report = verify_module.verify(tmp_path / "packs", edge_token=EDGE_TOKEN)
     failures = [check for check in report.checks if not check.ok]
     assert report.ok, "\n".join(f"{item.id}: {item.detail}" for item in failures)
     assert set(report.packages) == set(packs)
+    assert report.skipped == 0
+
+
+def test_verify_pack_marks_missing_token_as_skipped(
+    assemble_module: ModuleType, verify_module: ModuleType, fake_binary: Path, tmp_path: Path
+) -> None:
+    """R6-03：没提供 token 时是 skipped，不是 ok；汇总里单独计数。"""
+    _assemble_all(assemble_module, fake_binary, tmp_path)
+    report = verify_module.verify(tmp_path / "packs", edge_token=None)
+    token_checks = [check for check in report.checks if check.id == "edge_token"]
+    assert token_checks
+    assert all(check.status == "skipped" for check in token_checks)
+    assert all(not check.ok for check in token_checks)
+    assert report.skipped == len(token_checks)
+    summary = report.payload()["summary"]
+    assert summary["skipped"] == len(token_checks)
+    assert summary["passed"] + summary["failed"] + summary["skipped"] == summary["total"]
 
 
 def test_verify_pack_names_whitelist_violation(
@@ -181,6 +237,37 @@ def test_verify_pack_names_whitelist_violation(
     assert not report.ok
     details = "\n".join(item.detail for item in report.checks if not item.ok)
     assert "debug.log" in details
+
+
+def test_center_pack_build_context_is_self_contained(
+    assemble_module: ModuleType, verify_module: ModuleType, tmp_path: Path
+) -> None:
+    """R6-02：center 包解到临时目录后，构建上下文不引用包外路径。"""
+    package = assemble_module.assemble_pack("center", output_root=tmp_path / "packs")
+    for relative in (
+        "pyproject.toml",
+        "src/coglink/center/__main__.py",
+        "src/coglink/common/db.py",
+        "migrations/center_forward/0001_v1.sql",
+    ):
+        assert (package / relative).is_file(), f"center 包缺构建输入：{relative}"
+
+    compose = (package / "compose.yaml").read_text(encoding="utf-8")
+    dockerfile = (package / "Dockerfile").read_text(encoding="utf-8")
+    readme = (package / "README.md").read_text(encoding="utf-8")
+    for name, text in (
+        ("compose.yaml", compose),
+        ("Dockerfile", dockerfile),
+        ("README.md", readme),
+    ):
+        assert "/home/" not in text, f"{name} 仍含开发机绝对路径"
+    assert "../" not in compose, "compose 的 build context 越出包根"
+    assert "../" not in dockerfile, "Dockerfile 的 COPY 越出包根"
+    assert "context: ." in compose
+
+    report = verify_module.verify(tmp_path / "packs", kinds=["center"])
+    context_checks = [check for check in report.checks if check.id == "center_context"]
+    assert context_checks and context_checks[0].status == "passed", context_checks
 
 
 def test_package_writes_zip_md5_and_index(
