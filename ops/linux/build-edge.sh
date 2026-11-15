@@ -11,7 +11,22 @@ SKIP=""
 
 echo "== [1/4] Checking environment"
 command -v python3 >/dev/null || { echo "python3 not found"; exit 1; }
-command -v uv >/dev/null || { echo "uv not found"; exit 1; }
+# Prefer uv; fall back to an already-prepared python environment (e.g. .venv).
+RUN=()
+if command -v uv >/dev/null 2>&1; then
+  RUN=(uv run python)
+  echo "== [2/4] uv sync --all-groups"
+  uv sync --all-groups
+else
+  if python3 -c "import PyInstaller" >/dev/null 2>&1; then
+    RUN=(python3)
+    echo "== [2/4] uv not found, using python3 with existing deps"
+  else
+    echo "uv not found and PyInstaller missing: install uv (curl -LsSf https://astral.sh/uv/install.sh | sh)"
+    exit 1
+  fi
+fi
+python3 -c 'import sys; assert sys.version_info[:2] >= (3,11)' || { echo "need python >= 3.11"; exit 1; }
 
 
 TOKEN="$(cat enroll-token.txt 2>/dev/null | tr -d '[:space:]')"
@@ -21,10 +36,10 @@ export COGLINK_BUILD_PLATFORM="linux-x86_64"
 export COGLINK_EDGE_TOKEN="$TOKEN"
 if [ -n "$SKIP" ] && [ -f dist/coglink-edge ]; then
   echo "== [3/4] --skip-build: reusing dist/coglink-edge"
-  $RUN tools/build.py --only edge --assemble-only
+  "${RUN[@]}" tools/build.py --only edge --assemble-only
 else
   echo "== [3/4] Building coglink-edge (PyInstaller onefile, 3-6 min)"
-  $RUN tools/build.py --only edge
+  "${RUN[@]}" tools/build.py --only edge
 fi
 
 echo "== [4/4] Packaging"
