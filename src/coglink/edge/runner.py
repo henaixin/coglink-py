@@ -10,12 +10,12 @@
 3. **进度上报**（`05` §4.3）。按 `heartbeat_interval_ms` 主动发 `progress`，不依赖动作
    是否产生输出。这是 center 判死的重要输入：有心跳的长任务不该被误杀（TASK-007）。
 
-**本轮只有 `tcp_probe` 一条 action 有 handler**（§1 P2-05 / P2-06 边界）。`exec` /
-`ssh_exec` / `http_request` 的实现属 P5-01，这里只保留车道归属表，不为它们写假实现。
-因此 TASK-008 的判定方式是**注入阻塞 handler 占满慢车道**（§2 注 5b），不比较绝对延迟，
+**当前已实现的 action**：`tcp_probe`（P2-06）与 `exec`（R7 / P7-01）。其余 action 先
+保留车道归属，未注册即由 `Runner.handle()` 明确回「不支持」，不为它们写假实现。
+TASK-008 的判定方式仍是**注入阻塞 handler 占满慢车道**（§2 注 5b），不比较绝对延迟，
 只判「没被慢车道堵住」。
 
-**不做的事**：不杀进程组（P5-02）、不做断线补传（P5-03）、不解析命令输出。
+**不做的事**：断线补传（P5-03）、解析命令输出。进程组终止由 `edge/exec.py` 负责。
 
 设计上刻意把「车道」与「动作」解耦：`Lane` 只负责并发、队列与背压，`ActionRegistry`
 负责把 `action` 映射到 handler。这样 P5-01 加动作时只动注册表，车道一行不用改。
@@ -52,8 +52,8 @@ class Lane(StrEnum):
     SLOW = "slow"
 
 
-#: action → 车道（`01` §六 第 1 条）。本轮只有 `tcp_probe` 有 handler；
-#: 另三条先登记车道，P5-01 接实现时不需要改这张表。
+#: action → 车道（`01` §六 第 1 条）。`tcp_probe` / `http_request` 走快车道，
+#: `exec` / `ssh_exec` 走慢车道；未实现的动作不会进注册表。
 LANE_BY_ACTION: Final[dict[str, Lane]] = {
     "tcp_probe": Lane.FAST,
     "http_request": Lane.FAST,

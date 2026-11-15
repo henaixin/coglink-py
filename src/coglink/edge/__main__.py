@@ -41,6 +41,7 @@ from coglink.common.log import configure_logging, get_logger
 from coglink.edge.commands import doctor as doctor_command
 from coglink.edge.commands import enroll as enroll_command
 from coglink.edge.commands import status as status_command
+from coglink.edge.exec import exec_action
 from coglink.edge.runner import ActionRegistry
 from coglink.edge.runner import Runner as EdgeRunner
 from coglink.edge.state import StateError, read_device, write_runtime
@@ -84,13 +85,14 @@ def resolve_default_config_path() -> Path:
 
 
 def build_registry() -> ActionRegistry:
-    """本轮只注册 `tcp_probe`（`specs/R2-P2.md` §1 的 P2-06）。
+    """注册已实现的 action：`tcp_probe` 与 `exec`（`specs/R2-P2.md` §1、R7 / P7-01）。
 
-    另外三个 action 在契约里存在但本版本不支持：**不注册** = `Runner.handle()` 会回
-    `E_TASK_NOT_STARTED`，正是「明确失败、不假装成功」。
+    `exec` 与 `tcp_probe` 共用同一张注册表；未登记的动作仍由 `Runner.handle()` 回
+    `E_TASK_NOT_STARTED`（明确失败、不假装成功）。
     """
     registry = ActionRegistry()
     registry.register("tcp_probe", tcp_probe)
+    registry.register("exec", exec_action)
     return registry
 
 
@@ -293,6 +295,7 @@ def capabilities() -> list[str]:
     """`05` §3.2：字符串数组；`os` / `arch` 按 §5 第 2 条以 `k=v` 塞进同一数组。"""
     return [
         "tcp_probe",
+        "exec",
         f"os={platform.system().lower()}",
         f"arch={platform.machine().lower()}",
         f"agent_version={CLIENT_VERSION}",

@@ -47,8 +47,9 @@ logger = get_logger(__name__)
 #: **1800000 ms（30 分钟）**，即「默认值同时是上限」。写成常量，不新增配置键。
 MAX_DEADLINE_MS: Final = 1_800_000
 
-#: §3 / §1 P2-06：本轮只有 `tcp_probe` 一个 action，其余一律在入口明确失败。
-SUPPORTED_ACTIONS: Final = frozenset({"tcp_probe"})
+#: 已实现的 action。`exec` 与 `tcp_probe` 都是 `ljb_call` 的 action，不是新工具；
+#: 其余 action 仍在入口明确失败。
+SUPPORTED_ACTIONS: Final = frozenset({"tcp_probe", "exec"})
 
 #: `11` §2.2 的 `output_head_bytes` / `output_tail_bytes` 默认值（32768）。
 #: center 只保存审计用的首尾与 MD5，不保存完整正文（`11` §8.1）。
@@ -159,7 +160,7 @@ class TaskManager:
         await self._send(session.edge_ws, message)
 
     def _validate_task(self, message: TaskMessage) -> None:
-        """TTL 上限、本轮允许的 action、`tcp_probe` 参数校验；失败均在落库之前。"""
+        """TTL 上限、已实现的 action 与其参数校验；失败均在落库之前。"""
         if message.deadline_ms > MAX_DEADLINE_MS:
             raise CogLinkError(
                 ErrorCode.E_TTL_EXCEED,
@@ -169,7 +170,19 @@ class TaskManager:
             raise _invalid("task", "deadline_ms", "deadline_ms 必须为正整数")
         if message.action not in SUPPORTED_ACTIONS:
             raise _invalid("task", "action", f"本轮不支持的 action：{message.action}")
-        self._validate_probe_params(message.params)
+        if message.action == "tcp_probe":
+            self._validate_probe_params(message.params)
+        elif message.action == "exec":
+            self._validate_exec_params(message.params)
+
+    @staticmethod
+    def _validate_exec_params(params: dict[str, object]) -> None:
+        """R7：`exec` 的 `command` 必填非空；`timeout_ms` 越界由 edge 按上限截断。"""
+        command = params.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise _invalid("task", "params.command", "exec 缺少 command")
+        if "\x00" in command:
+            raise _invalid("task", "params.command", "command 不能包含 NUL 字符")
 
     @staticmethod
     def _validate_probe_params(params: dict[str, object]) -> None:
