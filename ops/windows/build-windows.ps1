@@ -1,62 +1,75 @@
-# CogLink Windows 构建脚本（edge + client）
+# CogLink Windows build script (client + edge)
 #
-# 用法（在仓库根目录的 PowerShell 里）：
-#   powershell -ExecutionPolicy Bypass -File ops\windows\build-windows.ps1
+# Usage (from the repo root, or from the unzipped package root):
+#   powershell -ExecutionPolicy Bypass -File .\build-windows.ps1
 #
-# 它做四件事：
-#   1. 检查 Python / uv / 依赖
-#   2. 把 release.yaml 的 platforms 临时改成 windows-x86_64（备份后还原）
-#   3. 跑 tools/build.py --only client --only edge
-#   4. 校验产物，打印文件名与 MD5
+# ASCII-only on purpose: Windows PowerShell 5.1 reads .ps1 as ANSI by default,
+# so non-ASCII text without a BOM turns into mojibake and breaks parsing.
 
 $ErrorActionPreference = "Stop"
-$Root = (Resolve-Path "$PSScriptRoot\..\..").Path
+
+# Works both in the repo (ops\windows\) and at the package root.
+$here = $PSScriptRoot
+$Root = if (Test-Path (Join-Path $here "tools\build.py")) { $here } else { (Resolve-Path "$here\..\..").Path }
 Set-Location $Root
 
-Write-Host "== 1/4 检查环境" -ForegroundColor Cyan
-$py = (Get-Command python -ErrorAction SilentlyContinue)
-if (-not $py) { Write-Error "找不到 python。请先安装 Python 3.12（勾选 Add to PATH）。"; exit 1 }
-$pyVersion = (& python -c "import sys; print('.'.join(map(str, sys.version_info[:2])))")
+function Fail($msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
+
+Write-Host "== [1/4] Checking environment" -ForegroundColor Cyan
+
+$py = Get-Command python -ErrorAction SilentlyContinue
+if (-not $py) { Fail "python not found. Install Python 3.12 and tick 'Add python.exe to PATH'." }
+$pyVersion = (& python -c "import sys; print('.'.join(map(str, sys.version_info[:2])))").Trim()
 Write-Host "   Python $pyVersion"
-if ($pyVersion -ne "3.12") { Write-Warning "本项目按 3.12 验证；其他版本可能能跑，但 PyInstaller 产物未验证。" }
-
-$uv = (Get-Command uv -ErrorAction SilentlyContinue)
-if (-not $uv) {
-    Write-Error "找不到 uv。安装：powershell -c `"irm https://astral.sh/uv/install.ps1 | iex`""
-    exit 1
+if ($pyVersion -ne "3.12") {
+    Write-Host "   WARNING: this project is verified on 3.12 only; $pyVersion may fail." -ForegroundColor Yellow
 }
-Write-Host "   uv $(& uv --version)"
 
-Write-Host "== 2/4 同步依赖（首次较慢，会下载 paddle 之外的运行期依赖）" -ForegroundColor Cyan
+$uv = Get-Command uv -ErrorAction SilentlyContinue
+if (-not $uv) {
+    Fail "uv not found. Install: powershell -c `"irm https://astral.sh/uv/install.ps1 | iex`" then reopen the terminal."
+}
+Write-Host "   uv $(uv --version)"
+
+Write-Host "== [2/4] uv sync --all-groups (first run: 3-8 minutes)" -ForegroundColor Cyan
 & uv sync --all-groups
-if ($LASTEXITCODE -ne 0) { Write-Error "uv sync 失败"; exit 1 }
+if ($LASTEXITCODE -ne 0) { Fail "uv sync failed (exit $LASTEXITCODE)" }
 
-Write-Host "== 3/4 临时切换平台声明" -ForegroundColor Cyan
+Write-Host "== [3/4] Switching platform declaration to windows-x86_64" -ForegroundColor Cyan
 $yamlPath = Join-Path $Root "release.yaml"
 $backup = "$yamlPath.bak"
 Copy-Item $yamlPath $backup -Force
 $content = Get-Content $yamlPath -Raw
 $content = $content -replace "platforms:\s*\[linux-x86_64\]", "platforms: [windows-x86_64]"
-Set-Content -Path $yamlPath -Value $content -NoNewline -Encoding UTF8
-Write-Host "   已改为 windows-x86_64（原文件备份到 release.yaml.bak）"
+# Write WITHOUT BOM: PowerShell 5.1 -Encoding UTF8 adds one, and PyYAML chokes on it.
+[System.IO.File]::WriteAllText($yamlPath, $content, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "   release.yaml patched (backup: release.yaml.bak)"
 
 try {
-    Write-Host "== 4/4 构建 client 与 edge（PyInstaller onefile，约 3~6 分钟）" -ForegroundColor Cyan
+    Write-Host "== [4/4] Building client + edge (PyInstaller onefile, 3-6 minutes)" -ForegroundColor Cyan
     & uv run python tools/build.py --only client --only edge
-    if ($LASTEXITCODE -ne 0) { throw "build.py 失败（退出码 $LASTEXITCODE）" }
+    if ($LASTEXITCODE -ne 0) { Fail "build.py failed (exit $LASTEXITCODE)" }
 
-    Write-Host "`n== 产物" -ForegroundColor Green
-    Get-ChildItem "$Root\dist\*.zip" | ForEach-Object {
+    Write-Host ""
+    Write-Host "== Artifacts" -ForegroundColor Green
+    Get-ChildItem "$Root\dist\*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
         $hash = (Get-FileHash $_.FullName -Algorithm MD5).Hash.ToLower()
-        "  {0}  {1:N1} MB  md5={2}" -f $_.Name, ($_.Length / 1MB), $hash
+        Write-Host ("   {0}  {1:N1} MB  md5={2}" -f $_.Name, ($_.Length / 1MB), $hash)
     }
 
-    Write-Host "`n== 冒烟测试（不依赖 center）" -ForegroundColor Green
-    foreach ($name in @("coglink-client","coglink-edge")) {
+    Write-Host ""
+    Write-Host "== Smoke test (does not need center)" -ForegroundColor Green
+    foreach ($name in @("coglink-client", "coglink-edge")) {
         $exe = Join-Path $Root "dist\$name.exe"
-        if (Test-Path $exe) { & $exe --version } else { Write-Warning "未找到 $exe" }
+        if (Test-Path $exe) {
+            Write-Host ("   {0} --version -> {1}" -f $name, (& $exe --version))
+        } else {
+            Write-Host "   WARNING: $exe not found" -ForegroundColor Yellow
+        }
     }
+    Write-Host ""
+    Write-Host "Done. Send back the artifact list above." -ForegroundColor Green
 } finally {
     Move-Item $backup $yamlPath -Force
-    Write-Host "`n   已还原 release.yaml" -ForegroundColor DarkGray
+    Write-Host "   release.yaml restored" -ForegroundColor DarkGray
 }
