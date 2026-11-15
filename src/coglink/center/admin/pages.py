@@ -190,7 +190,7 @@ def _field_rows(fields: tuple[tuple[str, object], ...]) -> str:
     return f"<table><tbody>{rows}</tbody></table>"
 
 
-def _render_tasks(payload: object) -> str:
+def _render_tasks(payload: object, *, role: str) -> str:
     data = _as_mapping(payload)
     rows: list[str] = []
     for item in _items(data, "tasks"):
@@ -216,7 +216,7 @@ def _render_tasks(payload: object) -> str:
         "<th>status</th><th>error_code</th><th>created_at</th><th>duration_ms</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
     )
-    return _page("任务列表", body, role=None)
+    return _page("任务列表", body, role=role)
 
 
 def _error_section(data: Mapping[str, object]) -> str:
@@ -228,7 +228,7 @@ def _error_section(data: Mapping[str, object]) -> str:
     return _field_rows((("code", code), ("retryable", retryable)))
 
 
-def _render_task_detail(payload: object) -> str:
+def _render_task_detail(payload: object, *, role: str) -> str:
     task = _as_mapping(payload)
     status = _text(task.get("status"))
     outcome = _text(task.get("outcome"))
@@ -285,7 +285,7 @@ def _render_task_detail(payload: object) -> str:
         "<table><thead><tr><th>event_type</th><th>phase</th><th>created_at</th>"
         f"</tr></thead><tbody>{''.join(events)}</tbody></table>"
     )
-    return _page("任务详情", body, role=None)
+    return _page("任务详情", body, role=role)
 
 
 def _error_page(
@@ -1192,6 +1192,12 @@ def build_pages_router() -> APIRouter:
     @router.get(PAGE_TASKS_PATH, response_class=HTMLResponse)
     async def tasks_page(request: Request) -> Response:
         client = AdminPageClient(cast(ASGIApp, request.app))
+        role, role_status, role_payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                role_status, role_payload, request,
+                back_href=PAGE_TASKS_PATH, back_label="返回任务列表",
+            )
         status, payload = await client.get(
             ADMIN_TASKS_PATH,
             headers=_forward_headers(request),
@@ -1205,11 +1211,17 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_TASKS_PATH,
                 back_label="返回任务列表",
             )
-        return HTMLResponse(_render_tasks(payload))
+        return HTMLResponse(_render_tasks(payload, role=role))
 
     @router.get(PAGE_TASK_DETAIL_PATH, response_class=HTMLResponse)
     async def task_detail(task_id: str, request: Request) -> Response:
         client = AdminPageClient(cast(ASGIApp, request.app))
+        role, role_status, role_payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                role_status, role_payload, request,
+                back_href=PAGE_TASKS_PATH, back_label="返回任务列表",
+            )
         status, payload = await client.get(
             ADMIN_TASK_DETAIL_PATH.format(task_id=quote(task_id, safe="")),
             headers=_forward_headers(request),
@@ -1222,7 +1234,7 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_TASKS_PATH,
                 back_label="返回任务列表",
             )
-        return HTMLResponse(_render_task_detail(payload))
+        return HTMLResponse(_render_task_detail(payload, role=role))
 
     # ------------------------------------------------------------ 设备页面
 
