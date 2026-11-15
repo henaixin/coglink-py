@@ -26,7 +26,7 @@ import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, TextIO
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -521,18 +521,18 @@ def verify(
     return report
 
 
-def _print_summary(report: Report, json_path: str) -> None:
-    print("CogLink 四包静态门禁（P6-05）")
+def _print_summary(report: Report, json_path: str, *, file: TextIO = sys.stdout) -> None:
+    print("CogLink 四包静态门禁（P6-05）", file=file)
     for pack, items in report.packages.items():
-        print(f"\n[{pack}]")
+        print(f"\n[{pack}]", file=file)
         for item in items:
             status = "ok  " if item.ok else "FAIL"
             detail = " ".join(item.detail.split())
-            print(f"  [{status}] {item.id:<14} {detail}")
+            print(f"  [{status}] {item.id:<14} {detail}", file=file)
     passed = sum(1 for item in report.checks if item.ok)
     verdict = "PASS" if report.ok else "FAIL"
-    print(f"\nJSON: {json_path}")
-    print(f"RESULT: {verdict}  {passed}/{len(report.checks)} checks passed")
+    print(f"\nJSON: {json_path}", file=file)
+    print(f"RESULT: {verdict}  {passed}/{len(report.checks)} checks passed", file=file)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -571,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
     payload = report.payload()
     if json_path == "-":
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-        _print_summary(report, "stdout")
+        _print_summary(report, "stdout", file=sys.stderr)
     else:
         path = Path(json_path)
         path.parent.mkdir(parents=True, exist_ok=True)
