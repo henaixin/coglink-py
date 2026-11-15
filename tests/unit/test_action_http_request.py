@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -261,6 +262,34 @@ async def test_timeout_is_a_task_failure(server: tuple[str, list[dict[str, str]]
     assert result.error.code is ErrorCode.E_TASK_FAILED
     assert result.error.details is not None
     assert result.error.details["timed_out"] is True
+
+
+async def test_connection_failure_reports_reachability_and_sanitized_target() -> None:
+    """连不上时必须能看出「不可达 / 连接错误 / 打到哪」，且 query 里的凭据被脱敏。"""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = int(probe.getsockname()[1])
+    probe.close()
+
+    result = await _run(
+        {
+            "url": f"http://127.0.0.1:{port}/health?token=super-secret&page=2",
+            "timeout_ms": 1000,
+        }
+    )
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code is ErrorCode.E_TASK_FAILED
+    details = result.error.details
+    assert details is not None
+    assert details["reachable"] is False
+    assert details["error_type"] == "connect_error"
+    target = str(details["url"])
+    assert target.startswith(f"http://127.0.0.1:{port}/health?")
+    assert "super-secret" not in target, "query 中的凭据必须脱敏"
+    assert "token=" in target
+    assert "page=2" in target
 
 
 async def test_request_body_is_not_logged_in_plaintext(

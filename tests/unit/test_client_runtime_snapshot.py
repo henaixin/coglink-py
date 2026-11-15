@@ -58,9 +58,7 @@ def _config(tmp_path: Path) -> ClientConfig:
     )
 
 
-async def _runtime(
-    tmp_path: Path, socket: _ScriptedSocket
-) -> tuple[ClientRuntime, SingleWriter]:
+async def _runtime(tmp_path: Path, socket: _ScriptedSocket) -> tuple[ClientRuntime, SingleWriter]:
     state = tmp_path / "state"
     state.mkdir(exist_ok=True)
     database = LocalTaskStore.database(state)
@@ -92,9 +90,7 @@ def _device(device_id: str = "dev-real") -> dict[str, object]:
 
 async def test_devices_is_stale_before_the_first_peers_frame(tmp_path: Path) -> None:
     """注册只收到 `registered`、还没收到 `peers`：不能拿空快照冒充新鲜数据。"""
-    socket = _ScriptedSocket(
-        [{"type": "registered", "ok": True, "heartbeat_interval_ms": 30_000}]
-    )
+    socket = _ScriptedSocket([{"type": "registered", "ok": True, "heartbeat_interval_ms": 30_000}])
     runtime, writer = await _runtime(tmp_path, socket)
     try:
         await runtime._register()

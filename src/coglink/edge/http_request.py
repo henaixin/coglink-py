@@ -21,11 +21,12 @@ import hashlib
 import time
 from dataclasses import dataclass
 from typing import Final
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
 from coglink.common.log import get_logger
+from coglink.common.redact import MASK, is_sensitive_key
 from coglink.edge.runner import ProgressSink
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
@@ -185,6 +186,39 @@ def task_failed_error(
         request_id=request_id,
         details=details,
     )
+
+
+#: httpx 的常见传输异常 → 稳定的 snake_case 诊断名（类名直转会是 `ConnectError`）。
+_ERROR_TYPES: Final[dict[str, str]] = {
+    "ConnectError": "connect_error",
+    "ConnectTimeout": "connect_timeout",
+    "ReadTimeout": "read_timeout",
+    "WriteTimeout": "write_timeout",
+    "PoolTimeout": "pool_timeout",
+    "ReadError": "read_error",
+    "WriteError": "write_error",
+    "ProxyError": "proxy_error",
+    "UnsupportedProtocol": "unsupported_protocol",
+    "TooManyRedirects": "too_many_redirects",
+    "InvalidURL": "invalid_url",
+}
+
+
+def error_type_name(exc: BaseException) -> str:
+    """把异常类名折成可读的错误类型（`ConnectError` → `connect_error`）。"""
+    name = type(exc).__name__
+    return _ERROR_TYPES.get(name, name.lower())
+
+
+def diagnostic_url(url: str) -> str:
+    """失败诊断用的目标 URL：只保留主机/路径/参数名，敏感 query 值一律掩码。"""
+    parts = urlsplit(url)
+    if not parts.query:
+        return url
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    masked = [(key, MASK if is_sensitive_key(key) else value) for key, value in pairs]
+    query = urlencode(masked, doseq=True, safe="*")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
 
 # --------------------------------------------------------------------- 执行
@@ -365,7 +399,11 @@ async def http_request_action(task: TaskMessage, sink: ProgressSink) -> ResultMe
             error=task_failed_error(
                 task.request_id,
                 "请求执行失败",
-                details={"reason": type(exc).__name__},
+                details={
+                    "reachable": False,
+                    "error_type": error_type_name(exc),
+                    "url": diagnostic_url(params.url),
+                },
             ),
         )
 
