@@ -1,6 +1,6 @@
 # CogLink center admin helper (Windows / PowerShell).
 # Usage:
-#   $env:COGLINK_CENTER="http://8.160.112.188:10080"
+#   $env:COGLINK_CENTER="https://8.160.112.188:10081"
 #   $env:COGLINK_ADMIN_USER="admin"; $env:COGLINK_ADMIN_PASSWORD="***"
 #   .\admin.ps1 login
 #   .\admin.ps1 overview
@@ -13,7 +13,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Center = if ($env:COGLINK_CENTER) { $env:COGLINK_CENTER.TrimEnd('/') } else { "http://8.160.112.188:10080" }
+# 自签证书：本入口由 edge-nginx 终止 TLS，证书是自签的
+[System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+$Center = if ($env:COGLINK_CENTER) { $env:COGLINK_CENTER.TrimEnd('/') } else { "https://8.160.112.188:10081" }
 $StateDir = if ($env:COGLINK_ADMIN_STATE) { $env:COGLINK_ADMIN_STATE } else { Join-Path $env:USERPROFILE ".coglink-admin" }
 New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
 $SessionFile = Join-Path $StateDir "session.xml"

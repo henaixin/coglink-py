@@ -141,6 +141,7 @@ class SyncTools:
         max_bundle_mb: int = 200,
         version_timeout_s: float = 5.0,
         download_timeout_s: float = 60.0,
+        tls_verify: bool = True,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.node_id = node_id
@@ -153,6 +154,7 @@ class SyncTools:
         self.max_file_mb = max_file_mb
         self.version_timeout_s = version_timeout_s
         self.download_timeout_s = download_timeout_s
+        self.tls_verify = tls_verify
         self._mirror = MirrorStore(state_dir, max_bundle_mb=max_bundle_mb, max_file_mb=max_file_mb)
         self._http = http_client
         self._owns_http = http_client is None
@@ -178,6 +180,7 @@ class SyncTools:
             max_bundle_mb=knowledge.max_bundle_mb,
             version_timeout_s=knowledge.version_check_timeout_ms / 1000,
             download_timeout_s=knowledge.download_timeout_ms / 1000,
+            tls_verify=config.center.tls_verify,
         )
 
     async def aclose(self) -> None:
@@ -559,6 +562,8 @@ class SyncTools:
             self._http = httpx.AsyncClient(
                 base_url=self._api_base,
                 timeout=self.version_timeout_s,
+                # 自签/内网 CA 部署必须能关校验；与 WS 用同一个配置键 `center.tls_verify`。
+                verify=self.tls_verify,
             )
             self._owns_http = True
         return self._http

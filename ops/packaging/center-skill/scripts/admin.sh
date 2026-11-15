@@ -3,7 +3,7 @@
 # 依赖：curl。会话文件：${COGLINK_ADMIN_STATE:-$HOME/.coglink-admin}/session
 set -u
 
-CENTER="${COGLINK_CENTER:-http://8.160.112.188:10080}"
+CENTER="${COGLINK_CENTER:-https://8.160.112.188:10081}"
 STATE="${COGLINK_ADMIN_STATE:-$HOME/.coglink-admin}"
 # $HOME 不可写时退到临时目录，不让权限问题挡住排障。
 if ! mkdir -p "$STATE" 2>/dev/null; then
@@ -22,7 +22,7 @@ login() {
   local body
   body=$(printf '{"username":"%s","password":"%s"}' "$user" "$pass")
   local resp status
-  resp=$(curl -sS -c "$JAR" -o /tmp/.cg_login.$$ -w '%{http_code}' \
+  resp=$(curl -skS -c "$JAR" -o /tmp/.cg_login.$$ -w '%{http_code}' \
     -X POST "$CENTER/api/v1/admin/session" -H 'Content-Type: application/json' -d "$body")
   status=$resp
   if [ "$status" != "200" ]; then
@@ -43,7 +43,7 @@ call() {
   [ -f "$JAR" ] || die "还没有登录：先跑 $0 login"
   local token=""
   [ -f "$CSRF" ] && token=$(cat "$CSRF")
-  local args=(-sS -b "$JAR" -X "$method" "$CENTER$path" -H "X-CSRF-Token: $token")
+  local args=(-skS -b "$JAR" -X "$method" "$CENTER$path" -H "X-CSRF-Token: $token")
   if [ -n "$data" ]; then args+=(-H 'Content-Type: application/json' -d "$data"); fi
   curl "${args[@]}"
   echo
@@ -52,13 +52,13 @@ call() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
   login) login ;;
-  ping) curl -sS -o /dev/null -w '{"ok":true,"status":%{http_code}}\n' "$CENTER/api/v1/admin/me" || die "连不上 $CENTER" ;;
+  ping) curl -skS -o /dev/null -w '{"ok":true,"status":%{http_code}}\n' "$CENTER/api/v1/admin/me" || die "连不上 $CENTER" ;;
   overview) call GET /api/v1/admin/overview ;;
   publish) call POST /api/v1/admin/kb/releases "$(printf '{"summary":"%s"}' "${1:-}")" ;;
   create-node) call POST /api/v1/admin/kb/nodes "$(printf '{"name":"%s"}' "${1:?需要节点名}")" ;;
   put-draft)
     path="${1:?需要知识库路径}"; file="${2:?需要本地文件}"
-    rev=$(curl -sS -b "$JAR" "$CENTER/api/v1/admin/kb/draft" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("revision",0))')
+    rev=$(curl -skS -b "$JAR" "$CENTER/api/v1/admin/kb/draft" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("revision",0))')
     python3 - "$path" "$file" "$rev" > /tmp/.cg_body.$$ <<'PY'
 import base64, json, sys
 path, filename, rev = sys.argv[1], sys.argv[2], int(sys.argv[3])
