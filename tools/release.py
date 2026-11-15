@@ -80,7 +80,11 @@ def sha256sums(package: Path) -> None:
 # ---------------------------------------------------------------- center
 
 
-def build_center(center_tar: Path | None) -> Path:
+def _docker_available() -> bool:
+    return shutil.which("docker") is not None
+
+
+def build_center(center_tar: Path | None, *, rebuild: bool = True) -> Path:
     stage = OUT / "_stage" / f"CogLink-Center-{VERSION}"
     if stage.exists():
         shutil.rmtree(stage)
@@ -174,7 +178,9 @@ def build_kit(kind: str) -> Path:
     (stage / token_file).write_text(token + "\n", encoding="ascii")
     names.append(token_file)
 
-    note = "# 这个编译包内含凭据（%s），不要外发。\n# 编译产物才是发给现场的包。\n" % token_file
+    note = f"# 这个编译包内含凭据（{token_file}），不要外发。
+# 编译产物才是发给现场的包。
+"
     (stage / "WARNING-CREDENTIALS.txt").write_text(note, encoding="utf-8")
     names.append("WARNING-CREDENTIALS.txt")
 
@@ -192,6 +198,11 @@ def main(argv: list[str] | None = None) -> int:
         "--skip", action="append", default=[], choices=["center", "skill", "client", "edge"]
     )
     parser.add_argument("--center-tar", type=Path, default=None)
+    parser.add_argument(
+        "--no-rebuild",
+        action="store_true",
+        help="不重建 center 镜像（危险：可能把旧镜像打进交付包）",
+    )
     args = parser.parse_args(argv)
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -199,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if "center" not in args.skip:
         print("[release] center ...", flush=True)
-        built.append(build_center(args.center_tar))
+        built.append(build_center(args.center_tar, rebuild=not args.no_rebuild))
     if "skill" not in args.skip:
         print("[release] center-skill ...", flush=True)
         built.append(build_center_skill())
