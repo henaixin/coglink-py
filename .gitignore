@@ -7,9 +7,10 @@ __pycache__/
 .mypy_cache/
 .coverage
 htmlcov/
-# PyInstaller / 打包产物：dist/ 是交付包，build/ 是 onefile 工作目录。
+# PyInstaller / 打包产物：dist/ 是交付包，build/ 是 onefile 工作目录，packs/ 是装配中间产物。
 dist/
 build/
+packs/
 # PyInstaller 在 --specpath 下生成的临时 spec；仓库没有需要跟踪的 .spec。
 *.spec
 *.egg-info/
