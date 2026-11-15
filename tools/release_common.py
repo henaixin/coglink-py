@@ -29,6 +29,9 @@ BUILD: Final = ROOT / "build"
 #: 产物名后缀：只有带二进制/平台差异的包才带 `-linux-x86_64`（`12` §一）。
 _PLATFORM_SUFFIXED: Final[frozenset[str]] = frozenset({"client", "edge"})
 
+#: Windows 上产物与包内二进制带 `.exe`；其余平台为空串。
+EXE_SUFFIX: Final = ".exe" if sys.platform == "win32" else ""
+
 _ARCH_ALIASES: Final[dict[str, str]] = {
     "x86_64": "x86_64",
     "amd64": "x86_64",

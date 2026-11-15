@@ -49,6 +49,9 @@ BUILD: Final = rc.BUILD
 PACKS: Final = rc.PACKS
 PACKAGING: Final = ROOT / "ops" / "packaging"
 
+#: Windows 产物带 `.exe`；其余平台为空串。装配与 install.json 都按它命名。
+EXE_SUFFIX: Final = ".exe" if sys.platform == "win32" else ""
+
 #: 需要 PyInstaller 的包 → 入口模块。包清单来自 release.yaml，入口是构建层信息。
 ENTRYPOINTS: Final[dict[str, str]] = {
     "edge": "src/coglink/edge/__main__.py",
@@ -147,7 +150,10 @@ def build_one(target: str, *, edge_token: str | None = None) -> Path:
         sys.stderr.write(result.stderr)
         raise SystemExit(f"{name} 构建失败（{result.returncode}），日志见 {log_path}")
 
+    # Windows 上 PyInstaller 产出 `coglink-client.exe`，不带扩展名的路径不存在。
     artifact = DIST / name
+    if not artifact.is_file() and EXE_SUFFIX and (DIST / f"{name}{EXE_SUFFIX}").is_file():
+        artifact = DIST / f"{name}{EXE_SUFFIX}"
     if not artifact.is_file():
         raise SystemExit(f"{name} 构建后找不到产物：{artifact}")
     return artifact

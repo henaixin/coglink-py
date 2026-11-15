@@ -72,7 +72,7 @@ def _resolve_source(entry: rc.SourceSpec) -> Path:
 def _sources(spec: rc.PackSpec, binary: Path | None) -> dict[str, Path]:
     """完全按 `release.yaml` 的 `sources` 展开包内容，不再在代码里列清单。"""
     files: dict[str, Path] = {}
-    binary_dest = f"bin/coglink-{spec.kind}"
+    binary_dest = f"bin/coglink-{spec.kind}{rc.EXE_SUFFIX}"
     for entry in spec.sources:
         if entry.generated == "notices":
             source = _notices_source()
@@ -236,7 +236,9 @@ def _install_payload(
 
     artifacts: list[dict[str, object]] = []
     if kind in {"client", "edge"}:
-        artifacts.append({"path": f"bin/coglink-{kind}", "md5": binary_md5, "mode": "0755"})
+        artifacts.append(
+            {"path": f"bin/coglink-{kind}{rc.EXE_SUFFIX}", "md5": binary_md5, "mode": "0755"}
+        )
 
     return {
         "schema": "coglink.pack/v1",
