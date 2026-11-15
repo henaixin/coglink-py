@@ -156,8 +156,27 @@ def _optional_path(params: dict[str, object], key: str, label: str) -> str | Non
     return raw
 
 
+def _validate_password(value: object, label: str) -> str:
+    if not isinstance(value, str) or value == "":
+        raise ParamError(f"{label} 必须是非空字符串")
+    if "\x00" in value:
+        raise ParamError(f"{label} 不能包含 NUL 字符")
+    return value
+
+
 def _parse_auth(params: dict[str, object]) -> tuple[str | None, str | None]:
+    """解析鉴权：`auth.password` / `auth.private_key_path`，或顶层 `password`。
+
+    顶层 `password` 与 `auth.password` **等价**（题面写法就是顶层）。两者同时出现
+    视为参数冲突——静默选一个会让调用方以为另一份生效，R7 的 `Permission denied`
+    正是这么来的。
+    """
     raw = params.get("auth")
+    top_level_password = params.get("password")
+    if top_level_password is not None:
+        if raw is not None:
+            raise ParamError("password 与 auth 不能同时提供")
+        return _validate_password(top_level_password, "password"), None
     if raw is None:
         return None, None
     if not isinstance(raw, dict):
@@ -165,10 +184,7 @@ def _parse_auth(params: dict[str, object]) -> tuple[str | None, str | None]:
     password = raw.get("password")
     private_key_path = raw.get("private_key_path")
     if password is not None:
-        if not isinstance(password, str) or password == "":
-            raise ParamError("auth.password 必须是非空字符串")
-        if "\x00" in password:
-            raise ParamError("auth.password 不能包含 NUL 字符")
+        password = _validate_password(password, "auth.password")
     if private_key_path is not None:
         if not isinstance(private_key_path, str) or not private_key_path.strip():
             raise ParamError("auth.private_key_path 必须是非空字符串")

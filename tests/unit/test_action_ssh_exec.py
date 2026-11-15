@@ -121,11 +121,48 @@ def test_timeout_above_the_cap_is_clamped_not_rejected() -> None:
             "auth": {"password": "p", "private_key_path": "/k"},
         },
         {"host": "10.0.0.1", "username": "admin", "command": "id", "auth": "password"},
+        {"host": "10.0.0.1", "username": "admin", "command": "id", "password": ""},
+        {"host": "10.0.0.1", "username": "admin", "command": "id", "password": 123},
+        {"host": "10.0.0.1", "username": "admin", "command": "id", "password": "p\x00"},
+        {
+            "host": "10.0.0.1",
+            "username": "admin",
+            "command": "id",
+            "password": "p",
+            "auth": {"password": "q"},
+        },
+        {
+            "host": "10.0.0.1",
+            "username": "admin",
+            "command": "id",
+            "password": "p",
+            "auth": {"private_key_path": "/k"},
+        },
     ],
 )
 def test_invalid_params_are_rejected(params: dict[str, object]) -> None:
     with pytest.raises(ParamError):
         parse_params(params)
+
+
+def test_top_level_password_is_equivalent_to_auth_password() -> None:
+    """题面写法 `{host,username,password,command}` 必须被当成密码认证，不能静默丢弃。"""
+    secret = "P7-03-top-level-password-marker"
+    params = parse_params(
+        {
+            "host": "10.0.0.20",
+            "username": "admin",
+            "command": "id",
+            "password": secret,
+        }
+    )
+
+    assert params.password == secret
+    assert params.private_key_path is None
+    argv = build_argv(params)
+    assert secret not in " ".join(argv), "密码绝不能出现在 argv 里"
+    assert "BatchMode=no" in argv
+    assert any(value.startswith("PreferredAuthentications=password") for value in argv)
 
 
 def test_default_host_key_policy_is_accept_new_not_disabled() -> None:
@@ -189,6 +226,33 @@ async def test_password_is_delivered_through_the_environment(
             "username": "admin",
             "command": "ignored",
             "auth": {"password": secret},
+        }
+    )
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data is not None
+    assert result.data["exit_code"] == 0
+    assert result.data["stdout"].strip() == "password-ok"
+
+
+async def test_top_level_password_is_delivered_through_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """顶层 `password` 与 `auth.password` 走同一条 askpass 环境通道。"""
+    secret = "P7-03-top-level-password-marker"
+    script = _fake_ssh(
+        tmp_path,
+        'if [ "$COGLINK_SSH_PASSWORD" = "P7-03-top-level-password-marker" ]; '
+        "then echo password-ok; else echo missing; exit 9; fi\n",
+    )
+    monkeypatch.setattr("coglink.edge.ssh_exec._ssh_executable", lambda: str(script))
+
+    result = await _run(
+        {
+            "host": "10.0.0.20",
+            "username": "admin",
+            "command": "ignored",
+            "password": secret,
         }
     )
 

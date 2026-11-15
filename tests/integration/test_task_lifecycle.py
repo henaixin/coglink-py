@@ -514,6 +514,22 @@ def test_task_017_probe_params_are_validated_before_persisting(
             {"host": "10.0.0.20", "username": "admin", "command": "id", "auth": "password"},
             "params.auth",
         ),
+        (
+            "ssh_exec",
+            {"host": "10.0.0.20", "username": "admin", "command": "id", "password": ""},
+            "params.password",
+        ),
+        (
+            "ssh_exec",
+            {
+                "host": "10.0.0.20",
+                "username": "admin",
+                "command": "id",
+                "password": "p",
+                "auth": {"password": "q"},
+            },
+            "params.password",
+        ),
         ("http_request", {"url": "file:///etc/passwd"}, "params.url"),
         ("http_request", {}, "params.url"),
         (

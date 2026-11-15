@@ -213,6 +213,14 @@ class TaskManager:
         ):
             raise _invalid("task", "params.timeout_ms", "timeout_ms 必须为正整数")
         auth = params.get("auth")
+        password = params.get("password")
+        if password is not None:
+            if not isinstance(password, str) or password == "":
+                raise _invalid("task", "params.password", "password 必须是非空字符串")
+            if "\x00" in password:
+                raise _invalid("task", "params.password", "password 不能包含 NUL 字符")
+            if auth is not None:
+                raise _invalid("task", "params.password", "password 与 auth 不能同时提供")
         if auth is not None:
             if not isinstance(auth, dict):
                 raise _invalid("task", "params.auth", "ssh_exec 的 auth 必须是对象")
