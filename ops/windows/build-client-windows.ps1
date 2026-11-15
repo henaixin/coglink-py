@@ -117,6 +117,9 @@ pause
 "@
 Set-Content -Path (Join-Path $pkg "try-client.cmd") -Value $tryScript -Encoding ASCII
 
+$agentDoc = Join-Path $Root "AGENT-INSTALL.md"
+if (Test-Path $agentDoc) { Copy-Item $agentDoc (Join-Path $pkg "AGENT-INSTALL.md") }
+
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $outZip = Join-Path $Root "dist\CogLink-Client-$Version-windows-x86_64.zip"
 if (Test-Path $outZip) { Remove-Item -Force $outZip }

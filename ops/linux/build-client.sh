@@ -83,6 +83,7 @@ mkdir -p "$HOME/.config/coglink"
 cp client.yaml "$HOME/.config/coglink/client.yaml"
 exec ./bin/coglink-client doctor
 SH
+cp AGENT-INSTALL.md "$PKG/AGENT-INSTALL.md" 2>/dev/null || true
 chmod +x "$PKG/try-client.sh" "$PKG/bin/coglink-client"
 
 tar czf "dist/CogLink-Client-${VERSION}-linux-x86_64.tar.gz" -C "$STAGE" "CogLink-Client-${VERSION}-linux-x86_64"
