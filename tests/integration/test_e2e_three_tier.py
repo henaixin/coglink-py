@@ -460,6 +460,48 @@ async def test_e2e_1_tcp_probe_succeeds_and_both_databases_agree(tmp_path: Path)
         assert center["status"] == "succeeded"
 
 
+# --------------------------------------------------------------------- E2E-1b exec
+
+
+async def test_e2e_exec_echo_hi_through_ljb_call(tmp_path: Path) -> None:
+    """`ljb_call(action="exec")` 端到端：真 center 转发、真 edge 执行 `echo hi`。
+
+    `exec` 不是新工具：它和 `tcp_probe` 走同一条 `task` / `result` 通道，
+    因此这条用例同时证明 center 的 action 白名单、edge 的 action 注册与结果回传
+    三处都接上了。`echo` 由真实 `/bin/sh -c` 执行，不 mock。
+    """
+    async with stack(tmp_path) as st:
+        runtime, writer = await _connect_client(st, tmp_path, name="client-exec")
+        try:
+            connected = await runtime.tools.ljb_connect(EDGE_ID, DEVICE_SECRET, "e2e-exec")
+            assert "error" not in connected, f"connect 失败：{connected}"
+
+            answer = await asyncio.wait_for(
+                runtime.tools.ljb_call("exec", {"command": "echo hi"}),
+                timeout=E2E_TIMEOUT_S,
+            )
+        finally:
+            await runtime.close()
+            await writer.close()
+
+        assert "error" not in answer, f"任务失败：{answer}"
+        assert answer["outcome"] == "succeeded"
+        data = answer["data"]
+        assert isinstance(data, dict)
+        assert data["exit_code"] == 0
+        assert data["stdout"] == "hi\n"
+        assert data["stderr"] == ""
+        assert data["stdout_truncated"] is False
+        assert data["stderr_truncated"] is False
+        assert data["timed_out"] is False
+
+        task_id = str(answer["task_id"])
+        assert _local_status(st.tasks_db("client-exec"), task_id) == "succeeded"
+        center = _center_status(st.forward_db, task_id)
+        assert center is not None
+        assert center["status"] == "succeeded"
+
+
 # --------------------------------------------------------------------- E2E-2 失败
 
 

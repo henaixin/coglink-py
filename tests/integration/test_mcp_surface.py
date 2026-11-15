@@ -118,6 +118,8 @@ async def test_mcp_001(tmp_path: Path) -> None:
     assert len(names) == 17, f"期望 17 个工具，实际 {len(names)}：{names}"
     assert len(set(names)) == len(names), f"工具名重复：{names}"
     assert set(names) == EXPECTED_TOOLS, f"工具名与 03 不一致：{set(names) ^ EXPECTED_TOOLS}"
+    # R7 / P7-01 回归：`exec` 只能作为 `ljb_call` 的 action，绝不能长成第 18 个工具。
+    assert "ljb_exec" not in names, "ljb_exec 必须走 ljb_call(action=...)，不是独立工具"
 
 
 async def test_mcp_002(tmp_path: Path) -> None:
