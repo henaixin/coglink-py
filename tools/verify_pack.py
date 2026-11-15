@@ -9,6 +9,8 @@
   32 位小写 hex，且无 `sha256`；
 - 敏感文件：无 `.env` / `*.pem` / 日志 / `__pycache__` / 测试夹具 / state；
 - MCP：只有 client 有 `mcp/` 与 `mcpServers`，edge / center / admin 一处都不得出现；
+- Skill：client 带四个 Skill + `_shared`，admin 只带 `coglink-admin`；
+  edge / center 不得出现 `skills/`；
 - 内置 token：只有 edge 允许内置；提供 `COGLINK_EDGE_TOKEN` 时对全部文本文件做零命中扫描；
 - `install.json` 的 `error_codes` ⊆ 已登记码表，`next_action` 在枚举内。
 
@@ -58,6 +60,19 @@ TEXT_SUFFIXES: Final[frozenset[str]] = frozenset(
 )
 EDGE_TOKEN_ASSIGNMENT = re.compile(
     r"""(?i)edge[_-]token["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]{7,})"""
+)
+
+#: 各包允许的 `skills/` 子目录（R6 注 5）：四个 Skill 只给 client，admin 只带自己的。
+SKILLS_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
+    "client": ("coglink", "ask", "remote", "sync-data", "_shared"),
+    "admin": ("coglink-admin",),
+    "edge": (),
+    "center": (),
+}
+SHARED_SKILL_DOCS: Final[tuple[str, ...]] = (
+    "knowledge-flow.md",
+    "remote-flow.md",
+    "sync-flow.md",
 )
 
 
@@ -443,6 +458,45 @@ def _check_mcp(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
     )
 
 
+def _check_skills(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
+    expected = SKILLS_BY_KIND.get(spec.kind, ())
+    hits = [
+        path.relative_to(pack_dir).as_posix()
+        for path in pack_dir.rglob("*")
+        if "skills" in path.relative_to(pack_dir).parts
+    ]
+    if not expected:
+        report.add(
+            spec.kind,
+            "skills",
+            not hits,
+            "无 skills/" if not hits else f"不该带 skills/：{', '.join(hits[:8])}",
+        )
+        return
+
+    problems: list[str] = []
+    skills = pack_dir / "skills"
+    if not skills.is_dir():
+        problems.append("缺 skills/ 目录")
+    else:
+        actual = sorted(path.name for path in skills.iterdir() if path.is_dir())
+        if actual != sorted(expected):
+            problems.append(f"skills 目录为 {actual}，期望 {list(expected)}")
+        for name in expected:
+            if name == "_shared":
+                missing = [doc for doc in SHARED_SKILL_DOCS if not (skills / name / doc).is_file()]
+            else:
+                missing = [] if (skills / name / "SKILL.md").is_file() else ["SKILL.md"]
+            if missing:
+                problems.append(f"skills/{name} 缺 {', '.join(missing)}")
+    report.add(
+        spec.kind,
+        "skills",
+        not problems,
+        "落点正确" if not problems else "；".join(problems[:8]),
+    )
+
+
 def _check_edge_token(
     pack_dir: Path,
     spec: rc.PackSpec,
@@ -517,6 +571,7 @@ def verify(
         _check_versions(pack_dir, spec, report)
         _check_sensitive_files(pack_dir, spec, report)
         _check_mcp(pack_dir, spec, report)
+        _check_skills(pack_dir, spec, report)
         _check_edge_token(pack_dir, spec, report, edge_token)
     return report
 

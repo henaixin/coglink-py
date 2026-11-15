@@ -1,9 +1,11 @@
 """R6 P6-06：四个 Skill、专有 LICENSE 与安装器 Skill 落点。
 
-四条判据来自 `specs/R6-P6.md` §1/§2（注 5、注 8）与 `12` §8：
+判据来自 `specs/R6-P6.md` §1/§2（注 5、注 8）与 `12` §8：
 
 - 四包解压前（包目录）都带 `LICENSE`；
-- client / edge 带 `skills/`，`coglink/SKILL.md` 含「验证流程」；
+- `coglink`/`ask`/`remote`/`sync-data` 与 `_shared/` **只进 client 包**，
+  `coglink/SKILL.md` 含「验证流程」；
+- admin 只带自己的 `skills/coglink-admin`；edge（被控端）与 center 不带任何 `skills/`；
 - 每个 `SKILL.md` 的 frontmatter 可解析，`name` 与目录名一致、`description` 非空；
 - `install.sh --skills-dir <tmp>` 落四个 Skill；同名目录旧内容先备份（路径带 `.bak`）。
 
@@ -61,17 +63,14 @@ def test_license_ships_in_every_pack(kind: str, fake_binary: Path, tmp_path: Pat
     assert "reverse engineer" in text.lower() or "反向工程" in text
 
 
-@pytest.mark.parametrize("kind", ["client", "edge"])
-def test_client_and_edge_ship_four_skills_and_verify_flow(
-    kind: str, fake_binary: Path, tmp_path: Path
-) -> None:
-    package = assemble(kind, fake_binary, tmp_path)
+def test_client_ships_four_skills_and_verify_flow(fake_binary: Path, tmp_path: Path) -> None:
+    package = assemble("client", fake_binary, tmp_path)
     skills = package / "skills"
-    assert skills.is_dir(), f"{kind} 包缺 skills/"
+    assert skills.is_dir(), "client 包缺 skills/"
     for name in FOUR_SKILLS:
-        assert (skills / name / "SKILL.md").is_file(), f"{kind} 缺 skills/{name}/SKILL.md"
+        assert (skills / name / "SKILL.md").is_file(), f"client 缺 skills/{name}/SKILL.md"
     for doc in SHARED_DOCS:
-        assert (skills / "_shared" / doc).is_file(), f"{kind} 缺 skills/_shared/{doc}"
+        assert (skills / "_shared" / doc).is_file(), f"client 缺 skills/_shared/{doc}"
 
     entry = (skills / "coglink" / "SKILL.md").read_text(encoding="utf-8")
     assert "验证流程" in entry
@@ -79,9 +78,28 @@ def test_client_and_edge_ship_four_skills_and_verify_flow(
         assert step in entry, f"coglink/SKILL.md 的验证流程缺 {step}"
 
 
-@pytest.mark.parametrize("kind", ["client", "edge"])
-def test_every_skill_frontmatter_is_parseable(kind: str, fake_binary: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["edge", "center"])
+def test_edge_and_center_ship_no_skills(kind: str, fake_binary: Path, tmp_path: Path) -> None:
     package = assemble(kind, fake_binary, tmp_path)
+    assert not (package / "skills").exists(), f"{kind} 不该带 skills/"
+    hits = [
+        path.relative_to(package).as_posix()
+        for path in package.rglob("*")
+        if "skills" in path.relative_to(package).parts
+    ]
+    assert not hits, f"{kind} 包内有 skills 痕迹：{hits}"
+
+
+def test_admin_ships_only_its_own_skill(fake_binary: Path, tmp_path: Path) -> None:
+    package = assemble("admin", fake_binary, tmp_path)
+    skills = package / "skills"
+    assert skills.is_dir(), "admin 包缺 skills/"
+    assert sorted(path.name for path in skills.iterdir() if path.is_dir()) == ["coglink-admin"]
+    assert (skills / "coglink-admin" / "SKILL.md").is_file()
+
+
+def test_client_skill_frontmatter_is_parseable(fake_binary: Path, tmp_path: Path) -> None:
+    package = assemble("client", fake_binary, tmp_path)
     for name in FOUR_SKILLS:
         path = package / "skills" / name / "SKILL.md"
         meta = frontmatter(path)

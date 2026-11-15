@@ -62,7 +62,6 @@ packs:
       - "checksums.txt"
       - "config/**"
       - "service/**"
-      - "skills/**"
       - "LICENSE"
       - "THIRD-PARTY-NOTICES.md"
       - "*.md"

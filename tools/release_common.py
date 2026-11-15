@@ -46,7 +46,8 @@ REQUIRED_COMMON: Final[tuple[str, ...]] = (
     "THIRD-PARTY-NOTICES.md",
 )
 
-#: client / edge 共同携带的四个 Skill 与 `_shared/` 文档（`12` §3.1 / §8）。
+#: client 包携带的四个 Skill 与 `_shared/` 文档（`12` §3.1 / §8，R6 注 5 归属）。
+#: 只进 client；admin 带自己的 `coglink-admin`，edge / center 不带任何 Skill。
 _SKILL_FILES: Final[tuple[str, ...]] = (
     "skills/coglink/SKILL.md",
     "skills/ask/SKILL.md",
@@ -68,7 +69,7 @@ REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
         "mcp/trae-work.snippet.json",
         *_SKILL_FILES,
     ),
-    "edge": ("bin/coglink-edge", "config/edge.example.yaml", *_SKILL_FILES),
+    "edge": ("bin/coglink-edge", "config/edge.example.yaml"),
     "center": ("Dockerfile", "compose.yaml", "center.yaml", "README.md"),
     "admin": ("connect/coglink-admin.json", "skills/coglink-admin/SKILL.md"),
 }

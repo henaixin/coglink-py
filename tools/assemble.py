@@ -61,7 +61,7 @@ def _client_sources(binary: Path | None) -> dict[str, Path]:
     _require_file(files, "install.sh", PACKAGING / "install.sh")
     _require_file(files, "config/client.example.yaml", ROOT / "ops" / "examples" / "client.yaml")
     _add_tree(files, PACKAGING / "mcp", "mcp/")
-    # P6-06：四个 Skill 与 `_shared/` 一起进 client 包（`12` §3.1 / §8）。
+    # P6-06：四个 Skill 与 `_shared/` 只进 client 包（`12` §3.1 / §8，R6 注 5）。
     _add_tree(files, PACKAGING / "skills", "skills/")
     return files
 
@@ -71,8 +71,7 @@ def _edge_sources(binary: Path | None) -> dict[str, Path]:
     _require_file(files, "bin/coglink-edge", binary or rc.DIST / "coglink-edge")
     _require_file(files, "install.sh", PACKAGING / "install.sh")
     _require_file(files, "config/edge.example.yaml", PACKAGING / "edge.example.yaml")
-    # edge 也带同一份四个 Skill（`12:728` 要求四包合计含四个 Skill）。
-    _add_tree(files, PACKAGING / "skills", "skills/")
+    # edge 是被控端，无 MCP、无 Agent 面，不带任何 Skill（R6 注 5）。
     _add_tree(files, PACKAGING / "edge")
     for name in ("coglink-edge.service", "coglink-edge.initd", "install-task.ps1"):
         source = SYSTEMD / name
