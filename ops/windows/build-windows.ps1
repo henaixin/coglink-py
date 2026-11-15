@@ -35,41 +35,31 @@ Write-Host "== [2/4] uv sync --all-groups (first run: 3-8 minutes)" -ForegroundC
 & uv sync --all-groups
 if ($LASTEXITCODE -ne 0) { Fail "uv sync failed (exit $LASTEXITCODE)" }
 
-Write-Host "== [3/4] Switching platform declaration to windows-x86_64" -ForegroundColor Cyan
-$yamlPath = Join-Path $Root "release.yaml"
-$backup = "$yamlPath.bak"
-Copy-Item $yamlPath $backup -Force
-$content = Get-Content $yamlPath -Raw
-$content = $content -replace "platforms:\s*\[linux-x86_64\]", "platforms: [windows-x86_64]"
-# Write WITHOUT BOM: PowerShell 5.1 -Encoding UTF8 adds one, and PyYAML chokes on it.
-[System.IO.File]::WriteAllText($yamlPath, $content, (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "   release.yaml patched (backup: release.yaml.bak)"
+Write-Host "== [3/4] Platform override: windows-x86_64" -ForegroundColor Cyan
+# Override via env var: no file rewriting, so no encoding risk on release.yaml.
+$env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
+Write-Host "   COGLINK_BUILD_PLATFORM=$env:COGLINK_BUILD_PLATFORM"
 
-try {
-    Write-Host "== [4/4] Building client + edge (PyInstaller onefile, 3-6 minutes)" -ForegroundColor Cyan
-    & uv run python tools/build.py --only client --only edge
-    if ($LASTEXITCODE -ne 0) { Fail "build.py failed (exit $LASTEXITCODE)" }
+Write-Host "== [4/4] Building client + edge (PyInstaller onefile, 3-6 minutes)" -ForegroundColor Cyan
+& uv run python tools/build.py --only client --only edge
+if ($LASTEXITCODE -ne 0) { Fail "build.py failed (exit $LASTEXITCODE)" }
 
-    Write-Host ""
-    Write-Host "== Artifacts" -ForegroundColor Green
-    Get-ChildItem "$Root\dist\*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
-        $hash = (Get-FileHash $_.FullName -Algorithm MD5).Hash.ToLower()
-        Write-Host ("   {0}  {1:N1} MB  md5={2}" -f $_.Name, ($_.Length / 1MB), $hash)
-    }
-
-    Write-Host ""
-    Write-Host "== Smoke test (does not need center)" -ForegroundColor Green
-    foreach ($name in @("coglink-client", "coglink-edge")) {
-        $exe = Join-Path $Root "dist\$name.exe"
-        if (Test-Path $exe) {
-            Write-Host ("   {0} --version -> {1}" -f $name, (& $exe --version))
-        } else {
-            Write-Host "   WARNING: $exe not found" -ForegroundColor Yellow
-        }
-    }
-    Write-Host ""
-    Write-Host "Done. Send back the artifact list above." -ForegroundColor Green
-} finally {
-    Move-Item $backup $yamlPath -Force
-    Write-Host "   release.yaml restored" -ForegroundColor DarkGray
+Write-Host ""
+Write-Host "== Artifacts" -ForegroundColor Green
+Get-ChildItem "$Root\dist\*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
+    $hash = (Get-FileHash $_.FullName -Algorithm MD5).Hash.ToLower()
+    Write-Host ("   {0}  {1:N1} MB  md5={2}" -f $_.Name, ($_.Length / 1MB), $hash)
 }
+
+Write-Host ""
+Write-Host "== Smoke test (does not need center)" -ForegroundColor Green
+foreach ($name in @("coglink-client", "coglink-edge")) {
+    $exe = Join-Path $Root "dist\$name.exe"
+    if (Test-Path $exe) {
+        Write-Host ("   {0} --version -> {1}" -f $name, (& $exe --version))
+    } else {
+        Write-Host "   WARNING: $exe not found" -ForegroundColor Yellow
+    }
+}
+Write-Host ""
+Write-Host "Done. Send back the artifact list above." -ForegroundColor Green

@@ -10,6 +10,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -22,6 +23,9 @@ import yaml
 
 ROOT: Final = Path(__file__).resolve().parents[1]
 RELEASE_PATH: Final = ROOT / "release.yaml"
+#: 跨平台构建时覆盖 `release.yaml` 的 platforms（例如 windows-x86_64）。
+BUILD_PLATFORM_ENV: Final = "COGLINK_BUILD_PLATFORM"
+
 PACKS: Final = ROOT / "packs"
 DIST: Final = ROOT / "dist"
 BUILD: Final = ROOT / "build"
@@ -161,6 +165,11 @@ def load_release(path: Path | None = None) -> Release:
         sources = _sources_list(raw.get("sources"), f"{name}.sources")
         if not platforms:
             raise SystemExit(f"release.yaml 的 {name}.platforms 不能为空")
+        # 跨平台构建：`COGLINK_BUILD_PLATFORM` 覆盖声明，避免构建脚本改 `release.yaml`
+        # （PowerShell 5.1 按 ANSI 读写会让中文注释损坏，进而毁掉 YAML）。
+        override = os.environ.get(BUILD_PLATFORM_ENV)
+        if override:
+            platforms = [override]
         packs[name] = PackSpec(
             name=name,
             platforms=tuple(platforms),
