@@ -1,0 +1,40 @@
+version: 1
+server:
+  host: "0.0.0.0"
+  port: 8080
+  public_url: "http://127.0.0.1:8080"
+  trust_proxy: false
+  max_body_mb: 32
+storage:
+  admin_db: "/data/admin.db"
+  forward_db: "/data/forward.db"
+  knowledge_db: "/data/knowledge.db"
+  blob_dir: "/data/blobs"
+security:
+  session_hours: 12
+  admin_token_ttl_days: 90
+  csrf_header: "X-CSRF-Token"
+  max_login_attempts: 5
+  login_window_seconds: 300
+  secret_key_file: "/data/secret_key"
+edge:
+  max_devices: 0
+  eviction: "evict_oldest"
+  eviction_grace_hours: 24
+  eviction_cooldown_hours: 24
+  purge_batch_limit: 200
+tasks:
+  watchdog_interval_seconds: 5
+  output_head_bytes: 32768
+  output_tail_bytes: 32768
+  output_retention_hours: 72
+  task_metadata_retention_days: 30
+knowledge:
+  max_file_mb: 5
+  max_files: 20000
+  max_bundle_mb: 200
+  max_submission_files: 200
+  allow_markdown_only: true
+logging:
+  level: "info"
+  dir: "/data/logs"

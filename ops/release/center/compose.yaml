@@ -1,0 +1,12 @@
+# CogLink center - self-contained deployment.
+# The image is loaded from images/coglink-center-1.0.0.tar by install.sh,
+# so this compose file never builds anything and needs no source tree.
+services:
+  center:
+    image: coglink-center:1.0.0
+    container_name: coglink-center
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    volumes:
+      - ./center.yaml:/etc/coglink/center.yaml:ro
+      - ./data:/data
