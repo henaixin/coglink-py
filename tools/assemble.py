@@ -74,19 +74,28 @@ def _sources(spec: rc.PackSpec, binary: Path | None) -> dict[str, Path]:
     files: dict[str, Path] = {}
     binary_dest = f"bin/coglink-{spec.kind}{rc.EXE_SUFFIX}"
     for entry in spec.sources:
+        # Windows: `release.yaml` 写 `bin/coglink-client`，包内必须是 `.exe` 才可执行。
+        dest = entry.dest
+        if rc.EXE_SUFFIX and dest.startswith("bin/coglink-") and not dest.endswith(rc.EXE_SUFFIX):
+            dest = dest + rc.EXE_SUFFIX
         if entry.generated == "notices":
             source = _notices_source()
-        elif binary is not None and entry.dest == binary_dest:
+        elif binary is not None and dest == binary_dest:
             source = binary
         else:
             source = _resolve_source(entry)
 
         if source.is_dir():
-            _add_tree(files, source, _dest_prefix(entry.dest))
+            _add_tree(files, source, _dest_prefix(dest))
             continue
+        if not source.is_file() and rc.EXE_SUFFIX:
+            # Windows: `release.yaml` 写的是 `dist/coglink-client`，实际产物带 `.exe`。
+            suffixed = source.with_name(source.name + rc.EXE_SUFFIX)
+            if suffixed.is_file():
+                source = suffixed
         if not source.is_file():
             raise SystemExit(f"装配源缺失：{entry.dest} ← {entry.source}")
-        files[entry.dest] = source
+        files[dest] = source
     return files
 
 
