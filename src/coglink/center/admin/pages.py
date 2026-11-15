@@ -1195,8 +1195,11 @@ def build_pages_router() -> APIRouter:
         role, role_status, role_payload = await _current_role(client, request)
         if role is None:
             return _auth_failure(
-                role_status, role_payload, request,
-                back_href=PAGE_TASKS_PATH, back_label="返回任务列表",
+                role_status,
+                role_payload,
+                request,
+                back_href=PAGE_TASKS_PATH,
+                back_label="返回任务列表",
             )
         status, payload = await client.get(
             ADMIN_TASKS_PATH,
@@ -1219,8 +1222,11 @@ def build_pages_router() -> APIRouter:
         role, role_status, role_payload = await _current_role(client, request)
         if role is None:
             return _auth_failure(
-                role_status, role_payload, request,
-                back_href=PAGE_TASKS_PATH, back_label="返回任务列表",
+                role_status,
+                role_payload,
+                request,
+                back_href=PAGE_TASKS_PATH,
+                back_label="返回任务列表",
             )
         status, payload = await client.get(
             ADMIN_TASK_DETAIL_PATH.format(task_id=quote(task_id, safe="")),

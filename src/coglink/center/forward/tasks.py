@@ -18,6 +18,7 @@ import json
 import sqlite3
 from datetime import timedelta
 from typing import Final
+from urllib.parse import urlsplit
 
 from fastapi import WebSocket
 from pydantic import BaseModel, ValidationError
@@ -47,9 +48,8 @@ logger = get_logger(__name__)
 #: **1800000 ms（30 分钟）**，即「默认值同时是上限」。写成常量，不新增配置键。
 MAX_DEADLINE_MS: Final = 1_800_000
 
-#: 已实现的 action。`exec` 与 `tcp_probe` 都是 `ljb_call` 的 action，不是新工具；
-#: 其余 action 仍在入口明确失败。
-SUPPORTED_ACTIONS: Final = frozenset({"tcp_probe", "exec"})
+#: 已实现的 action。它们都是 `ljb_call` 的 action，不是新工具；其余 action 仍在入口明确失败。
+SUPPORTED_ACTIONS: Final = frozenset({"tcp_probe", "exec", "ssh_exec", "http_request"})
 
 #: `11` §2.2 的 `output_head_bytes` / `output_tail_bytes` 默认值（32768）。
 #: center 只保存审计用的首尾与 MD5，不保存完整正文（`11` §8.1）。
@@ -174,6 +174,10 @@ class TaskManager:
             self._validate_probe_params(message.params)
         elif message.action == "exec":
             self._validate_exec_params(message.params)
+        elif message.action == "ssh_exec":
+            self._validate_ssh_params(message.params)
+        elif message.action == "http_request":
+            self._validate_http_params(message.params)
 
     @staticmethod
     def _validate_exec_params(params: dict[str, object]) -> None:
@@ -183,6 +187,75 @@ class TaskManager:
             raise _invalid("task", "params.command", "exec 缺少 command")
         if "\x00" in command:
             raise _invalid("task", "params.command", "command 不能包含 NUL 字符")
+
+    @staticmethod
+    def _validate_ssh_params(params: dict[str, object]) -> None:
+        """R7：`ssh_exec` 的必填项与鉴权二选一，在 center 入口先拦一轮。"""
+        host = params.get("host")
+        if not isinstance(host, str) or not host.strip():
+            raise _invalid("task", "params.host", "ssh_exec 缺少 host")
+        username = params.get("username")
+        if not isinstance(username, str) or not username.strip():
+            raise _invalid("task", "params.username", "ssh_exec 缺少 username")
+        command = params.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise _invalid("task", "params.command", "ssh_exec 缺少 command")
+        if "\x00" in command:
+            raise _invalid("task", "params.command", "command 不能包含 NUL 字符")
+        port = params.get("port")
+        if port is not None and (
+            not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535
+        ):
+            raise _invalid("task", "params.port", "ssh_exec 的 port 必须是 1..65535")
+        timeout_ms = params.get("timeout_ms")
+        if timeout_ms is not None and (
+            not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms <= 0
+        ):
+            raise _invalid("task", "params.timeout_ms", "timeout_ms 必须为正整数")
+        auth = params.get("auth")
+        if auth is not None:
+            if not isinstance(auth, dict):
+                raise _invalid("task", "params.auth", "ssh_exec 的 auth 必须是对象")
+            has_password = "password" in auth
+            has_key = "private_key_path" in auth
+            if has_password == has_key:
+                raise _invalid(
+                    "task",
+                    "params.auth",
+                    "auth 必须且只能提供 password 或 private_key_path 之一",
+                )
+
+    @staticmethod
+    def _validate_http_params(params: dict[str, object]) -> None:
+        """R7：`http_request` 只放行 http/https，且校验可选的形状。"""
+        url = params.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise _invalid("task", "params.url", "http_request 缺少 url")
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise _invalid("task", "params.url", "url 只允许 http/https 且必须有主机名")
+        method = params.get("method")
+        if method is not None and (not isinstance(method, str) or not method.strip()):
+            raise _invalid("task", "params.method", "method 必须是非空字符串")
+        headers = params.get("headers")
+        if headers is not None and (
+            not isinstance(headers, dict)
+            or not all(
+                isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
+            )
+        ):
+            raise _invalid("task", "params.headers", "headers 必须是字符串到字符串的对象")
+        body = params.get("body")
+        if body is not None and not isinstance(body, str):
+            raise _invalid("task", "params.body", "body 必须是字符串")
+        timeout_ms = params.get("timeout_ms")
+        if timeout_ms is not None and (
+            not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms <= 0
+        ):
+            raise _invalid("task", "params.timeout_ms", "timeout_ms 必须为正整数")
+        tls_verify = params.get("tls_verify")
+        if tls_verify is not None and not isinstance(tls_verify, bool):
+            raise _invalid("task", "params.tls_verify", "tls_verify 必须是布尔值")
 
     @staticmethod
     def _validate_probe_params(params: dict[str, object]) -> None:
