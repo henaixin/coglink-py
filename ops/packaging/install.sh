@@ -32,6 +32,7 @@ CogLink 安装器
 
   --check            只检查环境并输出 JSON，不修改任何文件
   --verify           校验包内文件与 checksums.txt
+  --rollback         切回上一版本（$PREFIX/previous），并输出切换后的版本
   --no-service       只安装文件，不写 systemd 单元
   --prefix <dir>     安装根目录（root 默认 /opt/coglink-<kind>，
                      非 root 默认 ~/.local/lib/coglink-<kind>；admin 装到
@@ -107,6 +108,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --check) MODE=check ;;
         --verify) MODE=verify ;;
+        --rollback) MODE=rollback ;;
         --no-service) NO_SERVICE=1 ;;
         --prefix)
             [ $# -ge 2 ] || die "--prefix 需要一个目录参数"
@@ -358,6 +360,138 @@ do_verify() {
     verify_root "$_root"
 }
 
+# ------------------------------------------------------------------------- 版本目录
+# 基础版回滚：每次安装把当前包完整快照到 `<prefix>/versions/<version>/`，
+# `current` 指向最新版本，`previous` 指向上一版本。快照只收包内文件，
+# 不收 versions/、current、previous 与任何 state，避免自我递归。
+
+copy_versioned_file() {
+    _src_root=$1
+    _dst_root=$2
+    _rel=$3
+    if [ -f "$_src_root/$_rel" ]; then
+        mkdir -p "$_dst_root/$(dirname -- "$_rel")"
+        cp -p -- "$_src_root/$_rel" "$_dst_root/$_rel"
+        if [ "$_rel" = "install.sh" ]; then
+            chmod 0755 "$_dst_root/$_rel"
+        fi
+    fi
+}
+
+copy_versioned_tree() {
+    _src_root=$1
+    _dst_root=$2
+    _tree=$3
+    if [ -d "$_src_root/$_tree" ]; then
+        mkdir -p "$_dst_root/$_tree"
+        cp -R -p "$_src_root/$_tree/." "$_dst_root/$_tree/"
+    fi
+}
+
+snapshot_version() {
+    _version=$1
+    _dest="$PREFIX/versions/$_version"
+    rm -rf "$_dest"
+    mkdir -p "$_dest"
+    for _rel in install.sh install.ps1 install.py install.json manifest.json checksums.txt \
+        README.md INSTALL.md AGENT-INSTALL.md THIRD-PARTY-NOTICES.md LICENSE; do
+        copy_versioned_file "$SCRIPT_DIR" "$_dest" "$_rel"
+    done
+    for _tree in bin config mcp service skills connect prompts openapi vendor; do
+        copy_versioned_tree "$SCRIPT_DIR" "$_dest" "$_tree"
+    done
+    if [ -f "$_dest/$BIN_REL" ]; then
+        chmod 0755 "$_dest/$BIN_REL"
+    fi
+}
+
+restore_version() {
+    _version=$1
+    _source="$PREFIX/versions/$_version"
+    for _rel in install.sh install.ps1 install.py install.json manifest.json checksums.txt \
+        README.md INSTALL.md AGENT-INSTALL.md THIRD-PARTY-NOTICES.md LICENSE; do
+        copy_versioned_file "$_source" "$PREFIX" "$_rel"
+    done
+    for _tree in bin config mcp service skills connect prompts openapi vendor; do
+        copy_versioned_tree "$_source" "$PREFIX" "$_tree"
+    done
+    if [ -f "$PREFIX/$BIN_REL" ]; then
+        chmod 0755 "$PREFIX/$BIN_REL"
+    fi
+}
+
+current_version() {
+    if [ -L "$PREFIX/current" ]; then
+        _target=$(readlink "$PREFIX/current")
+        printf '%s' "${_target##*/}"
+    fi
+    return 0
+}
+
+previous_version() {
+    if [ -L "$PREFIX/previous" ]; then
+        _target=$(readlink "$PREFIX/previous")
+        printf '%s' "${_target##*/}"
+    fi
+    return 0
+}
+
+previous_valid() {
+    _prev=$(previous_version)
+    if [ -n "$_prev" ] && [ -d "$PREFIX/versions/$_prev" ]; then
+        return 0
+    fi
+    return 1
+}
+
+do_rollback() {
+    default_prefix
+    resolve_paths
+
+    if ! can_write "$PREFIX"; then
+        report_unwritable "$PREFIX"
+        echo "install: next_action=rerun_as_root（或改用 --prefix 指定可写目录）" >&2
+        exit 2
+    fi
+
+    if ! previous_valid; then
+        echo "install: 没有可回滚的上一版本（--rollback 需要先升级过至少一次）" >&2
+        echo "install: 期望 $PREFIX/previous 指向一个存在的 $PREFIX/versions/<version>/" >&2
+        exit 2
+    fi
+
+    _previous=$(previous_version)
+    _current=$(current_version)
+    restore_version "$_previous"
+    ln -sfn "versions/$_previous" "$PREFIX/current"
+    if [ -n "$_current" ] && [ "$_current" != "$_previous" ] &&
+        [ -d "$PREFIX/versions/$_current" ]; then
+        ln -sfn "versions/$_current" "$PREFIX/previous"
+    else
+        rm -f "$PREFIX/previous"
+    fi
+
+    if ! verify_root "$PREFIX" >&2; then
+        echo "install: FAILED 回滚后校验不通过，当前版本目录未被切换" >&2
+        exit 3
+    fi
+
+    _rollback_available=false
+    if previous_valid; then
+        _rollback_available=true
+    fi
+
+    printf '{\n'
+    printf '  "pack": "coglink-%s",\n' "$KIND"
+    printf '  "result": "rolled_back",\n'
+    printf '  "version": "%s",\n' "$_previous"
+    printf '  "current": "%s",\n' "$(json_escape "$PREFIX/versions/$_previous")"
+    printf '  "previous": %s,\n' \
+        "$([ "$_rollback_available" = true ] && printf '"%s"' "$(json_escape "$PREFIX/versions/$_current")" || printf null)"
+    printf '  "rollback_available": %s\n' "$_rollback_available"
+    printf '}\n'
+}
+
 do_install() {
     default_prefix
     resolve_paths
@@ -381,10 +515,24 @@ do_install() {
         _existed=1
     fi
 
+    # 先保留本版本快照，再切 current/previous；重装同一版本只会覆盖同名目录。
+    _old_version=$(current_version)
+    snapshot_version "$VERSION"
+    if [ -n "$_old_version" ] && [ "$_old_version" != "$VERSION" ] &&
+        [ -d "$PREFIX/versions/$_old_version" ]; then
+        ln -sfn "versions/$_old_version" "$PREFIX/previous"
+    fi
+    ln -sfn "versions/$VERSION" "$PREFIX/current"
+
     copy_file "$SCRIPT_DIR/install.sh" "$PREFIX/install.sh" 0755
     copy_file "$SCRIPT_DIR/install.json" "$PREFIX/install.json" 0644
     copy_file "$SCRIPT_DIR/manifest.json" "$PREFIX/manifest.json" 0644
     copy_file "$SCRIPT_DIR/checksums.txt" "$PREFIX/checksums.txt" 0644
+    for _doc in LICENSE THIRD-PARTY-NOTICES.md; do
+        if [ -f "$SCRIPT_DIR/$_doc" ]; then
+            copy_file "$SCRIPT_DIR/$_doc" "$PREFIX/$_doc" 0644
+        fi
+    done
 
     _config_state=unchanged
     if [ "$KIND" = "admin" ]; then
@@ -547,8 +695,12 @@ do_install() {
     printf '  "version": "%s",\n' "$VERSION"
     printf '  "result": "%s",\n' "$_result"
     printf '  "prefix": "%s",\n' "$(json_escape "$PREFIX")"
-    printf '  "current": "%s",\n' "$(json_escape "$PREFIX")"
-    printf '  "rollback_available": false,\n'
+    printf '  "current": "%s",\n' "$(json_escape "$PREFIX/versions/$VERSION")"
+    _rollback_available=false
+    if previous_valid; then
+        _rollback_available=true
+    fi
+    printf '  "rollback_available": %s,\n' "$_rollback_available"
     printf '  "service": {"installed": %s, "name": %s, "active": "%s"},\n' \
         "$_service_installed" \
         "$([ -n "$UNIT_NAME" ] && printf '"%s"' "$UNIT_NAME" || printf null)" \
@@ -574,6 +726,9 @@ case "$MODE" in
         ;;
     verify)
         do_verify
+        ;;
+    rollback)
+        do_rollback
         ;;
     install)
         do_install

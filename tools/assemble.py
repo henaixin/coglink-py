@@ -276,7 +276,7 @@ def _install_payload(
         "service": service_block,
         "steps": steps,
         "verify": {"cmd": "./install.sh --verify", "expect": {"ok": True}},
-        "rollback": None,
+        "rollback": None if kind == "center" else "install.sh --rollback",
         "uninstall": None,
         "error_codes": error_codes,
     }
