@@ -241,6 +241,66 @@ def test_single_file_hash_mismatch_is_not_partially_switched(store: MirrorStore)
     assert not (store.versions_dir / "V1.1").exists()
 
 
+def test_apply_bundle_file_package_hash_mismatch_is_not_switched(
+    store: MirrorStore, tmp_path: Path
+) -> None:
+    _apply(store, "V1.0", {"docs/a.md": b"a0"})
+    before_active = _active_bytes(store)
+    before_tree = _tree_digest(store.versions_dir / "V1.0")
+
+    path = tmp_path / "bundle.zip"
+    path.write_bytes(
+        _bundle(
+            "V1.1",
+            {"docs/a.md": b"a1"},
+            from_version="V1.0",
+            changes=[("docs/a.md", "modify")],
+        )
+    )
+
+    with pytest.raises(CogLinkError) as raised:
+        store.apply_bundle_file(
+            path,
+            expected_from="V1.0",
+            expected_to="V1.1",
+            expected_bundle_md5="0" * 32,
+        )
+
+    assert raised.value.code is ErrorCode.E_KB_HASH_MISMATCH
+    assert raised.value.details is not None
+    assert raised.value.details["reason"] == "package_md5"
+    assert _active_bytes(store) == before_active
+    assert _tree_digest(store.versions_dir / "V1.0") == before_tree
+    assert not (store.versions_dir / "V1.1").exists()
+
+
+def test_apply_bundle_file_single_file_hash_mismatch_is_not_switched(
+    store: MirrorStore, tmp_path: Path
+) -> None:
+    _apply(store, "V1.0", {"docs/a.md": b"a0", "docs/b.md": b"b0"})
+    before_active = _active_bytes(store)
+    before_tree = _tree_digest(store.versions_dir / "V1.0")
+
+    payload = _bundle(
+        "V1.1",
+        {"docs/a.md": b"a1", "docs/b.md": b"b1"},
+        from_version="V1.0",
+        changes=[("docs/a.md", "modify"), ("docs/b.md", "modify")],
+    )
+    path = tmp_path / "bundle.zip"
+    path.write_bytes(_rewrite(payload, "files/docs/b.md", b"bX"))
+
+    with pytest.raises(CogLinkError) as raised:
+        store.apply_bundle_file(path, expected_from="V1.0", expected_to="V1.1")
+
+    assert raised.value.code is ErrorCode.E_KB_HASH_MISMATCH
+    assert raised.value.details is not None
+    assert raised.value.details["reason"] == "file_md5"
+    assert _active_bytes(store) == before_active
+    assert _tree_digest(store.versions_dir / "V1.0") == before_tree
+    assert not (store.versions_dir / "V1.1").exists()
+
+
 def test_bundle_path_traversal_is_rejected_before_switch(store: MirrorStore) -> None:
     _apply(store, "V1.0", {"docs/a.md": b"a0"})
     before_active = _active_bytes(store)

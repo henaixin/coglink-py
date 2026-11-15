@@ -25,6 +25,7 @@ import json
 import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 from coglink.center.knowledge.manifest import ManifestFile, manifest_md5
@@ -40,6 +41,7 @@ __all__ = [
     "VerifiedBundle",
     "change_wire",
     "verify_bundle",
+    "verify_bundle_file",
 ]
 
 _JSON_SEPARATORS: Final = (",", ":")
@@ -81,6 +83,7 @@ class VerifiedBundle:
     changes: tuple[FileChange, ...]
     files: dict[str, bytes]
     bundle_md5: str
+    source: Path | None = None
 
 
 class BundleService:
@@ -262,12 +265,7 @@ def verify_bundle(
     """校验一个完整包；任何不符都抛错，成功才返回可切换内容。"""
     unpacked_limit = max_bundle_bytes if max_unpacked_bytes is None else max_unpacked_bytes
     actual_bundle_md5 = _md5(payload)
-    if expected_bundle_md5 is not None and expected_bundle_md5 != actual_bundle_md5:
-        raise _hash_error(
-            "package_md5",
-            expected=expected_bundle_md5,
-            actual=actual_bundle_md5,
-        )
+    _check_bundle_md5(actual_bundle_md5, expected_bundle_md5)
     if len(payload) > max_bundle_bytes:
         raise _too_large("bundle_size", size=len(payload), max_bytes=max_bundle_bytes)
 
@@ -277,73 +275,141 @@ def verify_bundle(
         raise _hash_error("zip_corrupt", detail=str(exc)) from exc
 
     with archive:
-        infos = archive.infolist()
-        names = [info.filename for info in infos]
-        duplicates = _duplicates(names)
-        if duplicates:
-            raise _path_error("duplicate", path=duplicates[0])
-
-        manifest_info: zipfile.ZipInfo | None = None
-        changes_info: zipfile.ZipInfo | None = None
-        file_infos: dict[str, zipfile.ZipInfo] = {}
-        for info in infos:
-            name = info.filename
-            if _is_symlink(info):
-                raise _path_error("symlink", path=name)
-            if name == _MANIFEST_NAME:
-                manifest_info = info
-                continue
-            if name == _CHANGES_NAME:
-                changes_info = info
-                continue
-            if not name.startswith(_FILES_PREFIX):
-                raise _path_error("unexpected_entry", path=name)
-            relative = name[len(_FILES_PREFIX) :]
-            _validate_path(relative)
-            file_infos[relative] = info
-
-        if manifest_info is None or changes_info is None:
-            raise _hash_error("missing_metadata")
-        if len(file_infos) > max_files:
-            raise _too_large("file_count", count=len(file_infos), max_files=max_files)
-
-        total_size = sum(info.file_size for info in infos)
-        if total_size > unpacked_limit:
-            raise _too_large("unpacked_size", size=total_size, max_bytes=unpacked_limit)
-
-        manifest = _parse_manifest(_read_json(archive, manifest_info, label="manifest_json"))
-        changes = _parse_changes(
-            _read_json(archive, changes_info, label="changes_json"),
-            manifest=manifest,
+        return _verify_archive(
+            archive,
+            bundle_md5=actual_bundle_md5,
+            expected_from=expected_from,
+            expected_to=expected_to,
+            max_files=max_files,
+            max_unpacked_bytes=unpacked_limit,
+            keep_contents=True,
+            source=None,
         )
-        if manifest.version != expected_to:
-            raise _hash_error("to_version", expected=expected_to, actual=manifest.version)
-        if expected_from is not None and changes.from_version != expected_from:
-            raise _hash_error("from_version", expected=expected_from, actual=changes.from_version)
 
-        _check_entry_set(file_infos, changes.mode, changes.changes, manifest)
 
-        by_path = {item.path: item for item in manifest.files}
-        files: dict[str, bytes] = {}
-        for path, info in file_infos.items():
+def verify_bundle_file(
+    path: str | Path,
+    *,
+    expected_from: str | None,
+    expected_to: str,
+    expected_bundle_md5: str | None = None,
+    max_bundle_bytes: int = 200 * 1024 * 1024,
+    max_files: int = 20000,
+    max_unpacked_bytes: int | None = None,
+) -> VerifiedBundle:
+    """从磁盘上的包文件校验；逐条流式读取，不把整包或全部正文放进内存。"""
+    unpacked_limit = max_bundle_bytes if max_unpacked_bytes is None else max_unpacked_bytes
+    source = Path(path)
+    actual_bundle_md5 = _md5_file(source)
+    _check_bundle_md5(actual_bundle_md5, expected_bundle_md5)
+    size = source.stat().st_size
+    if size > max_bundle_bytes:
+        raise _too_large("bundle_size", size=size, max_bytes=max_bundle_bytes)
+
+    try:
+        archive = zipfile.ZipFile(source, "r")
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise _hash_error("zip_corrupt", detail=str(exc)) from exc
+
+    with archive:
+        return _verify_archive(
+            archive,
+            bundle_md5=actual_bundle_md5,
+            expected_from=expected_from,
+            expected_to=expected_to,
+            max_files=max_files,
+            max_unpacked_bytes=unpacked_limit,
+            keep_contents=False,
+            source=source,
+        )
+
+
+def _verify_archive(
+    archive: zipfile.ZipFile,
+    *,
+    bundle_md5: str,
+    expected_from: str | None,
+    expected_to: str,
+    max_files: int,
+    max_unpacked_bytes: int,
+    keep_contents: bool,
+    source: Path | None,
+) -> VerifiedBundle:
+    infos = archive.infolist()
+    names = [info.filename for info in infos]
+    duplicates = _duplicates(names)
+    if duplicates:
+        raise _path_error("duplicate", path=duplicates[0])
+
+    manifest_info: zipfile.ZipInfo | None = None
+    changes_info: zipfile.ZipInfo | None = None
+    file_infos: dict[str, zipfile.ZipInfo] = {}
+    for info in infos:
+        name = info.filename
+        if _is_symlink(info):
+            raise _path_error("symlink", path=name)
+        if name == _MANIFEST_NAME:
+            manifest_info = info
+            continue
+        if name == _CHANGES_NAME:
+            changes_info = info
+            continue
+        if not name.startswith(_FILES_PREFIX):
+            raise _path_error("unexpected_entry", path=name)
+        relative = name[len(_FILES_PREFIX) :]
+        _validate_path(relative)
+        file_infos[relative] = info
+
+    if manifest_info is None or changes_info is None:
+        raise _hash_error("missing_metadata")
+    if len(file_infos) > max_files:
+        raise _too_large("file_count", count=len(file_infos), max_files=max_files)
+
+    total_size = sum(info.file_size for info in infos)
+    if total_size > max_unpacked_bytes:
+        raise _too_large("unpacked_size", size=total_size, max_bytes=max_unpacked_bytes)
+
+    manifest = _parse_manifest(_read_json(archive, manifest_info, label="manifest_json"))
+    changes = _parse_changes(
+        _read_json(archive, changes_info, label="changes_json"),
+        manifest=manifest,
+    )
+    if manifest.version != expected_to:
+        raise _hash_error("to_version", expected=expected_to, actual=manifest.version)
+    if expected_from is not None and changes.from_version != expected_from:
+        raise _hash_error("from_version", expected=expected_from, actual=changes.from_version)
+
+    _check_entry_set(file_infos, changes.mode, changes.changes, manifest)
+
+    by_path = {item.path: item for item in manifest.files}
+    files: dict[str, bytes] = {}
+    for path, info in file_infos.items():
+        target = by_path[path]
+        if keep_contents:
             content = _read_entry(archive, info)
-            target = by_path[path]
             if len(content) != target.size:
                 raise _hash_error("file_size", path=path, expected=target.size, actual=len(content))
             actual_md5 = _md5(content)
             if actual_md5 != target.md5:
                 raise _hash_error("file_md5", path=path, expected=target.md5, actual=actual_md5)
             files[path] = content
+        else:
+            actual_size, actual_md5 = _hash_entry(archive, info)
+            if actual_size != target.size:
+                raise _hash_error("file_size", path=path, expected=target.size, actual=actual_size)
+            if actual_md5 != target.md5:
+                raise _hash_error("file_md5", path=path, expected=target.md5, actual=actual_md5)
 
-        return VerifiedBundle(
-            from_version=changes.from_version,
-            to_version=manifest.version,
-            mode=changes.mode,
-            manifest=manifest,
-            changes=changes.changes,
-            files=files,
-            bundle_md5=actual_bundle_md5,
-        )
+    return VerifiedBundle(
+        from_version=changes.from_version,
+        to_version=manifest.version,
+        mode=changes.mode,
+        manifest=manifest,
+        changes=changes.changes,
+        files=files,
+        bundle_md5=bundle_md5,
+        source=source,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -499,6 +565,25 @@ def _read_entry(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
         raise _hash_error("zip_corrupt", detail=str(exc)) from exc
 
 
+def _hash_entry(
+    archive: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    chunk_size: int = 1024 * 1024,
+) -> tuple[int, str]:
+    """流式读取单个条目并计算大小/MD5，不保留正文。"""
+    digest = hashlib.md5()
+    total = 0
+    try:
+        with archive.open(info) as handle:
+            for chunk in iter(lambda: handle.read(chunk_size), b""):
+                total += len(chunk)
+                digest.update(chunk)
+    except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError) as exc:
+        raise _hash_error("zip_corrupt", detail=str(exc)) from exc
+    return total, digest.hexdigest()
+
+
 def _validate_path(path: str) -> None:
     reason = _path_reason(path)
     if reason is not None:
@@ -576,6 +661,19 @@ def _compact_json(payload: Mapping[str, object]) -> bytes:
 
 def _md5(data: bytes) -> str:
     return hashlib.md5(data).hexdigest()
+
+
+def _md5_file(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.md5()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(chunk_size), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _check_bundle_md5(actual: str, expected: str | None) -> None:
+    if expected is not None and expected != actual:
+        raise _hash_error("package_md5", expected=expected, actual=actual)
 
 
 def _path_error(reason: str, *, path: str) -> CogLinkError:

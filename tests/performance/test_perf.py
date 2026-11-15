@@ -289,20 +289,12 @@ def _free_port() -> int:
     return port
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(
-    reason=(
-        "PERF-005 已知缺陷（R6-04）：sync_download 走 response.content，"
-        "100MB 整包读入内存，RSS 增长超过 64MB；判据不改，按缺陷记档"
-    ),
-    strict=False,
-)
 def test_perf_005(tmp_path: Path) -> None:
     """PERF-005：100 MB 增量包流式下载，峰值 RSS 有界（不一次性读入）。
 
     走的是产品自己的 `SyncTools.sync_download`，服务端是独立的本地 HTTP 进程。
-    峰值 RSS 由客户端子进程的 `ru_maxrss` 读取；超过 64 MB 说明整包被读进内存
-    （当前实现的 `response.content` 路径就是如此），按真 bug 记，不在这里改业务代码。
+    峰值 RSS 由客户端子进程的 `VmHWM`（exec 后的新 mm 高水位）读取；超过 64 MB
+    说明整包被读进内存，同时要求包校验通过（`applied=True` 且 manifest 摘要一致）。
     """
     bundle = tmp_path / "bundle.zip"
     size, bundle_md5, manifest_digest = _build_100mb_bundle(bundle)
@@ -386,13 +378,22 @@ def test_perf_005(tmp_path: Path) -> None:
         client_script.write_text(
             textwrap.dedent(
                 """
-                import asyncio, json, resource, sys
+                import asyncio, json, sys
                 from coglink.client.sync_tools import SyncTools
 
                 def rss_mb() -> float:
                     with open("/proc/self/status", encoding="utf-8") as handle:
                         for line in handle:
                             if line.startswith("VmRSS:"):
+                                return int(line.split()[1]) / 1024
+                    return 0.0
+
+                def peak_rss_mb() -> float:
+                    # VmHWM 属于新 mm，exec 后从零开始；ru_maxrss 会继承 fork 前父进程的
+                    # 高水位，套件里前面的用例把父进程撑大后会污染测量。
+                    with open("/proc/self/status", encoding="utf-8") as handle:
+                        for line in handle:
+                            if line.startswith("VmHWM:"):
                                 return int(line.split()[1]) / 1024
                     return 0.0
 
@@ -411,7 +412,7 @@ def test_perf_005(tmp_path: Path) -> None:
                         result = await tools.sync_download()
                     finally:
                         await tools.aclose()
-                    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+                    peak = peak_rss_mb()
                     print(json.dumps({
                         "result": result,
                         "baseline_mb": baseline,
@@ -449,17 +450,15 @@ def test_perf_005(tmp_path: Path) -> None:
 
     result = payload["result"]
     assert result["applied"] is True, result
+    assert result["version"] == "V1.0", result
+    assert result["manifest_md5"] == manifest_digest, result
     delta = float(payload["peak_mb"]) - float(payload["baseline_mb"])
     print(
         f"[PERF-005] bundle={size / 1024 / 1024:.1f}MB version={result['version']} "
         f"baseline={payload['baseline_mb']:.1f}MB peak={payload['peak_mb']:.1f}MB "
         f"delta={delta:.1f}MB"
     )
-    if delta >= 64.0:
-        pytest.fail(
-            f"PERF-005 已知缺陷（R6-04）：sync_download 把 100MB 整包读入内存，"
-            f"RSS 增长 {delta:.1f}MB（阈值 64MB）"
-        )
+    assert delta < 64.0, f"PERF-005：sync_download 峰值 RSS 增长 {delta:.1f}MB，超过 64MB 上限"
 
 
 # ---------------------------------------------------------------- PERF-006

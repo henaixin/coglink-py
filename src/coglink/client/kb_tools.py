@@ -22,6 +22,7 @@ import sqlite3
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -475,40 +476,38 @@ class KbTools:
                 )
             )
 
-        documents: list[IndexDocument] = []
         markdown_files = 0
         links = 0
-        for item in scan.files:
-            try:
-                content = (self.workspace / item.path).read_bytes()
-            except OSError:
-                continue
-            documents.append(
-                IndexDocument(
+
+        def _documents() -> Iterator[IndexDocument]:
+            nonlocal markdown_files, links
+            for item in scan.files:
+                try:
+                    content = (self.workspace / item.path).read_bytes()
+                except OSError:
+                    continue
+                if is_markdown(item.path):
+                    markdown_files += 1
+                    links += len(_wiki_links(content.decode("utf-8", errors="replace")))
+                yield IndexDocument(
                     origin="local",
                     path=item.path,
                     content=content,
                     mtime=item.mtime,
                 )
-            )
-            if is_markdown(item.path):
-                markdown_files += 1
-                links += len(_wiki_links(content.decode("utf-8", errors="replace")))
 
-        for mirror_file in self._mirror.iter_active_files():
-            documents.append(
-                IndexDocument(
+            for mirror_file in self._mirror.iter_active_files():
+                if is_markdown(mirror_file.path):
+                    markdown_files += 1
+                    links += len(_wiki_links(mirror_file.content.decode("utf-8", errors="replace")))
+                yield IndexDocument(
                     origin="center",
                     path=mirror_file.path,
                     content=mirror_file.content,
                     mtime=mirror_file.mtime,
                 )
-            )
-            if is_markdown(mirror_file.path):
-                markdown_files += 1
-                links += len(_wiki_links(mirror_file.content.decode("utf-8", errors="replace")))
 
-        self._index.rebuild(documents)
+        self._index.rebuild(_documents())
         return {
             "status": "ok",
             "version": self._local_version(),

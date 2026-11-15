@@ -18,13 +18,14 @@ import hashlib
 import json
 import os
 import shutil
+import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
-from coglink.center.knowledge.bundle import VerifiedBundle, verify_bundle
+from coglink.center.knowledge.bundle import VerifiedBundle, verify_bundle, verify_bundle_file
 from coglink.center.knowledge.manifest import ManifestFile
 from coglink.common.errors import CogLinkError
 from coglink.common.ids import new_ulid
@@ -166,7 +167,31 @@ class MirrorStore:
             max_unpacked_bytes=self._max_bundle_bytes,
         )
         self._check_file_sizes(verified)
+        return self._apply_verified(verified)
 
+    def apply_bundle_file(
+        self,
+        path: str | Path,
+        *,
+        expected_from: str | None,
+        expected_to: str,
+        expected_bundle_md5: str | None = None,
+    ) -> ApplyResult:
+        """从磁盘上的包流式校验并切换；内存只保留单块与单个文件。"""
+        verified = verify_bundle_file(
+            path,
+            expected_from=expected_from,
+            expected_to=expected_to,
+            expected_bundle_md5=expected_bundle_md5,
+            max_bundle_bytes=self._max_bundle_bytes,
+            max_files=self._max_files,
+            max_unpacked_bytes=self._max_bundle_bytes,
+        )
+        self._check_change_sizes(verified)
+        return self._apply_verified(verified)
+
+    def _apply_verified(self, verified: VerifiedBundle) -> ApplyResult:
+        expected_to = verified.to_version
         current = self.active()
         if (
             current is not None
@@ -239,6 +264,9 @@ class MirrorStore:
     # ------------------------------------------------------------------ 内部
 
     def _apply_changes(self, staging: Path, verified: VerifiedBundle) -> None:
+        if verified.source is not None:
+            self._extract_changes(staging, verified, verified.source)
+            return
         for change in verified.changes:
             target = ensure_within_root(staging, change.path)
             if change.action == "delete":
@@ -247,6 +275,25 @@ class MirrorStore:
             content = verified.files[change.path]
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
+
+    def _extract_changes(self, staging: Path, verified: VerifiedBundle, bundle_path: Path) -> None:
+        try:
+            archive = zipfile.ZipFile(bundle_path, "r")
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise _hash_error("zip_corrupt", detail=str(exc)) from exc
+        with archive:
+            for change in verified.changes:
+                target = ensure_within_root(staging, change.path)
+                if change.action == "delete":
+                    target.unlink(missing_ok=True)
+                    continue
+                info = archive.getinfo(f"files/{change.path}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    with archive.open(info) as reader, target.open("wb") as writer:
+                        shutil.copyfileobj(reader, writer, 1024 * 1024)
+                except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError) as exc:
+                    raise _hash_error("zip_corrupt", detail=str(exc)) from exc
 
     def _check_staging_matches_manifest(self, staging: Path, verified: VerifiedBundle) -> None:
         for entry in verified.manifest.files:
@@ -264,6 +311,20 @@ class MirrorStore:
                     "file_size",
                     path=path,
                     size=len(content),
+                    max_bytes=self._max_file_bytes,
+                )
+
+    def _check_change_sizes(self, verified: VerifiedBundle) -> None:
+        by_path = {item.path: item for item in verified.manifest.files}
+        for change in verified.changes:
+            if change.action == "delete":
+                continue
+            size = by_path[change.path].size
+            if size > self._max_file_bytes:
+                raise _too_large(
+                    "file_size",
+                    path=change.path,
+                    size=size,
                     max_bytes=self._max_file_bytes,
                 )
 

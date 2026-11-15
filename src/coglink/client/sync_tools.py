@@ -17,10 +17,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import difflib
 import hashlib
 import json
 import os
+import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,6 +71,7 @@ MAX_MAX_BYTES: Final = 10 * 1024 * 1024
 _AUDIT_FILENAME: Final = "sync-audit.log"
 _MANIFEST_META: Final = ".coglink-manifest.json"
 _API_VERSION_PREFIX: Final = "/api/v1"
+_DOWNLOAD_CHUNK_SIZE: Final = 1024 * 1024
 
 
 class _CenterUnreachable(Exception):
@@ -384,31 +387,52 @@ class SyncTools:
 
         from_version = None if mode == "full" else local_version
         params = {"from": from_version} if from_version is not None else None
+        headers: dict[str, str] = {}
+        if self.client_token:
+            headers["Authorization"] = f"Bearer {self.client_token}"
+        bundle_url = f"{self._api_base}{KB_BUNDLE_PATH.format(version=target_version)}"
+
+        temporary: str | None = None
         try:
-            response = await self._request(
+            async with self._client().stream(
                 "GET",
-                KB_BUNDLE_PATH.format(version=target_version),
+                bundle_url,
                 params=params,
                 timeout=self.download_timeout_s,
-            )
-        except _CenterUnreachable:
-            return _unavailable("下载知识库包时 center 不可达")
-        if response.status_code >= 400:
-            return _response_error(response)
-        payload = response.content
-        bundle_md5 = response.headers.get("X-Bundle-MD5")
-        if bundle_md5 is None:
-            bundle_md5 = hashlib.md5(payload).hexdigest()
+                headers=headers,
+            ) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    return _response_error(response)
 
-        try:
-            applied = self._mirror.apply_bundle(
-                payload,
-                expected_from=from_version,
-                expected_to=target_version,
-                expected_bundle_md5=bundle_md5,
-            )
-        except CogLinkError as exc:
-            return _coglink_error(exc)
+                digest = hashlib.md5()
+                fd, temporary = tempfile.mkstemp(prefix="coglink-bundle-", suffix=".zip")
+                temp_path = Path(temporary)
+                with os.fdopen(fd, "wb") as handle:
+                    async for chunk in response.aiter_bytes(_DOWNLOAD_CHUNK_SIZE):
+                        handle.write(chunk)
+                        digest.update(chunk)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+
+                declared_md5 = response.headers.get("X-Bundle-MD5")
+                bundle_md5 = declared_md5 if declared_md5 is not None else digest.hexdigest()
+
+                try:
+                    applied = self._mirror.apply_bundle_file(
+                        temp_path,
+                        expected_from=from_version,
+                        expected_to=target_version,
+                        expected_bundle_md5=bundle_md5,
+                    )
+                except CogLinkError as exc:
+                    return _coglink_error(exc)
+        except httpx.RequestError:
+            return _unavailable("下载知识库包时 center 不可达")
+        finally:
+            if temporary is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temporary)
 
         reported = await self._report_applied(target, target_version)
         write_sync_state(
