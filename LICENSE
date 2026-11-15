@@ -1,0 +1,41 @@
+CogLink 专有许可证
+CogLink Proprietary License
+
+Copyright (c) 2026 CogLink. All rights reserved.
+版权所有 (c) 2026 CogLink，保留所有权利。
+
+本软件及其相关文档、交付包、二进制与源码（以下统称“本软件”）为 CogLink 的专有财产。
+未经版权所有者事先书面授权，任何人不得：
+
+1. 复制、分发、出租、出售、转授权或以其他方式向第三方提供本软件的全部或任何部分；
+2. 修改、改编、翻译、拆解、反编译、反向工程本软件，或试图获取其源代码、算法或内部结构；
+3. 移除、遮蔽或更改本软件中的任何版权、商标或其他权利声明；
+4. 将本软件用于未经授权的商业目的。
+
+本软件按“现状”提供，不附带任何明示或默示的保证，包括但不限于适销性、特定用途适用性
+和不侵权的保证。在任何情况下，版权所有者均不对因使用或无法使用本软件而产生的任何
+直接、间接、偶然、特殊或后果性损害承担责任。
+
+除本许可证明确授予的权利外，版权所有者保留所有权利。任何未获书面授权的使用均构成
+对本许可证的违反，并可能承担法律责任。
+
+This software, including its documentation, delivery packages, binaries and source code
+(collectively, "the Software"), is the proprietary property of CogLink. No person may,
+without the prior written authorization of the copyright holder:
+
+1. copy, distribute, rent, sell, sublicense or otherwise make the Software, in whole or
+   in part, available to any third party;
+2. modify, adapt, translate, disassemble, decompile, reverse engineer the Software, or
+   attempt to derive its source code, algorithms or internal structure;
+3. remove, obscure or alter any copyright, trademark or other proprietary notice; or
+4. use the Software for any unauthorized commercial purpose.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+All rights not expressly granted in this License are reserved by the copyright holder.
+Any use not authorized in writing violates this License and may carry legal liability.
