@@ -42,6 +42,19 @@ REQUIRED_COMMON: Final[tuple[str, ...]] = (
     "install.json",
     "checksums.txt",
     "manifest.json",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md",
+)
+
+#: client / edge 共同携带的四个 Skill 与 `_shared/` 文档（`12` §3.1 / §8）。
+_SKILL_FILES: Final[tuple[str, ...]] = (
+    "skills/coglink/SKILL.md",
+    "skills/ask/SKILL.md",
+    "skills/remote/SKILL.md",
+    "skills/sync-data/SKILL.md",
+    "skills/_shared/knowledge-flow.md",
+    "skills/_shared/remote-flow.md",
+    "skills/_shared/sync-flow.md",
 )
 
 #: 各包的额外必填项。镜像本身不入包（`12` §5 / R6 注 7）。
@@ -53,8 +66,9 @@ REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
         "mcp/coglink.mcp.toml",
         "mcp/targets.json",
         "mcp/trae-work.snippet.json",
+        *_SKILL_FILES,
     ),
-    "edge": ("bin/coglink-edge", "config/edge.example.yaml"),
+    "edge": ("bin/coglink-edge", "config/edge.example.yaml", *_SKILL_FILES),
     "center": ("Dockerfile", "compose.yaml", "center.yaml", "README.md"),
     "admin": ("connect/coglink-admin.json", "skills/coglink-admin/SKILL.md"),
 }

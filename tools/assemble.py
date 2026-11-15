@@ -61,8 +61,8 @@ def _client_sources(binary: Path | None) -> dict[str, Path]:
     _require_file(files, "install.sh", PACKAGING / "install.sh")
     _require_file(files, "config/client.example.yaml", ROOT / "ops" / "examples" / "client.yaml")
     _add_tree(files, PACKAGING / "mcp", "mcp/")
-    # P6-06 的 Skill 源落在这里；文件出现后会被 `skills/**` 白名单自动收进包。
-    _add_tree(files, PACKAGING / "client")
+    # P6-06：四个 Skill 与 `_shared/` 一起进 client 包（`12` §3.1 / §8）。
+    _add_tree(files, PACKAGING / "skills", "skills/")
     return files
 
 
@@ -71,6 +71,8 @@ def _edge_sources(binary: Path | None) -> dict[str, Path]:
     _require_file(files, "bin/coglink-edge", binary or rc.DIST / "coglink-edge")
     _require_file(files, "install.sh", PACKAGING / "install.sh")
     _require_file(files, "config/edge.example.yaml", PACKAGING / "edge.example.yaml")
+    # edge 也带同一份四个 Skill（`12:728` 要求四包合计含四个 Skill）。
+    _add_tree(files, PACKAGING / "skills", "skills/")
     _add_tree(files, PACKAGING / "edge")
     for name in ("coglink-edge.service", "coglink-edge.initd", "install-task.ps1"):
         source = SYSTEMD / name
@@ -112,6 +114,8 @@ def _sources(kind: str, binary: Path | None) -> dict[str, Path]:
         files = _admin_sources()
     else:
         raise SystemExit(f"未知包类型：{kind}")
+    # 四包都带同一份专有许可证（`12` §二 / R6 注 8）。
+    _require_file(files, "LICENSE", ROOT / "LICENSE")
     files["THIRD-PARTY-NOTICES.md"] = _notices_source()
     return files
 
