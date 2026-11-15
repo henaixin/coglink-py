@@ -102,8 +102,13 @@ class DeviceSnapshot:
         self.fetched_at = now or utc_now()
 
     def is_stale(self, *, now: datetime | None = None) -> bool:
-        """超过 5 分钟标 `stale`。没有快照也算 stale（从未收到过）。"""
-        if self.fetched_at is None:
+        """没有快照、快照为空、或超过 5 分钟都算 stale。
+
+        **空快照不算新鲜**：R7 的现场是 `{"devices":[],"stale":false}`，调用方无法
+        区分「真的没有设备」和「还没拉到」。宁可把空列表标成 stale，也不给一个
+        无法解释的「新鲜的空」。
+        """
+        if self.fetched_at is None or not self.devices:
             return True
         return (now or utc_now()) - self.fetched_at > SNAPSHOT_STALE_AFTER
 

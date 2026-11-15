@@ -163,7 +163,10 @@ class ClientRuntime:
             secret=self._client_token(),
             client_version=_client_version(),
         )
-        await self._refresh_snapshot()
+        # 不在这里刷快照：`register()` 只读到 `registered` 帧，`peers` 还没进读循环。
+        # 此时刷一次只会把空列表写成「刚取到」，`ljb_devices` 于是返回 stale=false，
+        # 调用方无法区分「真的没有设备」和「还没拉到」。快照统一由 `_route()` 在
+        # `peers` / `peers_update` 帧到达后同步。
 
     async def pump(self) -> None:
         """驱动连接直到终结（`coglink-client mcp` / `run` 的主循环）。
@@ -279,6 +282,10 @@ class ClientRuntime:
             logger.warning("收到未配对的 connect_response", conn_id=conn_id)
             return
         await self.ws.on_frame(frame)
+        if frame.get("type") in (WsMessageType.PEERS, WsMessageType.PEERS_UPDATE):
+            # `on_frame` 只更新 `ws` 内部状态；工具面必须跟着刷新，否则
+            # `ljb_devices` 永远停在注册瞬间那份（空的）快照上。
+            self.sync_snapshot()
 
     # ---------------------------------------------------------------- connect
 
@@ -411,16 +418,12 @@ class ClientRuntime:
 
     # ---------------------------------------------------------------- 设备快照
 
-    async def _refresh_snapshot(self) -> None:
-        """把注册时收到的 `peers` 快照装进工具面（每次注册/重连都刷一次）。
-
-        **只作 hint**：`ljb_connect` 的在线判断以 center 的 `connect_response` 为准
-        （D-3 裁定），快照陈旧时会误杀刚上线的设备。
-        """
-        self.tools.snapshot.replace(self.ws.peers)
-
     def sync_snapshot(self) -> None:
-        """读循环收到新的 `peers_update` 后同步一次（由 `pump` 之外的调用方触发）。"""
+        """把 `ws` 刚收到的 `peers` / `peers_update` 同步进工具面。
+
+        **只由 `_route()` 在帧到达后触发**：注册瞬间读循环还没拿到 `peers`，
+        提前同步会把空列表写成新鲜快照（R7 的 `stale=false` 缺陷）。
+        """
         self.tools.snapshot.replace(self.ws.peers)
 
     # ---------------------------------------------------------------- 凭据
