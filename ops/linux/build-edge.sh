@@ -13,8 +13,6 @@ echo "== [1/4] Checking environment"
 command -v python3 >/dev/null || { echo "python3 not found"; exit 1; }
 command -v uv >/dev/null || { echo "uv not found"; exit 1; }
 
-echo "== [2/4] uv sync --all-groups"
-uv sync --all-groups
 
 TOKEN="$(cat enroll-token.txt 2>/dev/null | tr -d '[:space:]')"
 [ -n "$TOKEN" ] || { echo "enroll-token.txt missing or empty"; exit 1; }
@@ -23,10 +21,10 @@ export COGLINK_BUILD_PLATFORM="linux-x86_64"
 export COGLINK_EDGE_TOKEN="$TOKEN"
 if [ -n "$SKIP" ] && [ -f dist/coglink-edge ]; then
   echo "== [3/4] --skip-build: reusing dist/coglink-edge"
-  uv run python tools/build.py --only edge --assemble-only
+  $RUN tools/build.py --only edge --assemble-only
 else
   echo "== [3/4] Building coglink-edge (PyInstaller onefile, 3-6 min)"
-  uv run python tools/build.py --only edge
+  $RUN tools/build.py --only edge
 fi
 
 echo "== [4/4] Packaging"
