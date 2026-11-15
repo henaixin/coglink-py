@@ -378,7 +378,7 @@ def _check_versions(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
         if version != report.version:
             problems.append(f"wheel {wheel.name} 版本 {version!r}")
 
-    binary = pack_dir / "bin" / f"coglink-{spec.kind}"
+    binary = pack_dir / "bin" / f"coglink-{spec.kind}{rc.EXE_SUFFIX}"
     if binary.is_file():
         env = {key: value for key, value in os.environ.items() if not key.startswith("COGLINK_")}
         try:
@@ -669,7 +669,7 @@ def _check_edge_token(
     problems: list[str] = []
     if text_hits:
         problems.append(f"文本面命中 token：{', '.join(text_hits[:8])}")
-    binary = pack_dir / "bin" / "coglink-edge"
+    binary = pack_dir / "bin" / f"coglink-edge{rc.EXE_SUFFIX}"
     if edge_token:
         if not binary.is_file():
             problems.append("缺 edge 二进制，无法确认 token 注入")

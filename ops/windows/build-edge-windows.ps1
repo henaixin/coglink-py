@@ -12,6 +12,7 @@
 
 param(
     [string]$EnrollToken = "",
+    [switch]$SkipBuild,
     [string]$CenterUrl = "https://8.160.112.188:10083",
     [string]$Version = "1.0.0"
 )
@@ -46,15 +47,27 @@ if (-not $EnrollToken) {
 if (-not $EnrollToken) { Fail "no enroll token: pass -EnrollToken or put it in enroll-token.txt" }
 Write-Host ("   token: {0}...{1}" -f $EnrollToken.Substring(0, 4), $EnrollToken.Substring($EnrollToken.Length - 4))
 
-Write-Host "== [3/5] uv sync --all-groups (first run: 3-8 minutes)" -ForegroundColor Cyan
-& uv sync --all-groups
-if ($LASTEXITCODE -ne 0) { Fail "uv sync failed (exit $LASTEXITCODE)" }
+$existingExe = Join-Path $Root "dist\coglink-edge.exe"
+if ($SkipBuild -and (Test-Path $existingExe)) {
+    Write-Host "== [3/5] uv sync --all-groups" -ForegroundColor Cyan
+    & uv sync --all-groups
+    if ($LASTEXITCODE -ne 0) { Fail "uv sync failed (exit $LASTEXITCODE)" }
+    Write-Host "== [4/5] -SkipBuild: reusing dist\coglink-edge.exe (no PyInstaller run)" -ForegroundColor Cyan
+    $env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
+    $env:COGLINK_EDGE_TOKEN = $EnrollToken
+    & uv run python tools/build.py --only edge --assemble-only
+    if ($LASTEXITCODE -ne 0) { Fail "assemble failed (exit $LASTEXITCODE)" }
+} else {
+    Write-Host "== [3/5] uv sync --all-groups (first run: 3-8 minutes)" -ForegroundColor Cyan
+    & uv sync --all-groups
+    if ($LASTEXITCODE -ne 0) { Fail "uv sync failed (exit $LASTEXITCODE)" }
 
-Write-Host "== [4/5] Building coglink-edge.exe (PyInstaller onefile, 3-6 minutes)" -ForegroundColor Cyan
-$env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
-$env:COGLINK_EDGE_TOKEN = $EnrollToken
-& uv run python tools/build.py --only edge
-if ($LASTEXITCODE -ne 0) { Fail "build.py failed (exit $LASTEXITCODE)" }
+    Write-Host "== [4/5] Building coglink-edge.exe (PyInstaller onefile, 3-6 minutes)" -ForegroundColor Cyan
+    $env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
+    $env:COGLINK_EDGE_TOKEN = $EnrollToken
+    & uv run python tools/build.py --only edge
+    if ($LASTEXITCODE -ne 0) { Fail "build.py failed (exit $LASTEXITCODE)" }
+}
 
 Write-Host "== [5/5] Assembling the double-click package" -ForegroundColor Cyan
 $exe = Join-Path $Root "dist\coglink-edge.exe"
