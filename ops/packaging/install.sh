@@ -25,6 +25,9 @@ WARN_JSON=""
 MCP_TARGET=""
 MCP_CONFIG=""
 TOKEN_PATH=""
+SKILLS_DIR=""
+SKILLS_JSON=""
+SKILL_TARGETS_JSON=""
 
 usage() {
     cat <<'EOF'
@@ -39,6 +42,8 @@ CogLink 安装器
                      /opt/coglink-admin 或 ~/.local/share/coglink/admin）
   --mcp-target <n>   显式客户端名（workbuddy/cursor/pi/...）或目录
   --mcp-config <p>   显式指定已存在的 MCP 配置文件
+  --skills-dir <dir> 把包内 skills/ 装到指定目录（默认按客户端探测，
+                     见 ~/.workbuddy/skills 等落点与 $COGLINK_SKILLS_DIR）
   --token-file <f>   client 包：安装收尾用它初始化 client_token（成功即删除）
   -h, --help         显示本帮助
 EOF
@@ -104,6 +109,144 @@ json_field() {
     sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$1" | head -n 1
 }
 
+# ------------------------------------------------------------------------- Skills
+# `12` §8：四个 Skill 与 `_shared/` 一起装；装前校验 frontmatter（name 必须等于
+# 目录名、description 非空）；同名目录先备份到 `<skills>/.backup/` 再覆盖。
+
+skill_frontmatter_ok() {
+    _skill_dir=$1
+    _skill_name=$2
+    _file="$_skill_dir/SKILL.md"
+    [ -f "$_file" ] || return 1
+    _first=$(sed -n '1p' "$_file" | tr -d '\r')
+    [ "$_first" = "---" ] || return 1
+    _fm=$(awk 'NR==1 && $0=="---" {inside=1; next} inside && $0=="---" {exit} inside {print}' "$_file")
+    _got=$(printf '%s\n' "$_fm" | sed -n 's/^name:[[:space:]]*//p' | head -n 1 | tr -d '\r')
+    [ "$_got" = "$_skill_name" ] || return 1
+    _desc=$(printf '%s\n' "$_fm" | sed -n 's/^description:[[:space:]]*//p' | head -n 1 | tr -d '\r')
+    [ -n "$_desc" ] || return 1
+    return 0
+}
+
+validate_skills() {
+    [ -d "$SCRIPT_DIR/skills" ] || return 0
+    for _src in "$SCRIPT_DIR"/skills/*; do
+        [ -d "$_src" ] || continue
+        _name=$(basename -- "$_src")
+        case "$_name" in
+            _shared) continue ;;
+        esac
+        if ! skill_frontmatter_ok "$_src" "$_name"; then
+            echo "install: Skill frontmatter 不合法：$_src/SKILL.md" >&2
+            echo "install: 要求 name 等于目录名（$_name），description 非空" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+add_skill_json() {
+    _entry=$(printf '{"name": "%s", "path": "%s", "result": "%s"}' \
+        "$(json_escape "$1")" "$(json_escape "$2")" "$(json_escape "$3")")
+    if [ -z "$SKILLS_JSON" ]; then
+        SKILLS_JSON=$_entry
+    else
+        SKILLS_JSON="$SKILLS_JSON, $_entry"
+    fi
+}
+
+add_skill_target_json() {
+    _entry=$(printf '"%s"' "$(json_escape "$1")")
+    if [ -z "$SKILL_TARGETS_JSON" ]; then
+        SKILL_TARGETS_JSON=$_entry
+    else
+        SKILL_TARGETS_JSON="$SKILL_TARGETS_JSON, $_entry"
+    fi
+}
+
+resolve_skill_targets() {
+    SKILL_TARGETS=""
+    if [ -n "$SKILLS_DIR" ]; then
+        SKILL_TARGETS=$SKILLS_DIR
+        return 0
+    fi
+    # 默认只给 client / edge 装；admin 的 Skill 留在自身安装前缀里。
+    if [ "$KIND" != "client" ] && [ "$KIND" != "edge" ]; then
+        return 0
+    fi
+    _env_dir=${COGLINK_SKILLS_DIR:-}
+    if [ -n "$_env_dir" ]; then
+        SKILL_TARGETS=$_env_dir
+    fi
+    for _base in "$HOME/.workbuddy" "$HOME/.claude" "$HOME/.pi/agent" "$HOME/.trae"; do
+        [ -d "$_base" ] || continue
+        _candidate="$_base/skills"
+        if [ -z "$SKILL_TARGETS" ]; then
+            SKILL_TARGETS=$_candidate
+        else
+            SKILL_TARGETS="$SKILL_TARGETS
+$_candidate"
+        fi
+    done
+    return 0
+}
+
+install_skills() {
+    [ -d "$SCRIPT_DIR/skills" ] || return 0
+    if ! validate_skills; then
+        exit 2
+    fi
+    resolve_skill_targets
+    if [ -z "$SKILL_TARGETS" ]; then
+        add_warning "未探测到客户端 Skills 目录：未安装 Skill；可用 --skills-dir 指定落点"
+        return 0
+    fi
+
+    _old_ifs=$IFS
+    IFS='
+'
+    for _target in $SKILL_TARGETS; do
+        [ -n "$_target" ] || continue
+        if ! can_write "$_target"; then
+            report_unwritable "$_target"
+            IFS=$_old_ifs
+            exit 2
+        fi
+        mkdir -p "$_target"
+        for _src in "$SCRIPT_DIR"/skills/*; do
+            [ -d "$_src" ] || continue
+            _name=$(basename -- "$_src")
+            _dest="$_target/$_name"
+            _state=installed
+            if [ -d "$_dest" ]; then
+                if diff -r "$_src" "$_dest" >/dev/null 2>&1; then
+                    _state=unchanged
+                else
+                    _stamp=$(date +%Y%m%dT%H%M%S)
+                    _backup_root="$_target/.backup"
+                    mkdir -p "$_backup_root"
+                    _backup="$_backup_root/$_name-$_stamp.bak"
+                    _seq=1
+                    while [ -e "$_backup" ]; do
+                        _backup="$_backup_root/$_name-$_stamp-$_seq.bak"
+                        _seq=$((_seq + 1))
+                    done
+                    mv -- "$_dest" "$_backup"
+                    _state=backed_up
+                fi
+            fi
+            if [ "$_state" != "unchanged" ]; then
+                cp -R "$_src" "$_dest"
+                CHANGED=1
+            fi
+            add_skill_json "$_name" "$_dest" "$_state"
+        done
+        add_skill_target_json "$_target"
+    done
+    IFS=$_old_ifs
+    return 0
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --check) MODE=check ;;
@@ -128,6 +271,12 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --mcp-config=*) MCP_CONFIG=${1#*=} ;;
+        --skills-dir)
+            [ $# -ge 2 ] || die "--skills-dir 需要一个目录参数"
+            SKILLS_DIR=$2
+            shift
+            ;;
+        --skills-dir=*) SKILLS_DIR=${1#*=} ;;
         --token-file)
             [ $# -ge 2 ] || die "--token-file 需要一个路径参数"
             TOKEN_PATH=$2
@@ -557,6 +706,14 @@ do_install() {
             mkdir -p "$PREFIX/mcp"
             cp -R "$SCRIPT_DIR/mcp/." "$PREFIX/mcp/"
         fi
+        if [ -d "$SCRIPT_DIR/skills" ]; then
+            if [ ! -d "$PREFIX/skills" ] ||
+                ! diff -r "$SCRIPT_DIR/skills" "$PREFIX/skills" >/dev/null 2>&1; then
+                mkdir -p "$PREFIX/skills"
+                cp -R "$SCRIPT_DIR/skills/." "$PREFIX/skills/"
+                CHANGED=1
+            fi
+        fi
 
         if ! can_write "$CONFIG_DIR"; then
             report_unwritable "$CONFIG_DIR"
@@ -611,6 +768,8 @@ do_install() {
     elif [ "$KIND" = "edge" ]; then
         add_warning "--no-service：未写 systemd 单元，文件与配置已安装"
     fi
+
+    install_skills
 
     if ! verify_root "$PREFIX" >&2; then
         echo "install: FAILED 安装后校验不通过，已停止；请按上面的文件路径排查" >&2
@@ -711,6 +870,8 @@ do_install() {
     printf '  "targets": %s,\n' "$_targets_json"
     printf '  "next_actions": %s,\n' "$_next_actions_json"
     printf '  "config": {"path": "%s", "state": "%s"},\n' "$(json_escape "$CONFIG")" "$_config_state"
+    printf '  "skills": [%s],\n' "$SKILLS_JSON"
+    printf '  "skills_targets": [%s],\n' "$SKILL_TARGETS_JSON"
     printf '  "warnings": [%s],\n' "$WARN_JSON"
     printf '  "next_step": "%s",\n' "$(json_escape "$_next_step")"
     printf '  "next_steps": [%s]\n' "$_next_steps"
