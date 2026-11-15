@@ -1,8 +1,9 @@
 services:
   center:
     build:
-      context: ../..
-      dockerfile: ops/docker/Dockerfile
+      # 包根即构建上下文：pyproject.toml / src / migrations 都在包内。
+      context: .
+      dockerfile: Dockerfile
     image: coglink-center:1.0.0
     container_name: coglink-center
     restart: unless-stopped

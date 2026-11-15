@@ -4,20 +4,22 @@
 
 ## 一、构建与启动
 
-在**宿主机**上（需要 docker + compose）：
+把 center 包解压到任意目录后，**在该包根目录**执行（需要 docker + compose）：
 
 ```bash
-cd /home/corerain/software/coglink-py-server
+cd coglink-center-1.0.0
 docker build --network=host \
   --build-arg HTTP_PROXY=http://127.0.0.1:7888 \
   --build-arg HTTPS_PROXY=http://127.0.0.1:7888 \
   --build-arg NO_PROXY=localhost,127.0.0.1,docker.m.daocloud.io \
   -t coglink-center:1.0.0 \
-  -f /home/corerain/env/DevForge/products/coglink-py/ops/docker/Dockerfile \
-  /home/corerain/env/DevForge/products/coglink-py
+  -f Dockerfile .
 
 docker compose up -d
 ```
+
+包内已带 `pyproject.toml`、`src/` 与 `migrations/`，`build.context` 固定为 `.`，
+不引用包外源码，也不依赖开发机路径。
 
 建首个管理员（非交互）：
 
@@ -95,9 +97,8 @@ curl -s -o /dev/null -w "未登录 /admin/tasks %{http_code}\n" $B/admin/tasks
 ## 四、已知限制（重要）
 
 1. **镜像用 `pip install -e .`（可编辑安装）**：这样 `src/coglink/common/db.py` 的
-   `parents[3]` 才能解析到 `/app/migrations`。**这是绕过路径 bug 的临时办法，不是修复。**
-   在 R5 的 `P5-PKG-01`（资源定位三态 + migrations 入包）完成前，**这个镜像只能从这个仓库路径构建**，
-   换构建上下文会因找不到迁移目录而起不来。
+   `parents[3]` 才能解析到 `/app/migrations`。center 包已自带 `pyproject.toml`、`src/`
+   与 `migrations/`，因此构建上下文就是包根；**不要再把 context 指到包外**。
 2. **center 没有 `/healthz`**：`HEALTHCHECK` 用 `/admin/login` 探活；`08` §八 要求的健康端点尚未实现。
 3. **没有 `init` 命令**：`secret_key` 与 `center.yaml` 需要手工准备（本目录的 `center.yaml` 可直接用）。
 4. **systemd 不做**：center 只以容器方式运行，`--no-service` 场景不适用。

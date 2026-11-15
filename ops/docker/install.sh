@@ -3,7 +3,8 @@
 #
 # 契约：零交互；只负责把包内 `compose.yaml` 起起来，不碰宿主机的其它容器。
 # 镜像来源由部署方决定：可以是 `docker load` 导入的 `coglink-center:1.0.0`，
-# 也可以在源码仓库里先按 `README.md` 构建。`--build` 会尝试就地构建（需要源码上下文）。
+# 也可以直接就地构建（包内自带 pyproject.toml / src / migrations）。
+# `--build` 会尝试就地构建（build context = 包根）。
 #
 # 用法：
 #   ./install.sh --check     只检查 docker / compose / 包内文件，输出 JSON
