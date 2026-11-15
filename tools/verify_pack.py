@@ -537,7 +537,7 @@ def _check_declared(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
     白名单只能证明「包里没有多余文件」，不能证明「声明的东西真的进包」。
     这一条把后者补上：`service/**` 这类只写在 yaml、装配器却静默跳过的声明会点名失败。
     """
-    actual = rc.iter_files(pack_dir)
+    actual = [rc.strip_platform_suffix(relative) for relative in rc.iter_files(pack_dir)]
     missing = [
         pattern
         for pattern in spec.include

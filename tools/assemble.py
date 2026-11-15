@@ -291,12 +291,14 @@ def _filter_whitelist(
     allowed: dict[str, Path] = {}
     rejected: list[str] = []
     for relative, source in files.items():
+        # `exclude` 命中是「跳过」，不是「越界」——两者必须分开，否则 __pycache__
+        # 这类被排除的文件会被当成白名单外的文件报错。
         if rc.matches_any(relative, spec.exclude):
             continue
-        if not rc.matches_any(relative, spec.include):
-            rejected.append(relative)
+        if rc.is_allowed(relative, spec):
+            allowed[relative] = source
             continue
-        allowed[relative] = source
+        rejected.append(relative)
     if rejected:
         raise SystemExit(
             f"{spec.name} 的装配源不在 include 白名单内：{', '.join(sorted(rejected))}"
@@ -328,7 +330,11 @@ def assemble_pack(
     _copy_payload(package, files)
 
     built_at = rc.git_commit_time()
-    binary_md5 = rc.md5_file(package / f"bin/coglink-{kind}") if kind in {"client", "edge"} else ""
+    binary_md5 = (
+        rc.md5_file(package / f"bin/coglink-{kind}{rc.EXE_SUFFIX}")
+        if kind in {"client", "edge"}
+        else ""
+    )
     install_payload = _install_payload(spec, release.version, built_at, binary_md5)
     rc.write_json(package / "install.json", install_payload)
 

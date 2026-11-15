@@ -68,7 +68,7 @@ _SKILL_FILES: Final[tuple[str, ...]] = (
 #: 各包的额外必填项。镜像本身不入包（`12` §5 / R6 注 7）。
 REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
     "client": (
-        "bin/coglink-client",
+        f"bin/coglink-client{EXE_SUFFIX}",
         "config/client.example.yaml",
         "mcp/coglink.mcp.json",
         "mcp/coglink.mcp.toml",
@@ -76,7 +76,7 @@ REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
         "mcp/trae-work.snippet.json",
         *_SKILL_FILES,
     ),
-    "edge": ("bin/coglink-edge", "config/edge.example.yaml"),
+    "edge": (f"bin/coglink-edge{EXE_SUFFIX}", "config/edge.example.yaml"),
     "center": (
         "Dockerfile",
         "compose.yaml",
@@ -215,11 +215,23 @@ def matches_any(relative: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatchcase(relative, pattern) for pattern in patterns)
 
 
+def strip_platform_suffix(relative: str) -> str:
+    """去掉平台后缀：Windows 包内是 `bin/coglink-client.exe`，`release.yaml` 写的是无后缀名。"""
+    if EXE_SUFFIX and relative.endswith(EXE_SUFFIX):
+        return relative[: -len(EXE_SUFFIX)]
+    return relative
+
+
 def is_allowed(relative: str, spec: PackSpec) -> bool:
-    """`exclude` 优先于 `include`（`12` §9.3 / §9.4 白名单）。"""
-    if matches_any(relative, spec.exclude):
+    """`exclude` 优先于 `include`（`12` §9.3 / §9.4 白名单）。
+
+    带平台后缀的文件（Windows 的 `.exe`）按「有后缀」与「无后缀」两种形态各匹配一次，
+    否则 `bin/coglink-client.exe` 会被判成白名单外。
+    """
+    candidates = (relative, strip_platform_suffix(relative))
+    if any(matches_any(candidate, spec.exclude) for candidate in candidates):
         return False
-    return matches_any(relative, spec.include)
+    return any(matches_any(candidate, spec.include) for candidate in candidates)
 
 
 def platform_for(spec: PackSpec) -> str:
