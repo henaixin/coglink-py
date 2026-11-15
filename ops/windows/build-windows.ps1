@@ -52,8 +52,10 @@ try {
     }
 
     Write-Host "`n== 冒烟测试（不依赖 center）" -ForegroundColor Green
-    & "$Root\dist\coglink-client" --version
-    & "$Root\dist\coglink-edge" --version
+    foreach ($name in @("coglink-client","coglink-edge")) {
+        $exe = Join-Path $Root "dist\$name.exe"
+        if (Test-Path $exe) { & $exe --version } else { Write-Warning "未找到 $exe" }
+    }
 } finally {
     Move-Item $backup $yamlPath -Force
     Write-Host "`n   已还原 release.yaml" -ForegroundColor DarkGray

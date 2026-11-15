@@ -6,10 +6,16 @@
 |---|---|---|
 | Windows | 10 / 11 / Server 2019+ | x86_64 |
 | Python | **3.12** | 安装时勾选 `Add python.exe to PATH` |
-| uv | 最新 | `powershell -c "irm https://astral.sh/uv/install.ps1 | iex"` |
+| uv | 最新 | 安装命令见下方「安装 uv」 |
 | 磁盘 | ≥ 3 GB | 依赖 + 两个 onefile 产物 |
 
 不需要 Visual Studio、不需要编译工具链（PyInstaller 用预编译 wheel）。
+
+**安装 uv**：
+
+```powershell
+powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
 
 ## 二、一条命令
 
