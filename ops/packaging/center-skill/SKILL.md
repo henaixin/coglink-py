@@ -5,7 +5,7 @@ description: 通过 CogLink center 的 /api/v1/admin 接口做中心端管理：
 
 # CogLink 中心端管理
 
-center 的管理面就是一组 HTTP 接口：`https://8.160.112.188:10081/api/v1/admin/*`。
+center 的管理面就是一组 HTTP 接口：`https://8.160.112.188:10083/api/v1/admin/*`。
 本 Skill 给你**可执行的助手脚本**，你不需要自己拼 cookie 和 CSRF。
 
 ## 一、先确认能连上
@@ -19,7 +19,7 @@ bash scripts/admin.sh ping
 ## 二、登录（一次，会自动保存会话）
 
 ```bash
-export COGLINK_CENTER="https://8.160.112.188:10081"
+export COGLINK_CENTER="https://8.160.112.188:10083"
 export COGLINK_ADMIN_USER="admin"
 export COGLINK_ADMIN_PASSWORD="<密码>"
 bash scripts/admin.sh login

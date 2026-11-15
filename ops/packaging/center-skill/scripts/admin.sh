@@ -3,7 +3,7 @@
 # 依赖：curl。会话文件：${COGLINK_ADMIN_STATE:-$HOME/.coglink-admin}/session
 set -u
 
-CENTER="${COGLINK_CENTER:-https://8.160.112.188:10081}"
+CENTER="${COGLINK_CENTER:-https://8.160.112.188:10083}"
 STATE="${COGLINK_ADMIN_STATE:-$HOME/.coglink-admin}"
 # $HOME 不可写时退到临时目录，不让权限问题挡住排障。
 if ! mkdir -p "$STATE" 2>/dev/null; then
