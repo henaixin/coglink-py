@@ -141,6 +141,11 @@ def test_client_entry_reads_env_config(
     assert client_main(["doctor"]) == 0
     out = capsys.readouterr().out
     assert "配置：client-env" in out
+    # 17 工具枚举必须真做：既不能写「未覆盖」，也不能只回显一个数字。
+    assert "17 个工具" in out
+    assert "未覆盖" not in out
+    for name in ("ljb_call", "kb_search", "sync_status"):
+        assert name in out
 
 
 def test_client_entry_prefers_explicit_config_over_env(
