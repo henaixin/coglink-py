@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import secrets
 import sqlite3
 import sys
@@ -30,7 +31,13 @@ import uvicorn
 from coglink import __version__
 from coglink.center.app import create_app
 from coglink.center.backup import BackupError, create_backup, restore_backup
-from coglink.common.config import CenterConfig, ConfigError, load_center_config
+from coglink.common.config import (
+    CONFIG_PATH_ENV,
+    CenterConfig,
+    ConfigError,
+    load_center_config,
+    resolve_config_path,
+)
 from coglink.common.credentials import (
     PasswordPolicyError,
     fingerprint_secret,
@@ -44,6 +51,7 @@ from coglink.common.secret_key import SecretKeyError
 from coglink.common.time import parse_rfc3339, to_rfc3339, utc_now, utc_now_rfc3339
 
 DEFAULT_CONFIG_PATH: Final = "/etc/coglink/config.yaml"
+CONFIG_HELP: Final = f"配置文件路径（--config > ${CONFIG_PATH_ENV} > {DEFAULT_CONFIG_PATH}）"
 
 #: `08` §四 的管理员命令。密码只从终端/标准输入读，不接受命令行明文。
 ADMIN_COMMANDS: Final = frozenset({"create-admin", "create-user", "admin"})
@@ -65,8 +73,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path(DEFAULT_CONFIG_PATH),
-        help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
+        default=None,
+        help=CONFIG_HELP,
     )
     parser.add_argument("--host", default=None, help="覆盖 server.host")
     parser.add_argument("--port", type=int, default=None, help="覆盖 server.port")
@@ -99,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
         args_list = args_list[1:]
 
     args = build_parser().parse_args(args_list)
-    config = _load_config(args.config)
+    config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
     if config is None:
         return 2
 
@@ -178,11 +186,11 @@ def _create_admin(argv: list[str]) -> int:
         prog="coglink-center create-admin",
         description="创建首个管理员（交互输入密码；已有 admin 时拒绝）。",
     )
-    parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     parser.add_argument("--username", default="admin")
     args = parser.parse_args(argv)
 
-    config = _load_config(args.config)
+    config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
     if config is None:
         return 2
     database = _admin_database(config)
@@ -229,7 +237,7 @@ def _create_user(argv: list[str]) -> int:
         prog="coglink-center create-user",
         description="创建管理员用户（密码交互不回显；非交互或 --password-stdin 从 stdin 读取）。",
     )
-    parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     parser.add_argument("--username", required=True)
     parser.add_argument("--role", required=True, choices=("viewer", "operator", "admin"))
     parser.add_argument(
@@ -239,7 +247,7 @@ def _create_user(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
 
-    config = _load_config(args.config)
+    config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
     if config is None:
         return 2
 
@@ -305,14 +313,14 @@ def _admin_command(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="coglink-center admin", description="管理已创建的管理员账号。"
     )
-    parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     sub = parser.add_subparsers(dest="command", required=True)
     unlock = sub.add_parser("unlock", help="清除登录失败锁定（按用户名）")
     unlock.add_argument("username")
     unlock.add_argument("--config", type=Path, default=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
-    config = _load_config(args.config)
+    config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
     if config is None:
         return 2
     database = _admin_database(config)
@@ -341,7 +349,7 @@ def _create_enroll_token(argv: list[str]) -> int:
         prog="coglink-center create-enroll-token",
         description="签发被控端内置注册令牌：明文只显示一次，库里只存哈希。",
     )
-    parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     parser.add_argument("--batch", required=True, help="批次标签（打进设备包时用于对账）")
     parser.add_argument(
         "--max-uses",
@@ -368,7 +376,7 @@ def _create_enroll_token(argv: list[str]) -> int:
     elif args.expires_days is not None:
         expires_at = to_rfc3339(utc_now() + timedelta(days=args.expires_days))
 
-    config = _load_config(args.config)
+    config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
     if config is None:
         return 2
 
@@ -415,7 +423,7 @@ def _backup_command(argv: list[str]) -> int:
     )
     parser.add_argument("target", nargs="?", type=Path, help="输出目录；也可显式给 .tar.gz 路径")
     parser.add_argument("--out", type=Path, default=None, help="同 target（`08` §九 的写法）")
-    parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     parser.add_argument(
         "--etc-dir",
         type=Path,
@@ -427,7 +435,7 @@ def _backup_command(argv: list[str]) -> int:
     if target is None:
         parser.error("缺少输出目录")
 
-    config = _load_config(args.config)
+    config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
     if config is None:
         return 2
     try:
@@ -455,12 +463,15 @@ def _restore_command(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     config: CenterConfig | None = None
-    if args.config is not None:
-        config = _load_config(args.config)
-        if config is None:
-            return 2
-    elif Path(DEFAULT_CONFIG_PATH).is_file():
-        config = _load_config(Path(DEFAULT_CONFIG_PATH))
+    config_path = resolve_config_path(args.config, DEFAULT_CONFIG_PATH)
+    # 显式给了 --config 或 COGLINK_CONFIG 就按它加载；两者都没有时保持原有语义：
+    # 默认路径存在才用，不存在则交给 backup 归档自带的配置。
+    if (
+        args.config is not None
+        or os.environ.get(CONFIG_PATH_ENV, "").strip()
+        or config_path.is_file()
+    ):
+        config = _load_config(config_path)
         if config is None:
             return 2
 

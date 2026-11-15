@@ -27,7 +27,13 @@ import websockets
 
 from coglink import __version__
 from coglink.actions.tcp_probe import tcp_probe
-from coglink.common.config import ConfigError, EdgeConfig, load_edge_config
+from coglink.common.config import (
+    CONFIG_PATH_ENV,
+    ConfigError,
+    EdgeConfig,
+    load_edge_config,
+    resolve_config_path,
+)
 from coglink.common.ids import new_request_id
 from coglink.common.licenses import print_licenses
 from coglink.common.log import configure_logging, get_logger
@@ -45,6 +51,7 @@ logger = get_logger(__name__)
 
 #: `12` §4.4 的安装落点：root 装到 `/etc/coglink-edge/edge.yaml`。
 DEFAULT_CONFIG_PATH: Final = "/etc/coglink-edge/edge.yaml"
+CONFIG_HELP: Final = f"配置文件路径（--config > ${CONFIG_PATH_ENV} > {DEFAULT_CONFIG_PATH}）"
 
 #: 已停用的旧落点。只用于检测并提示迁移，**不读取**（本版本不实现旧版兼容）。
 RETIRED_CONFIG_PATH: Final = "/etc/coglink-agent/config.yaml"
@@ -319,11 +326,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         default=None,
-        help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
+        help=CONFIG_HELP,
     )
 
     enroll = sub.add_parser("enroll", help="用注册令牌申领设备身份（写 device.json，0600）")
-    enroll.add_argument("--config", type=Path, default=None)
+    enroll.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     enroll.add_argument(
         "--token",
         default=None,
@@ -333,11 +340,11 @@ def build_parser() -> argparse.ArgumentParser:
     enroll.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
     doctor = sub.add_parser("doctor", help="逐项自检：device.json、连通性、注册")
-    doctor.add_argument("--config", type=Path, default=None)
+    doctor.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     doctor.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
     status = sub.add_parser("status", help="查看注册状态与最近一次错误（只读）")
-    status.add_argument("--config", type=Path, default=None)
+    status.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     status.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
     licenses = sub.add_parser("licenses", help="列出内置第三方依赖及许可证（离线，读已安装元数据）")
@@ -350,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "licenses":
         return print_licenses("edge", as_json=args.as_json)
 
-    config_path = args.config if args.config is not None else resolve_default_config_path()
+    config_path = resolve_config_path(args.config, resolve_default_config_path)
     try:
         config: EdgeConfig = load_edge_config(config_path)
     except ConfigError as exc:

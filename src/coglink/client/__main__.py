@@ -37,12 +37,19 @@ from coglink.client.mcp_install import (
 )
 from coglink.client.mcp_server import build_server
 from coglink.client.runtime import connect
-from coglink.common.config import ClientConfig, ConfigError, load_client_layers
+from coglink.common.config import (
+    CONFIG_PATH_ENV,
+    ClientConfig,
+    ConfigError,
+    load_client_layers,
+    resolve_config_path,
+)
 from coglink.common.licenses import print_licenses
 from coglink.common.log import configure_logging
 from coglink.common.resources import resource_root
 
 DEFAULT_CONFIG_PATH: Final = "~/.config/coglink/client.yaml"
+CONFIG_HELP: Final = f"配置文件路径（--config > ${CONFIG_PATH_ENV} > {DEFAULT_CONFIG_PATH}）"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -61,15 +68,15 @@ def build_parser() -> argparse.ArgumentParser:
         child.add_argument(
             "--config",
             type=Path,
-            default=Path(DEFAULT_CONFIG_PATH).expanduser(),
-            help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
+            default=None,
+            help=CONFIG_HELP,
         )
     doctor = sub.add_parser("doctor", help="启动前自检", allow_abbrev=False)
     doctor.add_argument(
         "--config",
         type=Path,
-        default=Path(DEFAULT_CONFIG_PATH).expanduser(),
-        help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
+        default=None,
+        help=CONFIG_HELP,
     )
     init = sub.add_parser("init", help="把 client_token 写入配置（安装器收尾）", allow_abbrev=False)
     init.add_argument(
@@ -81,8 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument(
         "--config",
         type=Path,
-        default=Path(DEFAULT_CONFIG_PATH).expanduser(),
-        help=f"配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
+        default=None,
+        help=CONFIG_HELP,
     )
     install_mcp_cmd = sub.add_parser(
         "install-mcp", help="合并 MCP 条目（安装器内部使用）", allow_abbrev=False
@@ -92,8 +99,8 @@ def build_parser() -> argparse.ArgumentParser:
     install_mcp_cmd.add_argument(
         "--config",
         type=Path,
-        default=Path(DEFAULT_CONFIG_PATH).expanduser(),
-        help=f"client.yaml 路径（默认 {DEFAULT_CONFIG_PATH}）",
+        default=None,
+        help=CONFIG_HELP,
     )
     install_mcp_cmd.add_argument(
         "--home", type=Path, default=None, help="用户 HOME（默认环境变量）"
@@ -194,7 +201,7 @@ def _write_private(path: Path, text: str) -> None:
 def _init(args: argparse.Namespace) -> int:
     """`coglink-client init --token-file`：唯一写 `client_token` 的入口。"""
     token_path = args.token_file.expanduser()
-    config_path = args.config.expanduser()
+    config_path = resolve_config_path(args.config, DEFAULT_CONFIG_PATH)
     try:
         token = token_path.read_text(encoding="utf-8").strip()
     except OSError as exc:
@@ -263,7 +270,7 @@ def _install_mcp(args: argparse.Namespace) -> int:
         home=home,
         prefix=args.prefix.expanduser(),
         binary=args.binary.expanduser(),
-        config=args.config.expanduser(),
+        config=resolve_config_path(args.config, DEFAULT_CONFIG_PATH),
         explicit_target=args.target,
         explicit_config=args.mcp_config,
         env_config=os.environ.get("COGLINK_MCP_CONFIG"),
@@ -292,10 +299,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "install-mcp":
         return _install_mcp(args)
 
+    config_path = resolve_config_path(args.config, DEFAULT_CONFIG_PATH)
     try:
-        loaded = load_client_layers(args.config)
+        loaded = load_client_layers(config_path)
     except ConfigError as exc:
-        print(f"配置无效：{args.config}", file=sys.stderr)
+        print(f"配置无效：{config_path}", file=sys.stderr)
         for field, reason in exc.errors:
             print(f"  {field}: {reason}", file=sys.stderr)
         return 2

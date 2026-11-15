@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
@@ -37,6 +37,7 @@ from coglink.common.log import get_logger
 from coglink.common.redact import MASK as _REDACT_MASK
 
 __all__ = [
+    "CONFIG_PATH_ENV",
     "LAYER_ORDER",
     "ClientConfig",
     "ConfigError",
@@ -52,6 +53,7 @@ __all__ = [
     "load_client_layers",
     "load_edge_config",
     "load_edge_layers",
+    "resolve_config_path",
 ]
 
 #: 掩码常量在 `common.redact` 里定义（日志与错误 `details` 共用同一份实现）。
@@ -61,6 +63,11 @@ logger = get_logger(__name__)
 
 ENV_PREFIX = "COGLINK"
 ENV_SEPARATOR = "__"
+
+#: 入口层「配置文件在哪」的环境变量。安装器把它写进 MCP 条目的 `env`，三个入口
+#: 都必须认它：装到非默认路径时，MCP 客户端拉起 `coglink-client mcp` 不带
+#: `--config` 也要能找到同一个文件。
+CONFIG_PATH_ENV = "COGLINK_CONFIG"
 
 #: `11` §2 要求「secret 不允许写入日志或 config show 输出」。键名精确匹配，
 #: 因为 `client_token_ref` 只是凭据引用（keyring 条目名），不是 secret 本体。
@@ -436,6 +443,30 @@ def _read_raw(path: Path) -> dict[str, object]:
 
 def _environ(env: Mapping[str, str] | None) -> Mapping[str, str]:
     return os.environ if env is None else env
+
+
+def resolve_config_path(
+    explicit: str | Path | None,
+    default: str | Path | Callable[[], Path],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """解析配置文件路径：显式 `--config` > `COGLINK_CONFIG` > 默认路径。
+
+    `default` 允许传一个工厂：edge 的默认落点带「旧路径存在就提示迁移」的副作用，
+    只有真正需要默认值时才该触发它，不能因为解析函数而提前执行。
+
+    显式参数永远优先——两者都给且不同时以 `--config` 为准。环境变量只补
+    「没有显式参数」的位置，不改变「文件内容」的三层加载顺序（`07` P1-05）。
+    """
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    override = _environ(env).get(CONFIG_PATH_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    if isinstance(default, (str, Path)):
+        return Path(default).expanduser()
+    return default().expanduser()
 
 
 def _split_env_name(name: str) -> tuple[str, str]:
