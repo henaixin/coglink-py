@@ -178,9 +178,7 @@ def build_kit(kind: str) -> Path:
     (stage / token_file).write_text(token + "\n", encoding="ascii")
     names.append(token_file)
 
-    note = f"# 这个编译包内含凭据（{token_file}），不要外发。
-# 编译产物才是发给现场的包。
-"
+    note = f"# 这个编译包内含凭据（{token_file}），不要外发。\n# 编译产物才是发给现场的包。\n"
     (stage / "WARNING-CREDENTIALS.txt").write_text(note, encoding="utf-8")
     names.append("WARNING-CREDENTIALS.txt")
 
