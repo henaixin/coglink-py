@@ -58,6 +58,16 @@ def _user_agent(request: Request) -> str | None:
     return request.headers.get("user-agent")
 
 
+def _request_is_https(request: Request, *, trust_proxy: bool) -> bool:
+    """cookie 的 `Secure` 必须与真实协议一致，否则明文部署下浏览器根本不回传会话。"""
+    if request.url.scheme == "https":
+        return True
+    if trust_proxy:
+        proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        return proto == "https"
+    return False
+
+
 def _set_session_cookie(
     response: JSONResponse,
     session_id: str,
@@ -65,13 +75,14 @@ def _set_session_cookie(
     *,
     signer: SessionSigner,
     session_hours: int,
+    secure: bool,
 ) -> None:
     response.set_cookie(
         key=COOKIE_NAME,
         value=session_id,
         max_age=session_hours * 3600,
         httponly=True,
-        secure=True,
+        secure=secure,
         samesite="lax",
         path="/",
     )
@@ -80,7 +91,7 @@ def _set_session_cookie(
         value=signer.sign(session_id),
         max_age=session_hours * 3600,
         httponly=True,
-        secure=True,
+        secure=secure,
         samesite="lax",
         path="/",
     )
@@ -89,19 +100,19 @@ def _set_session_cookie(
         value=csrf_token,
         max_age=session_hours * 3600,
         httponly=True,
-        secure=True,
+        secure=secure,
         samesite="lax",
         path="/",
     )
 
 
-def _clear_session_cookie(response: JSONResponse) -> None:
-    response.delete_cookie(key=COOKIE_NAME, path="/", httponly=True, secure=True, samesite="lax")
+def _clear_session_cookie(response: JSONResponse, *, secure: bool) -> None:
+    response.delete_cookie(key=COOKIE_NAME, path="/", httponly=True, secure=secure, samesite="lax")
     response.delete_cookie(
-        key=SESSION_SIGNATURE_COOKIE, path="/", httponly=True, secure=True, samesite="lax"
+        key=SESSION_SIGNATURE_COOKIE, path="/", httponly=True, secure=secure, samesite="lax"
     )
     response.delete_cookie(
-        key=CSRF_COOKIE_NAME, path="/", httponly=True, secure=True, samesite="lax"
+        key=CSRF_COOKIE_NAME, path="/", httponly=True, secure=secure, samesite="lax"
     )
 
 
@@ -115,6 +126,7 @@ def build_auth_router(
     signer: SessionSigner,
     session_hours: int,
     csrf_header: str,
+    trust_proxy: bool = False,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -157,6 +169,7 @@ def build_auth_router(
                 result.csrf_token,
                 signer=signer,
                 session_hours=session_hours,
+                secure=_request_is_https(request, trust_proxy=trust_proxy),
             )
             return response
         except ValidationError as exc:
@@ -183,7 +196,9 @@ def build_auth_router(
                 ip=_client_ip(request),
             )
             response = json_response({"ok": True}, status_code=200, request_id=request_id)
-            _clear_session_cookie(response)
+            _clear_session_cookie(
+                response, secure=_request_is_https(request, trust_proxy=trust_proxy)
+            )
             return response
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)

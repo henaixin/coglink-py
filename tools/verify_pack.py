@@ -601,6 +601,33 @@ def _check_center_context(pack_dir: Path, spec: rc.PackSpec, report: Report) -> 
     )
 
 
+def _binary_contains(path: Path, needle: bytes) -> bool:
+    """二进制里是否含 `needle`。
+
+    onefile 的内置资源被 PyInstaller 压缩进 CArchive，裸字节 grep 找不到，
+    所以先看原始字节，再解归档逐个成员比对（构建期有 PyInstaller 可用）。
+    """
+    data = path.read_bytes()
+    if needle in data:
+        return True
+    try:
+        from PyInstaller.archive.readers import CArchiveReader
+    except Exception:  # noqa: BLE001 - 没有 PyInstaller 时只能按裸字节判
+        return False
+    try:
+        reader = CArchiveReader(str(path))
+        for name in reader.toc:
+            try:
+                entry = reader.extract(name)
+            except Exception:  # noqa: BLE001 - 单个成员解不开不该中断
+                continue
+            if isinstance(entry, bytes) and needle in entry:
+                return True
+    except Exception:  # noqa: BLE001 - 不是 onefile 就退回裸字节结论
+        return False
+    return False
+
+
 def _check_edge_token(
     pack_dir: Path,
     spec: rc.PackSpec,
@@ -646,7 +673,7 @@ def _check_edge_token(
     if edge_token:
         if not binary.is_file():
             problems.append("缺 edge 二进制，无法确认 token 注入")
-        elif edge_token.encode("utf-8") not in binary.read_bytes():
+        elif not _binary_contains(binary, edge_token.encode("utf-8")):
             problems.append("二进制里没有找到内置 token")
 
     if problems:

@@ -204,6 +204,7 @@ def create_app(config: CenterConfig) -> FastAPI:
             signer=signer,
             session_hours=config.security.session_hours,
             csrf_header=config.security.csrf_header,
+            trust_proxy=config.server.trust_proxy,
         )
     )
     app.include_router(build_identity_router(admin_gate, device_admin, idempotency))
