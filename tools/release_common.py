@@ -70,9 +70,31 @@ REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
         *_SKILL_FILES,
     ),
     "edge": ("bin/coglink-edge", "config/edge.example.yaml"),
-    "center": ("Dockerfile", "compose.yaml", "center.yaml", "README.md"),
+    "center": (
+        "Dockerfile",
+        "compose.yaml",
+        "center.yaml",
+        "README.md",
+        "pyproject.toml",
+        "src/coglink/center/__main__.py",
+        "src/coglink/common/db.py",
+        "migrations/center_forward/0001_v1.sql",
+    ),
     "admin": ("connect/coglink-admin.json", "skills/coglink-admin/SKILL.md"),
 }
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSpec:
+    """`release.yaml` 里的一条「包内容来源」。
+
+    `from` 是仓库内路径（目录会整棵展开），`to` 是包内落点。
+    只有 `generated: notices` 是构建期生成物，其余都必须真实存在。
+    """
+
+    source: str
+    dest: str
+    generated: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +105,7 @@ class PackSpec:
     platforms: tuple[str, ...]
     include: tuple[str, ...]
     exclude: tuple[str, ...]
+    sources: tuple[SourceSpec, ...]
 
     @property
     def kind(self) -> str:
@@ -132,6 +155,7 @@ def load_release(path: Path | None = None) -> Release:
         platforms = _string_list(raw.get("platforms"), f"{name}.platforms")
         include = _string_list(raw.get("include"), f"{name}.include")
         exclude = _string_list(raw.get("exclude"), f"{name}.exclude", allow_empty=True)
+        sources = _sources_list(raw.get("sources"), f"{name}.sources")
         if not platforms:
             raise SystemExit(f"release.yaml 的 {name}.platforms 不能为空")
         packs[name] = PackSpec(
@@ -139,8 +163,30 @@ def load_release(path: Path | None = None) -> Release:
             platforms=tuple(platforms),
             include=tuple(include),
             exclude=tuple(exclude),
+            sources=tuple(sources),
         )
     return Release(version=version, packs=packs)
+
+
+def _sources_list(value: object, label: str) -> list[SourceSpec]:
+    """解析 `<pack>.sources`：每项必须有非空 `from` / `to`。"""
+    if not isinstance(value, list) or not value:
+        raise SystemExit(f"release.yaml 的 {label} 必须是非空列表")
+    sources: list[SourceSpec] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise SystemExit(f"release.yaml 的 {label} 条目必须是对象")
+        source = item.get("from")
+        dest = item.get("to")
+        generated = item.get("generated")
+        if not isinstance(source, str) or not source:
+            raise SystemExit(f"release.yaml 的 {label} 条目缺少非空 from")
+        if not isinstance(dest, str) or not dest:
+            raise SystemExit(f"release.yaml 的 {label} 条目缺少非空 to")
+        if generated is not None and generated != "notices":
+            raise SystemExit(f"release.yaml 的 {label} 不支持 generated={generated!r}")
+        sources.append(SourceSpec(source=source, dest=dest, generated=generated))
+    return sources
 
 
 def _string_list(value: object, label: str, *, allow_empty: bool = False) -> list[str]:

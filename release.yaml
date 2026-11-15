@@ -1,7 +1,9 @@
 # CogLink 交付包单一事实源（`docs/refactor/12-交付包与发布.md` §9.3）
 #
 # 所有阶段（assemble / verify_pack / package）读同一份：
+# - `sources` 定义「包内容从仓库哪里来、落到包内哪里」，装配器不再硬编码；
 # - `include` 是白名单，包内出现任何不匹配的文件即判失败；
+#   且每一项声明都必须在包里有对应文件，否则 verify_pack 点名失败；
 # - `exclude` 命中即跳过（优先级高于 include）；
 # - 本轮只产出 linux-x86_64，其余平台不声明，避免「声明了但没产物」。
 version: 1.0.0
@@ -9,18 +11,31 @@ version: 1.0.0
 packs:
   coglink-client:
     platforms: [linux-x86_64]
+    sources:
+      - from: "dist/coglink-client"
+        to: "bin/coglink-client"
+      - from: "ops/packaging/install.sh"
+        to: "install.sh"
+      - from: "ops/examples/client.yaml"
+        to: "config/client.example.yaml"
+      - from: "ops/packaging/mcp"
+        to: "mcp"
+      - from: "ops/packaging/skills"
+        to: "skills"
+      - from: "LICENSE"
+        to: "LICENSE"
+      - from: "build/THIRD-PARTY-NOTICES.md"
+        to: "THIRD-PARTY-NOTICES.md"
+        generated: notices
     include:
       - "bin/coglink-client"
       - "install.sh"
-      - "install.ps1"
-      - "install.py"
       - "install.json"
       - "manifest.json"
       - "checksums.txt"
       - "config/**"
       - "mcp/**"
       - "skills/**"
-      - "vendor/**"
       - "LICENSE"
       - "THIRD-PARTY-NOTICES.md"
       - "*.md"
@@ -52,16 +67,25 @@ packs:
 
   coglink-edge:
     platforms: [linux-x86_64]
+    sources:
+      - from: "dist/coglink-edge"
+        to: "bin/coglink-edge"
+      - from: "ops/packaging/install.sh"
+        to: "install.sh"
+      - from: "ops/packaging/edge.example.yaml"
+        to: "config/edge.example.yaml"
+      - from: "LICENSE"
+        to: "LICENSE"
+      - from: "build/THIRD-PARTY-NOTICES.md"
+        to: "THIRD-PARTY-NOTICES.md"
+        generated: notices
     include:
       - "bin/coglink-edge"
       - "install.sh"
-      - "install.ps1"
-      - "install.py"
       - "install.json"
       - "manifest.json"
       - "checksums.txt"
       - "config/**"
-      - "service/**"
       - "LICENSE"
       - "THIRD-PARTY-NOTICES.md"
       - "*.md"
@@ -93,6 +117,41 @@ packs:
 
   coglink-center:
     platforms: [linux-x86_64]
+    sources:
+      # 构建上下文即包根：Dockerfile/compose 只引用下列包内文件。
+      - from: "ops/docker/Dockerfile"
+        to: "Dockerfile"
+      - from: "ops/docker/compose.yaml"
+        to: "compose.yaml"
+      - from: "ops/docker/center.yaml"
+        to: "center.yaml"
+      - from: "ops/docker/README.md"
+        to: "README.md"
+      - from: "ops/docker/install.sh"
+        to: "install.sh"
+      - from: "pyproject.toml"
+        to: "pyproject.toml"
+      - from: "src/coglink/__init__.py"
+        to: "src/coglink/__init__.py"
+      - from: "src/coglink/center"
+        to: "src/coglink/center"
+      - from: "src/coglink/common"
+        to: "src/coglink/common"
+      - from: "src/coglink/kb"
+        to: "src/coglink/kb"
+      - from: "src/coglink/protocol"
+        to: "src/coglink/protocol"
+      - from: "migrations/center_admin"
+        to: "migrations/center_admin"
+      - from: "migrations/center_forward"
+        to: "migrations/center_forward"
+      - from: "migrations/center_knowledge"
+        to: "migrations/center_knowledge"
+      - from: "LICENSE"
+        to: "LICENSE"
+      - from: "build/THIRD-PARTY-NOTICES.md"
+        to: "THIRD-PARTY-NOTICES.md"
+        generated: notices
     include:
       - "Dockerfile"
       - "compose.yaml"
@@ -102,8 +161,15 @@ packs:
       - "install.json"
       - "manifest.json"
       - "checksums.txt"
-      - "wheel/**"
-      - "openapi/**"
+      - "pyproject.toml"
+      - "src/coglink/__init__.py"
+      - "src/coglink/center/**"
+      - "src/coglink/common/**"
+      - "src/coglink/kb/**"
+      - "src/coglink/protocol/**"
+      - "migrations/center_admin/**"
+      - "migrations/center_forward/**"
+      - "migrations/center_knowledge/**"
       - "LICENSE"
       - "THIRD-PARTY-NOTICES.md"
       - "*.md"
@@ -135,10 +201,18 @@ packs:
 
   coglink-admin:
     platforms: [linux-x86_64]
+    sources:
+      - from: "ops/packaging/admin"
+        to: "."
+      - from: "ops/packaging/install.sh"
+        to: "install.sh"
+      - from: "LICENSE"
+        to: "LICENSE"
+      - from: "build/THIRD-PARTY-NOTICES.md"
+        to: "THIRD-PARTY-NOTICES.md"
+        generated: notices
     include:
       - "install.sh"
-      - "install.ps1"
-      - "install.py"
       - "install.json"
       - "manifest.json"
       - "checksums.txt"

@@ -1,10 +1,12 @@
 """P6-05：按 `release.yaml` 把四包装配到 `packs/<包名>/`。
 
 职责边界：
-- **包内容清单只来自 `release.yaml`**（include 白名单 / exclude 排除项）；
-- 本脚本只负责「从仓库里哪个源文件搬过来」以及生成三件套
+- **包内容清单与来源只来自 `release.yaml`**（`sources` 定义 from/to，`include` / `exclude`
+  负责白名单与排除）；
+- 本脚本只负责展开 `sources`、复制文件以及生成三件套
   （`install.json` / `checksums.txt` / `manifest.json`）；
-- 缺必填项（安装器、清单、二进制、连接配置等）直接非零退出，不静默产出半包。
+- 缺必填项（安装器、清单、二进制、连接配置等）或 `sources` 指向不存在的路径时直接
+  非零退出，不静默产出半包。
 
 用法：
 
@@ -29,20 +31,10 @@ for _path in (ROOT, SRC):
 from coglink.common.licenses import render_notices  # noqa: E402
 from tools import release_common as rc  # noqa: E402
 
-PACKAGING: Final = ROOT / "ops" / "packaging"
-DOCKER: Final = ROOT / "ops" / "docker"
-SYSTEMD: Final = ROOT / "ops" / "systemd"
-
 #: `12` §4.3 的 next_action 枚举；`install.json` 的 `error_codes` 只能映射到这五个值。
 NEXT_ACTION_ENUM: Final[frozenset[str]] = frozenset(
     {"rerun_as_root", "install_glibc", "open_outbound", "retry_later", "abort_contact_vendor"}
 )
-
-
-def _require_file(files: dict[str, Path], relative: str, source: Path) -> None:
-    if not source.is_file():
-        raise SystemExit(f"装配源缺失：{relative} ← {source}")
-    files[relative] = source
 
 
 def _add_tree(files: dict[str, Path], root: Path, prefix: str = "") -> None:
@@ -55,43 +47,10 @@ def _add_tree(files: dict[str, Path], root: Path, prefix: str = "") -> None:
         files[f"{prefix}{relative}"] = path
 
 
-def _client_sources(binary: Path | None) -> dict[str, Path]:
-    files: dict[str, Path] = {}
-    _require_file(files, "bin/coglink-client", binary or rc.DIST / "coglink-client")
-    _require_file(files, "install.sh", PACKAGING / "install.sh")
-    _require_file(files, "config/client.example.yaml", ROOT / "ops" / "examples" / "client.yaml")
-    _add_tree(files, PACKAGING / "mcp", "mcp/")
-    # P6-06：四个 Skill 与 `_shared/` 只进 client 包（`12` §3.1 / §8，R6 注 5）。
-    _add_tree(files, PACKAGING / "skills", "skills/")
-    return files
-
-
-def _edge_sources(binary: Path | None) -> dict[str, Path]:
-    files: dict[str, Path] = {}
-    _require_file(files, "bin/coglink-edge", binary or rc.DIST / "coglink-edge")
-    _require_file(files, "install.sh", PACKAGING / "install.sh")
-    _require_file(files, "config/edge.example.yaml", PACKAGING / "edge.example.yaml")
-    # edge 是被控端，无 MCP、无 Agent 面，不带任何 Skill（R6 注 5）。
-    _add_tree(files, PACKAGING / "edge")
-    for name in ("coglink-edge.service", "coglink-edge.initd", "install-task.ps1"):
-        source = SYSTEMD / name
-        if source.is_file():
-            files[f"service/{name}"] = source
-    return files
-
-
-def _center_sources() -> dict[str, Path]:
-    files: dict[str, Path] = {}
-    for name in ("Dockerfile", "compose.yaml", "center.yaml", "README.md", "install.sh"):
-        _require_file(files, name, DOCKER / name)
-    return files
-
-
-def _admin_sources() -> dict[str, Path]:
-    files: dict[str, Path] = {}
-    _add_tree(files, PACKAGING / "admin")
-    _require_file(files, "install.sh", PACKAGING / "install.sh")
-    return files
+def _dest_prefix(dest: str) -> str:
+    if dest in {"", "."}:
+        return ""
+    return dest.rstrip("/") + "/"
 
 
 def _notices_source() -> Path:
@@ -102,20 +61,32 @@ def _notices_source() -> Path:
     return path
 
 
-def _sources(kind: str, binary: Path | None) -> dict[str, Path]:
-    if kind == "client":
-        files = _client_sources(binary)
-    elif kind == "edge":
-        files = _edge_sources(binary)
-    elif kind == "center":
-        files = _center_sources()
-    elif kind == "admin":
-        files = _admin_sources()
-    else:
-        raise SystemExit(f"未知包类型：{kind}")
-    # 四包都带同一份专有许可证（`12` §二 / R6 注 8）。
-    _require_file(files, "LICENSE", ROOT / "LICENSE")
-    files["THIRD-PARTY-NOTICES.md"] = _notices_source()
+def _resolve_source(entry: rc.SourceSpec) -> Path:
+    """把 `release.yaml` 的 `from` 解析成真实路径；越出仓库根直接拒绝。"""
+    candidate = (ROOT / entry.source).resolve()
+    if candidate != ROOT and ROOT not in candidate.parents:
+        raise SystemExit(f"包内容来源越出仓库根：{entry.source}")
+    return candidate
+
+
+def _sources(spec: rc.PackSpec, binary: Path | None) -> dict[str, Path]:
+    """完全按 `release.yaml` 的 `sources` 展开包内容，不再在代码里列清单。"""
+    files: dict[str, Path] = {}
+    binary_dest = f"bin/coglink-{spec.kind}"
+    for entry in spec.sources:
+        if entry.generated == "notices":
+            source = _notices_source()
+        elif binary is not None and entry.dest == binary_dest:
+            source = binary
+        else:
+            source = _resolve_source(entry)
+
+        if source.is_dir():
+            _add_tree(files, source, _dest_prefix(entry.dest))
+            continue
+        if not source.is_file():
+            raise SystemExit(f"装配源缺失：{entry.dest} ← {entry.source}")
+        files[entry.dest] = source
     return files
 
 
@@ -333,7 +304,7 @@ def assemble_pack(
     release = release or rc.load_release()
     spec = release.spec(kind_or_name)
     kind = spec.kind
-    sources = _sources(kind, binary)
+    sources = _sources(spec, binary)
     files, _ = _filter_whitelist(sources, spec)
 
     root = output_root or rc.PACKS
