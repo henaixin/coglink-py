@@ -348,7 +348,7 @@ def _md5(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _clean_pipeline_outputs(kind: str) -> None:
+def _clean_pipeline_outputs(kind: str, keep: Path | None = None) -> None:
     """删掉 build.py 流水线自己生成的中间 zip 与索引。
 
     那份 zip 描述的是未注入 token 的中间产物，与本次交付包的文件名/哈希都不同，
@@ -356,8 +356,14 @@ def _clean_pipeline_outputs(kind: str) -> None:
     """
     for name in ("coglink-index.json", "index.md5"):
         (DIST / name).unlink(missing_ok=True)
-    for stale in DIST.glob(f"coglink-{kind}-*.zip*"):
-        stale.unlink(missing_ok=True)
+    # NOTE: Windows globbing is case-insensitive, so a pattern like
+    # "coglink-edge-*.zip*" also matches our own "CogLink-Edge-*.zip" and would
+    # delete the artefact we just built. Never delete a path we are keeping.
+    for stale in DIST.glob(f"coglink-{kind}-*"):
+        if keep is not None and stale.resolve() == keep.resolve():
+            continue
+        if stale.is_file():
+            stale.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
