@@ -7,6 +7,8 @@ echo  CogLink Edge - starting
 echo ============================================
 echo.
 echo [1/2] Registering this device ...
+rem enroll prints the device code and the 6-digit local password. The password
+rem is stored in device.json and is asked for by the controlling side.
 bin\coglink-edge.exe enroll --config edge.yaml
 if errorlevel 1 (
   echo.
@@ -16,7 +18,8 @@ if errorlevel 1 (
 )
 echo.
 echo [2/2] Running. KEEP THIS WINDOW OPEN.
-echo Device code is shown above. Center: https://8.160.112.188:10083
+echo Device code and local password are shown above.
+echo Give both to whoever connects to this device. Center: https://8.160.112.188:10083
 echo.
 bin\coglink-edge.exe run --config edge.yaml
 echo.

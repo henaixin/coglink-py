@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hmac
 import json
 import platform
 import sys
@@ -157,13 +158,19 @@ class _JsonTransport(Protocol):
     async def recv(self) -> str | bytes: ...
 
 
-def make_connect_handler(ws: EdgeWs) -> Callable[[dict[str, object]], Awaitable[None]]:
+def make_connect_handler(
+    ws: EdgeWs, *, state_dir: Path | None = None
+) -> Callable[[dict[str, object]], Awaitable[None]]:
     """`connect_request` 的应答回调（D-3 的第三处缺口）。
 
     `05` §4.1 的往返是 client → center → edge → center → client：edge 收到
     `connect_request` 后必须回 `connect_response`，且 `conn_id` **原样带回**、不新造
     ——center 靠它把等待中的 `connect_request` 配对。以前 `on_connect_request` 默认
     `None`，于是这条往返在真实链路上根本不存在，`ljb_connect` 只能自己假装成功。
+
+    鉴权取 `<state_dir>/device.json` 的 `local_password`：与 `device_secret` 同级的
+    本机凭据，由 `enroll` 生成并在启动窗口显示。旧 `device.json` 没有该字段时
+    **不做校验**（向后兼容），新设备则用常量时间比较拒绝错误密码。
     """
 
     async def handle(frame: dict[str, object]) -> None:
@@ -173,7 +180,29 @@ def make_connect_handler(ws: EdgeWs) -> Callable[[dict[str, object]], Awaitable[
             logger.warning("connect_request 帧不合规，已忽略")
             return
         # 密码只在本方法里存在：不记日志、不回显、不落盘（`05` §二 末条）。
-        # 本轮 edge 侧不做口令校验（校验闭环属 P5），收到即认。
+        expected = _expected_local_password(state_dir)
+        if expected is not None and not hmac.compare_digest(
+            message.password.get_secret_value().encode("utf-8"),
+            expected.encode("utf-8"),
+        ):
+            logger.warning(
+                "会话建立被拒绝：本地密码不匹配",
+                conn_id=message.conn_id,
+                device_id=message.device_id,
+            )
+            await ws.respond_connect(
+                conn_id=message.conn_id,
+                request_id=frame_request_id(frame),
+                ok=False,
+                error=ErrorObject(
+                    code=ErrorCode.E_AUTH_UNAUTHORIZED,
+                    message="本地密码不正确",
+                    retryable=False,
+                    source=ErrorSource.EDGE_AGENT,
+                    request_id=frame_request_id(frame),
+                ),
+            )
+            return
         logger.info(
             "收到会话建立请求",
             conn_id=message.conn_id,
@@ -184,6 +213,23 @@ def make_connect_handler(ws: EdgeWs) -> Callable[[dict[str, object]], Awaitable[
         )
 
     return handle
+
+
+def _expected_local_password(state_dir: Path | None) -> str | None:
+    """读设备本地密码；`None` 表示「不做校验」。
+
+    - 未注入 `state_dir`：调用方没有提供设备状态目录（单测/旧装配），保持原行为；
+    - 旧 `device.json` 没有 `local_password`：`None`，向后兼容；
+    - `device.json` 不可读：返回一个不可能匹配的占位值，宁可拒绝也不 fail-open。
+    """
+    if state_dir is None:
+        return None
+    try:
+        device = read_device(state_dir)
+    except StateError as exc:
+        logger.warning("无法读取 device.json，连接将被拒绝", detail=str(exc))
+        return "\x00device.json-unreadable"
+    return None if device.local_password is None else device.local_password.reveal()
 
 
 async def serve_once(config: EdgeConfig, *, stop: asyncio.Event | None = None) -> None:
@@ -223,8 +269,8 @@ async def serve_once(config: EdgeConfig, *, stop: asyncio.Event | None = None) -
             on_connect_request=None,
         )
         # 顺序有讲究：ws 必须先存在（回调要用它发应答），handler 才能补上。
-        # 用公开 setter，不碰私有字段。
-        ws.set_connect_handler(make_connect_handler(ws))
+        # 用公开 setter，不碰私有字段。`state_dir` 让回调在连接时比对 device.json。
+        ws.set_connect_handler(make_connect_handler(ws, state_dir=Path(config.agent.state_dir)))
         sink["send"] = ws.send_progress
         await runner.start()
         try:

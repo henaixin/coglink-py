@@ -5,12 +5,12 @@
 | 文件 | 内容 | 权限 |
 |---|---|---|
 | `install_id` | 本机 UUIDv4，`enroll` 的幂等键 | 0600 |
-| `device.json` | `{device_id, device_code, device_secret, center_url, enrolled_at}` | 0600 |
+| `device.json` | 身份与本地密码（`device_secret` / `local_password` 均 0600） | 0600 |
 | `runtime.json` | `{connection, last_error, updated_at}`，供 `status` 读 | 0600 |
 
-**`device_secret` 只允许存在于 `device.json` 的内存副本里**：本模块的
-`DeviceIdentity.device_secret` 是 `Secret`（`repr` 打码），写文件走 `tmp` → `rename`，
-不进日志、不进回执、不出现在 `status` / `doctor` 的任何字段里。
+**`device_secret` 与 `local_password` 只允许存在于 `device.json` 的内存副本里**：
+本模块的 `DeviceIdentity` 把它们都包成 `Secret`（`repr` 打码），写文件走
+`tmp` → `rename`，不进日志、不进回执、不出现在 `status` / `doctor` 的任何字段里。
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import secrets
 import stat
 import uuid
 from dataclasses import dataclass
@@ -35,6 +36,7 @@ __all__ = [
     "RuntimeState",
     "StateError",
     "file_mode",
+    "generate_local_password",
     "load_or_create_install_id",
     "mask_device_code",
     "read_device",
@@ -58,13 +60,18 @@ class StateError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class DeviceIdentity:
-    """`device.json` 的内容。`device_secret` 用 `Secret` 承载，避免被顺手 `print` 出去。"""
+    """`device.json` 的内容。两个凭据都用 `Secret` 承载，避免被顺手 `print` 出去。
+
+    `local_password` 可为 `None`：旧版 `device.json` 没有这个字段，读取时保持兼容，
+    连接校验也随之退化为「接受任意密码」。
+    """
 
     device_id: str
     device_code: str
     device_secret: Secret
     center_url: str | None
     enrolled_at: str | None
+    local_password: Secret | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +87,14 @@ def mask_device_code(code: str) -> str:
     """`12` §4.5.1：只露前 4 位，形如 `7K2M-****-****`。"""
     head = code.split("-", 1)[0][:4]
     return f"{head}-****-****" if head else "****-****-****"
+
+
+def generate_local_password() -> Secret:
+    """生成设备本地密码：6 位十进制数字，允许前导零。
+
+    用 `secrets` 而不是 `random`：这是连接鉴权凭据，不能被可预测的种子决定。
+    """
+    return Secret(f"{secrets.randbelow(1_000_000):06d}")
 
 
 def file_mode(path: Path) -> int | None:
@@ -101,6 +116,7 @@ def read_device(state_dir: Path) -> DeviceIdentity:
         device_secret=Secret(_required_text(payload, "device_secret")),
         center_url=_optional_text(payload, "center_url"),
         enrolled_at=_optional_text(payload, "enrolled_at"),
+        local_password=_optional_secret(payload, "local_password"),
     )
 
 
@@ -110,10 +126,11 @@ def write_device(
     device_id: str,
     device_code: str,
     device_secret: Secret,
+    local_password: Secret,
     center_url: str,
     enrolled_at: str,
 ) -> Path:
-    """原子写 `device.json`（0600）。`device_secret` 只在这里落盘一次。"""
+    """原子写 `device.json`（0600）。两个凭据都只在这里落盘一次。"""
     path = state_dir / DEVICE_FILENAME
     _write_private(
         path,
@@ -121,6 +138,7 @@ def write_device(
             "device_id": device_id,
             "device_code": device_code,
             "device_secret": device_secret.reveal(),
+            "local_password": local_password.reveal(),
             "center_url": center_url,
             "enrolled_at": enrolled_at,
         },
@@ -196,6 +214,11 @@ def _required_text(payload: dict[str, object], key: str) -> str:
 def _optional_text(payload: dict[str, object], key: str) -> str | None:
     value = payload.get(key)
     return value if isinstance(value, str) and value else None
+
+
+def _optional_secret(payload: dict[str, object], key: str) -> Secret | None:
+    value = _optional_text(payload, key)
+    return Secret(value) if value is not None else None
 
 
 def _write_private(path: Path, payload: dict[str, object]) -> None:

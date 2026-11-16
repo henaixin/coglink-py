@@ -209,9 +209,18 @@ class EdgeWs:
         """`05` §3.5：收到 `ping` 回 `pong`。"""
         await self._send(PongMessage(request_id=new_request_id(), ts=utc_now_rfc3339()))
 
-    async def respond_connect(self, *, conn_id: str, request_id: str, ok: bool) -> None:
+    async def respond_connect(
+        self,
+        *,
+        conn_id: str,
+        request_id: str,
+        ok: bool,
+        error: ErrorObject | None = None,
+    ) -> None:
         """回 `connect_response`。`05` §4.1：`conn_id` 原样带回，不新造。"""
-        await self._send(ConnectResponseMessage(request_id=request_id, conn_id=conn_id, ok=ok))
+        await self._send(
+            ConnectResponseMessage(request_id=request_id, conn_id=conn_id, ok=ok, error=error)
+        )
 
     def set_connect_handler(
         self, handler: Callable[[dict[str, object]], Awaitable[None]] | None

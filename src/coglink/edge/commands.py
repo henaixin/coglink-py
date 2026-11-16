@@ -8,7 +8,8 @@
 - `status`：只读，输出掩码后的 `device_code`、连接状态与最近一次错误。
 
 **凭据边界**：`device_secret` 只出现在 `enroll` 的请求体与落盘文件里；
-本模块的所有输出（含 `--json`）只允许出现 `device_code`，且必须掩码。
+`local_password` 只出现在 `enroll` 的人类可读输出里（设备窗口必须让用户看到它）。
+`--json`、`status`、`doctor` 一律不输出任何凭据；`device_code` 只以掩码形式出现。
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from coglink.edge.state import (
     DeviceIdentity,
     StateError,
     file_mode,
+    generate_local_password,
     load_or_create_install_id,
     mask_device_code,
     read_device,
@@ -74,8 +76,9 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
                 "next_action": None,
             },
             lines=[
-                f"已登记：{existing.device_code}（device.json 已存在，本次未发请求）",
-                f"device.json: {state_dir / DEVICE_FILENAME}",
+                f"设备码：{existing.device_code}",
+                _existing_password_line(existing),
+                f"device.json: {state_dir / DEVICE_FILENAME}（已存在，本次未发请求）",
             ],
         )
         return 0
@@ -128,12 +131,14 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
         return _fail(as_json, f"center 响应缺少字段：{exc}", code=None, next_action="retry_later")
 
     enrolled_at = _optional_text(body, "center_time") or utc_now_rfc3339()
+    local_password = generate_local_password()
     try:
         device_file = write_device(
             state_dir,
             device_id=device_id,
             device_code=device_code,
             device_secret=Secret(raw_secret),
+            local_password=local_password,
             center_url=base,
             enrolled_at=enrolled_at,
         )
@@ -154,7 +159,8 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
             "next_action": None,
         },
         lines=[
-            f"登记成功：{device_code}",
+            f"设备码：{device_code}",
+            f"本地密码：{local_password.reveal()}",
             f"center: {base}",
             f"device.json: {device_file}（0600）",
         ],
@@ -418,6 +424,13 @@ def _existing_device(state_dir: Path) -> DeviceIdentity | None:
         return read_device(state_dir)
     except StateError:
         return None
+
+
+def _existing_password_line(device: DeviceIdentity) -> str:
+    """已有 device.json 也把本地密码打出来；旧设备没有字段时说明兼容行为。"""
+    if device.local_password is None:
+        return "本地密码：（旧设备未设置；连接时接受任意密码）"
+    return f"本地密码：{device.local_password.reveal()}"
 
 
 def _endpoints(config: EdgeConfig, center: str | None) -> tuple[str, str]:
