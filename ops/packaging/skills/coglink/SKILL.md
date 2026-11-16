@@ -27,7 +27,7 @@ description: CogLink 控制端唯一可跨域编排的 Skill，强制「先查�
               │ 命中                         │ 零命中
               ▼                              ▼
    ┌──────────────────────┐      ┌──────────────────────────────┐
-   │ kb_read / kb_outline │      │ 第 2 步  对齐知识库版本       │
+   │ kb_read / kb_outline │      │ 第 2 步  仅零命中才对齐版本   │
    │ 基于已有经验回答/执行│      │ kb_status + sync_status      │
    └──────────┬───────────┘      │ 本地落后 → sync_download     │
               │                  │ → kb_reindex → 重试一次      │
@@ -144,6 +144,28 @@ sync_status()    → center_latest（中心端最新版本）
      是否继续由用户决定，不能自作主张。
 5. 本地已是最新（`blocked_reason=already_latest`）→ 直接给出“知识库无此内容”的结论，
    再询问是否继续。
+
+**拉取前必须先处理本地增量（重要）**：
+
+`sync_download` **不会**把本地改动推送到中心端，也不会替你合并。它是一道门禁：
+
+```text
+本地 workspace 有未提交改动
+  → sync_download 直接失败，返回 E_KB_UNCOMMITTED
+  → details 里给出 added / modified / deleted 的文件清单与 count
+```
+
+遇到 `E_KB_UNCOMMITTED` 只有两条合法出路，**必须让用户选**：
+
+| 选择 | 调用 | 说明 |
+|---|---|---|
+| 先推送再拉取 | `sync_submit(message=...)` 成功后重试 `sync_download` | 本地改动进入提交队列，由中心端审核；**推荐** |
+| 显式丢弃再拉取 | `sync_download(discard_uncommitted=true, discard_reason="...")` | 丢弃不可恢复，`discard_reason` 必填 1~200 字；**必须用户明确同意** |
+
+禁止事项：
+- 不要为了"让下载通过"而擅自 `discard_uncommitted=true`——那是删用户的数据
+- 不要在失败后反复重试 `sync_download`，它不会自己变通过
+- 不要把"本地有改动"当成"版本落后"，两者是不同状态：前者是 workspace 脏，后者是镜像旧
 
 **失败怎么办**：
 
