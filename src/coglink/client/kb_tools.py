@@ -466,6 +466,18 @@ class KbTools:
     # ---------------------------------------------------------------- reindex
 
     async def kb_reindex(self) -> dict[str, object]:
+        # 空目录不是错误状态：安装后工作区/状态目录还没建出来时，reindex 自己补齐。
+        try:
+            self.workspace.mkdir(parents=True, exist_ok=True)
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return _error_payload(
+                CogLinkError(
+                    ErrorCode.E_INVALID_PATH,
+                    "无法创建工作区或状态目录",
+                    details={"path": str(self.workspace), "reason": str(exc)},
+                )
+            )
         scan = self._scan_or_none()
         if scan is None:
             return _error_payload(

@@ -506,7 +506,33 @@ async def test_read_workspace_blocks_escape_and_rebuild_index_tolerates_missing(
         api_url="http://center.test",
         client_token=None,
     )
-    await missing._rebuild_index()  # noqa: SLF001 - kb_reindex 的错误被吞掉
+    await missing._rebuild_index()  # noqa: SLF001 - 目录会被自动创建，不再报错
+
+
+async def test_sync_status_creates_missing_workspace_and_state_dir(tmp_path: Path) -> None:
+    """同步工具也要容忍目录缺失：空目录不是失败状态。"""
+    workspace = tmp_path / "workspace-missing"
+    state_dir = tmp_path / "state-missing"
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})),
+        base_url="http://center.test",
+    )
+    tools = SyncTools(
+        node_id="node-home",
+        workspace=workspace,
+        state_dir=state_dir,
+        api_url="http://center.test",
+        client_token=None,
+        http_client=http,
+    )
+    try:
+        result = await tools.sync_status()
+    finally:
+        await http.aclose()
+
+    assert "error" not in result, result
+    assert workspace.is_dir()
+    assert state_dir.is_dir()
 
 
 def test_sync_state_read_edges_and_set_pending(tmp_path: Path) -> None:

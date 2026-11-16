@@ -22,7 +22,7 @@ import pytest
 
 from coglink.client import kb_tools as kb_tools_module
 from coglink.client.kb_tools import KbTools
-from coglink.common.config import ClientConfig
+from coglink.common.config import ClientConfig, load_client_config
 from coglink.kb.mirror import MirrorStore
 from coglink.kb.workspace import scan_workspace
 from coglink.protocol.errors import ErrorCode
@@ -377,12 +377,59 @@ async def test_kb_reindex_includes_mirror_documents(tmp_path: Path) -> None:
     assert result["markdown_files"] == 2
 
 
-async def test_kb_reindex_without_workspace_reports_invalid_path(tmp_path: Path) -> None:
-    tools = KbTools(workspace=tmp_path / "missing", state_dir=tmp_path / "state")
+async def test_kb_reindex_creates_missing_workspace(tmp_path: Path) -> None:
+    """空目录不是错误状态：reindex 自己建工作区（现场：安装目录还没建）。"""
+    workspace = tmp_path / "missing"
+    tools = KbTools(workspace=workspace, state_dir=tmp_path / "state")
 
     result = await tools.kb_reindex()
 
-    assert result["error"]["code"] == ErrorCode.E_INVALID_PATH.value
+    assert "error" not in result, result
+    assert workspace.is_dir()
+    assert result["markdown_files"] == 0
+
+
+async def test_kb_reindex_creates_missing_workspace_from_relative_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """两个缺陷的交叉现场：相对路径 + 目录不存在，reindex 必须自动建目录并成功。"""
+    config_dir = tmp_path / "etc"
+    config_dir.mkdir()
+    path = config_dir / "client.yaml"
+    path.write_text(
+        "\n".join(
+            [
+                "version: 1",
+                "client:",
+                '  id: "client-home"',
+                '  name: "lab"',
+                "center:",
+                '  ws_url: "wss://center.example/ws/v1/client"',
+                '  api_url: "https://center.example/api/v1"',
+                "credentials:",
+                '  token_store: "inline"',
+                '  token: "token"',
+                "knowledge:",
+                '  node_id: "client-home"',
+                '  workspace: "workspace"',
+                '  state_dir: "state"',
+                "logging:",
+                '  file: "logs/client.log"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    config = load_client_config(path)
+
+    result = await KbTools.from_config(config).kb_reindex()
+
+    assert "error" not in result, result
+    assert (config_dir / "workspace").is_dir()
+    assert (config_dir / "state").is_dir()
 
 
 async def test_kb_status_without_workspace_keeps_going(tmp_path: Path) -> None:

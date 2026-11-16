@@ -188,10 +188,30 @@ class SyncTools:
             await self._http.aclose()
             self._http = None
 
+    def _ensure_directories(self) -> dict[str, object] | None:
+        """工作区与状态目录缺失时补齐；空目录不是错误状态。
+
+        安装器会建目录，但 Agent 的进程 CWD 不固定、用户也可能手工挪走目录。
+        这条路径不该把「目录还没建」升级成 `E_INVALID_PATH`。
+        """
+        try:
+            self.workspace.mkdir(parents=True, exist_ok=True)
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return tool_error(
+                ErrorCode.E_INVALID_PATH,
+                "无法创建工作区或状态目录",
+                hint=str(exc),
+            )
+        return None
+
     # ------------------------------------------------------------------ status
 
     async def sync_status(self, node_id: str | None = None) -> dict[str, object]:
         """决策工具：一次给全 local/applied/center 版本与下载门禁。"""
+        problem = self._ensure_directories()
+        if problem is not None:
+            return problem
         target = self._node_id(node_id)
         uncommitted = self._uncommitted()
         warnings: list[str] = []
@@ -257,6 +277,9 @@ class SyncTools:
         summary: str | None = None,
     ) -> dict[str, object]:
         """创建提交；回执只含元数据，成功后更新本地提交基线。"""
+        problem = self._ensure_directories()
+        if problem is not None:
+            return problem
         target = self._node_id(node_id)
         prepared = self._prepare_changes(changes)
         if isinstance(prepared, dict):
@@ -327,6 +350,10 @@ class SyncTools:
             )
         if version is not None and (not isinstance(version, str) or not version):
             return tool_error(ErrorCode.E_INVALID_PARAMS, "version 必须是非空字符串")
+
+        problem = self._ensure_directories()
+        if problem is not None:
+            return problem
 
         async with self._lock:
             return await self._download(
