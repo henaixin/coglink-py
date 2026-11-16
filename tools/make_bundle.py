@@ -356,13 +356,16 @@ def _clean_pipeline_outputs(kind: str, keep: Path | None = None) -> None:
     """
     for name in ("coglink-index.json", "index.md5"):
         (DIST / name).unlink(missing_ok=True)
-    # NOTE: Windows globbing is case-insensitive, so a pattern like
-    # "coglink-edge-*.zip*" also matches our own "CogLink-Edge-*.zip" and would
-    # delete the artefact we just built. Never delete a path we are keeping.
-    for stale in DIST.glob(f"coglink-{kind}-*"):
-        if keep is not None and stale.resolve() == keep.resolve():
+    # Windows globbing is case-insensitive, so `glob("coglink-client-*")` also
+    # matches "CogLink-Client-*.zip" and would delete the artefact we just built.
+    # Do the matching with a case-SENSITIVE Python string test instead of glob.
+    keep_name = keep.name if keep is not None else None
+    for stale in DIST.iterdir():
+        if not stale.is_file():
             continue
-        if stale.is_file():
+        if keep_name is not None and stale.name == keep_name:
+            continue
+        if stale.name.startswith(f"coglink-{kind}-"):
             stale.unlink(missing_ok=True)
 
 
@@ -396,6 +399,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         _write_tar(pkg, archive)
 
+    if not archive.is_file():
+        listing = ", ".join(sorted(p.name for p in DIST.iterdir())) or "(empty)"
+        raise SystemExit(f"归档未生成：{archive}\ndist 现有：{listing}")
     count, total = _verify(archive, folder, kind, platform)
     _clean_pipeline_outputs(kind)
     shutil.rmtree(pkg.parent, ignore_errors=True)
