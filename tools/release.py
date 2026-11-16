@@ -174,13 +174,14 @@ def build_kit(kind: str) -> Path:
     stage.mkdir(parents=True)
     names = _copy_sources(stage)
 
-    shutil.copy2(
-        ROOT / "ops" / "windows" / f"build-{kind}-windows.ps1", stage / f"build-{kind}-windows.ps1"
-    )
-    shutil.copy2(ROOT / "ops" / "linux" / f"build-{kind}.sh", stage / f"build-{kind}-linux.sh")
-    (stage / f"build-{kind}-linux.sh").chmod(0o755)
+    # Thin, platform-agnostic entry points: they only call tools/make_bundle.py,
+    # which detects the platform itself. Windows uses .cmd (double-clickable),
+    # Linux uses .sh; both carry zero packaging logic.
+    shutil.copy2(ROOT / f"build-{kind}.cmd", stage / f"build-{kind}.cmd")
+    shutil.copy2(ROOT / f"build-{kind}.sh", stage / f"build-{kind}.sh")
+    (stage / f"build-{kind}.sh").chmod(0o755)
     shutil.copy2(ROOT / "ops" / "product" / "AGENT-INSTALL.md", stage / "AGENT-INSTALL.md")
-    names += [f"build-{kind}-windows.ps1", f"build-{kind}-linux.sh", "AGENT-INSTALL.md"]
+    names += [f"build-{kind}.cmd", f"build-{kind}.sh", "AGENT-INSTALL.md"]
 
     # The Windows self-check is shipped at the kit root so a double-click or one
     # command runs the full 33-item verification (it derives all paths itself).
