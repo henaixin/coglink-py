@@ -35,7 +35,7 @@ if (-not $uvExe) {
     $uvExe = Get-Command uv -ErrorAction SilentlyContinue
 }
 if ($uvExe) {
-    Write-Host "   uv $((& uv --version))"
+    Write-Host "   $((& uv --version))"
     Write-Host "   ensuring a Python 3.12 toolchain (uv manages it, no system python needed)"
     # `uv python install` reports "already installed" on stderr; with
     # $ErrorActionPreference = "Stop" that native stderr becomes a terminating
@@ -63,7 +63,10 @@ then reopen the terminal and run this script again.
     Write-Host "   Python $pyVersion ($pyExe); uv missing, will fall back to python"
 }
 
-$buildPython = if ($uvExe) { @("uv", "run", "python") } else { @("python") }
+# Invoke as:  & $buildCmd @buildPrefix tools/build.py ...
+# (a plain array in the command position would be treated as one command name)
+$buildCmd = if ($uvExe) { "uv" } else { "python" }
+$buildPrefix = if ($uvExe) { @("run", "python") } else { @() }
 
 Write-Host "== [2/4] uv sync --all-groups" -ForegroundColor Cyan
 if ($uvExe) {
@@ -77,12 +80,12 @@ $existing = Join-Path $Root "dist\coglink-client.exe"
 if ($SkipBuild -and (Test-Path $existing)) {
     Write-Host "== [3/4] -SkipBuild: reusing dist\coglink-client.exe" -ForegroundColor Cyan
     $env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
-    & $buildPython tools/build.py --only client --assemble-only
+    & $buildCmd @buildPrefix tools/build.py --only client --assemble-only
     if ($LASTEXITCODE -ne 0) { Fail "assemble failed" }
 } else {
     Write-Host "== [3/4] Building coglink-client.exe (3-6 minutes)" -ForegroundColor Cyan
     $env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
-    & $buildPython tools/build.py --only client
+    & $buildCmd @buildPrefix tools/build.py --only client
     if ($LASTEXITCODE -ne 0) { Fail "build.py failed" }
 }
 

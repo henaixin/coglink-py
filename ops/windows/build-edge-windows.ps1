@@ -40,7 +40,7 @@ if (-not $uvExe) {
     $uvExe = Get-Command uv -ErrorAction SilentlyContinue
 }
 if ($uvExe) {
-    Write-Host "   uv $((& uv --version))"
+    Write-Host "   $((& uv --version))"
     Write-Host "   ensuring a Python 3.12 toolchain (uv manages it, no system python needed)"
     # `uv python install` reports "already installed" on stderr; with
     # $ErrorActionPreference = "Stop" that native stderr becomes a terminating
@@ -73,7 +73,10 @@ $uv = Get-Command uv -ErrorAction SilentlyContinue
 if (-not $uv) { Fail "uv not found. Install: powershell -c `"irm https://astral.sh/uv/install.ps1 | iex`" then reopen." }
 Write-Host "   uv $(uv --version)"
 
-$buildPython = if ($uvExe) { @("uv", "run", "python") } else { @("python") }
+# Invoke as:  & $buildCmd @buildPrefix tools/build.py ...
+# (a plain array in the command position would be treated as one command name)
+$buildCmd = if ($uvExe) { "uv" } else { "python" }
+$buildPrefix = if ($uvExe) { @("run", "python") } else { @() }
 
 Write-Host "== [2/5] Resolving enroll token" -ForegroundColor Cyan
 if (-not $EnrollToken) {
@@ -94,7 +97,7 @@ if ($SkipBuild -and (Test-Path $existingExe)) {
     Write-Host "== [4/5] -SkipBuild: reusing dist\coglink-edge.exe (no PyInstaller run)" -ForegroundColor Cyan
     $env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
     $env:COGLINK_EDGE_TOKEN = $EnrollToken
-    & $buildPython tools/build.py --only edge --assemble-only
+    & $buildCmd @buildPrefix tools/build.py --only edge --assemble-only
     if ($LASTEXITCODE -ne 0) { Fail "assemble failed (exit $LASTEXITCODE)" }
 } else {
     Write-Host "== [3/5] uv sync --all-groups (first run: 3-8 minutes)" -ForegroundColor Cyan
@@ -104,7 +107,7 @@ if ($SkipBuild -and (Test-Path $existingExe)) {
     Write-Host "== [4/5] Building coglink-edge.exe (PyInstaller onefile, 3-6 minutes)" -ForegroundColor Cyan
     $env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
     $env:COGLINK_EDGE_TOKEN = $EnrollToken
-    & $buildPython tools/build.py --only edge
+    & $buildCmd @buildPrefix tools/build.py --only edge
     if ($LASTEXITCODE -ne 0) { Fail "build.py failed (exit $LASTEXITCODE)" }
 }
 
