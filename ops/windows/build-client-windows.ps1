@@ -21,9 +21,17 @@ Set-Location $Root
 function Fail($msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
 
 Write-Host "== [1/4] Checking environment" -ForegroundColor Cyan
-if (-not (Get-Command python -ErrorAction SilentlyContinue)) { Fail "python not found (need 3.12)" }
+# A Windows Store "python" stub passes Get-Command but prints nothing; run it for real.
+$pyExe = $null
+$pyVersion = ""
+foreach ($cand in @("python", "python3", "py")) {
+    if (-not (Get-Command $cand -ErrorAction SilentlyContinue)) { continue }
+    $out = & $cand -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+    if ($LASTEXITCODE -eq 0 -and $out) { $pyExe = $cand; $pyVersion = ("$out").Trim(); break }
+}
+if (-not $pyExe) { Fail "no runnable python found (Store stub?). Install Python 3.12 with 'Add python.exe to PATH'." }
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { Fail "uv not found" }
-Write-Host "   python $((& python --version 2>&1))"
+Write-Host "   Python $pyVersion ($pyExe)"
 
 Write-Host "== [2/4] uv sync --all-groups" -ForegroundColor Cyan
 & uv sync --all-groups

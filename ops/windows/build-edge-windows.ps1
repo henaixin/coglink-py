@@ -26,10 +26,23 @@ Set-Location $Root
 function Fail($msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
 
 Write-Host "== [1/5] Checking environment" -ForegroundColor Cyan
-$py = Get-Command python -ErrorAction SilentlyContinue
-if (-not $py) { Fail "python not found. Install Python 3.12 and tick 'Add python.exe to PATH'." }
-$pyVersion = (& python -c "import sys; print('.'.join(map(str, sys.version_info[:2])))").Trim()
-Write-Host "   Python $pyVersion"
+# Windows may expose a "python" Store stub that runs but prints nothing, so a bare
+# Get-Command check is not enough: actually run it and require real output.
+$pyExe = $null
+$pyVersion = ""
+foreach ($cand in @("python", "python3", "py")) {
+    if (-not (Get-Command $cand -ErrorAction SilentlyContinue)) { continue }
+    $out = & $cand -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+    if ($LASTEXITCODE -eq 0 -and $out) {
+        $pyExe = $cand
+        $pyVersion = ("$out").Trim()
+        break
+    }
+}
+if (-not $pyExe) {
+    Fail "no runnable python found (a Windows Store stub may shadow it). Install Python 3.12 with 'Add python.exe to PATH'."
+}
+Write-Host "   Python $pyVersion ($pyExe)"
 if ($pyVersion -ne "3.12") { Write-Host "   WARNING: verified on 3.12 only." -ForegroundColor Yellow }
 
 $uv = Get-Command uv -ErrorAction SilentlyContinue
