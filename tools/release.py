@@ -173,6 +173,13 @@ def build_kit(kind: str) -> Path:
     shutil.copy2(ROOT / "ops" / "release" / "AGENT-INSTALL.md", stage / "AGENT-INSTALL.md")
     names += [f"build-{kind}-windows.ps1", f"build-{kind}-linux.sh", "AGENT-INSTALL.md"]
 
+    # The Windows self-check is shipped at the kit root so a double-click or one
+    # command runs the full 33-item verification (it derives all paths itself).
+    verify_script = ROOT / "ops" / "windows" / "verify-windows.ps1"
+    if verify_script.is_file():
+        shutil.copy2(verify_script, stage / "verify-windows.ps1")
+        names.append("verify-windows.ps1")
+
     token_file = "client-token.txt" if kind == "client" else "enroll-token.txt"
     token = CLIENT_TOKEN if kind == "client" else ENROLL_TOKEN
     (stage / token_file).write_text(token + "\n", encoding="ascii")
