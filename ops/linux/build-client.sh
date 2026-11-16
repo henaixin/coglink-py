@@ -256,6 +256,10 @@ cat > "$STATE" <<JSON
 }
 JSON
 
+# ---- 5b. working dirs the client expects to exist
+# `kb_reindex` refuses to run when the configured workspace is missing.
+mkdir -p "$STATE_DIR/workspace" "$STATE_DIR/logs"
+
 # ---- 6. self-check with the freshly installed binary
 # Run inside the state dir so the relative state_dir/workspace from client.yaml
 # land in one stable place instead of the unpack directory.

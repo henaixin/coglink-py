@@ -425,6 +425,9 @@ if (-not $localAppData) { $localAppData = Join-Path $userProfile "AppData\Local"
 
 $stateDir = Join-Path $userProfile ".coglink-client"
 $stateFile = Join-Path $stateDir "install.json"
+# kb_reindex refuses to run when the configured workspace is missing.
+New-Item -ItemType Directory -Force -Path (Join-Path $stateDir "workspace") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stateDir "logs") | Out-Null
 $libDir = Join-Path $localAppData "CogLink\client"
 $binPath = Join-Path $libDir "coglink-client.exe"
 $configDir = Join-Path $userProfile ".config\coglink"
