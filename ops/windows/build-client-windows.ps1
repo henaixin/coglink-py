@@ -37,7 +37,13 @@ if (-not $uvExe) {
 if ($uvExe) {
     Write-Host "   uv $((& uv --version))"
     Write-Host "   ensuring a Python 3.12 toolchain (uv manages it, no system python needed)"
-    & uv python install 3.12 2>$null | Out-Null
+    # `uv python install` reports "already installed" on stderr; with
+    # $ErrorActionPreference = "Stop" that native stderr becomes a terminating
+    # error. Relax it for this one call only.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & uv python install 3.12 2>&1 | Out-Null
+    $ErrorActionPreference = $prevEap
 } else {
     # No uv: fall back to a real system python (a Store stub prints nothing).
     $pyExe = $null
