@@ -113,8 +113,11 @@ class DeviceSnapshot:
         return (now or utc_now()) - self.fetched_at > SNAPSHOT_STALE_AFTER
 
     def find(self, device_id: str) -> dict[str, object] | None:
+        """按 `device_id` 或用户手里的**设备码**（`XXXX-XXXX-XXXX`）查找。"""
         for device in self.devices:
             if device.get("device_id") == device_id:
+                return device
+            if device.get("device_code") == device_id:
                 return device
         return None
 
@@ -129,6 +132,7 @@ class DeviceSnapshot:
             device
             for device in self.devices
             if needle in str(device.get("device_id", "")).casefold()
+            or needle in str(device.get("device_code", "")).casefold()
             or needle in str(device.get("name", "")).casefold()
         ]
 

@@ -81,7 +81,8 @@ class ForwardHub:
         不新增列、不新增协议字段。`fetched_at` 由 local-client 本地计时，不进这一帧。
         """
         rows = await self._writer.fetch_all(
-            "SELECT entity_id, name, capabilities_json, client_version, created_at, last_seen_at"
+            "SELECT entity_id, device_code, name, capabilities_json, client_version,"
+            " created_at, last_seen_at"
             " FROM principal WHERE role = 'edge' AND enabled = 1 AND purged_at IS NULL"
             " ORDER BY created_at"
         )
@@ -102,6 +103,8 @@ class ForwardHub:
             devices.append(
                 {
                     "device_id": entity_id,
+                    # 用户手里的设备码要能用来查询/连接，快照里必须带出来。
+                    "device_code": row["device_code"],
                     "name": str(row["name"]) if row["name"] is not None else entity_id,
                     "online": self._registry.has_role_connection(entity_id, role=WsRole.EDGE),
                     "os": projected.get("os"),
