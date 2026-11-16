@@ -26,53 +26,48 @@ Set-Location $Root
 function Fail($msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
 
 Write-Host "== [1/5] Checking environment" -ForegroundColor Cyan
-# Windows may expose a "python" Store stub that runs but prints nothing, so a bare
-# Get-Command check is not enough: actually run it and require real output.
-$pyExe = $null
-$pyVersion = ""
-foreach ($cand in @("python", "python3", "py")) {
-    if (-not (Get-Command $cand -ErrorAction SilentlyContinue)) { continue }
-    $out = & $cand -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
-    if ($LASTEXITCODE -eq 0 -and $out) {
-        $pyExe = $cand
-        $pyVersion = ("$out").Trim()
-        break
+# uv is the preferred toolchain: it provisions its own Python, so a system-wide
+# python install is NOT required. Check uv first, then fall back to python.
+$uvExe = Get-Command uv -ErrorAction SilentlyContinue
+if (-not $uvExe) {
+    Write-Host "   uv not found, trying to install it ..." -ForegroundColor Yellow
+    try {
+        Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
+    } catch {
+        Write-Host "   uv install script failed" -ForegroundColor Yellow
     }
+    $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
+    $uvExe = Get-Command uv -ErrorAction SilentlyContinue
 }
-if (-not $pyExe) {
-    Write-Host "   python not found, trying to install it with winget ..." -ForegroundColor Yellow
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-        & winget install --id Python.Python.3.12 -e --silent `
-            --accept-source-agreements --accept-package-agreements
-        $machine = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
-        $user = [System.Environment]::GetEnvironmentVariable("Path", "User")
-        $env:Path = "$machine;$user"
-        foreach ($cand in @("python", "python3", "py")) {
-            if (-not (Get-Command $cand -ErrorAction SilentlyContinue)) { continue }
-            $out = & $cand -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $out) {
-                $pyExe = $cand
-                $pyVersion = ("$out").Trim()
-                break
-            }
-        }
+if ($uvExe) {
+    Write-Host "   uv $((& uv --version))"
+    Write-Host "   ensuring a Python 3.12 toolchain (uv manages it, no system python needed)"
+    & uv python install 3.12 2>$null | Out-Null
+} else {
+    # No uv: fall back to a real system python (a Store stub prints nothing).
+    $pyExe = $null
+    $pyVersion = ""
+    foreach ($cand in @("python", "python3", "py")) {
+        if (-not (Get-Command $cand -ErrorAction SilentlyContinue)) { continue }
+        $out = & $cand -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) { $pyExe = $cand; $pyVersion = ("$out").Trim(); break }
     }
-}
-if (-not $pyExe) {
-    Fail @"
-no runnable python found. Do one of these, then run this script again:
-  1. winget install --id Python.Python.3.12 -e
-  2. or download from https://www.python.org/downloads/ (tick 'Add python.exe to PATH')
-  3. if 'python' opens the Microsoft Store, turn off the alias:
-     Settings -> Apps -> Advanced app settings -> App execution aliases -> disable python.exe
+    if (-not $pyExe) {
+        Fail @"
+neither uv nor a runnable python was found. Install uv (recommended):
+    powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+then reopen the terminal and run this script again.
 "@
+    }
+    Write-Host "   Python $pyVersion ($pyExe); uv missing, will fall back to python"
 }
-Write-Host "   Python $pyVersion ($pyExe)"
 if ($pyVersion -ne "3.12") { Write-Host "   WARNING: verified on 3.12 only." -ForegroundColor Yellow }
 
 $uv = Get-Command uv -ErrorAction SilentlyContinue
 if (-not $uv) { Fail "uv not found. Install: powershell -c `"irm https://astral.sh/uv/install.ps1 | iex`" then reopen." }
 Write-Host "   uv $(uv --version)"
+
+$buildPython = if ($uvExe) { @("uv", "run", "python") } else { @("python") }
 
 Write-Host "== [2/5] Resolving enroll token" -ForegroundColor Cyan
 if (-not $EnrollToken) {
@@ -93,7 +88,7 @@ if ($SkipBuild -and (Test-Path $existingExe)) {
     Write-Host "== [4/5] -SkipBuild: reusing dist\coglink-edge.exe (no PyInstaller run)" -ForegroundColor Cyan
     $env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
     $env:COGLINK_EDGE_TOKEN = $EnrollToken
-    & uv run python tools/build.py --only edge --assemble-only
+    & $buildPython tools/build.py --only edge --assemble-only
     if ($LASTEXITCODE -ne 0) { Fail "assemble failed (exit $LASTEXITCODE)" }
 } else {
     Write-Host "== [3/5] uv sync --all-groups (first run: 3-8 minutes)" -ForegroundColor Cyan
@@ -103,7 +98,7 @@ if ($SkipBuild -and (Test-Path $existingExe)) {
     Write-Host "== [4/5] Building coglink-edge.exe (PyInstaller onefile, 3-6 minutes)" -ForegroundColor Cyan
     $env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
     $env:COGLINK_EDGE_TOKEN = $EnrollToken
-    & uv run python tools/build.py --only edge
+    & $buildPython tools/build.py --only edge
     if ($LASTEXITCODE -ne 0) { Fail "build.py failed (exit $LASTEXITCODE)" }
 }
 

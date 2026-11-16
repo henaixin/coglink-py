@@ -21,59 +21,62 @@ Set-Location $Root
 function Fail($msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
 
 Write-Host "== [1/4] Checking environment" -ForegroundColor Cyan
-# A Windows Store "python" stub passes Get-Command but prints nothing; run it for real.
-$pyExe = $null
-$pyVersion = ""
-foreach ($cand in @("python", "python3", "py")) {
-    if (-not (Get-Command $cand -ErrorAction SilentlyContinue)) { continue }
-    $out = & $cand -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
-    if ($LASTEXITCODE -eq 0 -and $out) { $pyExe = $cand; $pyVersion = ("$out").Trim(); break }
-}
-if (-not $pyExe) {
-    Write-Host "   python not found, trying to install it with winget ..." -ForegroundColor Yellow
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-        & winget install --id Python.Python.3.12 -e --silent `
-            --accept-source-agreements --accept-package-agreements
-        $machine = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
-        $user = [System.Environment]::GetEnvironmentVariable("Path", "User")
-        $env:Path = "$machine;$user"
-        foreach ($cand in @("python", "python3", "py")) {
-            if (-not (Get-Command $cand -ErrorAction SilentlyContinue)) { continue }
-            $out = & $cand -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $out) {
-                $pyExe = $cand
-                $pyVersion = ("$out").Trim()
-                break
-            }
-        }
+# uv is the preferred toolchain: it provisions its own Python, so a system-wide
+# python install is NOT required. Check uv first, then fall back to python.
+$uvExe = Get-Command uv -ErrorAction SilentlyContinue
+if (-not $uvExe) {
+    Write-Host "   uv not found, trying to install it ..." -ForegroundColor Yellow
+    try {
+        Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
+    } catch {
+        Write-Host "   uv install script failed" -ForegroundColor Yellow
     }
+    $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
+    $uvExe = Get-Command uv -ErrorAction SilentlyContinue
 }
-if (-not $pyExe) {
-    Fail @"
-no runnable python found. Do one of these, then run this script again:
-  1. winget install --id Python.Python.3.12 -e
-  2. or download from https://www.python.org/downloads/ (tick 'Add python.exe to PATH')
-  3. if 'python' opens the Microsoft Store, turn off the alias:
-     Settings -> Apps -> Advanced app settings -> App execution aliases -> disable python.exe
+if ($uvExe) {
+    Write-Host "   uv $((& uv --version))"
+    Write-Host "   ensuring a Python 3.12 toolchain (uv manages it, no system python needed)"
+    & uv python install 3.12 2>$null | Out-Null
+} else {
+    # No uv: fall back to a real system python (a Store stub prints nothing).
+    $pyExe = $null
+    $pyVersion = ""
+    foreach ($cand in @("python", "python3", "py")) {
+        if (-not (Get-Command $cand -ErrorAction SilentlyContinue)) { continue }
+        $out = & $cand -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) { $pyExe = $cand; $pyVersion = ("$out").Trim(); break }
+    }
+    if (-not $pyExe) {
+        Fail @"
+neither uv nor a runnable python was found. Install uv (recommended):
+    powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+then reopen the terminal and run this script again.
 "@
+    }
+    Write-Host "   Python $pyVersion ($pyExe); uv missing, will fall back to python"
 }
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { Fail "uv not found" }
-Write-Host "   Python $pyVersion ($pyExe)"
+
+$buildPython = if ($uvExe) { @("uv", "run", "python") } else { @("python") }
 
 Write-Host "== [2/4] uv sync --all-groups" -ForegroundColor Cyan
-& uv sync --all-groups
-if ($LASTEXITCODE -ne 0) { Fail "uv sync failed" }
+if ($uvExe) {
+    & uv sync --all-groups
+    if ($LASTEXITCODE -ne 0) { Fail "uv sync failed" }
+} else {
+    Write-Host "   uv missing: assuming python dependencies are already installed"
+}
 
 $existing = Join-Path $Root "dist\coglink-client.exe"
 if ($SkipBuild -and (Test-Path $existing)) {
     Write-Host "== [3/4] -SkipBuild: reusing dist\coglink-client.exe" -ForegroundColor Cyan
     $env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
-    & uv run python tools/build.py --only client --assemble-only
+    & $buildPython tools/build.py --only client --assemble-only
     if ($LASTEXITCODE -ne 0) { Fail "assemble failed" }
 } else {
     Write-Host "== [3/4] Building coglink-client.exe (3-6 minutes)" -ForegroundColor Cyan
     $env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
-    & uv run python tools/build.py --only client
+    & $buildPython tools/build.py --only client
     if ($LASTEXITCODE -ne 0) { Fail "build.py failed" }
 }
 
