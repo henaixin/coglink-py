@@ -40,7 +40,32 @@ foreach ($cand in @("python", "python3", "py")) {
     }
 }
 if (-not $pyExe) {
-    Fail "no runnable python found (a Windows Store stub may shadow it). Install Python 3.12 with 'Add python.exe to PATH'."
+    Write-Host "   python not found, trying to install it with winget ..." -ForegroundColor Yellow
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        & winget install --id Python.Python.3.12 -e --silent `
+            --accept-source-agreements --accept-package-agreements
+        $machine = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+        $user = [System.Environment]::GetEnvironmentVariable("Path", "User")
+        $env:Path = "$machine;$user"
+        foreach ($cand in @("python", "python3", "py")) {
+            if (-not (Get-Command $cand -ErrorAction SilentlyContinue)) { continue }
+            $out = & $cand -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $out) {
+                $pyExe = $cand
+                $pyVersion = ("$out").Trim()
+                break
+            }
+        }
+    }
+}
+if (-not $pyExe) {
+    Fail @"
+no runnable python found. Do one of these, then run this script again:
+  1. winget install --id Python.Python.3.12 -e
+  2. or download from https://www.python.org/downloads/ (tick 'Add python.exe to PATH')
+  3. if 'python' opens the Microsoft Store, turn off the alias:
+     Settings -> Apps -> Advanced app settings -> App execution aliases -> disable python.exe
+"@
 }
 Write-Host "   Python $pyVersion ($pyExe)"
 if ($pyVersion -ne "3.12") { Write-Host "   WARNING: verified on 3.12 only." -ForegroundColor Yellow }
