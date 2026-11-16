@@ -13,7 +13,7 @@ center:
   reconnect_max_ms: 60000
   register_timeout_seconds: 60
 
-# 没有 credentials 段：设备码与连接密码由首启 enroll 写入 <state_dir>/device.json，
+# 没有 credentials 段：设备码与设备本地密码由首启 enroll 写入 <state_dir>/device.json，
 # 不从配置读取。配置里出现 device_id / device_secret / secret_ref 即启动失败——
 # 否则「只生成一次」会被手工覆盖破坏，也会让明文散落在配置文件里。
 
