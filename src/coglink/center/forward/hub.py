@@ -265,7 +265,9 @@ class ForwardHub:
             PendingConnect(
                 conn_id=message.conn_id,
                 owner=principal.entity_id,
-                device_id=message.device_id,
+                # 存**解析后的** entity_id：后续任务下发要用它查 edge 连接，
+                # 存设备码会让 `has_role_connection` 查不到 → 假掉线。
+                device_id=resolved_id,
                 client_ws=socket,
                 request_id=request_id,
                 created_at=utc_now(),
@@ -277,7 +279,7 @@ class ForwardHub:
                 "type": WsMessageType.CONNECT_REQUEST,
                 "request_id": request_id,
                 "conn_id": message.conn_id,
-                "device_id": message.device_id,
+                "device_id": resolved_id,
                 "password": message.password.get_secret_value(),
                 "purpose": message.purpose,
             }
