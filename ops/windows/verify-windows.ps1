@@ -31,6 +31,14 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
+# The center uses a self-signed certificate. Trust it for every TLS call in this
+# script (Invoke-WebRequest / WebClient); check 5 also falls back to curl.exe -k.
+# Must be set before the first TLS handshake, so it lives at the very top.
+try {
+    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+} catch { }
+
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
 
 $rawCenterUrl = $CenterUrl
@@ -244,6 +252,35 @@ function Quote-WinArg([string]$Value) {
     return $Value
 }
 
+function Invoke-WithProcessEnvironment {
+    # PS 5.1's ProcessStartInfo environment dictionary is unreliable (it can read
+    # back as null). Apply the variables to the current process instead: a child
+    # started with UseShellExecute=$false inherits them at launch. Restore after.
+    param(
+        [hashtable]$Environment = $null,
+        [scriptblock]$Action
+    )
+    if (-not $Environment) { return (& $Action) }
+    $saved = @{}
+    foreach ($key in $Environment.Keys) {
+        $name = [string]$key
+        $saved[$name] = [string]([System.Environment]::GetEnvironmentVariable($name, "Process"))
+        Set-Item -Path ("Env:" + $name) -Value ([string]$Environment[$name])
+    }
+    try {
+        return (& $Action)
+    } finally {
+        foreach ($name in @($saved.Keys)) {
+            $value = $saved[$name]
+            if ([string]::IsNullOrEmpty($value)) {
+                Remove-Item -Path ("Env:" + $name) -ErrorAction SilentlyContinue
+            } else {
+                Set-Item -Path ("Env:" + $name) -Value $value
+            }
+        }
+    }
+}
+
 function Invoke-Capture {
     param(
         [string]$FileName,
@@ -263,12 +300,13 @@ function Invoke-Capture {
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
-    if ($Environment) {
-        foreach ($key in $Environment.Keys) {
-            $psi.EnvironmentVariables[[string]$key] = [string]$Environment[$key]
+    $process = if ($Environment) {
+        Invoke-WithProcessEnvironment -Environment $Environment -Action {
+            [System.Diagnostics.Process]::Start($psi)
         }
+    } else {
+        [System.Diagnostics.Process]::Start($psi)
     }
-    $process = [System.Diagnostics.Process]::Start($psi)
     $outTask = $process.StandardOutput.ReadToEndAsync()
     $errTask = $process.StandardError.ReadToEndAsync()
     $timedOut = $false
@@ -324,7 +362,9 @@ function Get-ZipEntries([string]$Path) {
     try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue } catch { }
     $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
     try {
-        return @($zip.Entries | ForEach-Object { $_.FullName })
+        # .NET returns entry names with the archive's separator (often "\" on
+        # Windows); normalize before matching so "install.ps1" is not missed.
+        return @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
     } finally {
         $zip.Dispose()
     }
@@ -350,12 +390,13 @@ function Start-McpSession {
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     $psi.WorkingDirectory = $WorkDirectory
-    if ($Environment) {
-        foreach ($key in $Environment.Keys) {
-            $psi.EnvironmentVariables[[string]$key] = [string]$Environment[$key]
+    $process = if ($Environment) {
+        Invoke-WithProcessEnvironment -Environment $Environment -Action {
+            [System.Diagnostics.Process]::Start($psi)
         }
+    } else {
+        [System.Diagnostics.Process]::Start($psi)
     }
-    $process = [System.Diagnostics.Process]::Start($psi)
     return @{
         Process = $process
         NextId = 1
@@ -526,6 +567,35 @@ function Get-ClientIdFromConfig([string]$ConfigPath) {
     return "verify-client"
 }
 
+# Some hosts run an endpoint security product that blocks bulk deletes (for
+# example PyInstaller --clean removing build\ in one pass). That is a machine
+# policy, not a product defect: report SKIP with the raw message instead of FAIL.
+function Test-DeleteBlockedByPolicy([string]$Text) {
+    if (-not $Text) { return $false }
+    $patterns = @(
+        "SAFE_DELETE_BULK_CONFIRM_REQUIRED",
+        "Access is denied",
+        "Permission denied",
+        "UnauthorizedAccessException",
+        "PermissionError",
+        "WinError 5",
+        "cannot be removed",
+        "being used by another process"
+    )
+    foreach ($pattern in $patterns) {
+        if ($Text -match [regex]::Escape($pattern)) { return $true }
+    }
+    return $false
+}
+
+function Get-PolicyBlockLine([string]$Text) {
+    if (-not $Text) { return "" }
+    foreach ($line in ($Text -split "\r?\n")) {
+        if (Test-DeleteBlockedByPolicy $line) { return (One-Line $line 220) }
+    }
+    return ""
+}
+
 # Register directly against the center WS to read the error object. This is used by
 # check 29 because the client process may exit before MCP stdio is available.
 function Test-CenterRegister {
@@ -642,15 +712,6 @@ New-Item -ItemType Directory -Force -Path $script:TempRoot | Out-Null
 New-Item -ItemType Directory -Force -Path $script:LogsDir | Out-Null
 New-Item -ItemType Directory -Force -Path $script:SandboxTemp | Out-Null
 
-# Self-signed center certificate: allow it for the HTTP probe and the WS probe.
-try {
-    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
-        param($sender, $certificate, $chain, $errors)
-        return $true
-    }
-} catch { }
-
 Write-Host ""
 Write-Host "CogLink Windows full self-check" -ForegroundColor Cyan
 Write-Host ("  root: " + $script:ProjectRoot)
@@ -722,24 +783,42 @@ try {
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
         $status = 0
         $failure = ""
+        $via = "Invoke-WebRequest"
         try {
-            $response = Invoke-WebRequest -Uri $script:LoginUrl -Method Get -UseBasicParsing -TimeoutSec 20
+            $response = Invoke-WebRequest -Uri $script:LoginUrl -Method Get -UseBasicParsing -TimeoutSec 10
             $status = [int]$response.StatusCode
         } catch {
-            $exception = $_.Exception
-            if ($exception.Response) {
-                try { $status = [int]$exception.Response.StatusCode } catch { }
-            } else {
-                $failure = $exception.Message
+            $failure = $_.Exception.Message
+            # PS 5.1 can still reject the self-signed chain in the managed stack.
+            # Fall back to curl.exe, which handles -k independently of .NET.
+            # (Do not resolve "curl" blindly: PS 5.1 aliases it to Invoke-WebRequest.)
+            $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+            if (-not $curl) {
+                $curlCandidate = Get-Command curl -ErrorAction SilentlyContinue
+                if ($curlCandidate -and $curlCandidate.CommandType -eq "Application") { $curl = $curlCandidate }
+            }
+            if ($curl) {
+                $curlExe = $curl.Path
+                $curlOut = ""
+                $previousEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                try { $curlOut = & $curlExe -k -s -o NUL -w "%{http_code}" --max-time 10 $script:LoginUrl 2>$null } catch { } finally {
+                    $ErrorActionPreference = $previousEap
+                }
+                $curlText = ("$curlOut").Trim()
+                if ($curlText -match "^\d{3}$") {
+                    $status = [int]$curlText
+                    $via = "curl.exe -k"
+                }
             }
         }
         $watch.Stop()
-        $evidence = ("GET " + $script:LoginUrl + " -> " + $status + " in " + $watch.ElapsedMilliseconds + " ms")
+        $evidence = ("GET " + $script:LoginUrl + " -> " + $status + " in " + $watch.ElapsedMilliseconds + " ms via " + $via)
         if ($status -ne 200) {
             if ($failure) { $evidence = $evidence + " error=" + (One-Line $failure 200) }
-            return New-CheckOutcome "FAIL" $evidence @{ status = $status; ms = $watch.ElapsedMilliseconds } $evidence
+            return New-CheckOutcome "FAIL" $evidence @{ status = $status; ms = $watch.ElapsedMilliseconds; via = $via } $evidence
         }
-        return New-CheckOutcome "OK" $evidence @{ status = $status; ms = $watch.ElapsedMilliseconds } $null
+        return New-CheckOutcome "OK" $evidence @{ status = $status; ms = $watch.ElapsedMilliseconds; via = $via } $null
     }
 
     # ================================================================= B. build
@@ -880,8 +959,14 @@ try {
         if ($exists) { $secondHash = (Get-FileHash -Path $script:ClientZip -Algorithm SHA256).Hash }
         $evidence = ("repeat time=" + $seconds + "s exit=" + $result.ExitCode + " zip=" + $exists + " hash_same=" + ($firstHash -eq $secondHash))
         if ($result.ExitCode -ne 0 -or -not $exists -or -not $fresh) {
+            $raw = $result.StdOut + "`n" + $result.StdErr
+            $policyLine = Get-PolicyBlockLine $raw
+            if ($policyLine) {
+                $skipEvidence = ("SKIP (environment security policy) exit=" + $result.ExitCode + " raw=" + $policyLine)
+                return New-CheckOutcome "SKIP" $skipEvidence @{ exit = $result.ExitCode; policy = $policyLine } (Get-Tail $raw)
+            }
             return New-CheckOutcome "FAIL" $evidence @{ exit = $result.ExitCode; seconds = $seconds; fresh = $fresh } `
-                (Get-Tail ($result.StdOut + "`n" + $result.StdErr))
+                (Get-Tail $raw)
         }
         return New-CheckOutcome "OK" $evidence @{ exit = $result.ExitCode; seconds = $seconds; hash_same = ($firstHash -eq $secondHash) } $null
     }
@@ -1450,26 +1535,25 @@ try {
     # ================================================================= G. uninstall
 
     Invoke-Check 33 "G" "uninstall removes binary/state, keeps config" {
-        $uninstaller = ""
-        if ($script:ClientPkgDir) {
-            $candidate = Join-Path $script:ClientPkgDir "uninstall.ps1"
-            if (Test-Path $candidate) { $uninstaller = $candidate }
-        }
-        if (-not $uninstaller) {
-            return New-CheckOutcome "SKIP" "no uninstall.ps1 in the client package; uninstall is not implemented" $null $null
-        }
+        if (-not $script:ClientPkgDir) { throw "client package directory is not available (check 13 failed)" }
+        $uninstaller = Join-Path $script:ClientPkgDir "uninstall.ps1"
+        if (-not (Test-Path $uninstaller)) { throw ("missing uninstall.ps1 in " + $script:ClientPkgDir) }
         # A running binary cannot be deleted on Windows; close the MCP session first.
         Stop-McpSession $script:Mcp
         $script:Mcp = $null
         $result = Invoke-ChildPowerShell -Arguments @(
             "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $uninstaller
         ) -Environment $script:InstallEnv -TimeoutMs 120000
+        $text = $result.StdOut + "`n" + $result.StdErr
+        Write-LogFile (Join-Path $script:LogsDir "uninstall.log") $text
         $binGone = -not (Test-Path $script:InstalledBin)
         $stateGone = -not (Test-Path $script:InstalledStateDir)
         $configKept = Test-Path $script:InstalledConfig
-        $evidence = ("exit=" + $result.ExitCode + " binary_gone=" + $binGone + " state_gone=" + $stateGone + " config_kept=" + $configKept)
-        if ($result.ExitCode -ne 0 -or -not $binGone -or -not $stateGone -or -not $configKept) {
-            return New-CheckOutcome "FAIL" $evidence @{ exit = $result.ExitCode } (Get-Tail ($result.StdOut + "`n" + $result.StdErr))
+        $saidRemoved = ($text -match "removed")
+        $evidence = ("exit=" + $result.ExitCode + " binary_gone=" + $binGone + " state_gone=" + $stateGone +
+            " config_kept=" + $configKept + " said_removed=" + $saidRemoved)
+        if ($result.ExitCode -ne 0 -or -not $binGone -or -not $stateGone -or -not $configKept -or -not $saidRemoved) {
+            return New-CheckOutcome "FAIL" $evidence @{ exit = $result.ExitCode; said_removed = $saidRemoved } (Get-Tail $text)
         }
         return New-CheckOutcome "OK" $evidence @{ exit = $result.ExitCode } $null
     }

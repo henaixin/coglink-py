@@ -167,15 +167,16 @@ Set-Content -Path (Join-Path $pkg "try-client.cmd") -Value $tryScript -Encoding 
 $agentDoc = Join-Path $Root "AGENT-INSTALL.md"
 if (Test-Path $agentDoc) { Copy-Item $agentDoc (Join-Path $pkg "AGENT-INSTALL.md") }
 
-# ---- install entrypoints: install.sh / install.ps1 (ASCII only) -------------
+# ---- install entrypoints: install.sh / install.ps1 / uninstall.* (ASCII only) -
 # Generated at package time so the packaged installer always carries this
-# build's version. Both scripts implement the same steps; keep them in sync:
+# build's version. All scripts implement the same steps; keep them in sync:
 #   read %USERPROFILE%\.coglink-client\install.json -> fresh | uptodate | upgrade
 #   binary  -> %LOCALAPPDATA%\CogLink\client\coglink-client.exe
 #   config  -> %USERPROFILE%\.config\coglink\client.yaml  (kept unless -ForceConfig)
 #   skills  -> %USERPROFILE%\.claude\skills\<name>\        (overwrites, -SkillsDir to move)
 #   state   -> %USERPROFILE%\.coglink-client\install.json
 #   check   -> coglink-client.exe doctor (last line = result)
+#   uninstall -> remove the install dir and state dir; keep the config unless -Purge
 $installSh = @'
 #!/usr/bin/env bash
 # CogLink Client installer / upgrader.
@@ -564,6 +565,95 @@ exit 0
 '@
 $installPs1 = $installPs1.Replace("__PKG_VERSION__", $Version)
 Set-Content -Path (Join-Path $pkg "install.ps1") -Value $installPs1 -Encoding ASCII
+
+$uninstallPs1 = @'
+# CogLink Client uninstaller (Windows).
+#
+# Usage:
+#   powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 [-Purge]
+#
+# Steps:
+#   1. remove %LOCALAPPDATA%\CogLink\client (binary + install dir)
+#   2. remove %USERPROFILE%\.coglink-client (install.json + client state)
+#   3. keep %USERPROFILE%\.config\coglink\client.yaml unless -Purge is given
+#   4. print every path it removed or kept
+#
+# -Purge also deletes the config so a later install reports mode=fresh again.
+# Exit code: 0 on success; non-zero on failure (raw error goes to stderr).
+# ASCII only on purpose: Windows PowerShell 5.1 reads .ps1 as ANSI without a BOM.
+
+[CmdletBinding()]
+param(
+    [switch]$Purge
+)
+
+$ErrorActionPreference = "Stop"
+
+function Fail($message) {
+    [Console]::Error.WriteLine("uninstall: $message")
+    exit 1
+}
+
+$userProfile = $env:USERPROFILE
+if (-not $userProfile) { $userProfile = [Environment]::GetFolderPath("UserProfile") }
+if (-not $userProfile) { Fail "USERPROFILE is not set" }
+$localAppData = $env:LOCALAPPDATA
+if (-not $localAppData) { $localAppData = Join-Path $userProfile "AppData\Local" }
+
+$libDir = Join-Path $localAppData "CogLink\client"
+$stateDir = Join-Path $userProfile ".coglink-client"
+$configDir = Join-Path $userProfile ".config\coglink"
+$configPath = Join-Path $configDir "client.yaml"
+
+function Show-Path($path) {
+    if ($path.StartsWith($userProfile, [StringComparison]::OrdinalIgnoreCase)) {
+        return "~" + $path.Substring($userProfile.Length)
+    }
+    return $path
+}
+
+function Write-Line($label, $value) {
+    Write-Output ("  {0,-8}: {1}" -f $label, $value)
+}
+
+Write-Output ("CogLink Client uninstall (purge=" + [string]$Purge + ")")
+
+if (Test-Path $libDir) {
+    Remove-Item -Recurse -Force -Path $libDir
+    Write-Line "removed" ("install dir " + (Show-Path $libDir))
+} else {
+    Write-Line "removed" ("install dir " + (Show-Path $libDir) + " (not found)")
+}
+
+if (Test-Path $stateDir) {
+    Remove-Item -Recurse -Force -Path $stateDir
+    Write-Line "removed" ("state dir " + (Show-Path $stateDir) + " (includes install.json)")
+} else {
+    Write-Line "removed" ("state dir " + (Show-Path $stateDir) + " (not found)")
+}
+
+if ($Purge) {
+    if (Test-Path $configPath) {
+        Remove-Item -Force -Path $configPath
+        Write-Line "removed" ("config " + (Show-Path $configPath))
+    } else {
+        Write-Line "removed" ("config " + (Show-Path $configPath) + " (not found)")
+    }
+    if ((Test-Path $configDir) -and -not (Get-ChildItem -Path $configDir -Force)) {
+        Remove-Item -Force -Path $configDir
+    }
+} else {
+    if (Test-Path $configPath) {
+        Write-Line "kept" ("config " + (Show-Path $configPath) + " (use -Purge to remove)")
+    } else {
+        Write-Line "kept" ("config " + (Show-Path $configPath) + " (not found)")
+    }
+}
+
+Write-Line "status" "OK"
+exit 0
+'@
+Set-Content -Path (Join-Path $pkg "uninstall.ps1") -Value $uninstallPs1 -Encoding ASCII
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $outZip = Join-Path $Root "dist\CogLink-Client-$Version-windows-x86_64.zip"
