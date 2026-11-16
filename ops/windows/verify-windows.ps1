@@ -253,6 +253,16 @@ function New-CheckOutcome {
     }
 }
 
+# Render an ordered evidence map as a single "key=value" line so every field
+# survives into the report even when the check fails early.
+function Format-Evidence([System.Collections.IDictionary]$Fields) {
+    $parts = New-Object System.Collections.ArrayList
+    foreach ($key in @($Fields.Keys)) {
+        $parts.Add("[" + $key + "=" + [string]$Fields[$key] + "]") | Out-Null
+    }
+    return ($parts -join " ")
+}
+
 function Add-CheckResult {
     param(
         [int]$Id,
@@ -1665,14 +1675,28 @@ try {
     # ================================================================= G. uninstall
 
     Invoke-Check 33 "G" "uninstall removes binary/state, keeps config" {
-        $steps = New-Object System.Collections.ArrayList
+        # Every evidence field is initialised up front so both the assertion and
+        # the exception path still carry the complete set into the report.
+        $ev = [ordered]@{
+            before_binary_exists = "n/a"
+            before_state_exists  = "n/a"
+            before_config_exists = "n/a"
+            install_exit_code    = "n/a"
+            uninstall_exit_code  = "n/a"
+            after_binary_exists  = "n/a"
+            after_state_exists   = "n/a"
+            after_config_exists  = "n/a"
+            uninstall_stdout     = "n/a"
+            uninstall_stderr     = "n/a"
+        }
+        $outFile = Join-Path $script:TempRoot "uninstall-stdout.txt"
+        $errFile = Join-Path $script:TempRoot "uninstall-stderr.txt"
         try {
             # A running binary cannot be replaced or deleted on Windows. Check 20
             # left an MCP session running from the installed binary, so close it
             # before installing or uninstalling.
             Stop-McpSession $script:Mcp
             $script:Mcp = $null
-            $steps.Add("mcp_closed") | Out-Null
 
             # This check is self-contained: if check 13 did not leave a package
             # directory behind, extract the product zip again here.
@@ -1690,70 +1714,97 @@ try {
                     $script:ClientPkgDir = $dirs[0].FullName
                 }
             }
-            $steps.Add("pkg=" + $script:ClientPkgDir) | Out-Null
 
             # Step 1: install. Idempotent; it guarantees the artifacts this check
             # is about exist regardless of how the earlier checks ended.
             $install = Invoke-Installer
             $installText = Convert-ChildOutput ($install.StdOut + "`n" + $install.StdErr)
             Write-LogFile (Join-Path $script:LogsDir "uninstall-0-install.log") $installText
-            $steps.Add("install_exit=" + $install.ExitCode) | Out-Null
+            $ev.install_exit_code = $install.ExitCode
             if ($install.ExitCode -ne 0) {
                 throw ("install.ps1 exited " + $install.ExitCode + ": " + (One-Line $installText 300))
             }
 
             # Step 2: record the pre-uninstall state.
-            $binPath = $script:InstalledBin
+            $binDir = Split-Path -Parent $script:InstalledBin
             $stateDir = $script:InstalledStateDir
             $stateFile = $script:InstalledState
             $configPath = $script:InstalledConfig
-            $binBefore = Test-Path $binPath
-            $stateFileBefore = Test-Path $stateFile
+            $binBefore = Test-Path $binDir
             $stateDirBefore = Test-Path $stateDir
+            $stateFileBefore = Test-Path $stateFile
             $configBefore = Test-Path $configPath
-            $steps.Add("before bin=" + $binBefore + " state_dir=" + $stateDirBefore +
-                " install.json=" + $stateFileBefore + " config=" + $configBefore) | Out-Null
-            if (-not ($binBefore -and $stateFileBefore -and $stateDirBefore -and $configBefore)) {
-                throw ("precondition not met: bin=" + $binBefore + " state_dir=" + $stateDirBefore +
+            $ev.before_binary_exists = $binBefore
+            $ev.before_state_exists = ($stateDirBefore -and $stateFileBefore)
+            $ev.before_config_exists = $configBefore
+            if (-not ($binBefore -and $stateDirBefore -and $stateFileBefore -and $configBefore)) {
+                throw ("precondition not met: bin_dir=" + $binBefore + " state_dir=" + $stateDirBefore +
                     " install.json=" + $stateFileBefore + " config=" + $configBefore)
             }
 
-            # Step 3: run the uninstaller shipped inside the product package.
+            # Step 3: run the uninstaller with fully isolated streams. A pipe is
+            # shared with the parent console and can be polluted by earlier checks,
+            # so redirect both streams to temp files and read them back after exit.
             $uninstaller = Join-Path $script:ClientPkgDir "uninstall.ps1"
             if (-not (Test-Path $uninstaller)) { throw ("missing uninstall.ps1 in " + $script:ClientPkgDir) }
-            $result = Invoke-ChildPowerShell -Arguments @(
-                "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $uninstaller
-            ) -Environment $script:InstallEnv -TimeoutMs 120000
-            $text = Convert-ChildOutput ($result.StdOut + "`n" + $result.StdErr)
-            Write-LogFile (Join-Path $script:LogsDir "uninstall.log") $text
-            $steps.Add("uninstall_exit=" + $result.ExitCode + " said_removed=" + ($text -match "removed") +
-                " out=" + (One-Line $text 200)) | Out-Null
-            if ($result.ExitCode -ne 0) {
-                throw ("uninstall.ps1 exited " + $result.ExitCode + ": " + (One-Line $text 300))
+            Remove-Item -Force $outFile -ErrorAction SilentlyContinue
+            Remove-Item -Force $errFile -ErrorAction SilentlyContinue
+            $psExe = (Get-Command powershell.exe -ErrorAction Stop).Path
+            $argLine = (@(
+                "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Quote-WinArg $uninstaller)
+            ) -join " ")
+            $proc = Invoke-WithProcessEnvironment -Environment $script:InstallEnv -Action {
+                Start-Process -FilePath $psExe -ArgumentList $argLine `
+                    -WorkingDirectory $script:ProjectRoot `
+                    -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
+                    -NoNewWindow -Wait -PassThru
             }
+            $uninstallExit = $proc.ExitCode
+            $stdoutText = ""
+            $stderrText = ""
+            if (Test-Path $outFile) {
+                $stdoutText = Convert-ChildOutput (Convert-ChildOutputBytes ([System.IO.File]::ReadAllBytes($outFile)))
+            }
+            if (Test-Path $errFile) {
+                $stderrText = Convert-ChildOutput (Convert-ChildOutputBytes ([System.IO.File]::ReadAllBytes($errFile)))
+            }
+            $logText = "exit_code=" + $uninstallExit + "`n--- stdout ---`n" + $stdoutText +
+                "`n--- stderr ---`n" + $stderrText
+            Write-LogFile (Join-Path $script:LogsDir "uninstall.log") $logText
+            $ev.uninstall_exit_code = $uninstallExit
+            $stdoutOne = ($stdoutText -replace "\s+", " ").Trim()
+            if ($stdoutOne.Length -gt 300) { $stdoutOne = $stdoutOne.Substring(0, 300) }
+            if (-not $stdoutOne) { $stdoutOne = "n/a" }
+            $ev.uninstall_stdout = $stdoutOne
+            $stderrOne = ($stderrText -replace "\s+", " ").Trim()
+            if ($stderrOne.Length -gt 300) { $stderrOne = $stderrOne.Substring(0, 300) }
+            if (-not $stderrOne) { $stderrOne = "n/a" }
+            $ev.uninstall_stderr = $stderrOne
 
-            # Step 4: assert the post-conditions.
-            $binGone = -not (Test-Path $binPath)
-            $stateDirGone = -not (Test-Path $stateDir)
-            $configKept = Test-Path $configPath
-            $steps.Add("after bin_gone=" + $binGone + " state_dir_gone=" + $stateDirGone +
-                " config_kept=" + $configKept) | Out-Null
-            if (-not $binGone) { throw ("binary still present: " + $binPath) }
-            if (-not $stateDirGone) { throw ("state dir still present: " + $stateDir) }
-            if (-not $configKept) { throw ("config was removed: " + $configPath) }
-
-            return New-CheckOutcome "OK" ($steps -join " | ") @{
-                install_exit = $install.ExitCode
-                uninstall_exit = $result.ExitCode
-                binary_gone = $binGone
-                state_dir_gone = $stateDirGone
-                config_kept = $configKept
-            } $null
+            # Step 4: assert the post-conditions. Collect every violation so the
+            # evidence shows all of them, not only the first one.
+            $binAfter = Test-Path $binDir
+            $stateDirAfter = Test-Path $stateDir
+            $configAfter = Test-Path $configPath
+            $ev.after_binary_exists = $binAfter
+            $ev.after_state_exists = $stateDirAfter
+            $ev.after_config_exists = $configAfter
+            $problems = New-Object System.Collections.ArrayList
+            if ($uninstallExit -ne 0) { $problems.Add("uninstall exit code " + $uninstallExit) | Out-Null }
+            if ($binAfter) { $problems.Add("binary dir still present: " + $binDir) | Out-Null }
+            if ($stateDirAfter) { $problems.Add("state dir still present: " + $stateDir) | Out-Null }
+            if (-not $configAfter) { $problems.Add("config was removed: " + $configPath) | Out-Null }
+            $evidenceLine = Format-Evidence $ev
+            if ($problems.Count -gt 0) {
+                return New-CheckOutcome "FAIL" $evidenceLine $ev ($problems -join "; ")
+            }
+            return New-CheckOutcome "OK" $evidenceLine $ev $null
         } catch {
-            $reason = $_.Exception.Message
-            $steps.Add("FAIL " + $reason) | Out-Null
-            return New-CheckOutcome "FAIL" ($steps -join " | ") @{ steps = @($steps); reason = $reason } `
-                (Format-RawException $_)
+            $ev.exception = $_.Exception.Message
+            return New-CheckOutcome "FAIL" (Format-Evidence $ev) $ev (Format-RawException $_)
+        } finally {
+            try { Remove-Item -Force $outFile -ErrorAction SilentlyContinue } catch { }
+            try { Remove-Item -Force $errFile -ErrorAction SilentlyContinue } catch { }
         }
     }
 } finally {
