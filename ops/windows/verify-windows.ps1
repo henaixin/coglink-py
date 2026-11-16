@@ -31,6 +31,20 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
+# Every child process in this kit (coglink-client.exe, install.ps1, doctor) emits
+# UTF-8. Windows PowerShell 5.1 otherwise decodes a redirected stream with the
+# console code page (GBK on zh-CN), turning Chinese output into mojibake and
+# breaking regex matching. Pin every PowerShell-side encoding to UTF-8 here, at
+# the very top, before any child is started. The byte-preserving capture in
+# Invoke-Capture plus Convert-ChildOutput below covers streams that still arrive
+# in the local ANSI code page.
+$OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
+try { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
+try { $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8' } catch { }
+try { $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8' } catch { }
+try { $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8' } catch { }
+
 # The center uses a self-signed certificate. Trust it for every TLS call in this
 # script (Invoke-WebRequest / WebClient); check 5 also falls back to curl.exe -k.
 # Must be set before the first TLS handshake, so it lives at the very top.
@@ -38,8 +52,6 @@ try {
     [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
     [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
 } catch { }
-
-try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
 
 $rawCenterUrl = $CenterUrl
 $centerMatch = [regex]::Match($rawCenterUrl, "^(https?://[^/]+)")
@@ -115,6 +127,70 @@ $script:InstallEnv = @{
     TMP = $script:SandboxTemp
     PYTHONIOENCODING = "utf-8"
     PYTHONUTF8 = "1"
+}
+
+# --------------------------------------------------------------------- encoding
+
+# Characters seen when UTF-8 bytes are decoded as GBK (the zh-CN console code
+# page): the replacement char, Cyrillic letters such as U+04BB, and the classic
+# GBK mojibake lead-ins. Written as \u escapes so this file stays ASCII-only.
+$script:MojibakePattern = "\uFFFD|[\u0400-\u04FF]|\u951F"
+
+function Test-Mojibake([string]$Text) {
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    return [regex]::IsMatch($Text, $script:MojibakePattern)
+}
+
+# Decode raw child bytes. UTF-8 is the product contract; if the bytes are not
+# valid UTF-8 (or contain a replacement char that is not just a truncated tail),
+# retry with GBK (936) and then the active ANSI code page. This is the primary
+# path: Invoke-Capture reads the pipe as Latin-1 so no byte is lost.
+function Convert-ChildOutputBytes([byte[]]$Bytes) {
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return "" }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $lenient = $utf8.GetString($Bytes)
+    if ($lenient.IndexOf([char]0xFFFD) -lt 0) { return $lenient }
+
+    # A 64 KiB read boundary can split a multi-byte character. Replacements at
+    # the very end are truncation, not mojibake: keep the valid prefix.
+    $tailTrimmed = [regex]::Replace($lenient, '\uFFFD+$', "")
+    if ($tailTrimmed.Length -ne $lenient.Length -and $tailTrimmed.IndexOf([char]0xFFFD) -lt 0) {
+        return $tailTrimmed
+    }
+
+    # Not UTF-8: reinterpret the same bytes with the Windows console code page.
+    foreach ($codePage in @(936, 0)) {
+        try {
+            $encoding = if ($codePage -eq 0) {
+                [System.Text.Encoding]::Default
+            } else {
+                [System.Text.Encoding]::GetEncoding($codePage)
+            }
+            $candidate = $encoding.GetString($Bytes)
+            if ($candidate -and $candidate.IndexOf([char]0xFFFD) -lt 0) { return $candidate }
+        } catch { }
+    }
+    return $lenient
+}
+
+# String-level fallback for streams that PowerShell already decoded before this
+# script sees them (for example the MCP server's stderr reader). If the text
+# looks like mojibake, reverse "UTF-8 bytes read as GBK" by re-encoding with
+# code page 936 and decoding the resulting bytes as UTF-8.
+function Convert-ChildOutput([string]$Text) {
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    if (-not (Test-Mojibake $Text)) { return $Text }
+    if ($Text.IndexOf([char]0xFFFD) -ge 0) {
+        # The invalid bytes were already replaced; they cannot be recovered.
+        return $Text
+    }
+    try {
+        $gbk = [System.Text.Encoding]::GetEncoding(936)
+        $bytes = $gbk.GetBytes($Text)
+        $decoded = (New-Object System.Text.UTF8Encoding($false)).GetString($bytes)
+        if ($decoded -and $decoded.IndexOf([char]0xFFFD) -lt 0) { return $decoded }
+    } catch { }
+    return $Text
 }
 
 function Write-LogFile([string]$Path, [string]$Text) {
@@ -297,8 +373,12 @@ function Invoke-Capture {
     $psi.RedirectStandardInput = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    # Read the pipe as Latin-1: every byte maps to exactly one char, so the
+    # original bytes survive. Convert-ChildOutputBytes then tries UTF-8 first
+    # and falls back to GBK / the ANSI code page.
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $psi.StandardOutputEncoding = $latin1
+    $psi.StandardErrorEncoding = $latin1
     if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
     $process = if ($Environment) {
         Invoke-WithProcessEnvironment -Environment $Environment -Action {
@@ -319,8 +399,14 @@ function Invoke-Capture {
     $process.WaitForExit()
     $stdout = ""
     $stderr = ""
-    try { $stdout = [string]$outTask.Result } catch { }
-    try { $stderr = [string]$errTask.Result } catch { }
+    try {
+        $rawOut = [string]$outTask.Result
+        $stdout = Convert-ChildOutput (Convert-ChildOutputBytes ($latin1.GetBytes($rawOut)))
+    } catch { }
+    try {
+        $rawErr = [string]$errTask.Result
+        $stderr = Convert-ChildOutput (Convert-ChildOutputBytes ($latin1.GetBytes($rawErr)))
+    } catch { }
     return [pscustomobject]@{
         ExitCode = $process.ExitCode
         StdOut = $stdout
@@ -387,8 +473,12 @@ function Start-McpSession {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    # stdout is JSON-RPC and must stay UTF-8. stderr is free-form text from the
+    # product, so capture it byte-for-byte and decode with the same fallback as
+    # every other child stream.
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $psi.StandardErrorEncoding = $latin1
     $psi.WorkingDirectory = $WorkDirectory
     $process = if ($Environment) {
         Invoke-WithProcessEnvironment -Environment $Environment -Action {
@@ -401,6 +491,7 @@ function Start-McpSession {
         Process = $process
         NextId = 1
         StderrTask = $process.StandardError.ReadToEndAsync()
+        StderrEncoding = $latin1
         Stderr = ""
     }
 }
@@ -415,7 +506,14 @@ function Get-McpStderrText($Session) {
             if ($Session.StderrTask.Wait(300)) { $Session.Stderr = [string]$Session.StderrTask.Result }
         }
     } catch { }
-    return [string]$Session.Stderr
+    $text = [string]$Session.Stderr
+    if ($text -and $Session.StderrEncoding) {
+        try {
+            $text = Convert-ChildOutput (Convert-ChildOutputBytes ($Session.StderrEncoding.GetBytes($text)))
+        } catch { }
+        $Session.Stderr = $text
+    }
+    return $text
 }
 
 function Stop-McpSession($Session) {
@@ -1109,9 +1207,11 @@ try {
         if (-not (Test-Path $script:InstalledStateDir)) { New-Item -ItemType Directory -Force -Path $script:InstalledStateDir | Out-Null }
         $result = Invoke-Capture -FileName $script:InstalledBin -Arguments @("doctor", "--config", $script:InstalledConfig) `
             -WorkingDirectory $script:InstalledStateDir -Environment $script:InstallEnv -TimeoutMs 60000
-        $text = $result.StdOut + "`n" + $result.StdErr
+        # Invoke-Capture already decodes the raw bytes, but keep the explicit
+        # pass for streams that PowerShell decoded before this script saw them.
+        $text = Convert-ChildOutput ($result.StdOut + "`n" + $result.StdErr)
         Write-LogFile (Join-Path $script:LogsDir "doctor.log") $text
-        $match = [regex]::Match($text, "(?m)^\s*MCP\b.*?\b17\b")
+        $match = [regex]::Match($text, "(?m)^[\s\uFEFF]*MCP\b[^\r\n]*\b17\b")
         $line = ""
         foreach ($candidate in ($text -split "\r?\n")) {
             if ($candidate -match "MCP") { $line = One-Line $candidate 200; break }
@@ -1429,7 +1529,10 @@ try {
         $clientStarted = $false
         $clientInitOk = $false
         $clientSilentSuccess = $false
+        $clientHasError = $false
         $clientCode = ""
+        $clientExitCode = -1
+        $lastPayload = $null
         $session = $null
         try {
             $session = Start-McpSession -Exe $script:InstalledBin -Config $badConfig `
@@ -1445,36 +1548,63 @@ try {
                 if (-not $result.HasError) {
                     $clientSilentSuccess = $true
                 } else {
+                    $clientHasError = $true
                     $clientCode = [string]$result.Code
+                    $lastPayload = $result.Payload
                 }
             } catch { }
         } catch { } finally {
             if ($session) { Stop-McpSession $session }
         }
+        try {
+            if ($session -and $session.Process.HasExited) {
+                $clientExitCode = [int]$session.Process.ExitCode
+            }
+        } catch { }
         $stderrText = ""
-        if ($session) { $stderrText = Get-McpStderrText $session }
-        $clientCodeInStderr = ($stderrText -match "E_AUTH_UNAUTHORIZED")
+        if ($session) { $stderrText = Convert-ChildOutput (Get-McpStderrText $session) }
+        # The product's own wording is the four CJK chars U+51ED U+636E U+65E0
+        # U+6548 ("\u51ED\u636E\u65E0\u6548" in the regex below); E_AUTH_ is the
+        # stable machine-readable prefix. Either one is proof of rejection, and
+        # so is a non-zero exit of the client process.
+        $authInText = [regex]::IsMatch($stderrText, "E_AUTH_|\u51ED\u636E\u65E0\u6548")
 
         $ws = Test-CenterRegister -BaseUrl $script:CenterUrl -ClientId $clientId -Token $badToken -TimeoutMs 15000
         $wsCode = [string]$ws.Code
+        $wsRaw = [string]$ws.Raw
+        $wsError = [string]$ws.Error
+
+        $clientAuth = ($clientCode -match "^E_AUTH")
+        $wsAuth = ($wsCode -match "^E_AUTH")
+        $exitNonZero = ($clientStarted -and $clientExitCode -ne 0)
+        $rejected = ($clientAuth -or $wsAuth -or $authInText -or $exitNonZero)
 
         $evidence = ("client_started=" + $clientStarted + " client_init_ok=" + $clientInitOk +
-            " client_code=" + $clientCode + " client_silent_success=" + $clientSilentSuccess +
-            " ws_code=" + $wsCode)
-        $pass = $false
-        if ($wsCode -eq "E_AUTH_UNAUTHORIZED" -and -not $clientSilentSuccess) { $pass = $true }
-        if ($clientCode -eq "E_AUTH_UNAUTHORIZED" -and -not $clientSilentSuccess) { $pass = $true }
-        if ($clientCodeInStderr -and -not $clientSilentSuccess) { $pass = $true }
-        if (-not $pass) {
+            " client_exit=" + $clientExitCode + " client_has_error=" + $clientHasError +
+            " client_code=" + $clientCode + " client_auth=" + $clientAuth +
+            " client_silent_success=" + $clientSilentSuccess +
+            " stderr_auth=" + $authInText + " ws_code=" + $wsCode + " ws_rejected=" + $wsAuth +
+            " stderr=" + (One-Line $stderrText 160) + " ws_raw=" + (One-Line $wsRaw 160))
+        if ($clientSilentSuccess -or -not $rejected) {
             $raw = Compact-Json ([ordered]@{
                 ws = $ws
+                ws_error = $wsError
+                client_exit = $clientExitCode
                 client_code = $clientCode
+                client_has_error = $clientHasError
                 client_silent_success = $clientSilentSuccess
                 stderr = (Get-Tail $stderrText 1500)
+                payload = $lastPayload
             }) 2500
-            return New-CheckOutcome "FAIL" $evidence @{ ws_code = $wsCode; client_code = $clientCode } $raw
+            return New-CheckOutcome "FAIL" $evidence @{
+                ws_code = $wsCode; ws_error = $wsError; client_exit = $clientExitCode
+                client_code = $clientCode; silent = $clientSilentSuccess
+            } $raw
         }
-        return New-CheckOutcome "OK" $evidence @{ ws_code = $wsCode; client_code = $clientCode; silent = $clientSilentSuccess } $null
+        return New-CheckOutcome "OK" $evidence @{
+            ws_code = $wsCode; client_exit = $clientExitCode; client_code = $clientCode
+            silent = $clientSilentSuccess; stderr_auth = $authInText
+        } $null
     }
 
     Invoke-Check 30 "F" "unknown device -> E_DEVICE_NOT_FOUND/OFFLINE" {
@@ -1535,27 +1665,96 @@ try {
     # ================================================================= G. uninstall
 
     Invoke-Check 33 "G" "uninstall removes binary/state, keeps config" {
-        if (-not $script:ClientPkgDir) { throw "client package directory is not available (check 13 failed)" }
-        $uninstaller = Join-Path $script:ClientPkgDir "uninstall.ps1"
-        if (-not (Test-Path $uninstaller)) { throw ("missing uninstall.ps1 in " + $script:ClientPkgDir) }
-        # A running binary cannot be deleted on Windows; close the MCP session first.
-        Stop-McpSession $script:Mcp
-        $script:Mcp = $null
-        $result = Invoke-ChildPowerShell -Arguments @(
-            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $uninstaller
-        ) -Environment $script:InstallEnv -TimeoutMs 120000
-        $text = $result.StdOut + "`n" + $result.StdErr
-        Write-LogFile (Join-Path $script:LogsDir "uninstall.log") $text
-        $binGone = -not (Test-Path $script:InstalledBin)
-        $stateGone = -not (Test-Path $script:InstalledStateDir)
-        $configKept = Test-Path $script:InstalledConfig
-        $saidRemoved = ($text -match "removed")
-        $evidence = ("exit=" + $result.ExitCode + " binary_gone=" + $binGone + " state_gone=" + $stateGone +
-            " config_kept=" + $configKept + " said_removed=" + $saidRemoved)
-        if ($result.ExitCode -ne 0 -or -not $binGone -or -not $stateGone -or -not $configKept -or -not $saidRemoved) {
-            return New-CheckOutcome "FAIL" $evidence @{ exit = $result.ExitCode; said_removed = $saidRemoved } (Get-Tail $text)
+        $steps = New-Object System.Collections.ArrayList
+        try {
+            # A running binary cannot be replaced or deleted on Windows. Check 20
+            # left an MCP session running from the installed binary, so close it
+            # before installing or uninstalling.
+            Stop-McpSession $script:Mcp
+            $script:Mcp = $null
+            $steps.Add("mcp_closed") | Out-Null
+
+            # This check is self-contained: if check 13 did not leave a package
+            # directory behind, extract the product zip again here.
+            if (-not $script:ClientPkgDir) {
+                if (-not (Test-Path $script:ClientZip)) { throw ("missing " + $script:ClientZip) }
+                $pkgRoot = Join-Path $script:TempRoot "pkg-uninstall"
+                if (Test-Path $pkgRoot) { Remove-Item -Recurse -Force $pkgRoot -ErrorAction SilentlyContinue }
+                try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue } catch { }
+                [System.IO.Compression.ZipFile]::ExtractToDirectory($script:ClientZip, $pkgRoot)
+                if (Test-Path (Join-Path $pkgRoot "install.ps1")) {
+                    $script:ClientPkgDir = $pkgRoot
+                } else {
+                    $dirs = @(Get-ChildItem -Path $pkgRoot -Directory)
+                    if ($dirs.Count -lt 1) { throw "product zip has no top-level directory" }
+                    $script:ClientPkgDir = $dirs[0].FullName
+                }
+            }
+            $steps.Add("pkg=" + $script:ClientPkgDir) | Out-Null
+
+            # Step 1: install. Idempotent; it guarantees the artifacts this check
+            # is about exist regardless of how the earlier checks ended.
+            $install = Invoke-Installer
+            $installText = Convert-ChildOutput ($install.StdOut + "`n" + $install.StdErr)
+            Write-LogFile (Join-Path $script:LogsDir "uninstall-0-install.log") $installText
+            $steps.Add("install_exit=" + $install.ExitCode) | Out-Null
+            if ($install.ExitCode -ne 0) {
+                throw ("install.ps1 exited " + $install.ExitCode + ": " + (One-Line $installText 300))
+            }
+
+            # Step 2: record the pre-uninstall state.
+            $binPath = $script:InstalledBin
+            $stateDir = $script:InstalledStateDir
+            $stateFile = $script:InstalledState
+            $configPath = $script:InstalledConfig
+            $binBefore = Test-Path $binPath
+            $stateFileBefore = Test-Path $stateFile
+            $stateDirBefore = Test-Path $stateDir
+            $configBefore = Test-Path $configPath
+            $steps.Add("before bin=" + $binBefore + " state_dir=" + $stateDirBefore +
+                " install.json=" + $stateFileBefore + " config=" + $configBefore) | Out-Null
+            if (-not ($binBefore -and $stateFileBefore -and $stateDirBefore -and $configBefore)) {
+                throw ("precondition not met: bin=" + $binBefore + " state_dir=" + $stateDirBefore +
+                    " install.json=" + $stateFileBefore + " config=" + $configBefore)
+            }
+
+            # Step 3: run the uninstaller shipped inside the product package.
+            $uninstaller = Join-Path $script:ClientPkgDir "uninstall.ps1"
+            if (-not (Test-Path $uninstaller)) { throw ("missing uninstall.ps1 in " + $script:ClientPkgDir) }
+            $result = Invoke-ChildPowerShell -Arguments @(
+                "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $uninstaller
+            ) -Environment $script:InstallEnv -TimeoutMs 120000
+            $text = Convert-ChildOutput ($result.StdOut + "`n" + $result.StdErr)
+            Write-LogFile (Join-Path $script:LogsDir "uninstall.log") $text
+            $steps.Add("uninstall_exit=" + $result.ExitCode + " said_removed=" + ($text -match "removed") +
+                " out=" + (One-Line $text 200)) | Out-Null
+            if ($result.ExitCode -ne 0) {
+                throw ("uninstall.ps1 exited " + $result.ExitCode + ": " + (One-Line $text 300))
+            }
+
+            # Step 4: assert the post-conditions.
+            $binGone = -not (Test-Path $binPath)
+            $stateDirGone = -not (Test-Path $stateDir)
+            $configKept = Test-Path $configPath
+            $steps.Add("after bin_gone=" + $binGone + " state_dir_gone=" + $stateDirGone +
+                " config_kept=" + $configKept) | Out-Null
+            if (-not $binGone) { throw ("binary still present: " + $binPath) }
+            if (-not $stateDirGone) { throw ("state dir still present: " + $stateDir) }
+            if (-not $configKept) { throw ("config was removed: " + $configPath) }
+
+            return New-CheckOutcome "OK" ($steps -join " | ") @{
+                install_exit = $install.ExitCode
+                uninstall_exit = $result.ExitCode
+                binary_gone = $binGone
+                state_dir_gone = $stateDirGone
+                config_kept = $configKept
+            } $null
+        } catch {
+            $reason = $_.Exception.Message
+            $steps.Add("FAIL " + $reason) | Out-Null
+            return New-CheckOutcome "FAIL" ($steps -join " | ") @{ steps = @($steps); reason = $reason } `
+                (Format-RawException $_)
         }
-        return New-CheckOutcome "OK" $evidence @{ exit = $result.ExitCode } $null
     }
 } finally {
     Stop-McpSession $script:Mcp

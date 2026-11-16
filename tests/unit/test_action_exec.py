@@ -132,6 +132,27 @@ async def test_nonzero_exit_is_a_successful_execution() -> None:
     assert result.data["exit_code"] == 7
 
 
+def test_windows_ansi_output_falls_back_on_replacement_char(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows 控制台按 ANSI 代码页输出时，UTF-8 解出的替换符要回退重解一次。"""
+    from coglink.edge import exec as exec_module
+
+    raw = "配置成功".encode("gbk")
+    assert "\ufffd" in raw.decode("utf-8", errors="replace"), "前提：UTF-8 解不出来"
+
+    monkeypatch.setattr(exec_module, "IS_WINDOWS", True)
+    assert exec_module._decode_output(raw) == "配置成功"
+
+    # 截断切开的多字节字符只在末尾；这是截断，不是乱码，必须保留有效前缀。
+    truncated = "配置".encode()[:-1]
+    assert "\ufffd" in truncated.decode("utf-8", errors="replace")
+    assert exec_module._decode_output(truncated) == "配"
+
+    monkeypatch.setattr(exec_module, "IS_WINDOWS", False)
+    assert exec_module._decode_output(raw) == raw.decode("utf-8", errors="replace")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="进程组语义用 POSIX 验证")
 async def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
     """超时杀掉整个进程组：孙进程不再有机会落文件。"""

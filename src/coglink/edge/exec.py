@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import locale
 import os
 import shlex
 import time
@@ -35,7 +36,6 @@ from coglink.edge.process import (
     IS_WINDOWS,
     StreamCapture,
     capture,
-    decode,
     kill_process_group,
     spawn,
 )
@@ -226,11 +226,42 @@ async def _execute(params: ExecParams) -> ExecOutcome:
 # --------------------------------------------------------------------- handler
 
 
+#: Windows fallbacks for native output that is not UTF-8. `mbcs` is the active
+#: ANSI code page; `cp936` covers the zh-CN console where GBK is the default.
+_WINDOWS_FALLBACK_ENCODINGS: Final = ("mbcs", "cp936")
+
+
+def _decode_output(data: bytes) -> str:
+    """Decode a captured stream, retrying the Windows ANSI code page on mojibake.
+
+    The product writes UTF-8, but on Windows a native child (`cmd.exe`,
+    PowerShell, a console tool) may hand back bytes in the active console code
+    page. A replacement char means UTF-8 did not fit, so try `mbcs` / `cp936`
+    once. Non-Windows behaviour is unchanged: UTF-8 with replacement.
+    """
+    text = data.decode("utf-8", errors="replace")
+    if not IS_WINDOWS or "\ufffd" not in text:
+        return text
+    # A 64 KiB cut can split a multi-byte character. Replacement chars only at
+    # the tail are truncation, not mojibake: keep the valid prefix.
+    tail_trimmed = text.rstrip("\ufffd")
+    if tail_trimmed != text and "\ufffd" not in tail_trimmed:
+        return tail_trimmed
+    for encoding in (locale.getpreferredencoding(False), *_WINDOWS_FALLBACK_ENCODINGS):
+        try:
+            candidate = data.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+        if "\ufffd" not in candidate:
+            return candidate
+    return text
+
+
 def _result_data(outcome: ExecOutcome) -> dict[str, object]:
     return {
         "exit_code": outcome.exit_code,
-        "stdout": decode(outcome.stdout.data),
-        "stderr": decode(outcome.stderr.data),
+        "stdout": _decode_output(outcome.stdout.data),
+        "stderr": _decode_output(outcome.stderr.data),
         "stdout_truncated": outcome.stdout.truncated,
         "stderr_truncated": outcome.stderr.truncated,
         "duration_ms": outcome.duration_ms,
