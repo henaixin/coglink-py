@@ -694,7 +694,12 @@ def load_client_layers(
     path: str | Path, *, env: Mapping[str, str] | None = None
 ) -> LoadedConfig[ClientConfig]:
     """同 `load_client_config`，另外带上每层来源（`config show --origins` 用）。"""
-    return _load_layers(ClientConfig, path, env=env, target="client")
+    loaded = _load_layers(ClientConfig, path, env=env, target="client")
+    return LoadedConfig(
+        config=_resolve_client_paths(loaded.config, loaded.path),
+        path=loaded.path,
+        origins=loaded.origins,
+    )
 
 
 def load_center_layers(
@@ -706,4 +711,47 @@ def load_center_layers(
 def load_edge_layers(
     path: str | Path, *, env: Mapping[str, str] | None = None
 ) -> LoadedConfig[EdgeConfig]:
-    return _load_layers(EdgeConfig, path, env=env, target="edge")
+    loaded = _load_layers(EdgeConfig, path, env=env, target="edge")
+    return LoadedConfig(
+        config=_resolve_edge_paths(loaded.config, loaded.path),
+        path=loaded.path,
+        origins=loaded.origins,
+    )
+
+
+def _config_base_dir(path: Path) -> Path:
+    """配置里相对路径的基准：配置文件所在目录（不是进程 CWD）。"""
+    return path.expanduser().resolve().parent
+
+
+def _expand_against(base: Path, value: str) -> str:
+    """`~` 先展开；相对路径接到配置目录下，绝对路径原样保留。"""
+    candidate = Path(value).expanduser()
+    return str(candidate if candidate.is_absolute() else base / candidate)
+
+
+def _resolve_client_paths(config: ClientConfig, path: Path) -> ClientConfig:
+    """`knowledge.workspace` / `state_dir`、`logging.file` 按配置文件目录展开。
+
+    现场缺陷：Agent 的工作目录不固定，`workspace: "workspace"` 按 CWD 解析会指向
+    一个不存在的目录，安装时建好的工作区反而用不上。
+    """
+    base = _config_base_dir(path)
+    knowledge = config.knowledge.model_copy(
+        update={
+            "workspace": _expand_against(base, config.knowledge.workspace),
+            "state_dir": _expand_against(base, config.knowledge.state_dir),
+        }
+    )
+    logging = config.logging.model_copy(update={"file": _expand_against(base, config.logging.file)})
+    return config.model_copy(update={"knowledge": knowledge, "logging": logging})
+
+
+def _resolve_edge_paths(config: EdgeConfig, path: Path) -> EdgeConfig:
+    """`agent.state_dir` 与 `logging.dir` 按 edge.yaml 所在目录展开。"""
+    base = _config_base_dir(path)
+    agent = config.agent.model_copy(
+        update={"state_dir": _expand_against(base, config.agent.state_dir)}
+    )
+    logging = config.logging.model_copy(update={"dir": _expand_against(base, config.logging.dir)})
+    return config.model_copy(update={"agent": agent, "logging": logging})
