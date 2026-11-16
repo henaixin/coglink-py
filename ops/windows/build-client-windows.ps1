@@ -176,13 +176,14 @@ if (Test-Path $agentDoc) { Copy-Item $agentDoc (Join-Path $pkg "AGENT-INSTALL.md
 #   skills  -> %USERPROFILE%\.claude\skills\<name>\        (overwrites, -SkillsDir to move)
 #   state   -> %USERPROFILE%\.coglink-client\install.json
 #   check   -> coglink-client.exe doctor (last line = result)
+#   mcp     -> detect agent client dirs, then `coglink-client.exe install-mcp --target <name>`
 #   uninstall -> remove the install dir and state dir; keep the config unless -Purge
 $installSh = @'
 #!/usr/bin/env bash
 # CogLink Client installer / upgrader.
 #
 # Usage:
-#   bash ./install.sh [--skills-dir <path>] [--force-config]
+#   bash ./install.sh [--skills-dir <path>] [--force-config] [--no-mcp]
 #
 # Safe to run repeatedly (idempotent). Steps:
 #   1. read ~/.coglink-client/install.json -> mode=fresh | uptodate | upgrade
@@ -193,6 +194,7 @@ $installSh = @'
 #   4. install every skills/<name>/ -> ~/.claude/skills/<name> (overwrites)
 #   5. write ~/.coglink-client/install.json
 #   6. run `coglink-client doctor` with the new binary as a self-check
+#   7. register MCP entries for every agent client dir that exists (default)
 #
 # Exit code: 0 on success; non-zero on failure (raw error goes to stderr).
 # ASCII only.
@@ -211,12 +213,15 @@ usage() {
     cat <<'EOF'
 CogLink Client installer (Linux/macOS)
 
-  bash ./install.sh [--skills-dir <path>] [--force-config]
+  bash ./install.sh [--skills-dir <path>] [--force-config] [--no-mcp]
 
   --skills-dir <path>  install Skills under <path> (default: ~/.claude/skills)
   --force-config       overwrite an existing ~/.config/coglink/client.yaml
+  --no-mcp             do not register the coglink MCP entry automatically
   -h, --help           show this help
 
+MCP registration is on by default: every known agent client directory that
+exists is registered with `coglink-client install-mcp --target <name>`.
 The same version re-run reports mode=uptodate; a newer package reports
 mode=upgrade and keeps the previous binary as .bak.
 EOF
@@ -224,6 +229,7 @@ EOF
 
 SKILLS_DIR=""
 FORCE_CONFIG=0
+MCP_ENABLE=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --skills-dir)
@@ -233,6 +239,8 @@ while [ $# -gt 0 ]; do
             ;;
         --skills-dir=*) SKILLS_DIR=${1#*=} ;;
         --force-config) FORCE_CONFIG=1 ;;
+        --mcp) MCP_ENABLE=1 ;;
+        --no-mcp) MCP_ENABLE=0 ;;
         -h|--help)
             usage
             exit 0
@@ -261,6 +269,16 @@ case "$SKILLS_DIR" in
     /*) ;;
     *) SKILLS_DIR="$PWD/$SKILLS_DIR" ;;
 esac
+
+# Snapshot the agent client dirs BEFORE this installer creates
+# ~/.claude/skills; otherwise that new directory would look like a client.
+HAVE_WORKBUDDY=0; [ -d "$HOME/.workbuddy" ] && HAVE_WORKBUDDY=1
+HAVE_PI=0; [ -d "$HOME/.pi/agent" ] && HAVE_PI=1
+HAVE_CURSOR=0; [ -d "$HOME/.cursor" ] && HAVE_CURSOR=1
+HAVE_CLAUDE=0; [ -d "$HOME/.claude" ] && HAVE_CLAUDE=1
+HAVE_TRAE=0
+if [ -n "${APPDATA:-}" ] && [ -d "$APPDATA/Trae/User" ]; then HAVE_TRAE=1; fi
+if [ -d "$HOME/.trae" ]; then HAVE_TRAE=1; fi
 
 # ---- 1. read the previous install state
 OLD_VERSION=""
@@ -363,6 +381,86 @@ else
     SELF_CHECK=$LAST_LINE
 fi
 
+# ---- 7. register the MCP entry with every agent client we can detect
+# Each client's own config file must already exist: `install-mcp` never creates
+# user-level client directories (MCPI-004). A failed target never aborts the
+# install; it is reported on the `mcp` summary line and the install still exits 0.
+MCP_NOTE=""
+MCP_OK=0
+MCP_AGENT=""
+MCP_ITEMS=""
+if [ "$MCP_ENABLE" -eq 1 ]; then
+    register_mcp() {
+        _label=$1
+        _target=$2
+        _result_dir="$STATE_DIR/.mcp-result.$$"
+        rm -rf "$_result_dir"
+        mkdir -p "$_result_dir" || return 0
+        _rc=0
+        "$BIN" install-mcp --prefix "$LIB_DIR" --binary "$BIN" \
+            --config "$CONFIG" --home "$HOME" --target "$_target" \
+            --result-dir "$_result_dir" >/dev/null 2>&1 || _rc=$?
+        _status=""
+        _reason=""
+        if [ -f "$_result_dir/mcp.json" ]; then
+            _status=$(sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                "$_result_dir/mcp.json" | head -n 1)
+            _reason=$(sed -n 's/.*"reason"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                "$_result_dir/mcp.json" | head -n 1)
+        fi
+        rm -rf "$_result_dir"
+        if [ "$_rc" -eq 0 ] && [ "$_status" = "configured" ]; then
+            if [ -z "$MCP_ITEMS" ]; then
+                MCP_ITEMS=$_label
+            else
+                MCP_ITEMS="$MCP_ITEMS, $_label"
+            fi
+            [ -n "$MCP_AGENT" ] || MCP_AGENT=$_label
+            MCP_OK=$((MCP_OK + 1))
+        else
+            [ -n "$_status" ] || _status="exit $_rc"
+            [ -n "$_reason" ] || _reason=$_status
+            if [ -z "$MCP_ITEMS" ]; then
+                MCP_ITEMS="$_label FAILED ($_reason)"
+            else
+                MCP_ITEMS="$MCP_ITEMS, $_label FAILED ($_reason)"
+            fi
+        fi
+        return 0
+    }
+
+    # Ordered by preference: workbuddy first, so `next` names it when present.
+    if [ "$HAVE_WORKBUDDY" -eq 1 ]; then register_mcp workbuddy workbuddy; fi
+    if [ "$HAVE_PI" -eq 1 ]; then register_mcp pi pi; fi
+    if [ "$HAVE_CURSOR" -eq 1 ]; then register_mcp cursor cursor; fi
+    if [ "$HAVE_CLAUDE" -eq 1 ]; then register_mcp claude claude-code; fi
+    if [ "$HAVE_TRAE" -eq 1 ]; then register_mcp trae trae-work; fi
+
+    if [ -n "$MCP_ITEMS" ]; then
+        MCP_NOTE=$MCP_ITEMS
+    else
+        MCP_NOTE="skipped (no agent config dir found)"
+    fi
+else
+    MCP_NOTE="disabled (--no-mcp)"
+fi
+
+MCP_TOOL_COUNT=$(printf '%s\n' "$TOOLS_LINE" | grep -o '[0-9][0-9]*' | head -n 1)
+[ -n "$MCP_TOOL_COUNT" ] || MCP_TOOL_COUNT=17
+case "$MCP_AGENT" in
+    workbuddy) MCP_AGENT_NAME="WorkBuddy" ;;
+    pi) MCP_AGENT_NAME="Pi" ;;
+    cursor) MCP_AGENT_NAME="Cursor" ;;
+    claude) MCP_AGENT_NAME="Claude Code" ;;
+    trae) MCP_AGENT_NAME="Trae" ;;
+    *) MCP_AGENT_NAME="" ;;
+esac
+if [ "$MCP_OK" -gt 0 ]; then
+    MCP_NEXT="restart $MCP_AGENT_NAME (or reload its MCP servers) to pick up the $MCP_TOOL_COUNT tools"
+else
+    MCP_NEXT="run  coglink-client install-mcp --target <your-agent>  then restart it"
+fi
+
 show_path() {
     case "$1" in
         "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
@@ -376,8 +474,10 @@ printf '  %-12s: %s\n' "mode" "$MODE_TEXT"
 printf '  %-12s: %s\n' "binary" "$(show_path "$BIN")"
 printf '  %-12s: %s\n' "config" "$(show_path "$CONFIG") ($CONFIG_NOTE)"
 printf '  %-12s: %s\n' "skills" "$SKILL_COUNT -> $(show_path "$SKILLS_DIR")"
+printf '  %-12s: %s\n' "mcp" "$MCP_NOTE"
 printf '  %-12s: %s\n' "self-check" "$SELF_CHECK"
 printf '  %-12s: %s\n' "status" "OK"
+printf '  %-12s: %s\n' "next" "$MCP_NEXT"
 exit 0
 '@
 $installSh = $installSh.Replace("__PKG_VERSION__", $Version).Replace("`r`n", "`n")
@@ -387,7 +487,7 @@ $installPs1 = @'
 # CogLink Client installer / upgrader (Windows).
 #
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File .\install.ps1 [-SkillsDir <path>] [-ForceConfig]
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1 [-SkillsDir <path>] [-ForceConfig] [-NoMcp]
 #
 # Safe to run repeatedly (idempotent). Steps:
 #   1. read %USERPROFILE%\.coglink-client\install.json -> fresh | uptodate | upgrade
@@ -398,6 +498,7 @@ $installPs1 = @'
 #   4. install every skills\<name>\ -> %USERPROFILE%\.claude\skills\<name> (overwrites)
 #   5. write %USERPROFILE%\.coglink-client\install.json
 #   6. run "coglink-client doctor" with the new binary as a self-check
+#   7. register MCP entries for every agent client dir that exists (default)
 #
 # Exit code: 0 on success; non-zero on failure (raw error goes to stderr).
 # ASCII only on purpose: Windows PowerShell 5.1 reads .ps1 as ANSI without a BOM.
@@ -405,7 +506,8 @@ $installPs1 = @'
 [CmdletBinding()]
 param(
     [string]$SkillsDir = "",
-    [switch]$ForceConfig
+    [switch]$ForceConfig,
+    [switch]$NoMcp
 )
 
 $ErrorActionPreference = "Stop"
@@ -422,6 +524,8 @@ if (-not $userProfile) { $userProfile = [Environment]::GetFolderPath("UserProfil
 if (-not $userProfile) { Fail "USERPROFILE is not set" }
 $localAppData = $env:LOCALAPPDATA
 if (-not $localAppData) { $localAppData = Join-Path $userProfile "AppData\Local" }
+$appData = $env:APPDATA
+if (-not $appData) { $appData = Join-Path $userProfile "AppData\Roaming" }
 
 $stateDir = Join-Path $userProfile ".coglink-client"
 $stateFile = Join-Path $stateDir "install.json"
@@ -441,6 +545,14 @@ $binSrc = Join-Path $pkgDir "bin\coglink-client.exe"
 $configSrc = Join-Path $pkgDir "client.yaml"
 if (-not (Test-Path $binSrc)) { Fail "package is incomplete: bin\coglink-client.exe is missing" }
 if (-not (Test-Path $configSrc)) { Fail "package is incomplete: client.yaml is missing" }
+
+# Snapshot the agent client dirs BEFORE this installer creates
+# .claude\skills; otherwise that new directory would look like a client.
+$haveWorkbuddy = Test-Path (Join-Path $userProfile ".workbuddy")
+$havePi = Test-Path (Join-Path $userProfile ".pi\agent")
+$haveCursor = Test-Path (Join-Path $userProfile ".cursor")
+$haveClaude = Test-Path (Join-Path $userProfile ".claude")
+$haveTrae = (Test-Path (Join-Path $appData "Trae\User")) -or (Test-Path (Join-Path $userProfile ".trae"))
 
 # ---- 1. read the previous install state
 $oldVersion = ""
@@ -546,6 +658,89 @@ if ($parenIndex -ge 0) { $toolsLine = $toolsLine.Substring(0, $parenIndex) }
 $toolsLine = $toolsLine.Trim()
 if ($toolsLine) { $selfCheck = "$toolsLine / $lastLine" } else { $selfCheck = $lastLine }
 
+# ---- 7. register the MCP entry with every agent client we can detect
+# Each client's config file must already exist: `install-mcp` never creates
+# user-level client directories (MCPI-004). A failed target never aborts the
+# install; it is reported on the `mcp` summary line and the install exits 0.
+$mcpItems = @()
+$mcpOk = 0
+$mcpAgent = ""
+$mcpNote = ""
+if (-not $NoMcp) {
+    $mcpCandidates = @(
+        @{ label = "workbuddy"; target = "workbuddy"; present = $haveWorkbuddy },
+        @{ label = "pi"; target = "pi"; present = $havePi },
+        @{ label = "cursor"; target = "cursor"; present = $haveCursor },
+        @{ label = "claude"; target = "claude-code"; present = $haveClaude },
+        @{ label = "trae"; target = "trae-work"; present = $haveTrae }
+    )
+    foreach ($candidate in $mcpCandidates) {
+        if (-not $candidate.present) { continue }
+        $mcpResultDir = Join-Path $stateDir (".mcp-result." + $PID)
+        if (Test-Path $mcpResultDir) { Remove-Item -Recurse -Force $mcpResultDir }
+        New-Item -ItemType Directory -Force -Path $mcpResultDir | Out-Null
+        $mcpRc = 0
+        $mcpPreviousEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $mcpOut = @(& $binPath install-mcp --prefix $libDir --binary $binPath `
+                --config $configPath --home $userProfile --target $candidate.target `
+                --result-dir $mcpResultDir 2>&1)
+            $mcpRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $mcpPreviousEap
+        }
+        $mcpStatus = ""
+        $mcpReason = ""
+        $mcpJson = Join-Path $mcpResultDir "mcp.json"
+        if (Test-Path $mcpJson) {
+            try {
+                $mcpPayload = Get-Content -Raw -Path $mcpJson | ConvertFrom-Json
+                if ($mcpPayload.status) { $mcpStatus = [string]$mcpPayload.status }
+                $mcpTargets = @($mcpPayload.targets)
+                if (($mcpTargets.Count -gt 0) -and $mcpTargets[0].reason) {
+                    $mcpReason = [string]$mcpTargets[0].reason
+                }
+            } catch { }
+        }
+        if (Test-Path $mcpResultDir) { Remove-Item -Recurse -Force $mcpResultDir }
+        if (($mcpRc -eq 0) -and ($mcpStatus -eq "configured")) {
+            $mcpItems += $candidate.label
+            if (-not $mcpAgent) { $mcpAgent = $candidate.label }
+            $mcpOk = $mcpOk + 1
+        } else {
+            if (-not $mcpStatus) { $mcpStatus = "exit $mcpRc" }
+            if (-not $mcpReason) { $mcpReason = $mcpStatus }
+            $mcpItems += ("{0} FAILED ({1})" -f $candidate.label, $mcpReason)
+        }
+    }
+    if ($mcpItems.Count -gt 0) {
+        $mcpNote = ($mcpItems -join ", ")
+    } else {
+        $mcpNote = "skipped (no agent config dir found)"
+    }
+} else {
+    $mcpNote = "disabled (--no-mcp)"
+}
+
+$mcpToolCount = "17"
+if ($toolsLine) {
+    $mcpToolMatch = [regex]::Match($toolsLine, "\d+")
+    if ($mcpToolMatch.Success) { $mcpToolCount = $mcpToolMatch.Value }
+}
+$mcpAgentNames = @{
+    workbuddy = "WorkBuddy"
+    pi        = "Pi"
+    cursor    = "Cursor"
+    claude    = "Claude Code"
+    trae      = "Trae"
+}
+if ($mcpOk -gt 0) {
+    $mcpNext = "restart {0} (or reload its MCP servers) to pick up the {1} tools" -f $mcpAgentNames[$mcpAgent], $mcpToolCount
+} else {
+    $mcpNext = "run  coglink-client install-mcp --target <your-agent>  then restart it"
+}
+
 function Show-Path($path) {
     if ($path.StartsWith($userProfile, [StringComparison]::OrdinalIgnoreCase)) {
         return "~" + $path.Substring($userProfile.Length)
@@ -562,8 +757,10 @@ Write-Line "mode" $modeText
 Write-Line "binary" (Show-Path $binPath)
 Write-Line "config" ("{0} ({1})" -f (Show-Path $configPath), $configNote)
 Write-Line "skills" ("{0} -> {1}" -f $skillCount, (Show-Path $SkillsDir))
+Write-Line "mcp" $mcpNote
 Write-Line "self-check" $selfCheck
 Write-Line "status" "OK"
+Write-Line "next" $mcpNext
 exit 0
 '@
 $installPs1 = $installPs1.Replace("__PKG_VERSION__", $Version)
