@@ -54,8 +54,15 @@ if (-not $localAppData) { $localAppData = Join-Path $userProfile "AppData\Local"
 
 $stateDir = Join-Path $userProfile ".coglink-client"
 $stateFile = Join-Path $stateDir "install.json"
-# kb_reindex refuses to run when the configured workspace is missing.
-New-Item -ItemType Directory -Force -Path (Join-Path $stateDir "workspace") | Out-Null
+# The workspace path is stored as an ABSOLUTE path in client.yaml so the runtime
+# never has to guess; it reads the value and uses it as-is.
+$workspaceDir = if ($env:COGLINK_WORKSPACE) { $env:COGLINK_WORKSPACE } else { Join-Path $stateDir "workspace" }
+New-Item -ItemType Directory -Force -Path $workspaceDir | Out-Null
+if (Test-Path $configPath) {
+    $yaml = Get-Content $configPath -Raw
+    $pinned = [regex]::Replace($yaml, '(?m)^[ \t]*workspace:[ \t]*.*$', ('  workspace: "' + $workspaceDir.Replace('\\','/') + '"'))
+    [System.IO.File]::WriteAllText($configPath, $pinned, (New-Object System.Text.UTF8Encoding($false)))
+}
 New-Item -ItemType Directory -Force -Path (Join-Path $stateDir "logs") | Out-Null
 $libDir = Join-Path $localAppData "CogLink\client"
 $binPath = Join-Path $libDir "coglink-client.exe"

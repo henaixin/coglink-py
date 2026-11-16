@@ -170,8 +170,19 @@ else
 fi
 
 # ---- 4. working dirs the client expects to exist
-# `kb_reindex` refuses to run when the configured workspace is missing.
-mkdir -p "$STATE_DIR/workspace" "$STATE_DIR/logs" || die "cannot create $STATE_DIR workspace"
+# The workspace path is stored as an ABSOLUTE path in client.yaml so that the
+# runtime never has to guess: it reads the value and uses it as-is.
+WORKSPACE="${COGLINK_WORKSPACE:-$STATE_DIR/workspace}"
+mkdir -p "$WORKSPACE" "$STATE_DIR/logs" || die "cannot create $WORKSPACE"
+if [ -f "$CONFIG" ]; then
+    _tmp="$CONFIG.tmp.$$"
+    # Replace the existing `workspace:` line under knowledge: with the absolute path.
+    awk -v ws="$WORKSPACE" '
+        /^[[:space:]]*workspace:[[:space:]]/ { print "  workspace: \"" ws "\""; next }
+        { print }
+    ' "$CONFIG" > "$_tmp" && mv "$_tmp" "$CONFIG" && chmod 0600 "$CONFIG" \
+        || { rm -f "$_tmp"; die "cannot pin workspace path in $CONFIG"; }
+fi
 
 # ---- 5. Skills: only when the caller explicitly asked for a directory
 SKILLS_INSTALLED=0
