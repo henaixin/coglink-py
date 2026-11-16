@@ -1,217 +1,320 @@
 ---
 name: coglink
-description: CogLink 控制端总入口，也是唯一可跨域编排的 Skill。当用户没有明说 /ask、/remote、/sync-data，或一个请求同时牵涉「查知识库 + 远程排查 + 沉淀同步」时使用。它按 17 个工具的三个前缀把工作分派给 ask / remote / sync-data，并给出安装后的五步验证流程。
+description: CogLink 控制端唯一可跨域编排的 Skill，强制「先查库 → 对齐知识库版本 → 才允许远程或本地控制 → 判断是否沉淀」四步流程；任何一步没有走完，不得进入下一步。当用户没有明说 /ask、/remote、/sync-data，或一个请求同时牵涉查库、远程排查与沉淀同步时使用。
 ---
 
-# CogLink 控制端总编排
+# CogLink 总编排：强制四步流程
 
-控制端只有一个 MCP server（名 `coglink`），共 **17 个工具**，按前缀分三组。
-三组的连接边界互不相同，**不能互相替代**：
+这是**产品行为要求**，不是建议。控制端只有一个 MCP server（名 `coglink`），共 **17 个工具**，
+只有本 Skill 可以跨 `kb_*`、`ljb_*`、`sync_*` 三个前缀调度。`ask` / `remote` / `sync-data`
+各自只允许自己那一组前缀，互不替代。
 
-| 前缀 | 数量 | 领域 | 连接边界 | 专属 Skill |
-|---|---:|---|---|---|
-| `kb_` | 7 | 本地知识库检索与读取 | 纯本地；只有 `kb_extract` 会访问用户给的 URL | `ask` |
-| `ljb_` | 5 | 远端设备操作 | center 的 WS，转发到 edge 执行 | `remote` |
-| `sync_` | 5 | 与 center 的版本同步 | center 的 `/api/v1/kb/*` | `sync-data` |
+四步顺序固定：**先查库、查不到先对齐版本、之后才允许控制设备、最后判断是否沉淀**。
+跳步、倒序、边排查边提交，都算流程违规。
 
-## 工具全景（名称与数量都是冻结点）
-
-| 工具 | 归属 | 性质 | 职责 |
-|---|---|---|---|
-| `kb_status` | `ask` | 只读 | 本地体检：工作区、镜像版本、索引、未提交计数、断链图 |
-| `kb_search` | `ask` | 只读 | 全文检索，多词为 AND，`limit` 1~50 |
-| `kb_outline` | `ask` | 只读 | 按目录与来源分组的大纲 |
-| `kb_read` | `ask` | 只读 | 读原文，`offset` / `max_lines` 分页 |
-| `kb_backlinks` | `ask` | 只读 | `[[wikilink]]` 反链与出链 |
-| `kb_extract` | `ask` | 只读 | PDF/Word/PPT/HTML/URL 转 Markdown，不落盘 |
-| `kb_reindex` | `ask` | 写索引 | 从本地工作区与受管镜像重建索引 |
-| `ljb_devices` | `remote` | 只读 | 设备快照查询与搜索 |
-| `ljb_connect` | `remote` | 执行 | 建立会话 |
-| `ljb_call` | `remote` | 执行 | 下发四个 action 之一 |
-| `ljb_session` | `remote` | 只读 | 查会话，不联网 |
-| `ljb_disconnect` | `remote` | 执行 | 断开会话，幂等 |
-| `sync_status` | `sync-data` | 只读 | 版本与下载门禁的唯一决策工具 |
-| `sync_submit` | `sync-data` | 写 | 创建提交，进入 center 审核队列 |
-| `sync_download` | `sync-data` | 写本地 | 过门禁后下载并原子切换受管镜像 |
-| `sync_list_submissions` | `sync-data` | 只读 | 只列本节点提交 |
-| `sync_get_submission` | `sync-data` | 只读 | 单条提交的元数据与本地 diff |
-
-**只有本 Skill 可以跨前缀调度。** 其余三个各自只允许自己那一组前缀。
-
-## 何时用 / 何时不用
-
-| 用户说 | 走哪里 |
-|---|---|
-| "知识库里有没有 X" / `/ask` | `ask` |
-| "连上那台设备" / `/remote` / 客户内网 | `remote` |
-| "同步知识库" / "交一下改动" / `/sync-data` | `sync-data` |
-| "帮我排查这个故障"（可能要查库 + 远程 + 沉淀） | **本 Skill** |
-| 一句话里同时出现两个领域 | **本 Skill**，串行编排 |
-
-用户已经点名某个 Skill、或请求只落在单一前缀时，直接交给它；入口不做二次包装。
-
-## 调度规则（硬约束）
-
-1. **默认一个请求只走一条流。** 确实需要跨域时才编排，并把理由说出来。
-2. **先本地后远程、先只读后写入。** 不允许先连设备再回头查库，也不允许边排查边提交。
-3. **不替用户做危险决定**：不自动提交、不自动放弃改动、不连没有凭据的设备、
-   收到 `E_TASK_UNKNOWN` 不重放。
-4. **每一步说清在做什么**，远程步骤尤其要说明"现在从被控端执行……"。
-5. **跨域状态不放在工具里**：MCP 调用之间没有记忆，跨轮信息必须落台账。
-
-## 意图判定
-
-知识 → `ask`；设备 → `remote`；版本 → `sync-data`；两件以上 → 本 Skill 编排。
-拿不准就问一句，不要靠猜选一条流就开跑。
-
-## 跨域闭环与出口条件
+## 四步流程图
 
 ```text
-① 假设 → ② 查库（kb_*）→ ③ 远程验证（ljb_*，需用户给凭据）
-   → ④ 结论 → ⑤ 提交（sync_*，用户明确要求时）
+                          用户请求
+                             │
+                             ▼
+              ┌──────────────────────────────┐
+              │ 第 1 步  先查库 kb_search     │
+              │ 至少一次，任何任务都不例外    │
+              └──────────────┬───────────────┘
+                             │
+              ┌──────────────┴───────────────┐
+              │ 命中                         │ 零命中
+              ▼                              ▼
+   ┌──────────────────────┐      ┌──────────────────────────────┐
+   │ kb_read / kb_outline │      │ 第 2 步  对齐知识库版本       │
+   │ 基于已有经验回答/执行│      │ kb_status + sync_status      │
+   └──────────┬───────────┘      │ 本地落后 → sync_download     │
+              │                  │ → kb_reindex → 重试一次      │
+              │                  └──────────────┬───────────────┘
+              │                                 │
+              │                    ┌────────────┴────────────┐
+              │                    │ 重试命中                │ 仍零命中
+              │                    ▼                         ▼
+              │              回到读全文          明确告知「知识库无此内容」
+              │                                             │ 是否继续由用户决定
+              │                                             ▼
+              │                              ┌──────────────────────────────┐
+              │                              │ 第 3 步  远程 / 本地控制      │
+              │                              │ ljb_devices → ljb_connect    │
+              │                              │ → ljb_call(args=...)         │
+              │                              │ → ljb_disconnect             │
+              │                              └──────────────┬───────────────┘
+              │                                             │
+              └──────────────────┬──────────────────────────┘
+                                 ▼
+                    ┌──────────────────────────┐
+                    │ 第 4 步  判断是否沉淀     │
+                    └────────────┬─────────────┘
+                        ┌────────┴─────────┐
+                        │ 值得              │ 不值得
+                        ▼                   ▼
+              workspace 写 Markdown   一句话说明原因
+              → sync_submit                 │
+                        └────────┬───────────┘
+                                 ▼
+                                结束
 ```
 
-达到任一条件即停：最多 **4 轮**（一轮 = 一个假设 + 一次取证）；查库连续 **2 轮无新命中**
-停止检索；远程连续 **2 轮无新信息** 停止执行；无法解决就输出"待补知识"条目。
+## 17 个工具（名称与数量是冻结点）
 
-## 排查台账（必须落文件）
+`kb_` 7 个：`kb_search` `kb_outline` `kb_read` `kb_backlinks` `kb_status` `kb_extract` `kb_reindex`；
+`ljb_` 5 个：`ljb_devices` `ljb_connect` `ljb_call` `ljb_session` `ljb_disconnect`；
+`sync_` 5 个：`sync_status` `sync_submit` `sync_download` `sync_list_submissions` `sync_get_submission`。
+三组分别负责本地知识库、远端设备会话与动作、与 center 的版本同步。
 
-跨轮状态不能留在 MCP 里。不落台账，第二轮就会重复查同一个关键词：
+工具名、参数名不得改写。尤其 `ljb_call` 的实参名是 **`args`**，不是 `params`。
 
-```markdown
-| 轮次 | 假设 | 证据（命令/命中文档） | 结论 | 已排除 |
-|---|---|---|---|---|
-| 1 | 网卡 down | `ip a` 显示 UP | 排除 | ✓ |
-| 2 | 端口未监听 | `ss -lntp` 无 8080 | 确认 | |
+## 第 1 步：先查库（强制）
+**目的**：在动手之前，先确认知识库里是否已有答案、流程或同类故障记录，避免重复劳动和凭空猜测。
+
+**调用**：任何任务开始前，先调用至少一次：
+
+```text
+kb_search(query="用户问题里的关键词", limit=10)
 ```
 
-台账同时是第 ⑤ 步的素材。
+查询词优先用：设备码、错误码、产品型号、现象短语。多个词是 AND，词太多会过窄。
+命中后按需读全文：
+
+```text
+kb_outline()                       → 先看目录与来源分组
+kb_read(path="命中的路径")          → 读原文
+kb_read(path="...", offset=200, max_lines=200)  → 长文分页
+kb_backlinks(name="笔记名")         → 看反链与上下文
+```
+
+**判据**：
+
+| 结果 | 判定 | 下一步 |
+|---|---|---|
+| `rows` 非空 | 命中 | 用 `kb_read` / `kb_outline` 读全文，基于已有经验回答或执行 |
+| `rows` 为空且 `miss.reason=no_local_match` | 库里有文档但没匹配 | 进入第 2 步对齐版本 |
+| `rows` 为空且 `miss.reason=index_missing` / `empty_index` | 索引缺失或为空，不等于“没有知识” | 进入第 2 步，先 `kb_reindex` |
+| 工具返回错误 | 调用失败 | 按错误码处理，不要直接连设备 |
+
+**失败怎么办**：
+
+- `E_INVALID_PARAMS`：按 `hint` 调整 `query` 长度或 `limit`（1~50），不要原样重试。
+- `E_KB_INDEX_CORRUPT`：索引损坏，进入第 2 步调用 `kb_reindex`。
+- `index_missing` / `empty_index`：**不能当成零命中结论**；先建索引或拉取镜像再重试。
+
+## 第 2 步：查不到 → 对齐知识库版本
+
+**目的**：确认“查不到”是因为本地知识库过期、没有镜像，还是中心端确实没有这份内容。
+
+**调用**：
+
+```text
+kb_status()      → local_version（本地受管镜像版本，无镜像时为 null）
+                 → mirror.version、index.ready、workspace.path
+sync_status()    → center_latest（中心端最新版本）
+                 → update_available、can_download、blocked_reason
+```
+
+`kb_status` 纯本地、不联网，拿不到中心端版本；中心端最新版本以 `sync_status` 的
+`center_latest` 为准（工具面没有单独叫 `latest_version` 的字段，按同义处理）。
+
+**判据与动作**：
+
+1. `local_version=null` 或本地没有镜像 → 视为本地落后，执行 `sync_download()`。
+2. 本地与中心都能取到版本 → 按 `V<major>.<minor>` **逐段数值比较**，例如 `V1.10 > V1.9`，
+   不要按字符串排序。
+3. 本地 < 中心 → 执行：
+
+   ```text
+   sync_download()          → 拉取最新受管镜像（有镜像走增量，没有走全量）
+   kb_reindex()             → 从 workspace 与受管镜像重建索引
+   kb_search(query="与第 1 步完全相同的 query")
+   ```
+
+   `kb_reindex` **要求 workspace 目录存在**；目录不存在时先向用户确认路径或修复配置，
+   不要自己另建一个空目录糊弄过去。
+   下载成功后客户端内部也会重建索引；这里再显式 `kb_reindex` 一次，是为了把 workspace
+   下的本地正文一并纳入索引。
+
+4. 同一 query 重试一次：
+   - 命中 → 回到第 1 步的读全文分支，按已有经验回答或执行。
+   - 仍零命中 → 明确告知用户“**知识库无此内容**”，再询问是否继续进入第 3 步。
+     是否继续由用户决定，不能自作主张。
+5. 本地已是最新（`blocked_reason=already_latest`）→ 直接给出“知识库无此内容”的结论，
+   再询问是否继续。
+
+**失败怎么办**：
+
+| 现象 | 动作 |
+|---|---|
+| `E_KB_UNCOMMITTED`（`sync_download` 门禁） | 本地有未提交增量：先 `sync_submit`，或由用户决定放弃；不得静默丢弃 |
+| `E_KB_SYNC_UNAVAILABLE` / `E_KB_SYNC_TIMEOUT` | center 不可达或超时；本地检索继续可用，说明情况并让用户决定是否进入第 3 步 |
+| `E_KB_VERSION_NOT_FOUND` | 目标版本不存在；看 `details.available`，不要原样重试 |
+| `E_INVALID_PATH`（`kb_reindex`） | workspace 目录不存在；修配置或向用户确认路径 |
+| `E_KB_INDEX_CORRUPT` | 重建索引；仍失败则检查 `index.db` 与磁盘空间 |
+| `blocked_reason=center_unreachable` | 无法判断是否最新；**不得断言“没有这份知识”** |
+
+## 第 3 步：才允许远程 / 本地控制
+
+**目的**：在第 1、2 步走完后，才把问题带到真实设备上验证或处置。
+
+**前置条件**：第 1 步至少一次 `kb_search`；第 2 步已完成版本判断与必要重试。
+**任何一条没完成，不得调用 `ljb_*`。**
+
+**调用顺序**：
+
+```text
+ljb_devices(device_id="XXXX-XXXX-XXXX")   → 按设备码精确找
+ljb_devices(query="客户名或设备名")         → 按关键字搜索
+ljb_connect(device_id="XXXX-XXXX-XXXX", password="...", purpose="排查 N460 报警")
+ljb_call(action="...", args={...})
+ljb_disconnect(conn_id="conn-...")
+```
+
+`ljb_call` 的 `action` 只有四个，按现场目标选择：
+
+| 目标 | action | 说明 |
+|---|---|---|
+| 在 edge 被控端本机执行 | `exec` | 命令就在被控端跑 |
+| 经 edge 跳 SSH 到第三台主机 | `ssh_exec` | 目标不是被控端本机时使用 |
+| 打 HTTP / HTTPS 接口 | `http_request` | 探接口、取 JSON、查健康页 |
+| 只探端口通不通 | `tcp_probe` | 只做 TCP 连通性探测 |
+
+示例：
+
+```text
+ljb_call(action="exec", args={"command": "systemctl status crip", "timeout_ms": 15000})
+ljb_call(action="tcp_probe", args={"host": "10.0.0.20", "port": 8080, "timeout_ms": 3000})
+ljb_call(action="ssh_exec", args={"host": "10.0.0.30", "user": "ops", "command": "df -h"})
+ljb_call(action="http_request", args={"url": "http://127.0.0.1:8080/health", "method": "GET"})
+```
+
+**判据**：
+
+- `ljb_devices` 找到目标 → 才 `ljb_connect`；设备码以 `ljb_connect` 的实际结果为准。
+- `ljb_connect` 返回 `conn_id` 且会话 ready → 才 `ljb_call`。
+- `ljb_call` 拿到明确终态（成功或失败）→ 记录证据；任务结束后 `ljb_disconnect`。
+
+**“本地机器”分支**：若用户要操作的就是 agent 所在机器，**同样先走第 1、2 步**，
+不能因为“本地”就跳过查库。控制方式要说明清楚：是直接用本地 shell，还是经本机 edge
+的 `ljb_call(action="exec")`。不要含糊地说“在本地执行”。
+
+**唯一例外**：用户明确说“直接连设备、不用查库”时，才可跳过第 1、2 步；此时必须在回复里
+注明“**按用户要求跳过查库**”，并且只做用户点名的操作。
+
+**失败怎么办**：
+
+| 现象 | 动作 |
+|---|---|
+| `E_DEVICE_NOT_FOUND` | 快照里没有，不代表设备不存在；核对设备码，以 `ljb_connect` 为准 |
+| `E_DEVICE_OFFLINE` | 让对方确认 edge 进程与网络；不要反复重连 |
+| `E_SESSION_EXPIRED` / `E_SESSION_PEER_GONE` | 会话失效；重新 `ljb_connect`，不要静默切换到别的设备 |
+| `E_TASK_NOT_STARTED` | 确定任务未执行；重连后可重试一次 |
+| `E_TASK_UNKNOWN` | 已下发但没拿到结果；**禁止自动重试**，人工确认现场 |
+| `E_TASK_FAILED` | 看 `details` 与 `stderr`，改命令后再说 |
+| `E_BUSY` / `E_TTL_EXCEED` | 队列满则退避重试一次；超时上限则压到 30 分钟内 |
+| `E_INVALID_PARAMS` | 检查 action 名与 `args` 形状；不要猜参数 |
+
+## 第 4 步：判断是否值得沉淀
+
+**目的**：把本次任务中真正可复用的经验写回知识库，同时避免制造重复或垃圾笔记。
+
+**判据（值得，满足任一）**：
+
+- 发现了新的故障根因；
+- 形成了可复用的排查步骤或处置流程；
+- 遇到环境特有的坑（版本、路径、权限、网络边界）；
+- 用户明确要求记录。
+
+**判据（不值得）**：
+
+- 一次性查询，没有可复用结论；
+- 知识库已有文档覆盖，且本次没有新增内容；
+- 排查没有结论，或证据不足。
+
+**值得 → 提交**：
+
+1. 在 `workspace/` 下写好 Markdown，结构建议为：现象 / 根因 / 证据 / 复现 / 结论。
+2. 先查重：用第 1 步的 `kb_search` 结果确认是否已有同主题；已有就补写，不新建重复笔记。
+3. 调用：
+
+   ```text
+   sync_submit(
+     changes=[{"path": "知识库/.../笔记.md", "action": "create", "content": "完整正文"}],
+     base_version="V1.12",
+     summary="补充 N460 报警无输出的排查步骤"
+   )
+   ```
+
+   `changes` 必填，元素含 `path`、`action`、`content`；提交说明参数名是 **`summary`**。
+4. 报告 `submission_id`，并说“已提交，等待审核”，不要说“已同步到中心”。
+5. 图片里的文字必须转写进正文（`<!-- ocr -->…<!-- /ocr -->`）；OCR 失败留 `<!-- ocr-failed: 原因 -->`，不能留空。
+
+**不值得 → 不提交**：在回复里用一句话说明“本次无需沉淀，原因：……”，不要沉默跳过。
+
+**失败怎么办**：
+
+| 现象 | 动作 |
+|---|---|
+| `E_KB_PATH_MISSING` | 路径不存在；核对 `workspace/` 下的真实路径 |
+| `E_KB_HASH_MISMATCH` | 内容与基线不一致；重新读取文件后再提交 |
+| `E_KB_BASE_VERSION_CONFLICT` / `E_KB_REVISION_CONFLICT` | 基线版本已变；重新 `sync_status` 后基于最新版本重提 |
+| `E_KB_SUBMISSION_STATE` | 提交状态不允许该操作；用 `sync_get_submission` 查状态 |
+| `E_INVALID_PARAMS` | 检查 `changes` 元素字段与 `action` 取值 |
+
+## 决策表
+
+| 用户说什么 | 走到第几步 | 调用什么 |
+|---|---|---|
+| “知识库里有没有 X” / “查一下 X 怎么处理” | 第 1 步；命中即止 | `kb_search` → `kb_read` / `kb_outline` |
+| “知识库是不是最新” / “中心有没有新版本” | 第 1、2 步 | `kb_search` → `kb_status` → `sync_status` |
+| “同步 / 拉一下最新知识库” | 第 1、2 步 | `kb_search` → `sync_status` → `sync_download` → `kb_reindex` |
+| “连上那台设备看看” / 客户内网 | 第 1 → 2 → 3 步 | `kb_search` → `kb_status` → `ljb_devices` → `ljb_connect` → `ljb_call` |
+| “直接连设备，不用查库” | 跳过 1、2，直接第 3 步 | `ljb_devices` → `ljb_connect` → `ljb_call`，并注明跳过查库 |
+| “帮我排查这个故障”（可能跨域） | 第 1 → 2 → 3 → 4 步 | 全流程编排 |
+| “刚才那个问题解决了，记一下” | 第 1 步查重 → 第 4 步 | `kb_search` → `sync_submit` |
 
 ## 失败处理表
 
-| 错误码 | 出现在 | 原因 | 动作 |
-|---|---|---|---|
-| `E_INVALID_PARAMS` | 任意工具 | 参数形状或范围不合法 | 按 `hint` 改参数，别原样重试 |
-| `E_TASK_NOT_STARTED` | `ljb_*` | 没连上、会话没了、任务没下发 | 确定未执行，可重连后重试一次 |
-| `E_SESSION_EXPIRED` | `ljb_*` | 会话已失效（过期或状态非 ready） | 重新 `ljb_connect` |
-| `E_DEVICE_OFFLINE` / `E_DEVICE_NOT_FOUND` | `ljb_*` | 没在线 / 没登记或快照里没有 | 让对方查进程；核对设备码，以 `ljb_connect` 为准 |
-| `E_TASK_UNKNOWN` | `ljb_call` | 已下发但没拿到结果 | **禁止自动重试**，人工确认现场 |
-| `E_TASK_FAILED` | `ljb_call` | 动作明确失败或超时被终止 | 看 `details` 与 `stderr`，改命令 |
-| `E_BUSY` / `E_TTL_EXCEED` | `ljb_call` | 队列满未执行 / `deadline_ms` 超上限 | 退避重试一次 / 压到 30 分钟内 |
-| `E_KB_UNCOMMITTED` | `sync_download` | 本地有未提交增量 | 先 `sync_submit`，或由用户决定放弃 |
-| `E_KB_SYNC_UNAVAILABLE` / `E_KB_VERSION_NOT_FOUND` | `sync_*` | center 不可达 / 目标版本不存在 | 本地照常可用，稍后重试；版本看 `details.available` |
-| `E_EXTRACT_FAILED` / `E_EXTRACT_UNSUPPORTED` | `kb_extract` | 解析失败 / 格式不支持 | 换格式或要原件，别循环重试坏文件 |
-| `E_AUTH_UNAUTHORIZED` / `E_AUTH_FORBIDDEN` | `ljb_*`、`sync_*` | 凭据无效，或读了不属于本节点的资源 | 重配凭据；不要绕过 |
-| `E_UNAVAILABLE` | `ljb_*`、`sync_*` | 等应答超时 / HTTP 5xx | 稍后重试，不要当"设备坏了" |
+| 错误码 | 原因 | 动作 |
+|---|---|---|
+| `E_INVALID_PARAMS` | 参数形状、范围或 action 名不合法 | 按 `hint` 改参数，不要原样重试 |
+| `E_INVALID_PATH` | 路径不存在，常见于 workspace 缺失 | 修配置或确认路径；不要自建空目录 |
+| `E_KB_INDEX_CORRUPT` | 本地索引损坏 | `kb_reindex` 重建；仍失败检查磁盘与 `index.db` |
+| `E_KB_UNCOMMITTED` | 本地有未提交增量 | 先 `sync_submit`，或由用户决定放弃 |
+| `E_KB_SYNC_UNAVAILABLE` / `E_KB_SYNC_TIMEOUT` | center 不可达或同步超时 | 本地继续可用；说明情况，稍后重试 |
+| `E_KB_VERSION_NOT_FOUND` | 目标版本不存在 | 看 `details.available`，不要重复请求同一版本 |
+| `E_KB_PATH_MISSING` | 提交里的路径不存在 | 核对 `workspace/` 下真实路径 |
+| `E_KB_HASH_MISMATCH` | 内容与基线哈希不一致 | 重新读取文件后重提 |
+| `E_KB_BASE_VERSION_CONFLICT` / `E_KB_REVISION_CONFLICT` | 基底版本已变或修订冲突 | 重新 `sync_status`，基于最新版本重提 |
+| `E_KB_SUBMISSION_STATE` | 提交状态不允许该操作 | 用 `sync_get_submission` 查状态 |
+| `E_DEVICE_NOT_FOUND` | 快照里没有该设备 | 核对设备码；以 `ljb_connect` 的实际结果为准 |
+| `E_DEVICE_OFFLINE` | 设备不在线 | 让对方查 edge 进程与网络，不要反复重连 |
+| `E_SESSION_EXPIRED` / `E_SESSION_PEER_GONE` | 会话失效或对端已断开 | 重新 `ljb_connect`，不自动切换设备 |
+| `E_TASK_NOT_STARTED` | 任务未开始 | 确定未执行，可重连后重试一次 |
+| `E_TASK_UNKNOWN` | 已下发但结果未知 | **禁止自动重试**，人工确认现场 |
+| `E_TASK_FAILED` | 动作明确失败或超时终止 | 看 `details` 与 `stderr`，改命令 |
+| `E_BUSY` | 队列满，未执行 | 退避后重试一次 |
+| `E_TTL_EXCEED` | `deadline_ms` 超上限 | 压缩到 30 分钟内 |
+| `E_AUTH_UNAUTHORIZED` / `E_AUTH_FORBIDDEN` | 凭据无效或越权 | 重配凭据；不要绕过鉴权 |
+| `E_UNAVAILABLE` | 等应答超时或 HTTP 5xx | 稍后重试，不要判定“设备坏了” |
+| `E_EXTRACT_FAILED` / `E_EXTRACT_UNSUPPORTED` | 文档解析失败 / 格式不支持 | 换格式或要原件，不要循环重试坏文件 |
 
-## 边界
+## 禁止事项
 
-- **不做图片同步。** 同步链路只传 Markdown，图在别的节点就是断链。入库前必须把图里的
-  文字转写进正文（`<!-- ocr -->…<!-- /ocr -->`）；OCR 失败留
-  `<!-- ocr-failed: 原因 -->`，不能留空。
-- **不把 `ask` 的结论直接送去远程执行**：笔记可能过期，版本与环境要现场核对。
-- **不自动同步、不自动提交、不发布**：控制端没有发布入口，发布权只在 center。
-- **不把"查不到"说成"没有"**；**读不到的内容不猜**（无 OCR、编码错、输出截断都要说明）。
-
-## 安装后验证流程（五步）
-
-全部通过才说明"包装好了、工具看得见、三条流各自可用"。不要只看进程起没起。
-每步都给出期望结果与失败处置，**不要跳步**。
-
-### 第 1 步：`doctor`
-
-```sh
-coglink-client doctor --config ~/.config/coglink/client.yaml
-```
-
-期望：退出码 **0**，逐行打印配置 id、`state_dir` 可写、`tasks.db` 可用、
-`client_token：已配置`、`center.ws_url`、`MCP 工具面：17 个工具（5 + 7 + 5）`，末行 `结论：ok`。
-
-| 现象 | 处置 |
-|---|---|
-| `state_dir 不可写` | 修目录权限，或用 `--prefix` 重装到可写位置 |
-| `client_token：缺失` | 用 `coglink-client init --token-file <path>` 写入，不要命令行明文传 |
-| 工具面数量不是 17 | 版本不对或注册表被改，重装覆盖旧条目 |
-
-### 第 2 步：17 个工具可见
-
-在 MCP 客户端里列一次工具，期望**恰好 17 个**、名称完全一致：
-
-- 指令组 5 个：`ljb_call`、`ljb_connect`、`ljb_disconnect`、`ljb_session`、`ljb_devices`
-- 检索组 7 个：`kb_search`、`kb_outline`、`kb_read`、`kb_backlinks`、`kb_status`、
-  `kb_extract`、`kb_reindex`
-- 同步组 5 个：`sync_status`、`sync_submit`、`sync_download`、`sync_list_submissions`、`sync_get_submission`
-
-| 现象 | 处置 |
-|---|---|
-| 一个都看不到 | 核对安装回执的 `mcp` 字段与客户端配置里的 `coglink` 条目，`command` 必须是绝对路径，然后重启客户端 |
-| 只看到一部分 | 客户端启用了脚本沙箱或工具过滤（Pi Agent 需 `exposure=direct`），关掉白名单 |
-| 数量不是 17 | 先确认连的是本版本 `coglink-client`，再重跑安装器 |
-
-### 第 3 步：一次 `kb_search`
-
-```text
-kb_search(query="任意一个本地确实存在的词", limit=10)
-```
-
-期望：返回 `{keys, rows}`，`keys` 固定五列 `path/title/tags/score/origin`。
-零命中也是成功：`rows` 为空，`miss` 给出 `reason` 与 `next: ["sync_status"]`。
-
-| 现象 | 处置 |
-|---|---|
-| `reason=index_missing` / `empty_index` | `kb_reindex` 重建索引；确认工作区或镜像里真有 Markdown |
-| 工具报错 | 检查 `knowledge.state_dir` 可写、`index.db` 未损坏 |
-
-### 第 4 步：一次 `sync_status`
-
-```text
-sync_status()
-```
-
-期望：返回 `local_version`、`applied_version`、`center_latest`、`update_available`、
-`uncommitted`、`can_download`、`blocked_reason`、`last_sync`、`pending_report`、`warnings`；
-`blocked_reason` 只会是 `null` / `uncommitted_changes` / `already_latest` /
-`center_unreachable`。
-
-| 现象 | 处置 |
-|---|---|
-| `center_unreachable` | 降级结果，不是工具失败；本地检索照常，稍后重试 |
-| `uncommitted_changes` | 交给 `sync-data`：先 `sync_submit` 再 `sync_download` |
-| 工具直接报错 | 核对 `client_token` 与 center 的 `/api/v1/kb/*` 认证配置 |
-
-### 第 5 步：一次 `ljb_devices`
-
-```text
-ljb_devices()
-```
-
-期望：返回 `{devices, total, truncated, fetched_at, stale}`。
-
-| 现象 | 处置 |
-|---|---|
-| `fetched_at=null` / `stale=true` | 确认 client 已注册成 `role=client`，稍后重试 |
-| 列表为空 | **不代表离线**（空快照也算 stale）；去 center 管理页确认设备已登记 |
-| 单台查询 `E_DEVICE_NOT_FOUND` | 只说明快照里没有，不代表设备不存在 |
-
-五步都通过后，再按用户的实际请求进入 `ask` / `remote` / `sync-data`。
-
-## 常见组合
-
-**"客户现场 N460 报警，帮我看看"**
-
-```text
-1. kb_search("N460 报警") → kb_read(命中路径)，确认版本与适用条件
-2. 有现成流程就按流程走；缺步骤记为待补
-3. 需要现场验证 → 请用户给 device_id 与 password → 交给 remote
-4. 值得沉淀 → 交给 sync-data（先查重，写补充不新建）
-```
-
-**"刚才那个问题解决了，记一下"**
-
-```text
-1. 整理成结构化笔记：现象 / 根因 / 证据 / 复现 / 结论
-2. 先查重（ask）：已有同主题就补写，不新建重复笔记
-3. 图里的文字必须转写进正文，保留原图引用
-4. 交给 sync-data：sync_status → sync_submit → 报告 submission_id
-5. 说"已提交，等待审核"，不要说"已同步到中心"
-```
+1. **不允许跳过查库直接连设备。** 第 1 步的 `kb_search` 是硬前置；只有用户明确要求
+   “直接连设备、不用查库”时才可跳过第 1、2 步，并必须在回复里注明“按用户要求跳过查库”。
+   其余任何情况，先查库、再对齐版本、最后才允许 `ljb_*`。
+2. **不允许在零命中时编造知识。** 没查到就说“知识库无此内容”；`index_missing` /
+   `empty_index` 只能说明索引或镜像有问题，不能当成“知识不存在”的证据。
+3. **不允许未经判断就提交。** 第 4 步必须先按“值得 / 不值得”的判据判断；不值得就明确
+   说明原因，值得才写文件并 `sync_submit`。不得把一次性查询、已有文档或没有结论的排查
+   塞进知识库。
+4. **不允许把 `ljb_call` 的实参名写成 `params`。** 正确参数名是 **`args`**；`action` 只有
+   `exec` / `ssh_exec` / `http_request` / `tcp_probe` 四个。写错参数名会直接报
+   `E_INVALID_PARAMS`。
+5. **不允许静默丢弃未提交改动**，也不允许在 `E_TASK_UNKNOWN` 后自动重放任务。
+6. **不允许把“查不到”说成“没有”**；读不到的内容不猜，输出截断、编码错误、OCR 失败
+   都要说明。
