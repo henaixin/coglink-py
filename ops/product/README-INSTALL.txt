@@ -11,8 +11,8 @@ Files are shared; use the ones that match your package:
   bin/                the executable (no Python needed)
   client.yaml         client config (token + center address)
   edge.yaml           edge config (center address, state/log dirs)
-  mcp/                MCP entry fragments (client)
-  skills/             optional Skills for skill-aware agents (client)
+  mcp/                MCP entry fragment; the agent merges it (client)
+  skills/             Skills; the agent copies them to its own dir (client)
   workspace/          working copy used by sync_submit (client)
   install.sh          client installer (Linux/macOS)
   install.ps1         client installer (Windows)
@@ -33,12 +33,16 @@ CLIENT - quick test (no installation)
 CLIENT - install
   Linux/macOS:  bash ./install.sh
   Windows:      powershell -ExecutionPolicy Bypass -File .\install.ps1
-  Options:      --skills-dir <path>  --force-config  --no-mcp
-  Windows:      -SkillsDir <path> -ForceConfig -NoMcp
+  Options:      --skills-dir <path>  --mcp-target <name>  --force-config
+  Windows:      -SkillsDir <path> -McpTarget <name> -ForceConfig
   Re-running is safe: same version reports mode=uptodate, a newer package
   reports mode=upgrade. An existing client.yaml is kept unless --force-config.
-  The installer also creates ~/.coglink-client/workspace and logs, runs
-  `coglink-client doctor`, and registers every detected agent client.
+  The installer creates ~/.coglink-client/workspace and logs, runs
+  `coglink-client doctor`, then prints AGENT ACTION REQUIRED. It does NOT copy
+  skills into any agent directory and does NOT write any agent MCP config:
+  the agent applies skills/ and mcp/coglink.mcp.json itself, following its own
+  directory conventions. If a coglink-client process is running the binary is
+  not replaced and the status line says PARTIAL (binary not replaced).
 
 EDGE - run
   Linux/macOS:  bash ./start-edge.sh

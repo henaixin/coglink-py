@@ -1,18 +1,29 @@
 # CogLink Client installer / upgrader (Windows).
 #
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File .\install.ps1 [-SkillsDir <path>] [-ForceConfig] [-NoMcp]
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1 [-SkillsDir <path>]
+#       [-McpTarget <name>] [-ForceConfig] [-NoSkills] [-NoMcp]
 #
-# Safe to run repeatedly (idempotent). Steps:
+# The installer does not guess where an agent keeps its Skills or its MCP
+# config. It installs the binary, the config and the state, runs a self-check
+# and prints an "AGENT ACTION REQUIRED" block with the exact package paths.
+# Copying Skills and merging the MCP entry is the agent's job.
+#
+# Steps:
 #   1. read %USERPROFILE%\.coglink-client\install.json -> fresh | uptodate | upgrade
 #   2. install bin\coglink-client.exe -> %LOCALAPPDATA%\CogLink\client\coglink-client.exe
-#      (on upgrade the previous binary is kept as coglink-client.exe.bak)
+#      (upgrade keeps the previous binary as .bak; if a coglink-client process
+#       is running the replacement is skipped)
 #   3. install client.yaml -> %USERPROFILE%\.config\coglink\client.yaml
 #      (an existing config is kept unless -ForceConfig is given)
-#   4. install every skills\<name>\ -> %USERPROFILE%\.claude\skills\<name> (overwrites)
+#   4. create .coglink-client\workspace and .coglink-client\logs
 #   5. write %USERPROFILE%\.coglink-client\install.json
 #   6. run "coglink-client doctor" with the new binary as a self-check
-#   7. register MCP entries for every agent client dir that exists (default)
+#   7. print the summary plus the AGENT ACTION REQUIRED block
+#
+# Explicit overrides (humans and CI only; both are OFF by default):
+#   -SkillsDir <path>   copy the package Skills into <path>
+#   -McpTarget <name>   write the coglink MCP entry for that agent client
 #
 # Exit code: 0 on success; non-zero on failure (raw error goes to stderr).
 # ASCII only on purpose: Windows PowerShell 5.1 reads .ps1 as ANSI without a BOM.
@@ -20,7 +31,9 @@
 [CmdletBinding()]
 param(
     [string]$SkillsDir = "",
+    [string]$McpTarget = "",
     [switch]$ForceConfig,
+    [switch]$NoSkills,
     [switch]$NoMcp
 )
 
@@ -38,8 +51,6 @@ if (-not $userProfile) { $userProfile = [Environment]::GetFolderPath("UserProfil
 if (-not $userProfile) { Fail "USERPROFILE is not set" }
 $localAppData = $env:LOCALAPPDATA
 if (-not $localAppData) { $localAppData = Join-Path $userProfile "AppData\Local" }
-$appData = $env:APPDATA
-if (-not $appData) { $appData = Join-Path $userProfile "AppData\Roaming" }
 
 $stateDir = Join-Path $userProfile ".coglink-client"
 $stateFile = Join-Path $stateDir "install.json"
@@ -50,8 +61,7 @@ $libDir = Join-Path $localAppData "CogLink\client"
 $binPath = Join-Path $libDir "coglink-client.exe"
 $configDir = Join-Path $userProfile ".config\coglink"
 $configPath = Join-Path $configDir "client.yaml"
-if (-not $SkillsDir) { $SkillsDir = Join-Path $userProfile ".claude\skills" }
-if (-not [System.IO.Path]::IsPathRooted($SkillsDir)) {
+if ($SkillsDir -and (-not [System.IO.Path]::IsPathRooted($SkillsDir))) {
     $SkillsDir = Join-Path (Get-Location).Path $SkillsDir
 }
 
@@ -59,14 +69,6 @@ $binSrc = Join-Path $pkgDir "bin\coglink-client.exe"
 $configSrc = Join-Path $pkgDir "client.yaml"
 if (-not (Test-Path $binSrc)) { Fail "package is incomplete: bin\coglink-client.exe is missing" }
 if (-not (Test-Path $configSrc)) { Fail "package is incomplete: client.yaml is missing" }
-
-# Snapshot the agent client dirs BEFORE this installer creates
-# .claude\skills; otherwise that new directory would look like a client.
-$haveWorkbuddy = Test-Path (Join-Path $userProfile ".workbuddy")
-$havePi = Test-Path (Join-Path $userProfile ".pi\agent")
-$haveCursor = Test-Path (Join-Path $userProfile ".cursor")
-$haveClaude = Test-Path (Join-Path $userProfile ".claude")
-$haveTrae = (Test-Path (Join-Path $appData "Trae\User")) -or (Test-Path (Join-Path $userProfile ".trae"))
 
 # ---- 1. read the previous install state
 $oldVersion = ""
@@ -89,12 +91,28 @@ if (-not $oldVersion) {
     $modeText = "upgrade ($oldVersion -> $PkgVersion)"
 }
 
-# ---- 2. install the binary (keep the old one as .bak on upgrade only)
+# ---- 2. install the binary, unless the old one is still running
+# Replacing a running executable fails and can leave a half-written file.
+# Skipping the replacement keeps the install usable; asking the agent to exit
+# is the safest upgrade path.
 if (-not (Test-Path $libDir)) { New-Item -ItemType Directory -Force -Path $libDir | Out-Null }
-if (($mode -eq "upgrade") -and (Test-Path $binPath)) {
-    Copy-Item -Path $binPath -Destination "$binPath.bak" -Force
+$runningCount = 0
+try {
+    $running = @(Get-Process -Name "coglink-client" -ErrorAction SilentlyContinue)
+    $runningCount = $running.Count
+} catch {
+    $runningCount = 0
 }
-Copy-Item -Path $binSrc -Destination $binPath -Force
+$binaryReplaced = $true
+if ($runningCount -gt 0) {
+    $binaryReplaced = $false
+    Write-Output ("WARNING: coglink-client.exe is running ({0} processes); asking the agent to exit is the safest upgrade path" -f $runningCount)
+} else {
+    if (($mode -eq "upgrade") -and (Test-Path $binPath)) {
+        Copy-Item -Path $binPath -Destination "$binPath.bak" -Force
+    }
+    Copy-Item -Path $binSrc -Destination $binPath -Force
+}
 
 # ---- 3. install the config (never clobber an existing one by default)
 if (-not (Test-Path $configDir)) { New-Item -ItemType Directory -Force -Path $configDir | Out-Null }
@@ -105,11 +123,12 @@ if ((Test-Path $configPath) -and (-not $ForceConfig)) {
     Copy-Item -Path $configSrc -Destination $configPath -Force
 }
 
-# ---- 4. install the Skills, one directory per Skill (docs are stateless: overwrite)
+# ---- 4. Skills: only when the caller explicitly asked for a directory
+$skillsInstalled = $false
 $skillCount = 0
 $skillNames = @()
 $skillsSrc = Join-Path $pkgDir "skills"
-if (Test-Path $skillsSrc) {
+if ($SkillsDir -and (-not $NoSkills) -and (Test-Path $skillsSrc)) {
     if (-not (Test-Path $SkillsDir)) { New-Item -ItemType Directory -Force -Path $SkillsDir | Out-Null }
     foreach ($dir in (Get-ChildItem -Path $skillsSrc -Directory)) {
         $dest = Join-Path $SkillsDir $dir.Name
@@ -120,140 +139,122 @@ if (Test-Path $skillsSrc) {
             $skillNames += $dir.Name
         }
     }
+    $skillsInstalled = $true
 }
 
-# ---- 5. record the install state
-if (-not (Test-Path $stateDir)) { New-Item -ItemType Directory -Force -Path $stateDir | Out-Null }
-$stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-$stateObject = [ordered]@{
-    version      = $PkgVersion
-    installed_at = $stamp
-    binary       = $binPath
-    config       = $configPath
-    skills_dir   = $SkillsDir
-    skills       = @($skillNames)
-}
-$stateObject | ConvertTo-Json | Set-Content -Path $stateFile -Encoding UTF8
-
-# ---- 6. self-check with the freshly installed binary
-# Run inside the state dir so the relative state_dir/workspace from client.yaml
-# land in one stable place instead of the unpack directory.
-Push-Location $stateDir
-$doctorOut = @()
-$doctorRc = 0
-$previousEncoding = [Console]::OutputEncoding
-try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
-$previousEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-try {
-    $doctorOut = @(& $binPath doctor --config $configPath 2>&1)
-    $doctorRc = $LASTEXITCODE
-} finally {
-    $ErrorActionPreference = $previousEap
-    try { [Console]::OutputEncoding = $previousEncoding } catch { }
-    Pop-Location
-}
-$lines = @($doctorOut | ForEach-Object { [string]$_ })
-if ($doctorRc -ne 0) {
-    foreach ($line in $lines) { [Console]::Error.WriteLine($line) }
-    [Console]::Error.WriteLine("install: self-check failed (coglink-client doctor exited $doctorRc)")
-    [Console]::Error.WriteLine("install: status FAILED; binary/config/Skills are in place, fix the error above and rerun")
-    exit $doctorRc
-}
-$lastLine = ""
-if ($lines.Count -gt 0) { $lastLine = $lines[$lines.Count - 1] }
-$toolsLine = ""
-foreach ($line in $lines) {
-    if ($line -match '^  MCP ') { $toolsLine = $line.Substring(2); break }
-}
-# doctor appends the tool-name list in a full-width parenthesis; keep the count only.
-$parenIndex = $toolsLine.IndexOf([char]0xFF08)
-if ($parenIndex -ge 0) { $toolsLine = $toolsLine.Substring(0, $parenIndex) }
-$toolsLine = $toolsLine.Trim()
-if ($toolsLine) { $selfCheck = "$toolsLine / $lastLine" } else { $selfCheck = $lastLine }
-
-# ---- 7. register the MCP entry with every agent client we can detect
+# ---- 5. MCP: only when the caller explicitly named a target
 # Each client's own config file must already exist: `install-mcp` never creates
 # user-level client directories (MCPI-004). A failed target never aborts the
 # install; it is reported on the `mcp` summary line and the install exits 0.
-$mcpItems = @()
-$mcpOk = 0
-$mcpAgent = ""
+$mcpAttempted = $false
+$mcpConfigured = $false
 $mcpNote = ""
-if (-not $NoMcp) {
-    $mcpCandidates = @(
-        @{ label = "workbuddy"; target = "workbuddy"; present = $haveWorkbuddy },
-        @{ label = "pi"; target = "pi"; present = $havePi },
-        @{ label = "cursor"; target = "cursor"; present = $haveCursor },
-        @{ label = "claude"; target = "claude-code"; present = $haveClaude },
-        @{ label = "trae"; target = "trae-work"; present = $haveTrae }
-    )
-    foreach ($candidate in $mcpCandidates) {
-        if (-not $candidate.present) { continue }
-        $mcpResultDir = Join-Path $stateDir (".mcp-result." + $PID)
-        if (Test-Path $mcpResultDir) { Remove-Item -Recurse -Force $mcpResultDir }
-        New-Item -ItemType Directory -Force -Path $mcpResultDir | Out-Null
-        $mcpRc = 0
-        $mcpPreviousEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
+if ($McpTarget -and (-not $NoMcp)) {
+    $mcpAttempted = $true
+    $mcpResultDir = Join-Path $stateDir (".mcp-result." + $PID)
+    if (Test-Path $mcpResultDir) { Remove-Item -Recurse -Force $mcpResultDir }
+    New-Item -ItemType Directory -Force -Path $mcpResultDir | Out-Null
+    $mcpRc = 0
+    $mcpPreviousEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $mcpOut = @(& $binPath install-mcp --prefix $libDir --binary $binPath `
+            --config $configPath --home $userProfile --target $McpTarget `
+            --result-dir $mcpResultDir 2>&1)
+        $mcpRc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $mcpPreviousEap
+    }
+    $mcpStatus = ""
+    $mcpReason = ""
+    $mcpJson = Join-Path $mcpResultDir "mcp.json"
+    if (Test-Path $mcpJson) {
         try {
-            $mcpOut = @(& $binPath install-mcp --prefix $libDir --binary $binPath `
-                --config $configPath --home $userProfile --target $candidate.target `
-                --result-dir $mcpResultDir 2>&1)
-            $mcpRc = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $mcpPreviousEap
-        }
-        $mcpStatus = ""
-        $mcpReason = ""
-        $mcpJson = Join-Path $mcpResultDir "mcp.json"
-        if (Test-Path $mcpJson) {
-            try {
-                $mcpPayload = Get-Content -Raw -Path $mcpJson | ConvertFrom-Json
-                if ($mcpPayload.status) { $mcpStatus = [string]$mcpPayload.status }
-                $mcpTargets = @($mcpPayload.targets)
-                if (($mcpTargets.Count -gt 0) -and $mcpTargets[0].reason) {
-                    $mcpReason = [string]$mcpTargets[0].reason
-                }
-            } catch { }
-        }
-        if (Test-Path $mcpResultDir) { Remove-Item -Recurse -Force $mcpResultDir }
-        if (($mcpRc -eq 0) -and ($mcpStatus -eq "configured")) {
-            $mcpItems += $candidate.label
-            if (-not $mcpAgent) { $mcpAgent = $candidate.label }
-            $mcpOk = $mcpOk + 1
-        } else {
-            if (-not $mcpStatus) { $mcpStatus = "exit $mcpRc" }
-            if (-not $mcpReason) { $mcpReason = $mcpStatus }
-            $mcpItems += ("{0} FAILED ({1})" -f $candidate.label, $mcpReason)
-        }
+            $mcpPayload = Get-Content -Raw -Path $mcpJson | ConvertFrom-Json
+            if ($mcpPayload.status) { $mcpStatus = [string]$mcpPayload.status }
+            $mcpTargets = @($mcpPayload.targets)
+            if (($mcpTargets.Count -gt 0) -and $mcpTargets[0].reason) {
+                $mcpReason = [string]$mcpTargets[0].reason
+            }
+        } catch { }
     }
-    if ($mcpItems.Count -gt 0) {
-        $mcpNote = ($mcpItems -join ", ")
+    if (Test-Path $mcpResultDir) { Remove-Item -Recurse -Force $mcpResultDir }
+    if (($mcpRc -eq 0) -and ($mcpStatus -eq "configured")) {
+        $mcpConfigured = $true
+        $mcpNote = "$McpTarget configured"
     } else {
-        $mcpNote = "skipped (no agent config dir found)"
+        if (-not $mcpStatus) { $mcpStatus = "exit $mcpRc" }
+        if (-not $mcpReason) { $mcpReason = $mcpStatus }
+        $mcpNote = "$McpTarget FAILED ($mcpReason)"
     }
-} else {
-    $mcpNote = "disabled (--no-mcp)"
 }
 
+# ---- 6. record the install state
+$stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+$stateObject = [ordered]@{
+    version         = $PkgVersion
+    installed_at    = $stamp
+    binary          = $binPath
+    config          = $configPath
+    binary_replaced = $binaryReplaced
+}
+if ($skillsInstalled) {
+    $stateObject["skills_dir"] = $SkillsDir
+    $stateObject["skills"] = @($skillNames)
+}
+$stateObject | ConvertTo-Json | Set-Content -Path $stateFile -Encoding UTF8
+
+# ---- 7. self-check with the installed binary
+# Run inside the state dir so the relative state_dir/workspace from client.yaml
+# land in one stable place instead of the unpack directory.
 $mcpToolCount = "17"
-if ($toolsLine) {
-    $mcpToolMatch = [regex]::Match($toolsLine, "\d+")
-    if ($mcpToolMatch.Success) { $mcpToolCount = $mcpToolMatch.Value }
-}
-$mcpAgentNames = @{
-    workbuddy = "WorkBuddy"
-    pi        = "Pi"
-    cursor    = "Cursor"
-    claude    = "Claude Code"
-    trae      = "Trae"
-}
-if ($mcpOk -gt 0) {
-    $mcpNext = "restart {0} (or reload its MCP servers) to pick up the {1} tools" -f $mcpAgentNames[$mcpAgent], $mcpToolCount
+if (Test-Path $binPath) {
+    Push-Location $stateDir
+    $doctorOut = @()
+    $doctorRc = 0
+    $previousEncoding = [Console]::OutputEncoding
+    try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $doctorOut = @(& $binPath doctor --config $configPath 2>&1)
+        $doctorRc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousEap
+        try { [Console]::OutputEncoding = $previousEncoding } catch { }
+        Pop-Location
+    }
+    $lines = @($doctorOut | ForEach-Object { [string]$_ })
+    if ($doctorRc -ne 0) {
+        foreach ($line in $lines) { [Console]::Error.WriteLine($line) }
+        [Console]::Error.WriteLine("install: self-check failed (coglink-client doctor exited $doctorRc)")
+        [Console]::Error.WriteLine("install: status FAILED; binary/config are in place, fix the error above and rerun")
+        exit $doctorRc
+    }
+    $lastLine = ""
+    if ($lines.Count -gt 0) { $lastLine = $lines[$lines.Count - 1] }
+    $toolsLine = ""
+    foreach ($line in $lines) {
+        if ($line -match '^  MCP ') { $toolsLine = $line.Substring(2); break }
+    }
+    # doctor appends the tool-name list in a full-width parenthesis; keep the count only.
+    $parenIndex = $toolsLine.IndexOf([char]0xFF08)
+    if ($parenIndex -ge 0) { $toolsLine = $toolsLine.Substring(0, $parenIndex) }
+    $toolsLine = $toolsLine.Trim()
+    if ($toolsLine) {
+        $selfCheck = "$toolsLine / $lastLine"
+        $mcpToolMatch = [regex]::Match($toolsLine, "\d+")
+        if ($mcpToolMatch.Success) { $mcpToolCount = $mcpToolMatch.Value }
+    } else {
+        $selfCheck = $lastLine
+    }
 } else {
-    $mcpNext = "run  coglink-client install-mcp --target <your-agent>  then restart it"
+    $selfCheck = "skipped (binary not replaced)"
 }
+
+# ---- 8. summary
+$status = "OK"
+if (-not $binaryReplaced) { $status = "PARTIAL (binary not replaced)" }
 
 function Show-Path($path) {
     if ($path.StartsWith($userProfile, [StringComparison]::OrdinalIgnoreCase)) {
@@ -270,9 +271,51 @@ Write-Output ("CogLink Client {0}" -f $PkgVersion)
 Write-Line "mode" $modeText
 Write-Line "binary" (Show-Path $binPath)
 Write-Line "config" ("{0} ({1})" -f (Show-Path $configPath), $configNote)
-Write-Line "skills" ("{0} -> {1}" -f $skillCount, (Show-Path $SkillsDir))
-Write-Line "mcp" $mcpNote
+if ($skillsInstalled) {
+    Write-Line "skills" ("{0} -> {1}" -f $skillCount, (Show-Path $SkillsDir))
+}
+if ($mcpAttempted) {
+    Write-Line "mcp" $mcpNote
+}
+Write-Line "state" (Show-Path $stateFile)
 Write-Line "self-check" $selfCheck
-Write-Line "status" "OK"
-Write-Line "next" $mcpNext
+Write-Line "status" $status
+
+# Enumerate what the agent still has to place. The installer never copies
+# into an agent directory unless asked, so this block is the hand-off.
+$skillFolders = @()
+$sharedDocs = $false
+if (Test-Path $skillsSrc) {
+    foreach ($dir in (Get-ChildItem -Path $skillsSrc -Directory | Sort-Object Name)) {
+        if (Test-Path (Join-Path $dir.FullName "SKILL.md")) {
+            $skillFolders += $dir.Name
+        } elseif ($dir.Name -eq "_shared") {
+            $sharedDocs = $true
+        }
+    }
+}
+
+Write-Output ""
+Write-Output "  AGENT ACTION REQUIRED"
+$step = 0
+if ((-not $skillsInstalled) -and ($skillFolders.Count -gt 0)) {
+    $step = $step + 1
+    Write-Output ("  {0}) copy these {1} skill folders into YOUR skills directory:" -f $step, $skillFolders.Count)
+    foreach ($name in $skillFolders) {
+        Write-Output ("       {0}" -f (Join-Path $skillsSrc $name))
+    }
+    if ($sharedDocs) {
+        Write-Output "     (+ _shared, if your loader reads shared docs)"
+    }
+}
+$mcpEntry = Join-Path $pkgDir "mcp\coglink.mcp.json"
+if ((-not $mcpConfigured) -and (Test-Path $mcpEntry)) {
+    $step = $step + 1
+    Write-Output ("  {0}) merge this entry into YOUR MCP config:" -f $step)
+    Write-Output ("       {0}" -f $mcpEntry)
+    Write-Output "     command:"
+    Write-Output ("       {0} mcp" -f $binPath)
+}
+$step = $step + 1
+Write-Output ("  {0}) restart the agent so the {1} tools and the skills load" -f $step, $mcpToolCount)
 exit 0
