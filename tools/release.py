@@ -34,7 +34,16 @@ CLIENT_TOKEN = "QlfHimIUYvXeSvklVjwIB3nhzZ4NzQTibyHIuPwvkj0"
 ENROLL_TOKEN = "a9XV2ppbZmqSkK2QLJm36gJ7xRTV3CtNcFvOkwmOLu0"
 NODE_ID = "01M7FNRZTPEQSX9QJXA3NSZW41"
 
-SOURCE_DIRS = ("src", "migrations", "tools", "ops")
+SOURCE_DIRS = (
+    "src",
+    "migrations",
+    "tools",
+    # 编译包只需要「构建 + 装配 + 静态产品文件」这三块 ops；入口脚本从
+    # ops/linux、ops/windows 单独复制到包根，旧的整棵 ops 清单不再需要。
+    "ops/product",
+    "ops/packaging",
+    "ops/examples",
+)
 SOURCE_FILES = ("pyproject.toml", "uv.lock", "release.yaml", "LICENSE", "README.md")
 
 
@@ -147,7 +156,7 @@ def _copy_sources(stage: Path) -> list[str]:
         if not src.is_dir():
             continue
         for path in src.rglob("*"):
-            if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
+            if not path.is_file() or "__pycache__" in path.parts or path.suffix in {".pyc", ".bak"}:
                 continue
             rel = Path(name) / path.relative_to(src)
             dest = stage / rel
@@ -170,7 +179,7 @@ def build_kit(kind: str) -> Path:
     )
     shutil.copy2(ROOT / "ops" / "linux" / f"build-{kind}.sh", stage / f"build-{kind}-linux.sh")
     (stage / f"build-{kind}-linux.sh").chmod(0o755)
-    shutil.copy2(ROOT / "ops" / "release" / "AGENT-INSTALL.md", stage / "AGENT-INSTALL.md")
+    shutil.copy2(ROOT / "ops" / "product" / "AGENT-INSTALL.md", stage / "AGENT-INSTALL.md")
     names += [f"build-{kind}-windows.ps1", f"build-{kind}-linux.sh", "AGENT-INSTALL.md"]
 
     # The Windows self-check is shipped at the kit root so a double-click or one
