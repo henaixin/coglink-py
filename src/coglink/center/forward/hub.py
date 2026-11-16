@@ -229,10 +229,14 @@ class ForwardHub:
             )
             return
 
+        # 用户手里只有设备屏幕上显示的「设备码」（XXXX-XXXX-XXXX），
+        # 而注册表按 `entity_id`（`dev-...`）索引。两者都要能连，
+        # 否则用户永远连不上自己看得见的那台设备。
         row = await self._writer.fetch_one(
-            "SELECT 1 FROM principal WHERE role = 'edge' AND entity_id = ?"
+            "SELECT entity_id FROM principal WHERE role = 'edge'"
+            " AND (entity_id = ? OR device_code = ?)"
             " AND enabled = 1 AND purged_at IS NULL",
-            (message.device_id,),
+            (message.device_id, message.device_id),
         )
         failure_code: ErrorCode | None = None
         text = ""
@@ -240,7 +244,8 @@ class ForwardHub:
         if row is None:
             failure_code, text = ErrorCode.E_DEVICE_NOT_FOUND, "设备不存在或未登记"
         else:
-            edge_socket = self._registry.one_of_entity(message.device_id, role=WsRole.EDGE)
+            resolved_id = str(row["entity_id"])
+            edge_socket = self._registry.one_of_entity(resolved_id, role=WsRole.EDGE)
             if edge_socket is None:
                 failure_code, text = ErrorCode.E_DEVICE_OFFLINE, "设备当前不在线"
         if failure_code is not None:
