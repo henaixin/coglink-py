@@ -167,6 +167,404 @@ Set-Content -Path (Join-Path $pkg "try-client.cmd") -Value $tryScript -Encoding 
 $agentDoc = Join-Path $Root "AGENT-INSTALL.md"
 if (Test-Path $agentDoc) { Copy-Item $agentDoc (Join-Path $pkg "AGENT-INSTALL.md") }
 
+# ---- install entrypoints: install.sh / install.ps1 (ASCII only) -------------
+# Generated at package time so the packaged installer always carries this
+# build's version. Both scripts implement the same steps; keep them in sync:
+#   read %USERPROFILE%\.coglink-client\install.json -> fresh | uptodate | upgrade
+#   binary  -> %LOCALAPPDATA%\CogLink\client\coglink-client.exe
+#   config  -> %USERPROFILE%\.config\coglink\client.yaml  (kept unless -ForceConfig)
+#   skills  -> %USERPROFILE%\.claude\skills\<name>\        (overwrites, -SkillsDir to move)
+#   state   -> %USERPROFILE%\.coglink-client\install.json
+#   check   -> coglink-client.exe doctor (last line = result)
+$installSh = @'
+#!/usr/bin/env bash
+# CogLink Client installer / upgrader.
+#
+# Usage:
+#   bash ./install.sh [--skills-dir <path>] [--force-config]
+#
+# Safe to run repeatedly (idempotent). Steps:
+#   1. read ~/.coglink-client/install.json -> mode=fresh | uptodate | upgrade
+#   2. install bin/coglink-client -> ~/.local/lib/coglink-client/coglink-client
+#      (on upgrade the previous binary is kept as coglink-client.bak)
+#   3. install client.yaml -> ~/.config/coglink/client.yaml
+#      (an existing config is kept unless --force-config is given)
+#   4. install every skills/<name>/ -> ~/.claude/skills/<name> (overwrites)
+#   5. write ~/.coglink-client/install.json
+#   6. run `coglink-client doctor` with the new binary as a self-check
+#
+# Exit code: 0 on success; non-zero on failure (raw error goes to stderr).
+# ASCII only.
+
+set -eu
+
+PKG_VERSION="__PKG_VERSION__"
+PKG_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+die() {
+    echo "install: $*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+CogLink Client installer (Linux/macOS)
+
+  bash ./install.sh [--skills-dir <path>] [--force-config]
+
+  --skills-dir <path>  install Skills under <path> (default: ~/.claude/skills)
+  --force-config       overwrite an existing ~/.config/coglink/client.yaml
+  -h, --help           show this help
+
+The same version re-run reports mode=uptodate; a newer package reports
+mode=upgrade and keeps the previous binary as .bak.
+EOF
+}
+
+SKILLS_DIR=""
+FORCE_CONFIG=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --skills-dir)
+            [ $# -ge 2 ] || die "--skills-dir needs a path"
+            SKILLS_DIR=$2
+            shift
+            ;;
+        --skills-dir=*) SKILLS_DIR=${1#*=} ;;
+        --force-config) FORCE_CONFIG=1 ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "install: unknown argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+[ -n "${HOME:-}" ] || die "HOME is not set"
+[ -f "$PKG_DIR/bin/coglink-client" ] || die "package is incomplete: bin/coglink-client is missing"
+[ -f "$PKG_DIR/client.yaml" ] || die "package is incomplete: client.yaml is missing"
+
+STATE_DIR="$HOME/.coglink-client"
+STATE="$STATE_DIR/install.json"
+LIB_DIR="$HOME/.local/lib/coglink-client"
+BIN="$LIB_DIR/coglink-client"
+CONFIG_DIR="$HOME/.config/coglink"
+CONFIG="$CONFIG_DIR/client.yaml"
+[ -n "$SKILLS_DIR" ] || SKILLS_DIR="$HOME/.claude/skills"
+case "$SKILLS_DIR" in
+    /*) ;;
+    *) SKILLS_DIR="$PWD/$SKILLS_DIR" ;;
+esac
+
+# ---- 1. read the previous install state
+OLD_VERSION=""
+if [ -f "$STATE" ]; then
+    OLD_VERSION=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE" | head -n 1)
+fi
+if [ -z "$OLD_VERSION" ]; then
+    MODE=fresh
+    MODE_TEXT="fresh"
+elif [ "$OLD_VERSION" = "$PKG_VERSION" ]; then
+    MODE=uptodate
+    MODE_TEXT="uptodate"
+else
+    MODE=upgrade
+    MODE_TEXT="upgrade ($OLD_VERSION -> $PKG_VERSION)"
+fi
+
+# ---- 2. install the binary (keep the old one as .bak on upgrade only)
+mkdir -p "$LIB_DIR" || die "cannot create $LIB_DIR"
+if [ "$MODE" = upgrade ] && [ -f "$BIN" ]; then
+    cp -p "$BIN" "$BIN.bak" || die "cannot back up $BIN"
+fi
+cp "$PKG_DIR/bin/coglink-client" "$BIN" || die "cannot install $BIN"
+chmod 0755 "$BIN" || die "cannot chmod $BIN"
+
+# ---- 3. install the config (never clobber an existing one by default)
+mkdir -p "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
+if [ -f "$CONFIG" ] && [ "$FORCE_CONFIG" -eq 0 ]; then
+    CONFIG_NOTE="kept existing"
+else
+    if [ -f "$CONFIG" ]; then
+        CONFIG_NOTE="overwritten"
+    else
+        CONFIG_NOTE="installed"
+    fi
+    cp "$PKG_DIR/client.yaml" "$CONFIG" || die "cannot install $CONFIG"
+    chmod 0600 "$CONFIG" || die "cannot chmod $CONFIG"
+fi
+
+# ---- 4. install the Skills, one directory per Skill (docs are stateless: overwrite)
+SKILL_COUNT=0
+SKILLS_JSON=""
+if [ -d "$PKG_DIR/skills" ]; then
+    mkdir -p "$SKILLS_DIR" || die "cannot create $SKILLS_DIR"
+    for src in "$PKG_DIR"/skills/*; do
+        [ -d "$src" ] || continue
+        name=$(basename -- "$src")
+        [ -n "$name" ] || continue
+        dest="$SKILLS_DIR/$name"
+        rm -rf "$dest" || die "cannot replace $dest"
+        cp -R "$src" "$dest" || die "cannot install $dest"
+        if [ -f "$src/SKILL.md" ]; then
+            SKILL_COUNT=$((SKILL_COUNT + 1))
+            if [ -z "$SKILLS_JSON" ]; then
+                SKILLS_JSON="\"$name\""
+            else
+                SKILLS_JSON="$SKILLS_JSON, \"$name\""
+            fi
+        fi
+    done
+fi
+
+# ---- 5. record the install state
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+STAMP=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+cat > "$STATE" <<JSON
+{
+  "version": "$(json_escape "$PKG_VERSION")",
+  "installed_at": "$STAMP",
+  "binary": "$(json_escape "$BIN")",
+  "config": "$(json_escape "$CONFIG")",
+  "skills_dir": "$(json_escape "$SKILLS_DIR")",
+  "skills": [$SKILLS_JSON]
+}
+JSON
+
+# ---- 6. self-check with the freshly installed binary
+# Run inside the state dir so the relative state_dir/workspace from client.yaml
+# land in one stable place instead of the unpack directory.
+cd "$STATE_DIR" || die "cannot enter $STATE_DIR"
+DOCTOR_RC=0
+DOCTOR_OUT=$("$BIN" doctor --config "$CONFIG" 2>&1) || DOCTOR_RC=$?
+if [ "$DOCTOR_RC" -ne 0 ]; then
+    printf '%s\n' "$DOCTOR_OUT" >&2
+    echo "install: self-check failed (coglink-client doctor exited $DOCTOR_RC)" >&2
+    echo "install: status FAILED; binary/config/Skills are in place, fix the error above and rerun" >&2
+    exit "$DOCTOR_RC"
+fi
+LAST_LINE=$(printf '%s\n' "$DOCTOR_OUT" | sed -n '$p')
+TOOLS_LINE=$(printf '%s\n' "$DOCTOR_OUT" | sed -n 's/^  MCP /MCP /p' | head -n 1)
+# doctor appends the tool-name list in a full-width parenthesis; keep the count only.
+FULLWIDTH_PAREN=$(printf '\xef\xbc\x88')
+TOOLS_LINE=${TOOLS_LINE%%"$FULLWIDTH_PAREN"*}
+if [ -n "$TOOLS_LINE" ]; then
+    SELF_CHECK="$TOOLS_LINE / $LAST_LINE"
+else
+    SELF_CHECK=$LAST_LINE
+fi
+
+show_path() {
+    case "$1" in
+        "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
+        "$HOME") printf '~' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+printf 'CogLink Client %s\n' "$PKG_VERSION"
+printf '  %-12s: %s\n' "mode" "$MODE_TEXT"
+printf '  %-12s: %s\n' "binary" "$(show_path "$BIN")"
+printf '  %-12s: %s\n' "config" "$(show_path "$CONFIG") ($CONFIG_NOTE)"
+printf '  %-12s: %s\n' "skills" "$SKILL_COUNT -> $(show_path "$SKILLS_DIR")"
+printf '  %-12s: %s\n' "self-check" "$SELF_CHECK"
+printf '  %-12s: %s\n' "status" "OK"
+exit 0
+'@
+$installSh = $installSh.Replace("__PKG_VERSION__", $Version).Replace("`r`n", "`n")
+Set-Content -Path (Join-Path $pkg "install.sh") -Value $installSh -Encoding ASCII
+
+$installPs1 = @'
+# CogLink Client installer / upgrader (Windows).
+#
+# Usage:
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1 [-SkillsDir <path>] [-ForceConfig]
+#
+# Safe to run repeatedly (idempotent). Steps:
+#   1. read %USERPROFILE%\.coglink-client\install.json -> fresh | uptodate | upgrade
+#   2. install bin\coglink-client.exe -> %LOCALAPPDATA%\CogLink\client\coglink-client.exe
+#      (on upgrade the previous binary is kept as coglink-client.exe.bak)
+#   3. install client.yaml -> %USERPROFILE%\.config\coglink\client.yaml
+#      (an existing config is kept unless -ForceConfig is given)
+#   4. install every skills\<name>\ -> %USERPROFILE%\.claude\skills\<name> (overwrites)
+#   5. write %USERPROFILE%\.coglink-client\install.json
+#   6. run "coglink-client doctor" with the new binary as a self-check
+#
+# Exit code: 0 on success; non-zero on failure (raw error goes to stderr).
+# ASCII only on purpose: Windows PowerShell 5.1 reads .ps1 as ANSI without a BOM.
+
+[CmdletBinding()]
+param(
+    [string]$SkillsDir = "",
+    [switch]$ForceConfig
+)
+
+$ErrorActionPreference = "Stop"
+$PkgVersion = "__PKG_VERSION__"
+$pkgDir = $PSScriptRoot
+
+function Fail($message) {
+    [Console]::Error.WriteLine("install: $message")
+    exit 1
+}
+
+$userProfile = $env:USERPROFILE
+if (-not $userProfile) { $userProfile = [Environment]::GetFolderPath("UserProfile") }
+if (-not $userProfile) { Fail "USERPROFILE is not set" }
+$localAppData = $env:LOCALAPPDATA
+if (-not $localAppData) { $localAppData = Join-Path $userProfile "AppData\Local" }
+
+$stateDir = Join-Path $userProfile ".coglink-client"
+$stateFile = Join-Path $stateDir "install.json"
+$libDir = Join-Path $localAppData "CogLink\client"
+$binPath = Join-Path $libDir "coglink-client.exe"
+$configDir = Join-Path $userProfile ".config\coglink"
+$configPath = Join-Path $configDir "client.yaml"
+if (-not $SkillsDir) { $SkillsDir = Join-Path $userProfile ".claude\skills" }
+if (-not [System.IO.Path]::IsPathRooted($SkillsDir)) {
+    $SkillsDir = Join-Path (Get-Location).Path $SkillsDir
+}
+
+$binSrc = Join-Path $pkgDir "bin\coglink-client.exe"
+$configSrc = Join-Path $pkgDir "client.yaml"
+if (-not (Test-Path $binSrc)) { Fail "package is incomplete: bin\coglink-client.exe is missing" }
+if (-not (Test-Path $configSrc)) { Fail "package is incomplete: client.yaml is missing" }
+
+# ---- 1. read the previous install state
+$oldVersion = ""
+if (Test-Path $stateFile) {
+    try {
+        $state = Get-Content -Raw -Path $stateFile | ConvertFrom-Json
+        if ($state.version) { $oldVersion = [string]$state.version }
+    } catch {
+        $oldVersion = ""
+    }
+}
+if (-not $oldVersion) {
+    $mode = "fresh"
+    $modeText = "fresh"
+} elseif ($oldVersion -eq $PkgVersion) {
+    $mode = "uptodate"
+    $modeText = "uptodate"
+} else {
+    $mode = "upgrade"
+    $modeText = "upgrade ($oldVersion -> $PkgVersion)"
+}
+
+# ---- 2. install the binary (keep the old one as .bak on upgrade only)
+if (-not (Test-Path $libDir)) { New-Item -ItemType Directory -Force -Path $libDir | Out-Null }
+if (($mode -eq "upgrade") -and (Test-Path $binPath)) {
+    Copy-Item -Path $binPath -Destination "$binPath.bak" -Force
+}
+Copy-Item -Path $binSrc -Destination $binPath -Force
+
+# ---- 3. install the config (never clobber an existing one by default)
+if (-not (Test-Path $configDir)) { New-Item -ItemType Directory -Force -Path $configDir | Out-Null }
+if ((Test-Path $configPath) -and (-not $ForceConfig)) {
+    $configNote = "kept existing"
+} else {
+    if (Test-Path $configPath) { $configNote = "overwritten" } else { $configNote = "installed" }
+    Copy-Item -Path $configSrc -Destination $configPath -Force
+}
+
+# ---- 4. install the Skills, one directory per Skill (docs are stateless: overwrite)
+$skillCount = 0
+$skillNames = @()
+$skillsSrc = Join-Path $pkgDir "skills"
+if (Test-Path $skillsSrc) {
+    if (-not (Test-Path $SkillsDir)) { New-Item -ItemType Directory -Force -Path $SkillsDir | Out-Null }
+    foreach ($dir in (Get-ChildItem -Path $skillsSrc -Directory)) {
+        $dest = Join-Path $SkillsDir $dir.Name
+        if (Test-Path $dest) { Remove-Item -Recurse -Force -Path $dest }
+        Copy-Item -Recurse -Path $dir.FullName -Destination $dest
+        if (Test-Path (Join-Path $dir.FullName "SKILL.md")) {
+            $skillCount = $skillCount + 1
+            $skillNames += $dir.Name
+        }
+    }
+}
+
+# ---- 5. record the install state
+if (-not (Test-Path $stateDir)) { New-Item -ItemType Directory -Force -Path $stateDir | Out-Null }
+$stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+$stateObject = [ordered]@{
+    version      = $PkgVersion
+    installed_at = $stamp
+    binary       = $binPath
+    config       = $configPath
+    skills_dir   = $SkillsDir
+    skills       = @($skillNames)
+}
+$stateObject | ConvertTo-Json | Set-Content -Path $stateFile -Encoding UTF8
+
+# ---- 6. self-check with the freshly installed binary
+# Run inside the state dir so the relative state_dir/workspace from client.yaml
+# land in one stable place instead of the unpack directory.
+Push-Location $stateDir
+$doctorOut = @()
+$doctorRc = 0
+$previousEncoding = [Console]::OutputEncoding
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+$previousEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $doctorOut = @(& $binPath doctor --config $configPath 2>&1)
+    $doctorRc = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $previousEap
+    try { [Console]::OutputEncoding = $previousEncoding } catch { }
+    Pop-Location
+}
+$lines = @($doctorOut | ForEach-Object { [string]$_ })
+if ($doctorRc -ne 0) {
+    foreach ($line in $lines) { [Console]::Error.WriteLine($line) }
+    [Console]::Error.WriteLine("install: self-check failed (coglink-client doctor exited $doctorRc)")
+    [Console]::Error.WriteLine("install: status FAILED; binary/config/Skills are in place, fix the error above and rerun")
+    exit $doctorRc
+}
+$lastLine = ""
+if ($lines.Count -gt 0) { $lastLine = $lines[$lines.Count - 1] }
+$toolsLine = ""
+foreach ($line in $lines) {
+    if ($line -match '^  MCP ') { $toolsLine = $line.Substring(2); break }
+}
+# doctor appends the tool-name list in a full-width parenthesis; keep the count only.
+$parenIndex = $toolsLine.IndexOf([char]0xFF08)
+if ($parenIndex -ge 0) { $toolsLine = $toolsLine.Substring(0, $parenIndex) }
+$toolsLine = $toolsLine.Trim()
+if ($toolsLine) { $selfCheck = "$toolsLine / $lastLine" } else { $selfCheck = $lastLine }
+
+function Show-Path($path) {
+    if ($path.StartsWith($userProfile, [StringComparison]::OrdinalIgnoreCase)) {
+        return "~" + $path.Substring($userProfile.Length)
+    }
+    return $path
+}
+
+function Write-Line($label, $value) {
+    Write-Output ("  {0,-12}: {1}" -f $label, $value)
+}
+
+Write-Output ("CogLink Client {0}" -f $PkgVersion)
+Write-Line "mode" $modeText
+Write-Line "binary" (Show-Path $binPath)
+Write-Line "config" ("{0} ({1})" -f (Show-Path $configPath), $configNote)
+Write-Line "skills" ("{0} -> {1}" -f $skillCount, (Show-Path $SkillsDir))
+Write-Line "self-check" $selfCheck
+Write-Line "status" "OK"
+exit 0
+'@
+$installPs1 = $installPs1.Replace("__PKG_VERSION__", $Version)
+Set-Content -Path (Join-Path $pkg "install.ps1") -Value $installPs1 -Encoding ASCII
+
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $outZip = Join-Path $Root "dist\CogLink-Client-$Version-windows-x86_64.zip"
 if (Test-Path $outZip) { Remove-Item -Force $outZip }
