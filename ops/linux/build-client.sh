@@ -580,4 +580,11 @@ chmod +x "$PKG/try-client.sh" "$PKG/bin/coglink-client" "$PKG/install.sh" "$PKG/
 
 tar czf "dist/CogLink-Client-${VERSION}-linux-x86_64.tar.gz" -C "$STAGE" "CogLink-Client-${VERSION}-linux-x86_64"
 rm -rf "$STAGE"
+
+# The pipeline step above also emits its own zip + index. That zip is NOT the
+# deliverable (this script repackages with a token-bearing client.yaml), so its
+# index would point at a file nobody ships. Remove them to avoid stale hashes.
+rm -f dist/coglink-index.json dist/index.md5
+rm -f dist/coglink-client-*.zip dist/coglink-client-*.zip.md5
+
 echo "== DONE: dist/CogLink-Client-${VERSION}-linux-x86_64.tar.gz"

@@ -666,6 +666,14 @@ Remove-Item -Recurse -Force $stage
 
 $hash = (Get-FileHash $outZip -Algorithm MD5).Hash.ToLower()
 Write-Host ""
+
+# The pipeline step above also emits its own zip + index, which describe the
+# intermediate artifact rather than the one this script builds. Drop them so a
+# stale index cannot point at a file nobody ships.
+Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Root "dist\coglink-index.json")
+Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Root "dist\index.md5")
+Get-ChildItem -Path (Join-Path $Root "dist") -Filter "coglink-client-*.zip*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
 Write-Host "== DONE" -ForegroundColor Green
 Write-Host ("   {0}" -f $outZip)
 Write-Host ("   {0:N1} MB  md5={1}" -f ((Get-Item $outZip).Length / 1MB), $hash)
