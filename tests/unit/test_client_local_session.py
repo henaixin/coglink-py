@@ -320,30 +320,77 @@ def test_explicit_client_beats_remote_session() -> None:
 # ------------------------------------------------------- P10-014：会话异常族
 
 
-@pytest.mark.parametrize(
-    "code_name",
-    [
-        "E_SESSION_EXPIRED",
-        "E_SESSION_PEER_GONE",
-        "E_SESSION_SERVER_GONE",
-        "E_SESSION_FOREIGN",
-    ],
-)
-def test_session_error_family(code_name: str) -> None:
-    """P10-014：四种会话异常各自原样折成错误体，不得收敛成同一个码。"""
+def _call_edge_code(tools: LjbTools) -> str:
+    result = asyncio.run(tools.ljb_call(action="tcp_probe", args={"target": "edge"}))
+    return str(result["error"]["code"])  # type: ignore[index]
+
+
+def _expired_code() -> str:
+    """未就绪（connecting）的会话：`ljb_call` 按 E_SESSION_EXPIRED 拒绝。"""
+    table = SessionTable()
+    table.open(conn_id="c-exp", device_id="dev-a", device_name="edge-01")
+    return _call_edge_code(LjbTools(sessions=table))
+
+
+def _peer_gone_code() -> str:
+    """会话转入 LOST：必须按原会话报 E_SESSION_PEER_GONE，不回落本机。"""
+    table = SessionTable()
+    table.open(conn_id="c-lost", device_id="dev-a", device_name="edge-01")
+    table.mark_ready("c-lost")
+    table.mark_lost("c-lost")
+    return _call_edge_code(LjbTools(sessions=table))
+
+
+def _foreign_code() -> str:
+    """解析别的客户端的 conn_id：SessionTable.resolve 抛 E_SESSION_FOREIGN。"""
     from coglink.client.sessions import SessionError
-    from coglink.protocol.errors import ErrorCode
 
-    class ExplodingTable:
-        """解析会话时固定抛某一种 `SessionError` 的替身。"""
+    table = SessionTable()
+    table.open(conn_id="c-mine", device_id="dev-a", device_name="edge-01")
+    with pytest.raises(SessionError) as excinfo:
+        table.resolve("c-someone-else")
+    return excinfo.value.code_name
 
+
+def _server_gone_code() -> str:
+    """E_SESSION_SERVER_GONE 的**产生点在 center**（服务重启），本地造不出来；
+    这里只验证该码能原样透传，不收敛成别的会话错误。"""
+    from coglink.client.sessions import SessionError
+
+    class GoneTable:
         def resolve(self, conn_id: str | None) -> object:
             del conn_id
-            raise SessionError(code_name, f"替身抛出 {code_name}")
+            raise SessionError("E_SESSION_SERVER_GONE", "center 已重启")
 
-    tools = LjbTools(sessions=ExplodingTable())  # type: ignore[arg-type]
-    result = asyncio.run(tools.ljb_call(action="tcp_probe", args={"target": "edge"}))
+    return _call_edge_code(LjbTools(sessions=GoneTable()))  # type: ignore[arg-type]
 
-    error = result["error"]
-    assert error["code"] == code_name  # type: ignore[index]
-    assert error["code"] == ErrorCode(code_name).value  # type: ignore[index]
+
+def test_session_expired() -> None:
+    """P10-014 / E_SESSION_EXPIRED：真实机制（会话未就绪），不是替身硬抛。"""
+    assert _expired_code() == "E_SESSION_EXPIRED"
+
+
+def test_session_peer_gone() -> None:
+    """P10-014 / E_SESSION_PEER_GONE：真实机制（state=LOST）。"""
+    assert _peer_gone_code() == "E_SESSION_PEER_GONE"
+
+
+def test_session_foreign() -> None:
+    """P10-014 / E_SESSION_FOREIGN：真实机制（传别的客户端的 conn_id）。"""
+    assert _foreign_code() == "E_SESSION_FOREIGN"
+
+
+def test_session_server_gone_passes_through() -> None:
+    """P10-014 / E_SESSION_SERVER_GONE：产生点在 center（服务重启语义），
+    本地无法构造；仅断言该码经由 `ljb_call` 原样透传。"""
+    assert _server_gone_code() == "E_SESSION_SERVER_GONE"
+
+
+def test_session_error_family_is_distinct() -> None:
+    """P10-014：四种会话异常互不相同，不得收敛成同一个码。"""
+    from coglink.protocol.errors import ErrorCode
+
+    codes = [_expired_code(), _peer_gone_code(), _foreign_code(), _server_gone_code()]
+    assert len(set(codes)) == 4, codes
+    for code in codes:
+        assert code == ErrorCode(code).value

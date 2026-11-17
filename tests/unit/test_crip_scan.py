@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import time
+import tracemalloc
 
 import pytest
 
@@ -96,31 +97,30 @@ def test_max_files_bounds() -> None:
 
 
 def test_scan_streams_not_accumulates() -> None:
-    """P10-008: per-file buffers die inside their task; concurrency stays bounded."""
-    srcs = [f"/app/main-app/s{i}.js" for i in range(6)]
-
-    alive = 0
-    peak = 0
+    """P10-008: scanning 50 × ~2 MB files keeps peak heap under 3 × 16 MB."""
+    srcs = [f"/app/main-app/s{i}.js" for i in range(50)]
+    two_mb = (b"var a = 1;\n" * (2 * 1024 * 1024 // 11 + 1))[: 2 * 1024 * 1024]
 
     async def fetch(url: str) -> bytes:
-        nonlocal alive, peak
         if url == LOGIN:
             return _html(*srcs)
-        alive += 1
-        peak = max(peak, alive)
-        await asyncio.sleep(0)
-        alive -= 1
-        return b"var a = 1;"
+        # 每份都是独立副本，模拟各自 2 MB 的响应体。
+        return bytes(bytearray(two_mb))
 
     def extract(text: str) -> tuple[list[str], list[str]]:
         return ["/r"], ["/api/a"]
 
-    result = asyncio.run(scan(fetch, extract, _params()))
+    tracemalloc.start()
+    try:
+        result = asyncio.run(scan(fetch, extract, _params()))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
 
-    # 规格 P10-008 的硬指标是"峰值内存 < 3 × 16 MB"；并发 2 时上界 32 MB 仍满足。
-    # peak == 1 是旧的实现细节，不是规格要求。
-    assert peak <= 2
-    assert alive == 0
+    assert peak < 48 * 1024 * 1024, (
+        f"peak traced heap {peak / 1024 / 1024:.1f} MB ≥ 3 × 16 MB; "
+        "buffers are being retained across files"
+    )
     assert result["routes"] == len(srcs)
     assert result["truncated"] is False
 
