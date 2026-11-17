@@ -83,7 +83,7 @@ def test_max_files_bounds() -> None:
         fetched.append(url)
         if url == LOGIN:
             return _html(*srcs)
-        return b"var a = 1;"
+        return f"// {url}".encode()
 
     def extract(text: str) -> tuple[list[str], list[str]]:
         return [text], []
@@ -105,10 +105,10 @@ def test_scan_streams_not_accumulates() -> None:
         if url == LOGIN:
             return _html(*srcs)
         # 每份都是独立副本，模拟各自 2 MB 的响应体。
-        return bytes(bytearray(two_mb))
+        return url.encode() + bytes(bytearray(two_mb))
 
     def extract(text: str) -> tuple[list[str], list[str]]:
-        return ["/r"], ["/api/a"]
+        return [text[:64]], []
 
     tracemalloc.start()
     try:
@@ -310,10 +310,10 @@ def test_scan_is_concurrent_bounded() -> None:
         peak = max(peak, alive)
         await asyncio.sleep(0)
         alive -= 1
-        return b"var a = 1;"
+        return f"// {url}".encode()
 
     def extract(text: str) -> tuple[list[str], list[str]]:
-        return ["/r"], ["/api/a"]
+        return [text], [text]
 
     result = asyncio.run(scan(fetch, extract, _params()))
 
@@ -524,7 +524,7 @@ def test_scan_propagates_auth_error() -> None:
 
 
 def test_error_mapping(monkeypatch) -> None:
-    """P10-012：登录 401 / 超时 / 不可达三种传输失败各自折成对应错误体。"""
+    """P10-012/RC-10-05：五种传输/平台失败各自折成对应结果。"""
     import httpx
 
     from coglink.actions import crip_scan as crip_scan_module
@@ -574,6 +574,89 @@ def test_error_mapping(monkeypatch) -> None:
     assert down.error is not None
     assert down.error.code == ErrorCode.E_TASK_FAILED
     assert down.error.details == {"reachable": False}
+
+    # 下面两例走真实 scan，先撤掉上面的替身。
+    monkeypatch.undo()
+
+    # ④ 5xx + 业务 errorCode → 不判失败，计入 skipped_fetch_error 与 platform_error_codes
+    platform_code = 5001201
+
+    def server_error(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
+        if path == LOGIN:
+            return httpx.Response(200, content=_html("/app/main-app/main.js"))
+        return httpx.Response(500, json={"errorCode": platform_code, "message": "boom"})
+
+    degraded = _run_scan(monkeypatch, server_error)
+    assert degraded.outcome is TaskOutcome.SUCCEEDED
+    assert degraded.error is None
+    assert degraded.data is not None
+    assert degraded.data["skipped_fetch_error"] >= 1
+    assert platform_code in degraded.data["platform_error_codes"]
+
+    # ⑤ HTTP 200 + 非零 errorCode → 凭据类失败 E_AUTH_UNAUTHORIZED
+    def auth_in_body(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
+        return httpx.Response(200, json={"errorCode": 40301, "message": "token invalid"})
+
+    rejected = _run_scan(monkeypatch, auth_in_body)
+    assert rejected.outcome is TaskOutcome.FAILED
+    assert rejected.error is not None
+    assert rejected.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+
+
+def test_include_filters_output() -> None:
+    """M-4: include={"apis"} 时不产出 routes，只保留 apis。"""
+    from coglink.actions.crip_scan import extract_js
+
+    js = (
+        b'const r=[{path:"/home",component:()=>a}];'
+        b'const q="/api";const s={method:"get",url:"/items",baseURL:q};'
+    )
+
+    async def fetch(url: str) -> bytes:
+        if url == LOGIN:
+            return _html("/app/main-app/main.js")
+        if url == "/app/main-app/main.js":
+            return js
+        return b"<html><head></head></html>"
+
+    result = asyncio.run(scan(fetch, extract_js, _params(include={"apis"})))
+
+    assert result["routes"] == 0
+    assert result["routes_detail"] == []
+    assert result["apis"] > 0
+
+
+def test_cross_file_dedupe() -> None:
+    """M-5: 同一 route / api 出现在多个文件时，跨文件只计一次。"""
+    a = "/app/main-app/a.js"
+    b = "/app/main-app/b.js"
+
+    async def fetch(url: str) -> bytes:
+        if url == LOGIN:
+            return _html(a, b)
+        if url in (a, b):
+            return b"var a = 1;"
+        return b"<html><head></head></html>"
+
+    def extract(text: str) -> tuple[list[str], list[str]]:
+        return ["/shared"], ["/api/shared"]
+
+    result = asyncio.run(scan(fetch, extract, _params()))
+
+    assert result["routes"] == 1
+    assert result["apis"] == 1
+    assert result["routes_detail"] == ["/shared"]
+    assert result["apis_detail"] == ["/api/shared"]
 
 
 def test_slow_lane_does_not_block_probe() -> None:

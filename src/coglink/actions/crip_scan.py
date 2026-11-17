@@ -60,11 +60,43 @@ class ScanParams:
 
 
 class ScanHttpError(RuntimeError):
-    """Transport-level failure; ``kind`` is ``timeout``, ``reachable`` or ``auth``."""
+    """Transport-level failure.
 
-    def __init__(self, kind: str, message: str | None = None) -> None:
+    ``kind`` is ``timeout``, ``reachable``, ``auth``, ``platform`` (5xx with a
+    business ``errorCode``) or ``too_large`` (streamed past ``MAX_FILE_BYTES``).
+    """
+
+    def __init__(
+        self, kind: str, message: str | None = None, *, code: int | str | None = None
+    ) -> None:
         super().__init__(message or kind)
         self.kind = kind
+        self.code = code
+
+
+def _body_error_code(payload: object) -> int | str | None:
+    """Return the first ``errorCode`` in a JSON body, preferring ``data.errorCode``."""
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    for source in (data, payload):
+        if not isinstance(source, dict):
+            continue
+        value = source.get("errorCode")
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            continue
+        return value
+    return None
+
+
+def _maybe_json(data: bytes) -> object:
+    """Parse a body only when it plausibly is a JSON object."""
+    if not data[:64].lstrip().startswith(b"{"):
+        return None
+    try:
+        return json.loads(data.decode("utf-8", "replace"))
+    except ValueError:
+        return None
 
 
 def _require_text(params: dict[str, object], key: str) -> str:
@@ -228,6 +260,7 @@ def _fit_summary(
     apps: int,
     registry_error: bool,
     skipped_fetch_error: int = 0,
+    platform_error_codes: Sequence[object] = (),
 ) -> dict[str, object]:
     """Build the summary, shrinking the detail lists until it fits the byte cap."""
     while True:
@@ -237,6 +270,7 @@ def _fit_summary(
             "apis": apis_total,
             "skipped_over_limit": skipped_over_limit,
             "skipped_fetch_error": skipped_fetch_error,
+            "platform_error_codes": list(platform_error_codes),
             "truncated": truncated,
             "registry_error": registry_error,
             "routes_detail": routes,
@@ -253,29 +287,57 @@ def _fit_summary(
             del apis[max(1, len(apis) // 2) :]
 
 
+def _entry_key(item: object, field: str) -> str:
+    """Dedupe key for a route (``path``) or api (``endpoint``) entry."""
+    if isinstance(item, dict):
+        value = item.get(field)
+        if isinstance(value, str):
+            return value
+    return str(item)
+
+
 async def scan(
     fetch: Callable[[str], Awaitable[bytes]],
     extract: Callable[[str], tuple[Sequence[object], Sequence[object]]],
     params: ScanParams,
 ) -> dict[str, object]:
     """Walk the app registry, the sub-app entries and the login bundles."""
-    routes: list[object] = []
-    apis: list[object] = []
+    routes: dict[str, object] = {}
+    apis: dict[str, object] = {}
     skipped_over_limit = 0
     skipped_fetch_error = 0
+    platform_codes: list[object] = []
     apps = 0
     registry_error = False
     script_urls: list[str] = []
 
+    def _note_platform(exc: ScanHttpError) -> None:
+        """Count a platform-error response as a missed file and remember its code."""
+        nonlocal skipped_fetch_error
+        skipped_fetch_error += 1
+        code = exc.code
+        if code is not None and code not in platform_codes and len(platform_codes) < 5:
+            platform_codes.append(code)
+
     try:
         blob = await fetch(_REGISTRY_PATH)
-        registry = json.loads(blob.decode("utf-8", "replace"))
-        del blob
+    except ScanHttpError as exc:
+        if exc.kind == "platform":
+            _note_platform(exc)
+        registry = None
     except Exception:  # 注册表不可读时降级：仍扫描 main-app
         registry = None
+    else:
+        try:
+            registry = json.loads(blob.decode("utf-8", "replace"))
+        except ValueError:
+            registry = None
+        del blob
 
     if isinstance(registry, dict):
-        routes.extend(_registry_routes(registry.get("menu")))
+        if "menu" in params.include:
+            for detail in _registry_routes(registry.get("menu")):
+                routes.setdefault(_entry_key(detail, "path"), detail)
         register = registry.get("register")
         if isinstance(register, dict):
             apps = len(register)
@@ -302,7 +364,7 @@ async def scan(
 
     async def _process_one(
         url: str,
-    ) -> tuple[list[object], list[object], list[str], int, int]:
+    ) -> tuple[list[object], list[object], list[str], int, int, list[object]]:
         """Fetch, decode and extract one bundle; bytes and text die inside the task."""
         async with semaphore:
             try:
@@ -310,16 +372,21 @@ async def scan(
             except ScanHttpError as exc:
                 if exc.kind == "auth":
                     raise
-                return [], [], [], 0, 1
+                if exc.kind == "too_large":
+                    return [], [], [], 1, 0, []
+                if exc.kind == "platform":
+                    code = exc.code
+                    return [], [], [], 0, 1, ([] if code is None else [code])
+                return [], [], [], 0, 1, []
             if len(data) > MAX_FILE_BYTES:
                 del data
-                return [], [], [], 1, 0
+                return [], [], [], 1, 0, []
             text = data.decode("utf-8", "replace")
             del data
             file_routes, file_apis = extract(text)
             chunks = chunk_urls(text, _app_prefix(url))
             del text
-            return list(file_routes), list(file_apis), chunks, 0, 0
+            return list(file_routes), list(file_apis), chunks, 0, 0, []
 
     while cursor < len(queue) and cursor < params.max_files:
         width = min(_SCAN_CONCURRENCY, params.max_files - cursor)
@@ -332,11 +399,16 @@ async def scan(
         for outcome in outcomes:
             if isinstance(outcome, BaseException):
                 raise outcome
-            file_routes, file_apis, chunks, over_limit, fetch_errors = outcome
-            routes.extend(file_routes)
-            apis.extend(file_apis)
+            file_routes, file_apis, chunks, over_limit, fetch_errors, codes = outcome
+            for item in file_routes:  # M-5：跨文件按 path/endpoint 去重
+                routes.setdefault(_entry_key(item, "path"), item)
+            for item in file_apis:
+                apis.setdefault(_entry_key(item, "endpoint"), item)
             skipped_over_limit += over_limit
             skipped_fetch_error += fetch_errors
+            for code in codes:
+                if code not in platform_codes and len(platform_codes) < 5:
+                    platform_codes.append(code)
             for chunk in chunks:
                 if chunk not in queued:
                     queued.add(chunk)
@@ -344,16 +416,20 @@ async def scan(
 
     truncated = cursor < len(queue)
 
+    route_items = [] if "routes" not in params.include else list(routes.values())
+    api_items = [] if "apis" not in params.include else list(apis.values())
+
     return _fit_summary(
-        routes,
-        apis,
-        len(routes),
-        len(apis),
+        route_items,
+        api_items,
+        len(route_items),
+        len(api_items),
         skipped_over_limit,
         truncated,
         apps,
         registry_error,
         skipped_fetch_error=skipped_fetch_error,
+        platform_error_codes=platform_codes,
     )
 
 
@@ -585,21 +661,41 @@ async def crip_scan_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
             token = await _login(client, params)
 
             async def _fetch(path: str) -> bytes:
+                """Stream one response, aborting as soon as it passes the size cap."""
                 try:
-                    response = await client.get(
+                    async with client.stream(
+                        "GET",
                         f"{params.base_url}{path}",
                         headers={
                             "Authorization": f"Bearer {token}",
                             "User-Agent": _USER_AGENT,
                         },
-                    )
+                    ) as response:
+                        status = response.status_code
+                        if status == 401:
+                            raise ScanHttpError("auth", "扫描会话被拒绝（HTTP 401）")
+                        buffer = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            buffer.extend(chunk)
+                            if len(buffer) > MAX_FILE_BYTES:
+                                raise ScanHttpError("too_large", "单个文件超过大小上限")
                 except httpx.TimeoutException as exc:
                     raise ScanHttpError("timeout") from exc
                 except httpx.HTTPError as exc:
                     raise ScanHttpError("reachable") from exc
-                if response.status_code == 401:
-                    raise ScanHttpError("auth", "扫描会话被拒绝（HTTP 401）")
-                return response.content
+
+                data = bytes(buffer)
+                if status == 200 or status >= 500:
+                    code = _body_error_code(_maybe_json(data))
+                    if code is not None:
+                        if status == 200:
+                            if code not in (0, ""):  # 200 却带业务错误码 == 凭据问题
+                                raise ScanHttpError(
+                                    "auth", f"扫描响应携带 errorCode {code}", code=code
+                                )
+                        else:  # 平台 5xx：不判失败，按"没抓到"处理
+                            raise ScanHttpError("platform", f"平台返回 errorCode {code}", code=code)
+                return data
 
             result = await scan(_fetch, extract_js, params)
     except asyncio.CancelledError:
