@@ -80,3 +80,63 @@ def test_sm2_layout() -> None:
     # C3 binds x2||msg||y2, so the C1C3C2 order is pinned, not just "decryptable".
     assert c3 == sm2.sm3(x2 + plain + y2)
     assert c2 == bytes(a ^ b for a, b in zip(plain, _kdf(x2 + y2, len(plain)), strict=True))
+
+
+def _call_params(**overrides: object) -> dict[str, object]:
+    params: dict[str, object] = {
+        "op": "call",
+        "base_url": "https://camera.example.com",
+        "username": "operator",
+        "password": "s3cret",
+        "method": "GET",
+        "path": "/usm/camera/list",
+    }
+    params.update(overrides)
+    return params
+
+
+def test_fingerprint_derivation() -> None:
+    """P10-003: fingerprint is HMAC-SHA256(secret, UA) and follows the UA."""
+    import hashlib
+    import hmac
+
+    from coglink.actions import crip_call
+
+    ua = "coglink/1.0 (Linux; Android 13; Pixel 7)"
+    expected = hmac.new(
+        crip_call.FINGERPRINT_SECRET.encode(), ua.encode(), hashlib.sha256
+    ).hexdigest()
+
+    assert crip_call.FINGERPRINT_SECRET == "7E#2p9!kLmNqR$sT&vWxYz@2024"
+    assert crip_call.fingerprint(ua) == expected
+    assert len(expected) == 64
+    assert crip_call.fingerprint(ua + " ") != expected
+
+
+def test_call_rejects_non_get() -> None:
+    """P10-004: op=call accepts GET only, normalizing the case."""
+    import pytest
+
+    from coglink.actions import crip_call
+
+    with pytest.raises(crip_call.ParamError):
+        crip_call.parse_params(_call_params(method="POST"))
+
+    assert crip_call.parse_params(_call_params(method="get")).method == "GET"
+
+
+def test_path_escape_rejected() -> None:
+    """P10-005: scheme-relative and traversal paths are each rejected."""
+    import pytest
+
+    from coglink.actions import crip_call
+
+    with pytest.raises(crip_call.ParamError):
+        crip_call.parse_params(_call_params(path="//evil.com/x"))
+
+    with pytest.raises(crip_call.ParamError):
+        crip_call.parse_params(_call_params(path="../etc/passwd"))
+
+    assert crip_call.parse_params(_call_params(path="/usm/camera/list")).path == (
+        "/usm/camera/list"
+    )
