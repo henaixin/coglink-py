@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 
 import pytest
 
@@ -187,3 +188,123 @@ def test_summary_only() -> None:
     assert len(text.encode("utf-8")) < MAX_SUMMARY_BYTES
     for token in ("import ", "function(", "=>"):
         assert token not in text
+
+
+# --- P10-03d: action handler -------------------------------------------------
+
+
+def _public_key() -> str:
+    """A throwaway SM2 public key as 04||X||Y hex, for the login exchange."""
+    from coglink.common import sm2
+
+    point = sm2._point_mul(
+        int.from_bytes(os.urandom(32), "big") % (sm2._N - 1) + 1, sm2._G
+    )
+    assert point is not None
+    x, y = point
+    return "04" + x.to_bytes(32, "big").hex() + y.to_bytes(32, "big").hex()
+
+
+def _task(params: dict[str, object]) -> object:
+    from coglink.common.ids import new_conn_id, new_request_id, new_task_id
+    from coglink.protocol.ws import TaskMessage
+
+    return TaskMessage(
+        request_id=new_request_id(),
+        task_id=new_task_id(),
+        conn_id=new_conn_id(),
+        action="crip_scan",
+        params=params,
+        heartbeat_interval_ms=0,
+        deadline_ms=1_800_000,
+        stale_ttl_ms=60_000,
+    )
+
+
+def _sink() -> object:
+    from coglink.common.ids import new_task_id
+    from coglink.edge.runner import ProgressSink
+    from coglink.protocol.ws import ProgressMessage
+
+    async def _discard(message: ProgressMessage) -> None:
+        return None
+
+    return ProgressSink(task_id=new_task_id(), send=_discard)
+
+
+def _scan_params() -> dict[str, object]:
+    return {
+        "base_url": "https://crip.example.test",
+        "username": "operator",
+        "password": "s3cret",
+    }
+
+
+def _run_scan(monkeypatch, handler) -> object:
+    import httpx
+
+    from coglink.actions import crip_call
+    from coglink.actions.crip_scan import crip_scan_action
+
+    transport = httpx.MockTransport(handler)
+
+    def _build_client(timeout_ms: int) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    monkeypatch.setattr(crip_call, "build_client", _build_client)
+    return asyncio.run(crip_scan_action(_task(_scan_params()), _sink()))
+
+
+def test_scan_requires_login(monkeypatch) -> None:
+    """P10-011: 登录 401 折成 E_AUTH_UNAUTHORIZED，且不返回部分清单。"""
+    import httpx
+
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    public_key = _public_key()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        return httpx.Response(401, json={"errorCode": 401, "message": "bad creds"})
+
+    result = _run_scan(monkeypatch, handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+    assert result.data is None
+
+
+def test_scan_success_summary(monkeypatch) -> None:
+    """登录 200 后摘要带上 op/executed_on，路由明细按列表返回。"""
+    import httpx
+
+    from coglink.protocol.ws import TaskOutcome
+
+    public_key = _public_key()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(
+                200, json={"user_token": "userToken=TK", "user_id": "u1"}
+            )
+        if path == LOGIN:
+            return httpx.Response(200, content=_html("/app/main-app/main.js"))
+        if path == "/app/main-app/main.js":
+            return httpx.Response(200, content=b'const r=[{path:"/home",component:()=>a}];')
+        raise AssertionError(f"unexpected url: {path}")
+
+    result = _run_scan(monkeypatch, handler)
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.error is None
+    assert result.data is not None
+    assert result.data["op"] == "scan"
+    assert result.data["executed_on"] == "edge"
+    assert isinstance(result.data["routes_detail"], list)
+    assert result.data["routes"] == 1

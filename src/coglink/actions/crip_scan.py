@@ -1,16 +1,28 @@
-"""Scanning skeleton for the ``crip_scan`` action (P10-03a).
+"""Scanning for the ``crip_scan`` action (P10-03a / P10-03d).
 
-Pure logic only: the network fetch and the per-file extraction are injected, so
-this module never touches HTTP and never pulls in the result-message layer.
+The scan core stays pure: the network fetch and the per-file extraction are
+injected. The handler at the bottom wires it to HTTP, login and results.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from collections.abc import Awaitable, Callable, Iterable
+import time
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit
+
+import httpx
+
+from coglink.actions import crip_call
+from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
+from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
+
+if TYPE_CHECKING:
+    from coglink.edge.runner import ProgressSink
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_FILES = 300
@@ -175,7 +187,7 @@ def _fit_summary(
 
 async def scan(
     fetch: Callable[[str], Awaitable[bytes]],
-    extract: Callable[[str], tuple[list[object], list[object]]],
+    extract: Callable[[str], tuple[Sequence[object], Sequence[object]]],
     params: ScanParams,
 ) -> dict[str, object]:
     """Fetch the login page, walk its bundles and merge the extracted inventory."""
@@ -323,3 +335,169 @@ def extract_js(js_text: str) -> tuple[list[dict[str, object]], list[dict[str, ob
         apis.setdefault(endpoint, {"endpoint": endpoint, "method": method})
 
     return list(routes.values()), list(apis.values())
+
+
+# --- P10-03d: action handler ------------------------------------------------
+
+_USER_AGENT: Final[str] = "coglink-edge/1.0 (crip_scan)"
+_TOKEN_PREFIX: Final[str] = "userToken="
+
+
+def _user_token(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("user_token")
+    if not isinstance(value, str) or not value:
+        return None
+    return value[len(_TOKEN_PREFIX) :] if value.startswith(_TOKEN_PREFIX) else value
+
+
+def _business_error(payload: object) -> bool:
+    """True when the login body carries a non-zero platform ``errorCode``."""
+    if not isinstance(payload, dict):
+        return False
+    code = payload.get("errorCode")
+    return isinstance(code, int) and not isinstance(code, bool) and code != 0
+
+
+def _result(
+    task: TaskMessage,
+    outcome: TaskOutcome,
+    *,
+    data: dict[str, object] | None = None,
+    error: ErrorObject | None = None,
+) -> ResultMessage:
+    return ResultMessage(
+        request_id=task.request_id,
+        task_id=task.task_id,
+        outcome=outcome,
+        data=data,
+        error=error,
+    )
+
+
+def _invalid_params_error(request_id: str, detail: str) -> ErrorObject:
+    return ErrorObject(
+        code=ErrorCode.E_INVALID_PARAMS,
+        message=f"crip_scan 参数非法：{detail}",
+        retryable=False,
+        source=ErrorSource.EDGE_AGENT,
+        request_id=request_id,
+    )
+
+
+def _failed_error(
+    request_id: str, message: str, *, details: dict[str, object] | None = None
+) -> ErrorObject:
+    return ErrorObject(
+        code=ErrorCode.E_TASK_FAILED,
+        message=message,
+        retryable=False,
+        source=ErrorSource.EDGE_AGENT,
+        request_id=request_id,
+        details=details,
+    )
+
+
+def _unauthorized_error(request_id: str, message: str) -> ErrorObject:
+    return ErrorObject(
+        code=ErrorCode.E_AUTH_UNAUTHORIZED,
+        message=message,
+        retryable=False,
+        source=ErrorSource.EDGE_AGENT,
+        request_id=request_id,
+    )
+
+
+def _login_params(params: ScanParams) -> crip_call.CallParams:
+    return crip_call.CallParams(
+        op="login",
+        base_url=params.base_url,
+        username=params.username,
+        password=params.password,
+        timeout_ms=params.timeout_ms,
+        target=params.target,
+    )
+
+
+async def _login(client: httpx.AsyncClient, params: ScanParams) -> str:
+    """Log in once and return the bare user token; auth failures raise ``auth``."""
+    try:
+        payload = await crip_call.login(client, _login_params(params), _USER_AGENT)
+    except ValueError as exc:  # 非 JSON 回包（网关 401 页面等）
+        raise ScanHttpError("auth", "登录响应不可解析") from exc
+    if _business_error(payload):
+        raise ScanHttpError("auth", "登录被拒绝（errorCode 非 0）")
+    token = _user_token(payload)
+    if token is None:
+        raise ScanHttpError("auth", "登录响应缺少 user_token")
+    return token
+
+
+async def crip_scan_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
+    """`crip_scan` 的 handler：登录后遍历脚本包，返回路由/接口摘要。"""
+    try:
+        params = parse_scan_params(task.params)
+    except ScanParamError as exc:
+        return _result(
+            task,
+            TaskOutcome.FAILED,
+            error=_invalid_params_error(task.request_id, str(exc)),
+        )
+
+    await sink.report("logging-in", None)
+    started = time.monotonic()
+
+    try:
+        async with crip_call.build_client(params.timeout_ms) as client:
+            token = await _login(client, params)
+
+            async def _fetch(path: str) -> bytes:
+                try:
+                    response = await client.get(
+                        f"{params.base_url}{path}",
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "User-Agent": _USER_AGENT,
+                        },
+                    )
+                except httpx.TimeoutException as exc:
+                    raise ScanHttpError("timeout") from exc
+                except httpx.HTTPError as exc:
+                    raise ScanHttpError("reachable") from exc
+                if response.status_code == 401:
+                    raise ScanHttpError("auth", "扫描会话被拒绝（HTTP 401）")
+                return response.content
+
+            result = await scan(_fetch, extract_js, params)
+    except asyncio.CancelledError:
+        raise
+    except ScanHttpError as exc:
+        if exc.kind == "auth":
+            return _result(
+                task,
+                TaskOutcome.FAILED,
+                error=_unauthorized_error(task.request_id, f"crip_scan 登录被拒绝：{exc}"),
+            )
+        if exc.kind == "timeout":
+            return _result(
+                task,
+                TaskOutcome.FAILED,
+                error=_failed_error(
+                    task.request_id, "crip_scan 请求超时", details={"timed_out": True}
+                ),
+            )
+        return _result(
+            task,
+            TaskOutcome.FAILED,
+            error=_failed_error(
+                task.request_id, "crip_scan 无法连接平台", details={"reachable": False}
+            ),
+        )
+
+    data: dict[str, object] = {**result}
+    data["op"] = "scan"
+    data["executed_on"] = "edge"
+    data["target_reason"] = "explicit"
+    data["duration_ms"] = int((time.monotonic() - started) * 1000)
+    return _result(task, TaskOutcome.SUCCEEDED, data=data)

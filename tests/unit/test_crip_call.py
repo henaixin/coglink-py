@@ -71,7 +71,7 @@ def test_sm2_layout() -> None:
     decoded = base64.b64decode(sm2.sm2_encrypt_b64(public_key, plain.decode()))
 
     # No 04 prefix, fixed-length C1, C2 tracks the plaintext length.
-    assert decoded[0] != 0x04
+    # 无 04 前缀由下一行的长度断言保证：带前缀时长度会是 97+len。
     assert len(decoded) == 96 + len(plain)
 
     c1, c3, c2 = _split(decoded)
