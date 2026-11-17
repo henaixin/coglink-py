@@ -184,6 +184,38 @@ def test_lost_session_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> Non
     assert remote_calls == []
 
 
+def test_degraded_session_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P10-015：会话 DEGRADED 时同样按原会话报错，本机与 executor 都不得被调用。"""
+    remote_calls: list[object] = []
+    local_calls: list[object] = []
+
+    def boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("会话 DEGRADED 时不得调用 run_local")
+
+    monkeypatch.setattr("coglink.client.mcp_server.run_local", boom)
+
+    async def fake_call(*args: object, **kwargs: object) -> dict[str, object]:
+        remote_calls.append(args)
+        return {"ok": True}
+
+    async def handler(task: TaskMessage, sink: object) -> ResultMessage:
+        local_calls.append(task)
+        raise AssertionError("会话 DEGRADED 时不得进入本机 handler")
+
+    table = SessionTable()
+    table.open(conn_id="c-degraded", device_id="dev-remote", device_name="远端")
+    table.mark_ready("c-degraded")
+    table.mark_degraded("c-degraded")
+
+    tools = LjbTools(sessions=table, executor=fake_call, local_registry={"crip_call": handler})
+    result = asyncio.run(tools.ljb_call(action="crip_call", args={}))
+
+    assert "E_SESSION_PEER_GONE" in str(result)
+    assert bool(result) and result.get("ok") is not True
+    assert local_calls == []
+    assert remote_calls == []
+
+
 def test_executed_on_present() -> None:
     """P10-016：本机两条路径与 edge 路径都要给出 executed_on / target_reason。"""
 

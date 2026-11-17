@@ -191,7 +191,9 @@ def test_capabilities_match_registry() -> None:
     registry_actions = set(build_registry().actions())
     reported = capabilities()
 
-    assert set(reported) & registry_actions == registry_actions
+    # 双向相等：既不能少报，也不能多报；先滤掉 os=/arch=/agent_version= 这类 k=v。
+    reported_actions = {item for item in reported if "=" not in item}
+    assert reported_actions == registry_actions
     assert {"crip_call", "crip_scan"} <= registry_actions
     assert any(item.startswith("os=") for item in reported)
     assert any(item.startswith("arch=") for item in reported)

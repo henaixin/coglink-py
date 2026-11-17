@@ -13,6 +13,7 @@ import pytest
 from coglink.actions.crip_scan import (
     MAX_FILE_BYTES,
     MAX_MAX_FILES,
+    MAX_SUMMARY_BYTES,
     ScanHttpError,
     ScanParamError,
     ScanParams,
@@ -40,6 +41,13 @@ def _params(**overrides: object) -> ScanParams:
 def _html(*srcs: str) -> bytes:
     body = "".join(f'<script type="text/javascript" src="{src}"></script>' for src in srcs)
     return f"<html><head>{body}</head><body></body></html>".encode()
+
+
+def test_limits_are_pinned() -> None:
+    """R10 M-2：上限是产品契约，测试写死字面量，改实现常量必须变红。"""
+    assert MAX_FILE_BYTES == 16 * 1024 * 1024
+    assert MAX_SUMMARY_BYTES == 200 * 1024
+    assert MAX_MAX_FILES == 600
 
 
 def test_skip_over_limit() -> None:
@@ -193,7 +201,7 @@ def test_extract_path_escape_noise() -> None:
 
 def test_summary_only() -> None:
     """P10-007: the scan summary never echoes raw bundle source."""
-    from coglink.actions.crip_scan import MAX_SUMMARY_BYTES, extract_js
+    from coglink.actions.crip_scan import extract_js
 
     js = (
         b'const r=[{path:"/home",component:()=>import("./a.js")}];'
