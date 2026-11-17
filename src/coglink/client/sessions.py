@@ -251,6 +251,32 @@ class SessionTable:
         self.sessions[conn_id] = updated
         return updated
 
+    def open_local(
+        self,
+        *,
+        conn_id: str | None = None,
+        device_name: str = "本机",
+        purpose: str = "local",
+        now: datetime | None = None,
+    ) -> Session:
+        """登记一台本机会话：**直接 ready**，不需要 WS 连接、不需要密码。
+
+        本机会话不经过网络，没有可断的链路，因此不存在 `connecting` / `lost`。
+        内部仍走 `open` + `mark_ready`：字段构造与迁移审计和普通会话完全一致，
+        避免复制一份 `Session(...)` 时漏字段（`active_conn_id` 的语义不变）。
+        """
+        from coglink.client.local_exec import LOCAL_DEVICE_ID
+        from coglink.common.ids import new_conn_id
+
+        session = self.open(
+            conn_id=conn_id or new_conn_id(),
+            device_id=LOCAL_DEVICE_ID,
+            device_name=device_name,
+            purpose=purpose,
+            now=now,
+        )
+        return self.mark_ready(session.conn_id, now=now)
+
     # ---------------------------------------------------------------- 提示
 
     def warnings_for(self, session: Session, credential: Credential) -> list[str]:
