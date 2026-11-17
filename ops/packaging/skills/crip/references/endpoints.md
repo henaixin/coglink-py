@@ -9,68 +9,70 @@
 所有子应用挂在 `/app/<name>/` 下：
 
 ```
-/app/mc/
-/app/portal/
-/app/home/
-/app/vam/
-/app/am/
-/app/cb/
-/app/usm/
-/app/um/
-/app/acm/
-/app/slsv2/
-/app/urp/
-/app/pm/
-/app/gq/
-/app/cpm/
-/app/fl/
-/app/sso/
-/app/audit/
-/app/ops/
-/app/report/
-/app/msg/
-/app/file/
-/app/dw/
-/app/bi/
+/app/ai_warehouse_management/
+/app/algo_base_library/
+/app/algo_info/
+/app/algo_log/
+/app/algo_log_sls_v2/
+/app/algo_params_tool/
+/app/algo_store/
+/app/blueprint_center/
+/app/cascade_v2/
+/app/cockpit/
+/app/executive_service/
+/app/face/
+/app/image_analysis/
+/app/license_plate_database/
+/app/menu_setting/
+/app/modal_voice/
+/app/open_center/
+/app/pil/
+/app/push_callback/
+/app/system_setting/
+/app/universal_video_input/
+/app/user_permission/
+/app/video_analysis/
 ```
 
-## 主要网关前缀（12，共 360 条接口中的 408 次命中按前缀归并）
+## 主要网关前缀（12，共 360 条接口）
 
 | 前缀 | 接口数 |
 | --- | ---: |
-| `/vam` | 76 |
-| `/am` | 55 |
-| `/cb` | 47 |
-| `/usm` | 46 |
-| `/um` | 30 |
-| `/acm` | 28 |
-| `/slsv2` | 21 |
-| `/urp` | 20 |
-| `/pm` | 19 |
-| `/gq` | 18 |
-| `/cpm` | 15 |
-| `/fl` | 13 |
+| `/vam` | 59 |
+| `/cb` | 49 |
+| `/am` | 39 |
+| `/usm` | 33 |
+| `/cpm` | 24 |
+| `/um` | 24 |
+| `/slsv2` | 16 |
+| `/gq` | 12 |
+| `/urp` | 11 |
+| `/apa` | 10 |
+| `/fl` | 10 |
+| `/fo` | 10 |
 
 ## 示例路由（5）
 
 | 路由 | 说明 |
 | --- | --- |
-| `/app/vam/device/list` | 设备列表 |
-| `/app/um/user/list` | 用户列表 |
-| `/app/pm/role/auth` | 角色授权 |
-| `/app/acm/menu/config` | 菜单配置 |
-| `/app/usm/session/online` | 在线会话 |
+| `/app/ai_warehouse_management` | 应用入口 |
+| `/ai-warehouse-management/algo-detail#/algo_manage_detail/:id` | 算法管理 |
+| `/ai-warehouse-management/algo-group#/algo_manage_group` | 算法管理 |
+| `/data/inference-output/algo#/alarm-center/output-result/algorithm-log` | 算法日志 |
+| `/dispatch/pre-processing/algo-info#/algorithm-dispatch/pre-scheduling/algorithm-list` | 算法列表 |
 
 ## 示例接口（5）
 
 | 方法 | 路径 |
 | --- | --- |
-| GET | `/vam/api/device/page` |
-| GET | `/am/api/app/list` |
-| GET | `/cb/api/dashboard/summary` |
-| GET | `/usm/api/session/online` |
-| GET | `/pm/api/role/list` |
+| GET | `/acm/algorithm/config` |
+| PUT | `/acm/algorithm/degree` |
+| POST | `/am/algorithm/batch` |
+| GET | `/am/algorithm/library/list` |
+| GET | `/usm/camera/list` |
 
 ## 声明
 
 这是**快照**，平台升级后会过期。需要最新清单时用 `crip_scan` 重新生成，不要拿本文件的数字当实时结论。
+
+本文件的数字来自 2026-11-17 的实抓；与 `crip_scan` 现跑结果不一致时，以现跑为准。
