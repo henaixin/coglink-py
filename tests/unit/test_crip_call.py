@@ -34,9 +34,7 @@ def _split(cipher: bytes) -> tuple[bytes, bytes, bytes]:
 
 
 def _kdf_input(d: int, c1: bytes) -> tuple[bytes, bytes]:
-    point = sm2._point_mul(
-        d, (int.from_bytes(c1[:32], "big"), int.from_bytes(c1[32:], "big"))
-    )
+    point = sm2._point_mul(d, (int.from_bytes(c1[:32], "big"), int.from_bytes(c1[32:], "big")))
     assert point is not None
     x2, y2 = point
     return x2.to_bytes(32, "big"), y2.to_bytes(32, "big")
@@ -196,9 +194,7 @@ def test_no_plaintext_credentials(caplog) -> None:
         seen.append(request)
         if request.url.path.endswith("/um/get_public_key"):
             return httpx.Response(200, json={"public_key": public_key})
-        return httpx.Response(
-            200, json={"user_token": "userToken=SECRET-TOKEN", "user_id": "u1"}
-        )
+        return httpx.Response(200, json={"user_token": "userToken=SECRET-TOKEN", "user_id": "u1"})
 
     async def run() -> dict[str, object]:
         transport = httpx.MockTransport(handler)

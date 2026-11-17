@@ -301,9 +301,7 @@ class TaskManager:
             if not isinstance(path, str) or not path.startswith("/"):
                 raise _invalid("task", "params.path", "crip_call 的 path 必须以 / 开头")
             if path.startswith("//") or ".." in path:
-                raise _invalid(
-                    "task", "params.path", "crip_call 的 path 不能以 // 开头或包含 .."
-                )
+                raise _invalid("task", "params.path", "crip_call 的 path 不能以 // 开头或包含 ..")
 
     @staticmethod
     def _validate_crip_scan_params(params: dict[str, object]) -> None:

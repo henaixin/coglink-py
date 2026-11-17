@@ -36,9 +36,7 @@ _SCRIPT_SRC_RE = re.compile(
     r"""<script\b[^>]*\bsrc\s*=\s*["'](?P<src>/app/main-app/[^"']+\.js)["']""",
     re.IGNORECASE,
 )
-_SUBAPP_SCRIPT_RE = (
-    r"""<script\b[^>]*\bsrc\s*=\s*["'](?P<src>/app/(?P<app>{app})/[^"']+\.js)["']"""
-)
+_SUBAPP_SCRIPT_RE = r"""<script\b[^>]*\bsrc\s*=\s*["'](?P<src>/app/(?P<app>{app})/[^"']+\.js)["']"""
 _ALLOWED_INCLUDE = frozenset({"menu", "routes", "apis"})
 _ALLOWED_TARGET = frozenset({"edge", "client"})
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
@@ -159,9 +157,7 @@ def _script_urls(html: bytes) -> list[str]:
 def _subapp_script_urls(html: bytes, app: str) -> list[str]:
     """Bundles referenced by a sub-application's own entry page."""
     pattern = re.compile(_SUBAPP_SCRIPT_RE.format(app=re.escape(app)), re.IGNORECASE)
-    return [
-        match.group("src") for match in pattern.finditer(html.decode("utf-8", "replace"))
-    ]
+    return [match.group("src") for match in pattern.finditer(html.decode("utf-8", "replace"))]
 
 
 def _registry_routes(menu: object) -> list[dict[str, object]]:
@@ -240,7 +236,7 @@ def _fit_summary(
             "routes": routes_total,
             "apis": apis_total,
             "skipped_over_limit": skipped_over_limit,
-        "skipped_fetch_error": skipped_fetch_error,
+            "skipped_fetch_error": skipped_fetch_error,
             "truncated": truncated,
             "registry_error": registry_error,
             "routes_detail": routes,

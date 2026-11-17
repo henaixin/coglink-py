@@ -269,9 +269,7 @@ def test_scan_follows_chunks() -> None:
 
     payload = {"register": {"demo": {}}, "menu": []}
     entry = b'<html><head><script src="/app/demo/app.js"></script></head></html>'
-    entry_js = (
-        b't.u=function(e){return"chunks/"+e+".1.ea320d4a."+{78:"3a95cc33"}[e]+".js"};'
-    )
+    entry_js = b't.u=function(e){return"chunks/"+e+".1.ea320d4a."+{78:"3a95cc33"}[e]+".js"};'
     chunk_js = b'const q="/am";const s={method:"get",url:"/x/y",baseURL:q};'
 
     async def fetch(url: str) -> bytes:
@@ -289,9 +287,7 @@ def test_scan_follows_chunks() -> None:
 
     result = asyncio.run(scan(fetch, extract_js, _params()))
 
-    endpoints = [
-        item.get("endpoint") for item in result["apis_detail"] if isinstance(item, dict)
-    ]
+    endpoints = [item.get("endpoint") for item in result["apis_detail"] if isinstance(item, dict)]
     assert "/am/x/y" in endpoints
 
 
@@ -330,9 +326,7 @@ def _public_key() -> str:
     """A throwaway SM2 public key as 04||X||Y hex, for the login exchange."""
     from coglink.common import sm2
 
-    point = sm2._point_mul(
-        int.from_bytes(os.urandom(32), "big") % (sm2._N - 1) + 1, sm2._G
-    )
+    point = sm2._point_mul(int.from_bytes(os.urandom(32), "big") % (sm2._N - 1) + 1, sm2._G)
     assert point is not None
     x, y = point
     return "04" + x.to_bytes(32, "big").hex() + y.to_bytes(32, "big").hex()
@@ -423,9 +417,7 @@ def test_scan_success_summary(monkeypatch) -> None:
         if path.endswith("/um/get_public_key"):
             return httpx.Response(200, json={"public_key": public_key})
         if path.endswith("/um/user/login"):
-            return httpx.Response(
-                200, json={"user_token": "userToken=TK", "user_id": "u1"}
-            )
+            return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
         if path == LOGIN:
             return httpx.Response(200, content=_html("/app/main-app/main.js"))
         if path == "/app/main-app/main.js":
@@ -477,10 +469,9 @@ def test_scan_tolerates_per_file_failure() -> None:
     result = asyncio.run(scan(fetch, extract_js, _params()))
 
     assert result["skipped_fetch_error"] == 1
-    endpoints = [
-        item.get("endpoint") for item in result["apis_detail"] if isinstance(item, dict)
-    ]
+    endpoints = [item.get("endpoint") for item in result["apis_detail"] if isinstance(item, dict)]
     assert "/am/x/y" in endpoints
+
 
 def test_scan_propagates_auth_error() -> None:
     """A fetch-level auth failure aborts the scan instead of returning a partial list."""

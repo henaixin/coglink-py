@@ -34,9 +34,7 @@ _TARGETS: Final[frozenset[str]] = frozenset({"edge", "client"})
 
 def fingerprint(user_agent: str) -> str:
     """HMAC-SHA256 of the User-Agent keyed with the fixed app secret."""
-    return hmac.new(
-        FINGERPRINT_SECRET.encode(), user_agent.encode(), hashlib.sha256
-    ).hexdigest()
+    return hmac.new(FINGERPRINT_SECRET.encode(), user_agent.encode(), hashlib.sha256).hexdigest()
 
 
 class ParamError(ValueError):
@@ -74,9 +72,7 @@ def _base_url(params: dict[str, object]) -> str:
         raise ParamError("base_url 必填，不能为空")
     parts = urlsplit(raw)
     if parts.scheme not in {"http", "https"}:
-        raise ParamError(
-            f"base_url 只允许 http/https，收到 scheme={parts.scheme!r}"
-        )
+        raise ParamError(f"base_url 只允许 http/https，收到 scheme={parts.scheme!r}")
     if not parts.hostname:
         raise ParamError(f"base_url 缺少主机名：{raw!r}")
     return raw
@@ -135,9 +131,7 @@ def _timeout_ms(params: dict[str, object]) -> int:
     if value is None:
         return _DEFAULT_TIMEOUT_MS
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ParamError(
-            f"timeout_ms 必须是正整数，收到 {type(value).__name__}"
-        )
+        raise ParamError(f"timeout_ms 必须是正整数，收到 {type(value).__name__}")
     if value <= 0:
         raise ParamError(f"timeout_ms 必须是正整数，收到 {value}")
     return min(value, _MAX_TIMEOUT_MS)
@@ -256,9 +250,7 @@ async def _request(
     return response, duration_ms
 
 
-async def fetch_public_key(
-    client: httpx.AsyncClient, params: CallParams, user_agent: str
-) -> str:
+async def fetch_public_key(client: httpx.AsyncClient, params: CallParams, user_agent: str) -> str:
     """GET the gateway public key, carrying the UA fingerprint."""
     response, _ = await _request(
         client,
@@ -303,9 +295,7 @@ async def login(
     return payload
 
 
-async def call_api(
-    client: httpx.AsyncClient, params: CallParams, token: str
-) -> dict[str, object]:
+async def call_api(client: httpx.AsyncClient, params: CallParams, token: str) -> dict[str, object]:
     """GET one business path with the bearer token and describe the response."""
     response, duration_ms = await _request(
         client,
@@ -338,9 +328,7 @@ def _invalid_params_error(request_id: str, detail: str) -> ErrorObject:
     )
 
 
-def _task_failed_error(
-    request_id: str, message: str, *, details: dict[str, object]
-) -> ErrorObject:
+def _task_failed_error(request_id: str, message: str, *, details: dict[str, object]) -> ErrorObject:
     return ErrorObject(
         code=ErrorCode.E_TASK_FAILED,
         message=message,
@@ -435,9 +423,7 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
                 return _result(
                     task,
                     TaskOutcome.FAILED,
-                    error=_unauthorized_error(
-                        task.request_id, "crip_call 登录被拒绝（HTTP 401）"
-                    ),
+                    error=_unauthorized_error(task.request_id, "crip_call 登录被拒绝（HTTP 401）"),
                 )
 
             payload = response.json()
@@ -453,18 +439,14 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
             token = _user_token(payload)
             if params.op == "login":
                 data = _base_data(params.op)
-                data.update(
-                    _login_data(payload, expose_token=params.expose_token, token=token)
-                )
+                data.update(_login_data(payload, expose_token=params.expose_token, token=token))
                 return _result(task, TaskOutcome.SUCCEEDED, data=data)
 
             if token is None:
                 return _result(
                     task,
                     TaskOutcome.FAILED,
-                    error=_unauthorized_error(
-                        task.request_id, "crip_call 登录响应缺少 user_token"
-                    ),
+                    error=_unauthorized_error(task.request_id, "crip_call 登录响应缺少 user_token"),
                 )
 
             # 平台 5xx 带业务 errorCode 也算正常回包（P10-012 ①）：原样回报状态码。

@@ -55,9 +55,7 @@ def _gg(j: int, x: int, y: int, z: int) -> int:
 def _cf(v: tuple[int, ...], block: bytes) -> tuple[int, ...]:
     w = [int.from_bytes(block[i : i + 4], "big") for i in range(0, 64, 4)]
     for j in range(16, 68):
-        w.append(
-            _p1(w[j - 16] ^ w[j - 9] ^ _rol(w[j - 3], 15)) ^ _rol(w[j - 13], 7) ^ w[j - 6]
-        )
+        w.append(_p1(w[j - 16] ^ w[j - 9] ^ _rol(w[j - 3], 15)) ^ _rol(w[j - 13], 7) ^ w[j - 6])
     a, b, c, d, e, f, g, h = v
     for j in range(64):
         t = 0x79CC4519 if j < 16 else 0x7A879D8A
@@ -67,8 +65,7 @@ def _cf(v: tuple[int, ...], block: bytes) -> tuple[int, ...]:
         tt2 = (_gg(j, e, f, g) + h + ss1 + w[j]) & _MASK32
         d, c, b, a = c, _rol(b, 9), a, tt1
         h, g, f, e = g, _rol(f, 19), e, _p0(tt2)
-    return (v[0] ^ a, v[1] ^ b, v[2] ^ c, v[3] ^ d,
-            v[4] ^ e, v[5] ^ f, v[6] ^ g, v[7] ^ h)
+    return (v[0] ^ a, v[1] ^ b, v[2] ^ c, v[3] ^ d, v[4] ^ e, v[5] ^ f, v[6] ^ g, v[7] ^ h)
 
 
 def sm3(data: bytes) -> bytes:
