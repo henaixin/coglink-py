@@ -418,7 +418,7 @@ def test_session_server_gone_passes_through() -> None:
     assert _server_gone_code() == "E_SESSION_SERVER_GONE"
 
 
-def test_session_error_family_is_distinct() -> None:
+def test_session_error_family() -> None:
     """P10-014：四种会话异常互不相同，不得收敛成同一个码。"""
     from coglink.protocol.errors import ErrorCode
 
