@@ -30,6 +30,7 @@
 
 [CmdletBinding()]
 param(
+    [string]$Workspace = "",
     [string]$SkillsDir = "",
     [string]$McpTarget = "",
     [switch]$ForceConfig,
@@ -56,7 +57,9 @@ $stateDir = Join-Path $userProfile ".coglink-client"
 $stateFile = Join-Path $stateDir "install.json"
 # The workspace path is stored as an ABSOLUTE path in client.yaml so the runtime
 # never has to guess; it reads the value and uses it as-is.
-$workspaceDir = if ($env:COGLINK_WORKSPACE) { $env:COGLINK_WORKSPACE } else { Join-Path $stateDir "workspace" }
+if ($Workspace) { $workspaceDir = $Workspace; $workspaceSource = "explicit" }
+elseif ($env:COGLINK_WORKSPACE) { $workspaceDir = $env:COGLINK_WORKSPACE; $workspaceSource = "explicit" }
+else { $workspaceDir = Join-Path $stateDir "workspace"; $workspaceSource = "default" }
 New-Item -ItemType Directory -Force -Path $workspaceDir | Out-Null
 if (Test-Path $configPath) {
     $yaml = Get-Content $configPath -Raw
@@ -304,6 +307,10 @@ if (Test-Path $skillsSrc) {
 
 Write-Output ""
 Write-Output "  AGENT ACTION REQUIRED"
+if ($workspaceSource -eq "default") {
+    Write-Output ("  0) workspace defaulted to " + $workspaceDir)
+    Write-Output "     rerun with -Workspace <absolute path> to choose another location"
+}
 $step = 0
 if ((-not $skillsInstalled) -and ($skillFolders.Count -gt 0)) {
     $step = $step + 1

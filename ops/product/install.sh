@@ -48,6 +48,7 @@ CogLink Client installer (Linux/macOS)
 
   --skills-dir <path>  copy the package Skills into <path> (off by default)
   --mcp-target <name>  write the coglink MCP entry for <name> (off by default)
+  --workspace <path>   absolute workspace path written into client.yaml
   --force-config       overwrite an existing ~/.config/coglink/client.yaml
   --no-skills          never copy Skills (default anyway)
   --no-mcp             never write any MCP config (default anyway)
@@ -63,6 +64,7 @@ EOF
 
 SKILLS_DIR=""
 MCP_TARGET=""
+WORKSPACE=""
 FORCE_CONFIG=0
 SKILLS_ENABLE=1
 MCP_ENABLE=1
@@ -80,6 +82,12 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --mcp-target=*) MCP_TARGET=${1#*=} ;;
+        --workspace)
+            [ $# -ge 2 ] || die "--workspace needs a path"
+            WORKSPACE=$2
+            shift
+            ;;
+        --workspace=*) WORKSPACE=${1#*=} ;;
         --force-config) FORCE_CONFIG=1 ;;
         --no-skills) SKILLS_ENABLE=0 ;;
         --no-mcp) MCP_ENABLE=0 ;;
@@ -172,7 +180,12 @@ fi
 # ---- 4. working dirs the client expects to exist
 # The workspace path is stored as an ABSOLUTE path in client.yaml so that the
 # runtime never has to guess: it reads the value and uses it as-is.
-WORKSPACE="${COGLINK_WORKSPACE:-$STATE_DIR/workspace}"
+if [ -z "$WORKSPACE" ]; then
+    WORKSPACE="${COGLINK_WORKSPACE:-$STATE_DIR/workspace}"
+    WORKSPACE_SOURCE="default"
+else
+    WORKSPACE_SOURCE="explicit"
+fi
 mkdir -p "$WORKSPACE" "$STATE_DIR/logs" || die "cannot create $WORKSPACE"
 if [ -f "$CONFIG" ]; then
     _tmp="$CONFIG.tmp.$$"
@@ -343,6 +356,11 @@ fi
 
 printf '\n'
 printf '  AGENT ACTION REQUIRED\n'
+if [ "$WORKSPACE_SOURCE" = "default" ]; then
+    printf '  0) workspace defaulted to %s\n' "$WORKSPACE"
+    printf '     rerun with --workspace <absolute path> to choose another location\n'
+fi
+
 _step=0
 if [ "$SKILLS_INSTALLED" -eq 0 ] && [ "$SKILL_FOLDERS" -gt 0 ]; then
     _step=$((_step + 1))
