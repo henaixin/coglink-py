@@ -28,6 +28,9 @@
 
 from __future__ import annotations
 
+import locale
+import os
+import platform
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -37,10 +40,12 @@ from mcp.server import MCPServer
 from mcp.types import CallToolResult, TextContent
 
 from coglink.client.kb_tools import KbTools
+from coglink.client.local_exec import is_local, run_local
 from coglink.client.sessions import (
     SNAPSHOT_STALE_AFTER,
     Credential,
     CredentialSource,
+    Session,
     SessionError,
     SessionState,
     SessionTable,
@@ -56,6 +61,7 @@ from coglink.client.tool_results import (
 from coglink.common.ids import new_conn_id
 from coglink.common.log import get_logger
 from coglink.common.time import utc_now
+from coglink.edge.runner import ActionHandler, ActionRegistry
 from coglink.protocol.errors import ErrorCode
 from coglink.protocol.tools import ToolName
 
@@ -152,6 +158,17 @@ CallExecutor = Callable[
 ]
 
 
+def _local_env() -> dict[str, str]:
+    """本机 `env`：只有本机会话给得出真实值（远端没有承载 `env` 的帧）。"""
+    shell = os.environ.get("SHELL") or os.environ.get("COMSPEC") or ""
+    return {
+        "os": platform.system().lower() or "unknown",
+        "arch": platform.machine() or "unknown",
+        "shell": os.path.basename(shell) or "sh",
+        "encoding": locale.getpreferredencoding(False) or "utf-8",
+    }
+
+
 class LjbTools:
     """5 个 `ljb_*` 的实现。与 MCP 框架解耦：测试可以直接调方法，不必起传输层。
 
@@ -169,6 +186,7 @@ class LjbTools:
         identity: str = "local-client",
         executor: CallExecutor | None = None,
         connect_executor: ConnectExecutor | None = None,
+        local_registry: ActionRegistry | dict[str, ActionHandler] | None = None,
     ) -> None:
         self.sessions = sessions or SessionTable()
         self.snapshot = snapshot or DeviceSnapshot()
@@ -178,11 +196,13 @@ class LjbTools:
         self.identity = identity
         self.executor = executor
         self.connect_executor = connect_executor
+        #: 本机 action 注册表：`ljb_call` 的本机分支就地执行，不经过 WS。
+        self.local_registry = local_registry
 
     # ---------------------------------------------------------------- connect
 
     async def ljb_connect(
-        self, device_id: str, password: str, purpose: str | None = None
+        self, device_id: str, password: str = "", purpose: str | None = None
     ) -> dict[str, object]:
         """`03` §2.2：建立会话；密码错误不自动重试。
 
@@ -194,6 +214,9 @@ class LjbTools:
         """
         if not isinstance(device_id, str) or not device_id.strip():
             return _invalid("device_id 必须是非空字符串")
+        if is_local(device_id):
+            # 本机短路：不发任何帧、不碰 `connect_executor`；密码有也忽略。
+            return self._local_connect(purpose)
         if not isinstance(password, str) or password == "":
             return _invalid("password 必须是非空字符串")
         if self.connect_executor is None:
@@ -238,6 +261,22 @@ class LjbTools:
                 "persistent": self.credential.persistent,
             },
             "warnings": self.sessions.warnings_for(session, self.credential),
+        }
+
+    def _local_connect(self, purpose: str | None = None) -> dict[str, object]:
+        """本机会话：`open_local` 直接 ready，返回与远端连接同形状的结果。"""
+        try:
+            session = self.sessions.open_local(purpose=purpose or "local")
+        except SessionError as exc:
+            return _session_error(exc)
+        return {
+            "ok": True,
+            "conn_id": session.conn_id,
+            "device_id": session.device_id,
+            "purpose": session.purpose,
+            "credential": {"source": "local", "persistent": True},
+            "env": _local_env(),
+            "warnings": [],
         }
 
     # ---------------------------------------------------------------- disconnect
@@ -416,23 +455,27 @@ class LjbTools:
         完成（P2-04 的 `ClientWs` / `TaskWaiter`）。未注入时明确回失败，
         不返回假的 `succeeded`——`TASK-017` 要的就是「不落库为成功」。
         """
+        if args is not None and not isinstance(args, dict):
+            return _invalid("args 必须是对象")
+        try:
+            session = self.sessions.resolve(None)
+        except SessionError as exc:
+            # 没有会话就明确失败：绝不悄悄落到本机执行（P10-014）。
+            return _session_error(exc)
+        if is_local(session.device_id):
+            # 本机分支：由本机注册表就地执行，绝不经过 `self.executor`。
+            return await self._local_call(session, action, args or {})
         if action not in CALL_ACTIONS:
             return _invalid(
                 f"未知 action：{action}",
                 hint="可用：" + "、".join(CALL_ACTIONS),
             )
-        if args is not None and not isinstance(args, dict):
-            return _invalid("args 必须是对象")
         if self.executor is None:
             return tool_error(
                 ErrorCode.E_INTERNAL,
                 "本版本未接入任务执行器，无法下发",
                 hint="任务下发能力属 R2-P2 的传输层接线，当前构建不含",
             )
-        try:
-            session = self.sessions.resolve(None)
-        except SessionError as exc:
-            return _session_error(exc)
         if session.state is SessionState.LOST:
             # 禁止静默切换：原会话已断，用原会话的语义报错，不换设备重试。
             return tool_error(
@@ -454,6 +497,20 @@ class LjbTools:
         if "error" not in payload:
             self.sessions.touch(session.conn_id)
         return payload
+
+    async def _local_call(
+        self, session: Session, action: str, params: dict[str, object]
+    ) -> dict[str, object]:
+        """本机执行：结果帧转成与远端 `ljb_call` 同形的字典。"""
+        result = await run_local(action, params, registry=self.local_registry)
+        self.sessions.touch(session.conn_id)
+        return {
+            "request_id": result.request_id,
+            "task_id": result.task_id,
+            "outcome": result.outcome.value,
+            "data": result.data,
+            "error": result.error,
+        }
 
     def with_executor(self, executor: CallExecutor) -> LjbTools:
         """注入执行出口（P2-04 的接线点）。返回自身，便于链式构造。"""

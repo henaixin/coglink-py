@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 from dataclasses import fields
 
+import pytest
+
 from coglink.client.local_exec import LOCAL_DEVICE_ID, is_local, run_local
+from coglink.client.mcp_server import LjbTools
 from coglink.client.sessions import Session, SessionState, SessionTable
 from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
 
@@ -65,3 +68,83 @@ def test_run_local_dispatches_to_registry() -> None:
     assert seen[0].heartbeat_interval_ms == 0
     # 进度走的是丢弃 sink：上报了也不会有任何帧离开本进程。
     assert is_local("LOCAL") and is_local("local") and not is_local("remote")
+
+
+# ------------------------------------------------------- P10-04b：接线（本机）
+
+
+def test_local_connect_no_ws_frames() -> None:
+    """P10-013：`ljb_connect("local")` 一次都不碰远端连接通道。"""
+    calls: list[tuple[object, ...]] = []
+
+    async def fake_connect(
+        conn_id: str, device_id: str, password: str, purpose: str
+    ) -> dict[str, object]:
+        calls.append((conn_id, device_id, password, purpose))
+        return {"conn_id": conn_id}
+
+    tools = LjbTools(connect_executor=fake_connect)
+    result = asyncio.run(tools.ljb_connect(device_id="local"))
+
+    assert result["ok"] is True
+    assert "error" not in result
+    assert result["device_id"] == "local"
+    assert set(result["env"]) == {"os", "arch", "shell", "encoding"}  # type: ignore[arg-type]
+    assert result["credential"] == {"source": "local", "persistent": True}
+    # 「零 WS 帧」的实证：远端通道的调用计数为 0。
+    assert calls == []
+
+
+def test_local_call_uses_local_executor() -> None:
+    remote_calls: list[tuple[object, ...]] = []
+
+    async def fake_call(
+        conn_id: str,
+        action: str,
+        args: dict[str, object],
+        options: dict[str, object],
+    ) -> dict[str, object]:
+        remote_calls.append((conn_id, action, args, options))
+        return {"ok": True, "source": "remote"}
+
+    async def handler(task: TaskMessage, sink: object) -> ResultMessage:
+        return ResultMessage(
+            request_id=task.request_id,
+            task_id=task.task_id,
+            outcome=TaskOutcome.SUCCEEDED,
+            data={"from": "local-handler"},
+        )
+
+    tools = LjbTools(executor=fake_call, local_registry={"fake": handler})
+    connect = asyncio.run(tools.ljb_connect("local"))
+    result = asyncio.run(tools.ljb_call(action="fake", args={}))
+
+    assert connect["device_id"] == "local"
+    assert result["outcome"] == "succeeded"
+    assert result["data"] == {"from": "local-handler"}
+    assert remote_calls == []
+
+
+def test_explicit_edge_without_session_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P10-014 前半：没有会话时不得悄悄落到本机执行。"""
+    remote_calls: list[object] = []
+
+    def boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("没有会话时不得调用 run_local")
+
+    monkeypatch.setattr("coglink.client.mcp_server.run_local", boom)
+
+    async def fake_call(
+        conn_id: str,
+        action: str,
+        args: dict[str, object],
+        options: dict[str, object],
+    ) -> dict[str, object]:
+        remote_calls.append(action)
+        return {"ok": True}
+
+    tools = LjbTools(executor=fake_call)
+    result = asyncio.run(tools.ljb_call(action="fake", args={}))
+
+    assert bool(result) and result.get("ok") is not True
+    assert remote_calls == []

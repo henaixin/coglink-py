@@ -129,9 +129,14 @@ class ClientRuntime:
         self._conn_waits: dict[str, asyncio.Future[dict[str, object]]] = {}
         self._supervisor: asyncio.Task[None] | None = None
         self._closing = False
+        # 本机会话不需要 WS：把真实 action 注册表注入工具面，`ljb_call` 的本机
+        # 分支就地执行。延迟导入，避免 client 在导入期就拖进 edge 入口模块。
+        from coglink.edge.__main__ import build_registry
+
         self.tools = LjbTools(
             connect_executor=self._connect_over_ws,
             executor=self._call_over_ws,
+            local_registry=build_registry(),
         )
         #: `kb_*` 与 `ljb_*` 共用同一个 MCP server，但**不共用连接**：这里只装本地
         #: 工作区与状态目录，工具本身没有任何 WS/HTTP 出口（`specs/R3-P3.md` 注 6）。
