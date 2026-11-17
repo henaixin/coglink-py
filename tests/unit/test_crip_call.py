@@ -367,3 +367,32 @@ def test_fingerprint_header_matches_sent_ua() -> None:
     expected = crip_call.fingerprint(crip_call._USER_AGENT)
     assert request.headers["user-agent"] == crip_call._USER_AGENT
     assert request.headers["x-fingerprint"] == expected
+
+
+def test_custom_user_agent_is_sent_with_matching_fingerprint() -> None:
+    """P10-013: 谁算的指纹就发谁的 UA——跨 UA 调用也不能退化回默认 UA。"""
+    import asyncio
+
+    import httpx
+
+    from coglink.actions import crip_call
+
+    ua = "custom-agent/9.9"
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"public_key": "pk"})
+
+    async def fetch() -> None:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            params = crip_call.parse_params(_call_params())
+            await crip_call.fetch_public_key(client, params, ua)
+
+    asyncio.run(fetch())
+
+    assert len(seen) == 1
+    request = seen[0]
+    assert request.headers["user-agent"] == ua
+    assert request.headers["x-fingerprint"] == crip_call.fingerprint(ua)

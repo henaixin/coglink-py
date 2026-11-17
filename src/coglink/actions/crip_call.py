@@ -265,7 +265,10 @@ async def fetch_public_key(
         params.base_url,
         "GET",
         _PUBLIC_KEY_PATH,
-        headers={"X-Fingerprint": fingerprint(user_agent)},
+        headers={
+            "X-Fingerprint": fingerprint(user_agent),
+            "User-Agent": user_agent,
+        },
     )
     payload: dict[str, object] = response.json()
     return str(payload["public_key"])
