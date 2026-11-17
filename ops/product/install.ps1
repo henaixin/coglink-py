@@ -58,7 +58,6 @@ $stateFile = Join-Path $stateDir "install.json"
 # The workspace path is stored as an ABSOLUTE path in client.yaml so the runtime
 # never has to guess; it reads the value and uses it as-is.
 if ($Workspace) { $workspaceDir = $Workspace; $workspaceSource = "explicit" }
-elseif ($env:COGLINK_WORKSPACE) { $workspaceDir = $env:COGLINK_WORKSPACE; $workspaceSource = "explicit" }
 else { $workspaceDir = Join-Path $stateDir "workspace"; $workspaceSource = "default" }
 New-Item -ItemType Directory -Force -Path $workspaceDir | Out-Null
 if (Test-Path $configPath) {

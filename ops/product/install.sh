@@ -181,7 +181,7 @@ fi
 # The workspace path is stored as an ABSOLUTE path in client.yaml so that the
 # runtime never has to guess: it reads the value and uses it as-is.
 if [ -z "$WORKSPACE" ]; then
-    WORKSPACE="${COGLINK_WORKSPACE:-$STATE_DIR/workspace}"
+    WORKSPACE="$STATE_DIR/workspace"
     WORKSPACE_SOURCE="default"
 else
     WORKSPACE_SOURCE="explicit"
