@@ -26,7 +26,6 @@ if TYPE_CHECKING:
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 _SCAN_CONCURRENCY = 2
-_PIPELINE_CONCURRENCY = 1
 DEFAULT_MAX_FILES = 300
 MAX_MAX_FILES = 600
 MAX_SUMMARY_BYTES = 200 * 1024
@@ -48,15 +47,16 @@ _PIPELINE_SLOTS: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
 
 
 def _pipeline_slot() -> asyncio.Semaphore:
-    """One global fetch→decode→extract slot per event loop (RC2-10-3).
+    """Global fetch→decode→extract slots per event loop (P10-008 v8).
 
-    A 16 MiB bundle peaks at 32 MiB while ``bytes`` and the decoded ``str``
-    coexist, so admitting a second bundle doubles the worst case.
+    Two bundles may be in flight: a 16 MiB bundle peaks at 32 MiB while
+    ``bytes`` and the decoded ``str`` coexist, so the worst case is
+    ``2 × 32 MiB``, accepted against the 80 MiB threshold.
     """
     loop = asyncio.get_running_loop()
     slot = _PIPELINE_SLOTS.get(loop)
     if slot is None:
-        slot = asyncio.Semaphore(_PIPELINE_CONCURRENCY)
+        slot = asyncio.Semaphore(_SCAN_CONCURRENCY)
         _PIPELINE_SLOTS[loop] = slot
     return slot
 

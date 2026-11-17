@@ -97,16 +97,19 @@ def test_max_files_bounds() -> None:
 
 
 def test_scan_streams_not_accumulates() -> None:
-    """RC2-10-3: two concurrent scans over 16 MiB bundles stay under 48 MiB."""
-    big = "/app/main-app/big.js"
+    """P10-008(v8): two concurrent scans stream ≥300 MiB, peak stays under 80 MiB."""
+    files = [f"/app/main-app/big{i}.js" for i in range(10)]
+    total_bytes = 0
 
     async def fetch(url: str) -> bytes:
+        nonlocal total_bytes
         if url == REGISTRY:
             return b"{}"
         if url == LOGIN:
-            return _html(big)
-        # 每次都是独立副本，模拟两个任务各自 16 MiB 的响应体。
+            return _html(*files)
+        # 每次都是独立副本，模拟两条并发流水线各自的 16 MiB 响应体。
         data = b"a" * MAX_FILE_BYTES
+        total_bytes += len(data)
         await asyncio.sleep(0)
         return data
 
@@ -127,9 +130,13 @@ def test_scan_streams_not_accumulates() -> None:
     finally:
         tracemalloc.stop()
 
-    assert peak < 48 * 1024 * 1024, (
-        f"peak traced heap {peak / 1024 / 1024:.1f} MiB ≥ 48 MiB; "
-        "two 16 MiB bundles were in flight at once"
+    assert total_bytes >= 300 * 1024 * 1024, (
+        f"two scans only streamed {total_bytes / 1024 / 1024:.1f} MiB; "
+        "the scenario must cover ≥300 MiB in total"
+    )
+    assert peak < 80 * 1024 * 1024, (
+        f"peak traced heap {peak / 1024 / 1024:.1f} MiB ≥ 80 MiB; "
+        "more than two 16 MiB bundles (bytes + decoded str) were resident at once"
     )
     assert all(result["routes"] == 1 for result in results)
     assert all(result["truncated"] is False for result in results)
@@ -348,7 +355,7 @@ def test_scan_follows_chunks() -> None:
 
 
 def test_scan_is_concurrent_bounded() -> None:
-    """RC2-10-3: the global pipeline slot keeps at most one bundle in flight."""
+    """P10-008(v8): the global pipeline slot keeps at most two bundles in flight."""
     srcs = [f"/app/main-app/c{i}.js" for i in range(6)]
 
     alive = 0
@@ -369,7 +376,7 @@ def test_scan_is_concurrent_bounded() -> None:
 
     result = asyncio.run(scan(fetch, extract, _params()))
 
-    assert peak == 1, "RC2-10-3: fetch→decode→extract is serialized globally"
+    assert peak == 2, "P10-008(v8): fetch→decode→extract runs two-up, never more"
     assert alive == 0
     assert result["routes"] == len(srcs)
     assert result["truncated"] is False
