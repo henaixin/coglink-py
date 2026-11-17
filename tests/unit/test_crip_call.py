@@ -210,7 +210,12 @@ def test_no_plaintext_credentials(caplog) -> None:
     assert "SECRET-TOKEN" not in text
     assert "Authorization" not in text
 
-    assert "token" not in result
+    # P10-006 ②：真正要钉的是 `_login_data` 的投影，而不是原始 payload。
+    hidden = crip_call._login_data(result, expose_token=False, token="userToken=SECRET-TOKEN")
+    assert "token" not in hidden
+    assert "user_token" not in hidden
+    exposed = crip_call._login_data(result, expose_token=True, token="userToken=SECRET-TOKEN")
+    assert "token" in exposed
     assert result["user_id"] == "u1"
     assert len(seen) == 2
     assert "s3cret" not in seen[-1].content.decode()

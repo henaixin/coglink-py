@@ -446,6 +446,37 @@ def test_token_prefix_is_preserved_in_authorization() -> None:
     assert crip_scan._user_token({"user_token": "userToken=ABC"}) == "userToken=ABC"
 
 
+def test_scan_sends_bearer_with_full_token(monkeypatch) -> None:
+    """RC-10-09: scan 的业务请求必须带登录返回的完整 token（含 userToken=）。"""
+    import httpx
+
+    from coglink.protocol.ws import TaskOutcome
+
+    public_key = _public_key()
+    token = "userToken=FULL-TOKEN-123"
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": token, "user_id": "u1"})
+        if path == LOGIN:
+            return httpx.Response(200, content=_html("/app/main-app/main.js"))
+        if path == "/app/main-app/main.js":
+            return httpx.Response(200, content=b'const r=[{path:"/home",component:()=>a}];')
+        raise AssertionError(f"unexpected url: {path}")
+
+    result = _run_scan(monkeypatch, handler)
+    assert result.outcome is TaskOutcome.SUCCEEDED
+
+    business = [request for request in seen if "authorization" in request.headers]
+    assert business, "scan 未发出任何带 Authorization 的业务请求"
+    assert business[0].headers["authorization"] == f"Bearer {token}"
+
+
 def test_scan_tolerates_per_file_failure() -> None:
     """P5-R10: one unfetchable chunk must not sink the whole scan."""
     from coglink.actions.crip_scan import extract_js

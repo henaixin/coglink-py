@@ -185,7 +185,7 @@ def test_lost_session_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_executed_on_present() -> None:
-    """P10-016：本机两条路径都要给出 executed_on / target_reason。"""
+    """P10-016：本机两条路径与 edge 路径都要给出 executed_on / target_reason。"""
 
     async def handler(task: TaskMessage, sink: object) -> ResultMessage:
         return ResultMessage(
@@ -202,17 +202,49 @@ def test_executed_on_present() -> None:
         LjbTools(local_registry={"fake": handler}).ljb_call(action="fake", args={})
     )
 
-    for result, reason in ((explicit, "explicit"), (fallback, "no_session")):
+    async def fake_call(*args: object, **kwargs: object) -> dict[str, object]:
+        # edge handler 不给 executed_on：收口处必须补。
+        return {"task_id": "t-edge", "outcome": "succeeded", "data": {"status": 200}}
+
+    table = SessionTable()
+    table.open(conn_id="c-edge", device_id="dev-a", device_name="edge-01")
+    table.mark_ready("c-edge")
+    edge = asyncio.run(
+        LjbTools(sessions=table, executor=fake_call).ljb_call(
+            action="http_request", args={"method": "POST"}
+        )
+    )
+
+    for result, executed_on, reason in (
+        (explicit, "client", "explicit"),
+        (fallback, "client", "no_session"),
+        (edge, "edge", "active_session"),
+    ):
         data = result["data"]
         assert isinstance(data, dict)
-        assert data["executed_on"] == "client"
+        assert data["executed_on"] == executed_on
         assert data["target_reason"] == reason
-        assert data["executed_on"] in {"client", "edge"}
-        assert data["target_reason"] in {"explicit", "no_session", "active_session"}
+
+
+def test_default_get_rule_only_applies_to_crip_actions() -> None:
+    """RC-10-02：缺省 target 的 GET 限制只针对 crip_call / crip_scan。"""
+
+    async def fake_call(*args: object, **kwargs: object) -> dict[str, object]:
+        return {"task_id": "t", "outcome": "succeeded", "data": {}}
+
+    table = SessionTable()
+    table.open(conn_id="c-edge", device_id="dev-a", device_name="edge-01")
+    table.mark_ready("c-edge")
+    tools = LjbTools(sessions=table, executor=fake_call)
+
+    for method in ("get", "POST"):
+        result = asyncio.run(tools.ljb_call(action="http_request", args={"method": method}))
+        assert "E_INVALID_PARAMS" not in str(result)
+        assert result.get("error") is None
 
 
 def test_private_ip_hint() -> None:
-    """P10-024：内网 base_url 在本机执行时，返回体要带 hint。"""
+    """P10-024：缺省回落本机且 base_url 为内网时，hint 要引导 ljb_connect。"""
 
     async def handler(task: TaskMessage, sink: object) -> ResultMessage:
         return ResultMessage(
@@ -228,7 +260,33 @@ def test_private_ip_hint() -> None:
     )
 
     assert result["data"]["executed_on"] == "client"
-    assert result["data"]["hint"]
+    hint = result["data"]["hint"]
+    assert isinstance(hint, str)
+    assert "ljb_connect" in hint
+    assert "设备码" in hint
+
+
+def test_private_ip_hint_not_added_for_explicit_client() -> None:
+    """RC-10-08：显式 target=client 时不加内网 hint。"""
+
+    async def handler(task: TaskMessage, sink: object) -> ResultMessage:
+        return ResultMessage(
+            request_id=task.request_id,
+            task_id=task.task_id,
+            outcome=TaskOutcome.SUCCEEDED,
+            data={"ok": True},
+        )
+
+    tools = LjbTools(local_registry={"fake": handler})
+    result = asyncio.run(
+        tools.ljb_call(
+            action="fake",
+            args={"target": "client", "base_url": "http://172.19.11.152:8081"},
+        )
+    )
+
+    assert result["data"]["executed_on"] == "client"
+    assert "hint" not in result["data"]
 
 
 def test_explicit_client_beats_remote_session() -> None:

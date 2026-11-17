@@ -116,7 +116,10 @@ def _private_host_hint(params: dict[str, object]) -> str | None:
             return None
     except ValueError:
         return None
-    return "base_url 指向内网地址，请求已在本机执行（executed_on=client）；edge 侧无法访问该地址"
+    return (
+        "base_url 指向内网地址，已在本机执行（executed_on=client）；"
+        "若要连到该设备，请先 ljb_connect(device_id=<设备码>)"
+    )
 
 
 # ------------------------------------------------------------------ MCP 结果
@@ -513,9 +516,11 @@ class LjbTools:
             session, missing = None, exc
 
         # 缺省路由只自动放行 GET 类参数；非 GET 必须显式指定 target。
-        if target is None:
+        # **仅对 crip_call / crip_scan 生效**：只有这两个 action 用 `method`
+        # 参数表达 HTTP 方法；其它 action（如 http_request）完全不受该规则影响。
+        if target is None and action in ("crip_call", "crip_scan"):
             method = params.get("method")
-            if method is not None and method != "GET":
+            if method is not None and (not isinstance(method, str) or method.upper() != "GET"):
                 return _invalid("缺省 target 时只允许 GET 请求，请显式指定 target")
 
         # 护栏 1：原会话已不可用，按原会话报错，不换设备、不回落本机。
@@ -597,9 +602,10 @@ class LjbTools:
         )
         if "error" not in payload:
             self.sessions.touch(session.conn_id)
-        data = payload.get("data")
-        if isinstance(data, dict) and "executed_on" in data:
-            data = dict(data)
+            data = payload.get("data")
+            data = dict(data) if isinstance(data, dict) else {}
+            # 每次 edge 返回都补执行位：handler 自己给的值优先，缺省补 edge。
+            data.setdefault("executed_on", "edge")
             if target_reason == "explicit":
                 data.setdefault("target_reason", "explicit")
             else:
@@ -622,9 +628,11 @@ class LjbTools:
         data = dict(result.data or {})
         data["executed_on"] = "client"
         data["target_reason"] = target_reason
-        hint = _private_host_hint(params)
-        if hint is not None:
-            data["hint"] = hint
+        # 内网 hint 只在「缺省回落本机」时加；显式 target=client 不触发。
+        if target_reason == "no_session":
+            hint = _private_host_hint(params)
+            if hint is not None:
+                data["hint"] = hint
         return {
             "request_id": result.request_id,
             "task_id": result.task_id,
