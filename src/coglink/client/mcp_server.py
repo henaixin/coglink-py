@@ -457,6 +457,13 @@ class LjbTools:
         """
         if args is not None and not isinstance(args, dict):
             return _invalid("args 必须是对象")
+        # action 合法性先于会话解析：无会话时的未知 action 也必须是 E_INVALID_PARAMS（契约）。
+        allowed = set(CALL_ACTIONS) | set((self.local_registry or {}).keys())
+        if action not in allowed:
+            return _invalid(
+                f"未知 action：{action}",
+                hint="可用：" + "、".join(sorted(allowed)),
+            )
         try:
             session = self.sessions.resolve(None)
         except SessionError as exc:
@@ -465,11 +472,6 @@ class LjbTools:
         if is_local(session.device_id):
             # 本机分支：由本机注册表就地执行，绝不经过 `self.executor`。
             return await self._local_call(session, action, args or {})
-        if action not in CALL_ACTIONS:
-            return _invalid(
-                f"未知 action：{action}",
-                hint="可用：" + "、".join(CALL_ACTIONS),
-            )
         if self.executor is None:
             return tool_error(
                 ErrorCode.E_INTERNAL,
