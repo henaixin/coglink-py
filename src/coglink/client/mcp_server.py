@@ -92,8 +92,13 @@ def _invalid(message: str, hint: str | None = None) -> dict[str, object]:
     return tool_error(ErrorCode.E_INVALID_PARAMS, message, hint=hint)
 
 
-def _session_error(exc: SessionError) -> dict[str, object]:
-    """把 `SessionError` 的码名映射回 `ErrorCode`。码名对不上就是内部 bug，直接暴露。"""
+def _session_error(exc: SessionError | None) -> dict[str, object]:
+    """把 `SessionError` 的码名映射回 `ErrorCode`。码名对不上就是内部 bug，直接暴露。
+
+    `exc is None` 表示本轮根本没有可用会话（"没连"本身就算会话过期类错误）。
+    """
+    if exc is None:
+        exc = SessionError("E_SESSION_EXPIRED", "当前没有可用会话，请先 ljb_connect")
     return tool_error(ErrorCode(exc.code_name), exc.message)
 
 
