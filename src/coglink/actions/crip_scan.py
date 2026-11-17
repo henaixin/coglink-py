@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 _SCAN_CONCURRENCY = 2
+_PIPELINE_CONCURRENCY = 1
 DEFAULT_MAX_FILES = 300
 MAX_MAX_FILES = 600
 MAX_SUMMARY_BYTES = 200 * 1024
@@ -42,6 +43,22 @@ _ALLOWED_TARGET = frozenset({"edge", "client"})
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _DEFAULT_TIMEOUT_MS = 30_000
 _MAX_TIMEOUT_MS = 120_000
+
+_PIPELINE_SLOTS: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
+
+
+def _pipeline_slot() -> asyncio.Semaphore:
+    """One global fetch→decode→extract slot per event loop (RC2-10-3).
+
+    A 16 MiB bundle peaks at 32 MiB while ``bytes`` and the decoded ``str``
+    coexist, so admitting a second bundle doubles the worst case.
+    """
+    loop = asyncio.get_running_loop()
+    slot = _PIPELINE_SLOTS.get(loop)
+    if slot is None:
+        slot = asyncio.Semaphore(_PIPELINE_CONCURRENCY)
+        _PIPELINE_SLOTS[loop] = slot
+    return slot
 
 
 class ScanParamError(ValueError):
@@ -203,14 +220,15 @@ def _registry_routes(menu: object) -> list[dict[str, object]]:
                 for entry in entries:
                     if not isinstance(entry, dict):
                         continue
-                    value = entry.get("fullPath") or entry.get("path")
-                    if not isinstance(value, str) or not value:
-                        continue
-                    detail: dict[str, object] = {"path": value}
-                    title = entry.get("title")
-                    if isinstance(title, str) and title:
-                        detail["title"] = title
-                    found.append(detail)
+                    for key in ("path", "fullPath"):
+                        value = entry.get(key)
+                        if not isinstance(value, str) or not value:
+                            continue
+                        detail: dict[str, object] = {"path": value}
+                        title = entry.get("title")
+                        if isinstance(title, str) and title:
+                            detail["title"] = title
+                        found.append(detail)
             for child in node.values():
                 if isinstance(child, (dict, list)):
                     _walk(child)
@@ -344,8 +362,10 @@ async def scan(
             for app in register:
                 if not isinstance(app, str) or not app:
                     continue
+                base = f"/app/{app}/"
+                routes.setdefault(base, {"path": base})
                 try:
-                    entry = await fetch(f"/app/{app}/")
+                    entry = await fetch(base)
                 except Exception:  # 单个子应用入口不可达不影响整体
                     continue
                 script_urls.extend(_subapp_script_urls(entry, app))
@@ -360,13 +380,13 @@ async def scan(
     queue: list[str] = list(dict.fromkeys(script_urls))
     queued = set(queue)
     cursor = 0
-    semaphore = asyncio.Semaphore(_SCAN_CONCURRENCY)
+    slot = _pipeline_slot()
 
     async def _process_one(
         url: str,
     ) -> tuple[list[object], list[object], list[str], int, int, list[object]]:
         """Fetch, decode and extract one bundle; bytes and text die inside the task."""
-        async with semaphore:
+        async with slot:
             try:
                 data = await fetch(url)
             except ScanHttpError as exc:
@@ -434,7 +454,9 @@ async def scan(
 
 
 _ROUTE_PATH_RE = re.compile(r'\bpath\s*:\s*"([^"]{1,120})"')
+_ROUTE_REDIRECT_RE = re.compile(r'\bredirect\s*:\s*"([^"]{1,120})"')
 _ROUTE_CONTEXT = ("component", "redirect", "children", "beforeEnter", "lazy")
+_REDIRECT_CONTEXT = ("component", "children", "beforeEnter", "lazy", "path")
 _ROUTE_CONTEXT_WINDOW = 320
 
 _URL_RE = re.compile(r'\burl\s*:\s*["`]([^"`]{2,120})["`]')
@@ -512,16 +534,20 @@ def _normalize_endpoint(value: str) -> str:
 def extract_js(js_text: str) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """Extract router entries and API calls from a single JavaScript bundle."""
     routes: dict[str, dict[str, object]] = {}
-    for match in _ROUTE_PATH_RE.finditer(js_text):
-        value = match.group(1)
-        if " " in value or "." in value:
-            continue
-        window = js_text[
-            max(0, match.start() - _ROUTE_CONTEXT_WINDOW) : match.end() + _ROUTE_CONTEXT_WINDOW
-        ]
-        if not any(token in window for token in _ROUTE_CONTEXT):
-            continue
-        routes.setdefault(value, {"path": value})
+    for pattern, context in (
+        (_ROUTE_PATH_RE, _ROUTE_CONTEXT),
+        (_ROUTE_REDIRECT_RE, _REDIRECT_CONTEXT),
+    ):
+        for match in pattern.finditer(js_text):
+            value = match.group(1)
+            if " " in value or "." in value:
+                continue
+            window = js_text[
+                max(0, match.start() - _ROUTE_CONTEXT_WINDOW) : match.end() + _ROUTE_CONTEXT_WINDOW
+            ]
+            if not any(token in window for token in context):
+                continue
+            routes.setdefault(value, {"path": value})
 
     apis: dict[str, dict[str, object]] = {}
     for match in _URL_RE.finditer(js_text):

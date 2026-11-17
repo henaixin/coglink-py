@@ -97,32 +97,42 @@ def test_max_files_bounds() -> None:
 
 
 def test_scan_streams_not_accumulates() -> None:
-    """P10-008: scanning 50 × ~2 MB files keeps peak heap under 3 × 16 MB."""
-    srcs = [f"/app/main-app/s{i}.js" for i in range(50)]
-    two_mb = (b"var a = 1;\n" * (2 * 1024 * 1024 // 11 + 1))[: 2 * 1024 * 1024]
+    """RC2-10-3: two concurrent scans over 16 MiB bundles stay under 48 MiB."""
+    big = "/app/main-app/big.js"
 
     async def fetch(url: str) -> bytes:
+        if url == REGISTRY:
+            return b"{}"
         if url == LOGIN:
-            return _html(*srcs)
-        # 每份都是独立副本，模拟各自 2 MB 的响应体。
-        return url.encode() + bytes(bytearray(two_mb))
+            return _html(big)
+        # 每次都是独立副本，模拟两个任务各自 16 MiB 的响应体。
+        data = b"a" * MAX_FILE_BYTES
+        await asyncio.sleep(0)
+        return data
 
     def extract(text: str) -> tuple[list[str], list[str]]:
-        return [text[:64]], []
+        assert len(text) == MAX_FILE_BYTES, "extract must see the whole decoded bundle"
+        return ["/big"], []
+
+    async def scenario() -> list[dict[str, object]]:
+        return await asyncio.gather(
+            scan(fetch, extract, _params()),
+            scan(fetch, extract, _params()),
+        )
 
     tracemalloc.start()
     try:
-        result = asyncio.run(scan(fetch, extract, _params()))
+        results = asyncio.run(scenario())
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
     assert peak < 48 * 1024 * 1024, (
-        f"peak traced heap {peak / 1024 / 1024:.1f} MB ≥ 3 × 16 MB; "
-        "buffers are being retained across files"
+        f"peak traced heap {peak / 1024 / 1024:.1f} MiB ≥ 48 MiB; "
+        "two 16 MiB bundles were in flight at once"
     )
-    assert result["routes"] == len(srcs)
-    assert result["truncated"] is False
+    assert all(result["routes"] == 1 for result in results)
+    assert all(result["truncated"] is False for result in results)
 
 
 def test_auth_error_propagates() -> None:
@@ -250,6 +260,48 @@ def test_scan_crawls_subapp_entry() -> None:
     assert "/sub1/page" in _detail_paths(result["routes_detail"])
 
 
+def test_scan_routes_include_path_fullpath_redirect_and_appbase() -> None:
+    """P10-023: path/fullPath 各计一条，redirect 与 /app/<name>/ 入口也计入。"""
+    from coglink.actions.crip_scan import extract_js
+
+    payload = {
+        "register": {"sub1": {}},
+        "menu": [
+            {
+                "routes": [
+                    {"path": "/menu-only", "fullPath": "/menu-only#/a"},
+                    {"path": "/same", "fullPath": "/same"},
+                ]
+            }
+        ],
+    }
+    js = b'const r=[{path:"/js",component:()=>a,redirect:"/after-login"}];'
+
+    async def fetch(url: str) -> bytes:
+        if url == REGISTRY:
+            return json.dumps(payload).encode()
+        if url == "/app/sub1/":
+            return b'<script src="/app/sub1/app.js"></script>'
+        if url == "/app/sub1/app.js":
+            return js
+        if url == LOGIN:
+            return b"<html><head></head></html>"
+        raise AssertionError(f"unexpected url: {url}")
+
+    result = asyncio.run(scan(fetch, extract_js, _params()))
+    paths = _detail_paths(result["routes_detail"])
+
+    assert result["routes"] == len(paths)
+    assert set(paths) == {
+        "/menu-only",
+        "/menu-only#/a",
+        "/same",
+        "/app/sub1/",
+        "/js",
+        "/after-login",
+    }
+
+
 def test_chunk_urls_parses_webpack_map() -> None:
     """R10-20: both webpack runtime shapes resolve to concrete chunk URLs."""
     from coglink.actions.crip_scan import chunk_urls
@@ -296,7 +348,7 @@ def test_scan_follows_chunks() -> None:
 
 
 def test_scan_is_concurrent_bounded() -> None:
-    """R10-22: files are fetched concurrently, but never more than two at a time."""
+    """RC2-10-3: the global pipeline slot keeps at most one bundle in flight."""
     srcs = [f"/app/main-app/c{i}.js" for i in range(6)]
 
     alive = 0
@@ -317,7 +369,7 @@ def test_scan_is_concurrent_bounded() -> None:
 
     result = asyncio.run(scan(fetch, extract, _params()))
 
-    assert 1 < peak <= 2, "scan must be concurrent and bounded at two"
+    assert peak == 1, "RC2-10-3: fetch→decode→extract is serialized globally"
     assert alive == 0
     assert result["routes"] == len(srcs)
     assert result["truncated"] is False
