@@ -73,8 +73,9 @@ def test_client_ships_four_skills_and_verify_flow(fake_binary: Path, tmp_path: P
         assert (skills / "_shared" / doc).is_file(), f"client 缺 skills/_shared/{doc}"
 
     entry = (skills / "coglink" / "SKILL.md").read_text(encoding="utf-8")
-    assert "验证流程" in entry
-    for step in ("doctor", "17", "kb_search", "sync_status", "ljb_devices"):
+    # R7：入口 Skill 从「五步验证流程」改为「强制四步编排流程」，断言随之更新。
+    assert "强制四步" in entry or "第 1 步" in entry
+    for step in ("kb_search", "sync_download", "ljb_call", "sync_submit"):
         assert step in entry, f"coglink/SKILL.md 的验证流程缺 {step}"
 
 
