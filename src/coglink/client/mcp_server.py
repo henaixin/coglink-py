@@ -565,8 +565,11 @@ class LjbTools:
                 stale_ttl_ms,
                 target_reason="active_session",
             )
-        if session is None and self.local_registry is None:
-            # 本机执行内核未接线：仍按「还没连」报错，绝不假装本机已执行。
+        # 缺省路由的另一半：只有本轮新增的 crip_call / crip_scan 在无会话时回落本机，
+        # 其它 action 沿用原有语义（无会话 → E_TASK_NOT_STARTED）。这里刻意不判断
+        # `self.local_registry`：行为不随装配而变，未接线时 run_local 自己会报
+        # E_TASK_NOT_STARTED，语义一致且不会假装执行成功。
+        if session is None and action not in ("crip_call", "crip_scan"):
             return _session_error(missing)
         return await self._local_call(session, action, params, target_reason="no_session")
 
@@ -622,7 +625,19 @@ class LjbTools:
         target_reason: str,
     ) -> dict[str, object]:
         """本机执行：结果帧转成与远端同形的字典，并改写执行位为 `client`。"""
-        result = await run_local(action, params, registry=self.local_registry)
+        # 未接线（local_registry=None）时给空注册表而不是 None：run_local 会回
+        # E_TASK_NOT_STARTED，既不会偷偷用默认内核执行，也不会假装成功。
+        registry = self.local_registry if self.local_registry is not None else {}
+        result = await run_local(action, params, registry=registry)
+        if result.error is not None:
+            # 本机内核没执行（如未接线 / 未注册动作）：原样返回错误，不补执行位。
+            return {
+                "request_id": result.request_id,
+                "task_id": result.task_id,
+                "outcome": result.outcome.value,
+                "data": result.data,
+                "error": result.error,
+            }
         if session is not None:
             self.sessions.touch(session.conn_id)
         data = dict(result.data or {})

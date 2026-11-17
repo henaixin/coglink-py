@@ -115,9 +115,9 @@ def test_local_call_uses_local_executor() -> None:
             data={"from": "local-handler"},
         )
 
-    tools = LjbTools(executor=fake_call, local_registry={"fake": handler})
+    tools = LjbTools(executor=fake_call, local_registry={"crip_call": handler})
     connect = asyncio.run(tools.ljb_connect("local"))
-    result = asyncio.run(tools.ljb_call(action="fake", args={"target": "client"}))
+    result = asyncio.run(tools.ljb_call(action="crip_call", args={"target": "client"}))
 
     assert connect["device_id"] == "local"
     assert result["outcome"] == "succeeded"
@@ -146,7 +146,7 @@ def test_explicit_edge_without_session_fails(monkeypatch: pytest.MonkeyPatch) ->
         return {"ok": True}
 
     tools = LjbTools(executor=fake_call)
-    result = asyncio.run(tools.ljb_call(action="fake", args={"target": "edge"}))
+    result = asyncio.run(tools.ljb_call(action="crip_call", args={"target": "edge"}))
 
     assert bool(result) and result.get("ok") is not True
     assert remote_calls == []
@@ -176,8 +176,8 @@ def test_lost_session_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> Non
     table.mark_ready("c-lost")
     table.mark_lost("c-lost")
 
-    tools = LjbTools(sessions=table, executor=fake_call, local_registry={"fake": handler})
-    result = asyncio.run(tools.ljb_call(action="fake", args={}))
+    tools = LjbTools(sessions=table, executor=fake_call, local_registry={"crip_call": handler})
+    result = asyncio.run(tools.ljb_call(action="crip_call", args={}))
 
     assert "E_SESSION_PEER_GONE" in str(result)
     assert bool(result) and result.get("ok") is not True
@@ -195,11 +195,11 @@ def test_executed_on_present() -> None:
             data={"ok": True},
         )
 
-    tools = LjbTools(local_registry={"fake": handler})
+    tools = LjbTools(local_registry={"crip_call": handler})
     asyncio.run(tools.ljb_connect("local"))
-    explicit = asyncio.run(tools.ljb_call(action="fake", args={"target": "client"}))
+    explicit = asyncio.run(tools.ljb_call(action="crip_call", args={"target": "client"}))
     fallback = asyncio.run(
-        LjbTools(local_registry={"fake": handler}).ljb_call(action="fake", args={})
+        LjbTools(local_registry={"crip_call": handler}).ljb_call(action="crip_call", args={})
     )
 
     async def fake_call(*args: object, **kwargs: object) -> dict[str, object]:
@@ -254,9 +254,9 @@ def test_private_ip_hint() -> None:
             data={"ok": True},
         )
 
-    tools = LjbTools(local_registry={"fake": handler})
+    tools = LjbTools(local_registry={"crip_call": handler})
     result = asyncio.run(
-        tools.ljb_call(action="fake", args={"base_url": "http://172.19.11.152:8081"})
+        tools.ljb_call(action="crip_call", args={"base_url": "http://172.19.11.152:8081"})
     )
 
     assert result["data"]["executed_on"] == "client"
@@ -277,10 +277,10 @@ def test_private_ip_hint_not_added_for_explicit_client() -> None:
             data={"ok": True},
         )
 
-    tools = LjbTools(local_registry={"fake": handler})
+    tools = LjbTools(local_registry={"crip_call": handler})
     result = asyncio.run(
         tools.ljb_call(
-            action="fake",
+            action="crip_call",
             args={"target": "client", "base_url": "http://172.19.11.152:8081"},
         )
     )
@@ -308,9 +308,9 @@ def test_explicit_client_beats_remote_session() -> None:
     table = SessionTable()
     table.open(conn_id="c-remote", device_id="dev-a", device_name="edge-01")
     table.mark_ready("c-remote")
-    tools = LjbTools(sessions=table, executor=fake_call, local_registry={"fake": handler})
+    tools = LjbTools(sessions=table, executor=fake_call, local_registry={"crip_call": handler})
 
-    result = asyncio.run(tools.ljb_call(action="fake", args={"target": "client"}))
+    result = asyncio.run(tools.ljb_call(action="crip_call", args={"target": "client"}))
 
     assert result["data"]["executed_on"] == "client"
     assert result["data"]["target_reason"] == "explicit"
@@ -394,3 +394,68 @@ def test_session_error_family_is_distinct() -> None:
     assert len(set(codes)) == 4, codes
     for code in codes:
         assert code == ErrorCode(code).value
+
+
+# ------------------------------------------- R10-01：缺省路由的适用范围（收窄）
+
+
+def test_default_local_fallback_only_for_crip_actions() -> None:
+    """R10-01：无会话的「缺省回落本机」只对 crip_call / crip_scan 生效。
+
+    crip 两个 action 是本轮新增的、缺省 target 时的唯一受益者；其余 action
+    （tcp_probe / exec / ssh_exec / http_request）必须完全沿用原有语义：
+    没有会话就是 E_TASK_NOT_STARTED，**不许**悄悄落到本机。
+    """
+    seen: list[str] = []
+
+    async def handler(task: TaskMessage, sink: object) -> ResultMessage:
+        seen.append(task.action)
+        return ResultMessage(
+            request_id=task.request_id,
+            task_id=task.task_id,
+            outcome=TaskOutcome.SUCCEEDED,
+            data={"from": "local-handler"},
+        )
+
+    tools = LjbTools(local_registry={"crip_call": handler, "tcp_probe": handler})
+
+    crip = asyncio.run(
+        tools.ljb_call(action="crip_call", args={"op": "login", "user": "u", "password": "p"})
+    )
+
+    assert crip["outcome"] == "succeeded"
+    assert crip["data"]["executed_on"] == "client"
+    assert crip["data"]["target_reason"] == "no_session"
+    assert seen == ["crip_call"]
+
+    probe = asyncio.run(tools.ljb_call(action="tcp_probe", args={"host": "127.0.0.1"}))
+
+    assert "outcome" not in probe
+    assert "E_TASK_NOT_STARTED" in str(probe["error"]["code"])
+    assert "data" not in probe
+    # 没有会话的 tcp_probe 绝不能落到本机执行。
+    assert seen == ["crip_call"]
+
+
+def test_default_local_fallback_works_without_registry() -> None:
+    """R10-01：行为不依赖装配——local_registry=None 也不能抛异常或走 edge。"""
+    edge_calls: list[tuple[object, ...]] = []
+
+    async def fake_call(
+        conn_id: str,
+        action: str,
+        args: dict[str, object],
+        options: dict[str, object],
+    ) -> dict[str, object]:
+        edge_calls.append((conn_id, action, args, options))
+        return {"ok": True, "source": "edge"}
+
+    tools = LjbTools(executor=fake_call, local_registry=None)
+    result = asyncio.run(
+        tools.ljb_call(action="crip_call", args={"op": "login", "user": "u", "password": "p"})
+    )
+
+    assert result["outcome"] == "failed"
+    assert "E_TASK_NOT_STARTED" in str(result["error"].code)
+    assert result["data"] is None
+    assert edge_calls == []

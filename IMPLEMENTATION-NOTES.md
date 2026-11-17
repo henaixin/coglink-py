@@ -2005,3 +2005,17 @@ stdout 同时打印按包分组的可读摘要；任一检查失败进程退出�
    `SCAN task` + 临时 B-Tree 排序。
 4. **验证**：`tests/performance/test_perf.py::test_perf_006` 断言
    `EXPLAIN QUERY PLAN` 不含 `SCAN task` 且包含 `USING INDEX`。
+
+## 四十二、R10 决策：缺省路由的适用范围
+
+1. **范围。** `ljb_call` 缺省 `target` 时的两条规则——「只放行 GET」与「无会话回落
+   本机」——**只对 `crip_call` / `crip_scan` 生效**。其它 action（`tcp_probe` /
+   `exec` / `ssh_exec` / `http_request`）完全沿用原有语义：无会话即
+   `E_TASK_NOT_STARTED`，不会落到本机；显式 `target=edge` / `target=client` 对所有
+   action 保持原样（edge 无会话报错不回落，client 本机执行）。
+2. **与 `03` §2.5 的关系。** 这是**范围澄清**，不是例外：`03` §2.5「不提供自动落到
+   本机」约束的是 `ljb_connect`（不得自动创建本机会话），并不约束 `ljb_call` 的路由；
+   本机路由仍要求内核已接线，未接线时 `run_local` 返回 `E_TASK_NOT_STARTED`，不会
+   假装本机已执行。
+3. **待办。** 下一轮把上述澄清补进 `docs/refactor/03-工具契约.md` §2.5；本次不改，
+   因为 `docs/refactor/` 在本轮为禁区。
