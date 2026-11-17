@@ -7,9 +7,15 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
+import time
 from dataclasses import dataclass, field
 from typing import Final
 from urllib.parse import urlsplit
+
+import httpx
+
+from coglink.common import sm2
 
 FINGERPRINT_SECRET: Final = "7E#2p9!kLmNqR$sT&vWxYz@2024"
 
@@ -178,3 +184,121 @@ def parse_params(params: dict[str, object]) -> CallParams:
         target=_target(params),
         expose_token=_expose_token(params),
     )
+
+
+# --- P10-02b: async HTTP layer ---------------------------------------------
+
+
+class CripHttpError(RuntimeError):
+    """A transport-level failure talking to the CRIP gateway.
+
+    ``kind`` is ``"timeout"`` when the request timed out, ``"reachable"`` for
+    every other :class:`httpx.HTTPError`.
+    """
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
+_PUBLIC_KEY_PATH: Final[str] = "/um/get_public_key"
+_LOGIN_PATH: Final[str] = "/um/user/login"
+
+_log = logging.getLogger(__name__)
+
+
+def build_client(timeout_ms: int) -> httpx.AsyncClient:
+    """Build a client that always dials direct and never follows redirects."""
+    return httpx.AsyncClient(
+        timeout=timeout_ms / 1000,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+def _log_request(method: str, path: str, status: int, duration_ms: int) -> None:
+    """Log whitelisted fields only: never headers, bodies or credentials."""
+    _log.debug("crip_call %s %s -> %s in %dms", method, path, status, duration_ms)
+
+
+async def _request(
+    client: httpx.AsyncClient,
+    base_url: str,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    json_body: dict[str, str] | None = None,
+    query: dict[str, str] | None = None,
+) -> tuple[httpx.Response, int]:
+    started = time.monotonic()
+    try:
+        response = await client.request(
+            method,
+            f"{base_url}{path}",
+            headers=headers,
+            json=json_body,
+            params=query,
+        )
+    except httpx.TimeoutException as exc:
+        raise CripHttpError("timeout") from exc
+    except httpx.HTTPError as exc:
+        raise CripHttpError("reachable") from exc
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    _log_request(method, path, response.status_code, duration_ms)
+    return response, duration_ms
+
+
+async def fetch_public_key(
+    client: httpx.AsyncClient, params: CallParams, user_agent: str
+) -> str:
+    """GET the gateway public key, carrying the UA fingerprint."""
+    response, _ = await _request(
+        client,
+        params.base_url,
+        "GET",
+        _PUBLIC_KEY_PATH,
+        headers={"X-Fingerprint": fingerprint(user_agent)},
+    )
+    payload: dict[str, object] = response.json()
+    return str(payload["public_key"])
+
+
+async def login(
+    client: httpx.AsyncClient, params: CallParams, user_agent: str
+) -> dict[str, object]:
+    """Fetch the public key, then POST the SM2-encrypted credentials."""
+    public_key = await fetch_public_key(client, params, user_agent)
+    response, _ = await _request(
+        client,
+        params.base_url,
+        "POST",
+        _LOGIN_PATH,
+        json_body={
+            "username": params.username,
+            "password": sm2.sm2_encrypt_b64(public_key, params.password),
+        },
+    )
+    payload: dict[str, object] = response.json()
+    return payload
+
+
+async def call_api(
+    client: httpx.AsyncClient, params: CallParams, token: str
+) -> dict[str, object]:
+    """GET one business path with the bearer token and describe the response."""
+    response, duration_ms = await _request(
+        client,
+        params.base_url,
+        "GET",
+        params.path or "",
+        headers={"Authorization": f"Bearer {token}"},
+        query=params.query or None,
+    )
+    return {
+        "status": response.status_code,
+        "headers": dict(response.headers),
+        "body": response.text,
+        "duration_ms": duration_ms,
+    }

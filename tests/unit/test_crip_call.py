@@ -140,3 +140,81 @@ def test_path_escape_rejected() -> None:
     assert crip_call.parse_params(_call_params(path="/usm/camera/list")).path == (
         "/usm/camera/list"
     )
+
+
+def test_ignores_proxy_env(monkeypatch) -> None:
+    """P10-021: the client never reads *_PROXY env vars; requests dial direct."""
+    import asyncio
+
+    import httpx
+
+    from coglink.actions import crip_call
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
+
+    client = crip_call.build_client(30_000)
+    assert client.trust_env is False
+    assert client.follow_redirects is False
+    asyncio.run(client.aclose())
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"public_key": "pk"})
+
+    async def fetch() -> None:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as direct:
+            params = crip_call.parse_params(_call_params())
+            await crip_call.fetch_public_key(direct, params, "ua/1.0")
+
+    asyncio.run(fetch())
+
+    assert len(seen) == 1
+    assert seen[0].url.host == "camera.example.com"
+    assert "proxy-authorization" not in seen[0].headers
+    assert "proxy-connection" not in seen[0].headers
+
+
+def test_no_plaintext_credentials(caplog) -> None:
+    """P10-006: login logs no secrets and returns no bare ``token`` key."""
+    import asyncio
+    import logging
+
+    import httpx
+
+    from coglink.actions import crip_call
+
+    caplog.set_level(logging.DEBUG)
+    _, public_key = _new_keypair()
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        return httpx.Response(
+            200, json={"user_token": "userToken=SECRET-TOKEN", "user_id": "u1"}
+        )
+
+    async def run() -> dict[str, object]:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            params = crip_call.parse_params(_call_params(op="login"))
+            return await crip_call.login(client, params, "ua/1.0")
+
+    result = asyncio.run(run())
+
+    assert caplog.records, "login must emit at least one log record"
+    text = caplog.text
+    assert "s3cret" not in text
+    assert "SECRET-TOKEN" not in text
+    assert "Authorization" not in text
+
+    assert "token" not in result
+    assert result["user_id"] == "u1"
+    assert len(seen) == 2
+    assert "s3cret" not in seen[-1].content.decode()
