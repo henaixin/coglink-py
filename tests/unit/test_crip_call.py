@@ -396,3 +396,32 @@ def test_custom_user_agent_is_sent_with_matching_fingerprint() -> None:
     request = seen[0]
     assert request.headers["user-agent"] == ua
     assert request.headers["x-fingerprint"] == crip_call.fingerprint(ua)
+
+
+def test_token_prefix_is_preserved_in_authorization() -> None:
+    """R10-18: ``userToken=`` is part of the token and must reach the header."""
+    import asyncio
+
+    import httpx
+
+    from coglink.actions import crip_call
+
+    token = crip_call._user_token({"user_token": "userToken=ABC"})
+    assert token == "userToken=ABC"
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"data": None})
+
+    async def fetch() -> None:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            params = crip_call.parse_params(_call_params())
+            await crip_call.call_api(client, params, token or "")
+
+    asyncio.run(fetch())
+
+    assert len(seen) == 1
+    assert seen[0].headers["authorization"] == "Bearer userToken=ABC"

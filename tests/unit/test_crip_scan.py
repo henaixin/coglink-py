@@ -308,3 +308,10 @@ def test_scan_success_summary(monkeypatch) -> None:
     assert result.data["executed_on"] == "edge"
     assert isinstance(result.data["routes_detail"], list)
     assert result.data["routes"] == 1
+
+
+def test_token_prefix_is_preserved_in_authorization() -> None:
+    """R10-18: the ``userToken=`` prefix must survive ``_user_token`` verbatim."""
+    from coglink.actions import crip_scan
+
+    assert crip_scan._user_token({"user_token": "userToken=ABC"}) == "userToken=ABC"

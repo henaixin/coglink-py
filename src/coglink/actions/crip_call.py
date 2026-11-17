@@ -326,7 +326,6 @@ async def call_api(
 # --- P10-03: action handler ------------------------------------------------
 
 _USER_AGENT: Final[str] = "coglink-edge/1.0 (crip_call)"
-_TOKEN_PREFIX: Final[str] = "userToken="
 
 
 def _invalid_params_error(request_id: str, detail: str) -> ErrorObject:
@@ -376,7 +375,7 @@ def _user_token(payload: object) -> str | None:
     value = payload.get("user_token")
     if not isinstance(value, str) or not value:
         return None
-    return value[len(_TOKEN_PREFIX) :] if value.startswith(_TOKEN_PREFIX) else value
+    return value
 
 
 def _login_data(

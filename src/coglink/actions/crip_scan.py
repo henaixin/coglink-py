@@ -340,7 +340,6 @@ def extract_js(js_text: str) -> tuple[list[dict[str, object]], list[dict[str, ob
 # --- P10-03d: action handler ------------------------------------------------
 
 _USER_AGENT: Final[str] = "coglink-edge/1.0 (crip_scan)"
-_TOKEN_PREFIX: Final[str] = "userToken="
 
 
 def _user_token(payload: object) -> str | None:
@@ -349,7 +348,7 @@ def _user_token(payload: object) -> str | None:
     value = payload.get("user_token")
     if not isinstance(value, str) or not value:
         return None
-    return value[len(_TOKEN_PREFIX) :] if value.startswith(_TOKEN_PREFIX) else value
+    return value
 
 
 def _business_error(payload: object) -> bool:
