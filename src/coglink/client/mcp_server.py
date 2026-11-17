@@ -90,6 +90,23 @@ def _session_error(exc: SessionError) -> dict[str, object]:
     return tool_error(ErrorCode(exc.code_name), exc.message)
 
 
+def _private_host_hint(params: dict[str, object]) -> str | None:
+    """内网 `base_url` 只能在本机访问：返回一句给 Agent 的人话解释。"""
+    base_url = params.get("base_url")
+    if not isinstance(base_url, str):
+        return None
+    from ipaddress import ip_address
+    from urllib.parse import urlparse
+
+    try:
+        host = urlparse(base_url).hostname
+        if host is None or not ip_address(host).is_private:
+            return None
+    except ValueError:
+        return None
+    return "base_url 指向内网地址，请求已在本机执行（executed_on=client）；edge 侧无法访问该地址"
+
+
 # ------------------------------------------------------------------ MCP 结果
 
 
@@ -449,14 +466,16 @@ class LjbTools:
         deadline_ms: int | None = None,
         stale_ttl_ms: int | None = None,
     ) -> dict[str, object]:
-        """下发一条任务到活跃会话。
+        """下发一条任务，并按 `args["target"]` 解析到 edge 或本机（P10-05）。
 
-        本文件只做**参数校验与会话解析**；真正的传输与等待由注入的 `_call_executor`
-        完成（P2-04 的 `ClientWs` / `TaskWaiter`）。未注入时明确回失败，
-        不返回假的 `succeeded`——`TASK-017` 要的就是「不落库为成功」。
+        `target=edge` 必须有可用的远端会话，否则失败；`target=client` 强制本机；
+        缺省只自动路由 GET 类参数（无会话时回落本机）。会话 LOST / DEGRADED 时
+        一律按原会话报错，**绝不回落本机**。
         """
         if args is not None and not isinstance(args, dict):
             return _invalid("args 必须是对象")
+        params = dict(args or {})
+        target = params.pop("target", None)
         # action 合法性先于会话解析：无会话时的未知 action 也必须是 E_INVALID_PARAMS（契约）。
         allowed = set(CALL_ACTIONS) | set((self.local_registry or {}).keys())
         if action not in allowed:
@@ -464,31 +483,92 @@ class LjbTools:
                 f"未知 action：{action}",
                 hint="可用：" + "、".join(sorted(allowed)),
             )
+        if target is not None and target not in ("edge", "client"):
+            return _invalid(f"未知 target：{target}", hint="可用：edge、client")
+
+        session: Session | None
+        missing: SessionError | None = None
         try:
             session = self.sessions.resolve(None)
         except SessionError as exc:
-            # 没有会话就明确失败：绝不悄悄落到本机执行（P10-014）。
-            return _session_error(exc)
-        if is_local(session.device_id):
-            # 本机分支：由本机注册表就地执行，绝不经过 `self.executor`。
-            return await self._local_call(session, action, args or {})
+            session, missing = None, exc
+
+        # 缺省路由只自动放行 GET 类参数；非 GET 必须显式指定 target。
+        if target is None:
+            method = params.get("method")
+            if method is not None and method != "GET":
+                return _invalid("缺省 target 时只允许 GET 请求，请显式指定 target")
+
+        # 护栏 1：原会话已不可用，按原会话报错，不换设备、不回落本机。
+        if session is not None and session.state in (SessionState.LOST, SessionState.DEGRADED):
+            return tool_error(
+                ErrorCode.E_SESSION_PEER_GONE,
+                f"会话 {session.conn_id} 的连接已断开",
+                hint="客户端不会自动切换到其他设备，请重新 ljb_connect",
+            )
+
+        if target == "edge":
+            if session is None:
+                return _session_error(missing)
+            if is_local(session.device_id) or session.state is not SessionState.READY:
+                return _session_error(
+                    SessionError("E_SESSION_EXPIRED", "当前没有可用的远端会话，请先 ljb_connect")
+                )
+            return await self._edge_call(
+                session,
+                action,
+                params,
+                request_id,
+                heartbeat_interval_ms,
+                deadline_ms,
+                stale_ttl_ms,
+                target_reason="explicit",
+            )
+        if target == "client":
+            return await self._local_call(session, action, params, target_reason="explicit")
+        if (
+            session is not None
+            and not is_local(session.device_id)
+            and session.state is SessionState.READY
+        ):
+            return await self._edge_call(
+                session,
+                action,
+                params,
+                request_id,
+                heartbeat_interval_ms,
+                deadline_ms,
+                stale_ttl_ms,
+                target_reason="active_session",
+            )
+        if session is None and self.local_registry is None:
+            # 本机执行内核未接线：仍按「还没连」报错，绝不假装本机已执行。
+            return _session_error(missing)
+        return await self._local_call(session, action, params, target_reason="no_session")
+
+    async def _edge_call(
+        self,
+        session: Session,
+        action: str,
+        params: dict[str, object],
+        request_id: str | None,
+        heartbeat_interval_ms: int | None,
+        deadline_ms: int | None,
+        stale_ttl_ms: int | None,
+        *,
+        target_reason: str,
+    ) -> dict[str, object]:
+        """走 edge：executed_on 保持 handler 给的 `edge`，只按路由改写 target_reason。"""
         if self.executor is None:
             return tool_error(
                 ErrorCode.E_INTERNAL,
                 "本版本未接入任务执行器，无法下发",
                 hint="任务下发能力属 R2-P2 的传输层接线，当前构建不含",
             )
-        if session.state is SessionState.LOST:
-            # 禁止静默切换：原会话已断，用原会话的语义报错，不换设备重试。
-            return tool_error(
-                ErrorCode.E_SESSION_PEER_GONE,
-                f"会话 {session.conn_id} 的连接已断开",
-                hint="客户端不会自动切换到其他设备，请重新 ljb_connect",
-            )
         payload = await self.executor(
             session.conn_id,
             action,
-            args or {},
+            params,
             {
                 "request_id": request_id,
                 "heartbeat_interval_ms": heartbeat_interval_ms,
@@ -498,19 +578,39 @@ class LjbTools:
         )
         if "error" not in payload:
             self.sessions.touch(session.conn_id)
+        data = payload.get("data")
+        if isinstance(data, dict) and "executed_on" in data:
+            data = dict(data)
+            if target_reason == "explicit":
+                data.setdefault("target_reason", "explicit")
+            else:
+                data["target_reason"] = target_reason
+            payload = {**payload, "data": data}
         return payload
 
     async def _local_call(
-        self, session: Session, action: str, params: dict[str, object]
+        self,
+        session: Session | None,
+        action: str,
+        params: dict[str, object],
+        *,
+        target_reason: str,
     ) -> dict[str, object]:
-        """本机执行：结果帧转成与远端 `ljb_call` 同形的字典。"""
+        """本机执行：结果帧转成与远端同形的字典，并改写执行位为 `client`。"""
         result = await run_local(action, params, registry=self.local_registry)
-        self.sessions.touch(session.conn_id)
+        if session is not None:
+            self.sessions.touch(session.conn_id)
+        data = dict(result.data or {})
+        data["executed_on"] = "client"
+        data["target_reason"] = target_reason
+        hint = _private_host_hint(params)
+        if hint is not None:
+            data["hint"] = hint
         return {
             "request_id": result.request_id,
             "task_id": result.task_id,
             "outcome": result.outcome.value,
-            "data": result.data,
+            "data": data,
             "error": result.error,
         }
 

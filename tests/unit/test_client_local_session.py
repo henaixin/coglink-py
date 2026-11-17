@@ -117,11 +117,13 @@ def test_local_call_uses_local_executor() -> None:
 
     tools = LjbTools(executor=fake_call, local_registry={"fake": handler})
     connect = asyncio.run(tools.ljb_connect("local"))
-    result = asyncio.run(tools.ljb_call(action="fake", args={}))
+    result = asyncio.run(tools.ljb_call(action="fake", args={"target": "client"}))
 
     assert connect["device_id"] == "local"
     assert result["outcome"] == "succeeded"
-    assert result["data"] == {"from": "local-handler"}
+    assert result["data"]["from"] == "local-handler"
+    assert result["data"]["executed_on"] == "client"
+    assert result["data"]["target_reason"] == "explicit"
     assert remote_calls == []
 
 
@@ -144,7 +146,114 @@ def test_explicit_edge_without_session_fails(monkeypatch: pytest.MonkeyPatch) ->
         return {"ok": True}
 
     tools = LjbTools(executor=fake_call)
-    result = asyncio.run(tools.ljb_call(action="fake", args={}))
+    result = asyncio.run(tools.ljb_call(action="fake", args={"target": "edge"}))
 
     assert bool(result) and result.get("ok") is not True
+    assert remote_calls == []
+
+
+# ------------------------------------------------------- P10-05：target 路由与护栏
+
+
+def test_lost_session_does_not_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P10-015：会话 LOST 时按原会话报错，本机与 executor 都不得被调用。"""
+    remote_calls: list[object] = []
+
+    def boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("会话 LOST 时不得调用 run_local")
+
+    monkeypatch.setattr("coglink.client.mcp_server.run_local", boom)
+
+    async def fake_call(*args: object, **kwargs: object) -> dict[str, object]:
+        remote_calls.append(args)
+        return {"ok": True}
+
+    async def handler(task: TaskMessage, sink: object) -> ResultMessage:
+        raise AssertionError("会话 LOST 时不得进入本机 handler")
+
+    table = SessionTable()
+    table.open(conn_id="c-lost", device_id="dev-remote", device_name="远端")
+    table.mark_ready("c-lost")
+    table.mark_lost("c-lost")
+
+    tools = LjbTools(sessions=table, executor=fake_call, local_registry={"fake": handler})
+    result = asyncio.run(tools.ljb_call(action="fake", args={}))
+
+    assert "E_SESSION_PEER_GONE" in str(result)
+    assert bool(result) and result.get("ok") is not True
+    assert remote_calls == []
+
+
+def test_executed_on_present() -> None:
+    """P10-016：本机两条路径都要给出 executed_on / target_reason。"""
+
+    async def handler(task: TaskMessage, sink: object) -> ResultMessage:
+        return ResultMessage(
+            request_id=task.request_id,
+            task_id=task.task_id,
+            outcome=TaskOutcome.SUCCEEDED,
+            data={"ok": True},
+        )
+
+    tools = LjbTools(local_registry={"fake": handler})
+    asyncio.run(tools.ljb_connect("local"))
+    explicit = asyncio.run(tools.ljb_call(action="fake", args={"target": "client"}))
+    fallback = asyncio.run(
+        LjbTools(local_registry={"fake": handler}).ljb_call(action="fake", args={})
+    )
+
+    for result, reason in ((explicit, "explicit"), (fallback, "no_session")):
+        data = result["data"]
+        assert isinstance(data, dict)
+        assert data["executed_on"] == "client"
+        assert data["target_reason"] == reason
+        assert data["executed_on"] in {"client", "edge"}
+        assert data["target_reason"] in {"explicit", "no_session", "active_session"}
+
+
+def test_private_ip_hint() -> None:
+    """P10-024：内网 base_url 在本机执行时，返回体要带 hint。"""
+
+    async def handler(task: TaskMessage, sink: object) -> ResultMessage:
+        return ResultMessage(
+            request_id=task.request_id,
+            task_id=task.task_id,
+            outcome=TaskOutcome.SUCCEEDED,
+            data={"ok": True},
+        )
+
+    tools = LjbTools(local_registry={"fake": handler})
+    result = asyncio.run(
+        tools.ljb_call(action="fake", args={"base_url": "http://172.19.11.152:8081"})
+    )
+
+    assert result["data"]["executed_on"] == "client"
+    assert result["data"]["hint"]
+
+
+def test_explicit_client_beats_remote_session() -> None:
+    """target=client：即使有 ready 的远端会话，也强制本机执行。"""
+    remote_calls: list[object] = []
+
+    async def fake_call(*args: object, **kwargs: object) -> dict[str, object]:
+        remote_calls.append(args)
+        return {"ok": True}
+
+    async def handler(task: TaskMessage, sink: object) -> ResultMessage:
+        return ResultMessage(
+            request_id=task.request_id,
+            task_id=task.task_id,
+            outcome=TaskOutcome.SUCCEEDED,
+            data={"ok": True},
+        )
+
+    table = SessionTable()
+    table.open(conn_id="c-remote", device_id="dev-a", device_name="edge-01")
+    table.mark_ready("c-remote")
+    tools = LjbTools(sessions=table, executor=fake_call, local_registry={"fake": handler})
+
+    result = asyncio.run(tools.ljb_call(action="fake", args={"target": "client"}))
+
+    assert result["data"]["executed_on"] == "client"
+    assert result["data"]["target_reason"] == "explicit"
     assert remote_calls == []
