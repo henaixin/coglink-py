@@ -92,7 +92,7 @@ def test_max_files_bounds() -> None:
 
 
 def test_scan_streams_not_accumulates() -> None:
-    """P10-008: files are processed one at a time, never in flight together."""
+    """P10-008: per-file buffers die inside their task; concurrency stays bounded."""
     srcs = [f"/app/main-app/s{i}.js" for i in range(6)]
 
     alive = 0
@@ -113,7 +113,9 @@ def test_scan_streams_not_accumulates() -> None:
 
     result = asyncio.run(scan(fetch, extract, _params()))
 
-    assert peak == 1
+    # 规格 P10-008 的硬指标是"峰值内存 < 3 × 16 MB"；并发 2 时上界 32 MB 仍满足。
+    # peak == 1 是旧的实现细节，不是规格要求。
+    assert peak <= 2
     assert alive == 0
     assert result["routes"] == len(srcs)
     assert result["truncated"] is False
@@ -291,6 +293,34 @@ def test_scan_follows_chunks() -> None:
         item.get("endpoint") for item in result["apis_detail"] if isinstance(item, dict)
     ]
     assert "/am/x/y" in endpoints
+
+
+def test_scan_is_concurrent_bounded() -> None:
+    """R10-22: files are fetched concurrently, but never more than two at a time."""
+    srcs = [f"/app/main-app/c{i}.js" for i in range(6)]
+
+    alive = 0
+    peak = 0
+
+    async def fetch(url: str) -> bytes:
+        nonlocal alive, peak
+        if url == LOGIN:
+            return _html(*srcs)
+        alive += 1
+        peak = max(peak, alive)
+        await asyncio.sleep(0)
+        alive -= 1
+        return b"var a = 1;"
+
+    def extract(text: str) -> tuple[list[str], list[str]]:
+        return ["/r"], ["/api/a"]
+
+    result = asyncio.run(scan(fetch, extract, _params()))
+
+    assert 1 < peak <= 2, "scan must be concurrent and bounded at two"
+    assert alive == 0
+    assert result["routes"] == len(srcs)
+    assert result["truncated"] is False
 
 
 # --- P10-03d: action handler -------------------------------------------------

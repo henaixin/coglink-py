@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from coglink.edge.runner import ProgressSink
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
+_SCAN_CONCURRENCY = 2
 DEFAULT_MAX_FILES = 300
 MAX_MAX_FILES = 600
 MAX_SUMMARY_BYTES = 200 * 1024
@@ -301,31 +302,49 @@ async def scan(
     queue: list[str] = list(dict.fromkeys(script_urls))
     queued = set(queue)
     cursor = 0
+    semaphore = asyncio.Semaphore(_SCAN_CONCURRENCY)
+
+    async def _process_one(
+        url: str,
+    ) -> tuple[list[object], list[object], list[str], int, int]:
+        """Fetch, decode and extract one bundle; bytes and text die inside the task."""
+        async with semaphore:
+            try:
+                data = await fetch(url)
+            except ScanHttpError as exc:
+                if exc.kind == "auth":
+                    raise
+                return [], [], [], 0, 1
+            if len(data) > MAX_FILE_BYTES:
+                del data
+                return [], [], [], 1, 0
+            text = data.decode("utf-8", "replace")
+            del data
+            file_routes, file_apis = extract(text)
+            chunks = chunk_urls(text, _app_prefix(url))
+            del text
+            return list(file_routes), list(file_apis), chunks, 0, 0
 
     while cursor < len(queue) and cursor < params.max_files:
-        url = queue[cursor]
-        cursor += 1
-        try:
-            data = await fetch(url)
-        except ScanHttpError as exc:
-            if exc.kind == "auth":
-                raise
-            skipped_fetch_error += 1
-            continue
-        if len(data) > MAX_FILE_BYTES:
-            skipped_over_limit += 1
-            del data
-            continue
-        text = data.decode("utf-8", "replace")
-        del data
-        file_routes, file_apis = extract(text)
-        routes.extend(file_routes)
-        apis.extend(file_apis)
-        for chunk in chunk_urls(text, _app_prefix(url)):
-            if chunk not in queued:
-                queued.add(chunk)
-                queue.append(chunk)
-        del text
+        width = min(_SCAN_CONCURRENCY, params.max_files - cursor)
+        batch = queue[cursor : cursor + width]
+        cursor += len(batch)
+        outcomes = await asyncio.gather(
+            *(_process_one(url) for url in batch), return_exceptions=True
+        )
+        # gather 保序：结果仍按队列顺序汇总。
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+            file_routes, file_apis, chunks, over_limit, fetch_errors = outcome
+            routes.extend(file_routes)
+            apis.extend(file_apis)
+            skipped_over_limit += over_limit
+            skipped_fetch_error += fetch_errors
+            for chunk in chunks:
+                if chunk not in queued:
+                    queued.add(chunk)
+                    queue.append(chunk)
 
     truncated = cursor < len(queue)
 
