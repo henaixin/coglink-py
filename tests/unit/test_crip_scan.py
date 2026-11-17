@@ -244,6 +244,55 @@ def test_scan_crawls_subapp_entry() -> None:
     assert "/sub1/page" in _detail_paths(result["routes_detail"])
 
 
+def test_chunk_urls_parses_webpack_map() -> None:
+    """R10-20: both webpack runtime shapes resolve to concrete chunk URLs."""
+    from coglink.actions.crip_scan import chunk_urls
+
+    js = (
+        '__webpack_require__.u=function(e){return"chunks/"+e+".1.f53fd629."'
+        '+{61:"c8e5aa11",196:"fcf7bb22"}[e]+".js"};'
+        't.u=function(e){return"chunks/"+e+".1.ea320d4a."+{78:"3a95cc33"}[e]+".js"};'
+    )
+
+    assert chunk_urls(js, "/app/demo/") == [
+        "/app/demo/chunks/61.1.f53fd629.c8e5aa11.js",
+        "/app/demo/chunks/196.1.f53fd629.fcf7bb22.js",
+        "/app/demo/chunks/78.1.ea320d4a.3a95cc33.js",
+    ]
+
+
+def test_scan_follows_chunks() -> None:
+    """R10-20: lazy chunks are queued from the entry bundle and scanned."""
+    from coglink.actions.crip_scan import extract_js
+
+    payload = {"register": {"demo": {}}, "menu": []}
+    entry = b'<html><head><script src="/app/demo/app.js"></script></head></html>'
+    entry_js = (
+        b't.u=function(e){return"chunks/"+e+".1.ea320d4a."+{78:"3a95cc33"}[e]+".js"};'
+    )
+    chunk_js = b'const q="/am";const s={method:"get",url:"/x/y",baseURL:q};'
+
+    async def fetch(url: str) -> bytes:
+        if url == REGISTRY:
+            return json.dumps(payload).encode()
+        if url == "/app/demo/":
+            return entry
+        if url == "/app/demo/app.js":
+            return entry_js
+        if url == "/app/demo/chunks/78.1.ea320d4a.3a95cc33.js":
+            return chunk_js
+        if url == LOGIN:
+            return b"<html><head></head></html>"
+        raise AssertionError(f"unexpected url: {url}")
+
+    result = asyncio.run(scan(fetch, extract_js, _params()))
+
+    endpoints = [
+        item.get("endpoint") for item in result["apis_detail"] if isinstance(item, dict)
+    ]
+    assert "/am/x/y" in endpoints
+
+
 # --- P10-03d: action handler -------------------------------------------------
 
 

@@ -193,6 +193,30 @@ def _registry_routes(menu: object) -> list[dict[str, object]]:
     return found
 
 
+_CHUNK_MAP_RE = re.compile(
+    r'\.u\s*=\s*function\s*\(\s*(\w+)\s*\)\s*\{\s*return\s*"([^"]*)"\s*\+\s*\1'
+    r'\s*\+\s*"([^"]*)"\s*\+\s*\{([^{}]*)\}\s*\[\s*\1\s*\]\s*\+\s*"([^"]*)"'
+)
+_CHUNK_ENTRY_RE = re.compile(r'"?([\w$]+)"?\s*:\s*"([^"]+)"')
+_APP_PREFIX_RE = re.compile(r"^(/app/[^/]+/)")
+
+
+def _app_prefix(url: str) -> str:
+    """Return the ``/app/<app>/`` root the given script URL belongs to."""
+    match = _APP_PREFIX_RE.match(url)
+    return match.group(1) if match else "/"
+
+
+def chunk_urls(js_text: str, base_prefix: str) -> list[str]:
+    """Resolve the lazy-loaded chunk URLs declared by a webpack runtime."""
+    found: list[str] = []
+    for match in _CHUNK_MAP_RE.finditer(js_text):
+        prefix, mid, table, suffix = match.group(2, 3, 4, 5)
+        for entry in _CHUNK_ENTRY_RE.finditer(table):
+            found.append(f"{base_prefix}{prefix}{entry.group(1)}{mid}{entry.group(2)}{suffix}")
+    return list(dict.fromkeys(found))
+
+
 def _summary_bytes(summary: dict[str, object]) -> int:
     return len(json.dumps(summary, ensure_ascii=False).encode("utf-8"))
 
@@ -271,9 +295,13 @@ async def scan(
     script_urls.extend(_script_urls(html))
     del html
 
-    truncated = len(script_urls) > params.max_files
+    queue: list[str] = list(dict.fromkeys(script_urls))
+    queued = set(queue)
+    cursor = 0
 
-    for url in script_urls[: params.max_files]:
+    while cursor < len(queue) and cursor < params.max_files:
+        url = queue[cursor]
+        cursor += 1
         data = await fetch(url)
         if len(data) > MAX_FILE_BYTES:
             skipped_over_limit += 1
@@ -282,9 +310,15 @@ async def scan(
         text = data.decode("utf-8", "replace")
         del data
         file_routes, file_apis = extract(text)
-        del text
         routes.extend(file_routes)
         apis.extend(file_apis)
+        for chunk in chunk_urls(text, _app_prefix(url)):
+            if chunk not in queued:
+                queued.add(chunk)
+                queue.append(chunk)
+        del text
+
+    truncated = cursor < len(queue)
 
     return _fit_summary(
         routes,
