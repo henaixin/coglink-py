@@ -210,3 +210,116 @@ async def scan(
         skipped_over_limit,
         truncated,
     )
+
+
+_ROUTE_PATH_RE = re.compile(r'\bpath\s*:\s*"([^"]{1,120})"')
+_ROUTE_CONTEXT = ("component", "redirect", "children", "beforeEnter", "lazy")
+_ROUTE_CONTEXT_WINDOW = 320
+
+_URL_RE = re.compile(r'\burl\s*:\s*["`]([^"`]{2,120})["`]')
+_BASEURL_LITERAL_RE = re.compile(r'\bbaseURL\s*:\s*["`]([^"`]{1,200})["`]')
+_BASEURL_IDENT_RE = re.compile(r"\bbaseURL\s*:\s*([A-Za-z_$][\w$]*)")
+_METHOD_RE = re.compile(r'\bmethod\s*:\s*["`]([A-Za-z]+)["`]')
+_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH"})
+_OBJECT_LOOKBEHIND = 3000
+
+
+def _object_span(js_text: str, index: int) -> tuple[int, int]:
+    """Return the span of the object literal enclosing ``index``.
+
+    Walks backwards with a simple brace counter (bounded by
+    ``_OBJECT_LOOKBEHIND``), then forwards to the matching close brace. An empty
+    span is returned when no enclosing brace is found.
+    """
+    limit = max(0, index - _OBJECT_LOOKBEHIND)
+    depth = 0
+    start = -1
+    cursor = index - 1
+    while cursor >= limit:
+        char = js_text[cursor]
+        if char == "}":
+            depth += 1
+        elif char == "{":
+            if depth == 0:
+                start = cursor
+                break
+            depth -= 1
+        cursor -= 1
+    if start < 0:
+        return index, index
+
+    depth = 0
+    end = len(js_text)
+    cursor = start
+    while cursor < len(js_text):
+        char = js_text[cursor]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                end = cursor + 1
+                break
+        cursor += 1
+    return start, end
+
+
+def _resolve_base(owner: str, js_text: str) -> str | None:
+    """Find ``baseURL`` in the owning object, resolving identifier assignments."""
+    literal = _BASEURL_LITERAL_RE.search(owner)
+    if literal is not None:
+        return literal.group(1)
+    ident = _BASEURL_IDENT_RE.search(owner)
+    if ident is None:
+        return None
+    name = ident.group(1)
+    pattern = re.compile(rf'\b{re.escape(name)}\s*=\s*["`]([^"`]{{1,200}})["`]')
+    assignment = pattern.search(js_text)
+    if assignment is None:
+        return None
+    return assignment.group(1)
+
+
+def _normalize_endpoint(value: str) -> str:
+    collapsed = re.sub(r"(?<!:)//+", "/", value)
+    if not collapsed.startswith("/"):
+        collapsed = "/" + collapsed
+    stripped = collapsed.rstrip("/")
+    return stripped or "/"
+
+
+def extract_js(js_text: str) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Extract router entries and API calls from a single JavaScript bundle."""
+    routes: dict[str, dict[str, object]] = {}
+    for match in _ROUTE_PATH_RE.finditer(js_text):
+        value = match.group(1)
+        if " " in value or "." in value:
+            continue
+        window = js_text[
+            max(0, match.start() - _ROUTE_CONTEXT_WINDOW) : match.end() + _ROUTE_CONTEXT_WINDOW
+        ]
+        if not any(token in window for token in _ROUTE_CONTEXT):
+            continue
+        routes.setdefault(value, {"path": value})
+
+    apis: dict[str, dict[str, object]] = {}
+    for match in _URL_RE.finditer(js_text):
+        value = match.group(1)
+        if " " in value or value.startswith("http"):
+            continue
+        start, end = _object_span(js_text, match.start())
+        owner = js_text[start:end]
+        base = _resolve_base(owner, js_text)
+        if base is None:
+            continue
+        method = ""
+        method_match = _METHOD_RE.search(owner)
+        if method_match is not None:
+            candidate = method_match.group(1).upper()
+            if candidate in _METHODS:
+                method = candidate
+        path = value if value.startswith("/") else "/" + value
+        endpoint = _normalize_endpoint(base + path)
+        apis.setdefault(endpoint, {"endpoint": endpoint, "method": method})
+
+    return list(routes.values()), list(apis.values())

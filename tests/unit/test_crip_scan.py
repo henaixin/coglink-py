@@ -130,3 +130,60 @@ def test_auth_error_propagates() -> None:
         asyncio.run(scan(fetch, extract, _params()))
 
     assert excinfo.value.kind == "auth"
+
+
+def test_extract_routes_and_apis() -> None:
+    """Routes need router context; APIs resolve a variable baseURL and method."""
+    from coglink.actions.crip_scan import extract_js
+
+    js = "\n".join(
+        (
+            'const vn="/list_api";',
+            'const svc={method:"post",url:"fast_app",baseURL:vn};',
+            'const r=[{path:"/data/inference-output/algo",component:()=>a}];',
+            'const noise={path:"M 0,0 L 8,4"};',
+        )
+    )
+
+    routes, apis = extract_js(js)
+
+    assert routes == [{"path": "/data/inference-output/algo"}]
+    assert apis == [{"endpoint": "/list_api/fast_app", "method": "POST"}]
+
+
+def test_extract_path_escape_noise() -> None:
+    """Dotted paths and paths without router context are dropped."""
+    from coglink.actions.crip_scan import extract_js
+
+    js = (
+        'const r0=[{path:"/x"}];\n'
+        'const pad="' + "z" * 400 + '";\n'
+        'const r1=[{path:"../etc/passwd",component:()=>a}];\n'
+    )
+
+    routes, _apis = extract_js(js)
+
+    assert routes == []
+
+
+def test_summary_only() -> None:
+    """P10-007: the scan summary never echoes raw bundle source."""
+    from coglink.actions.crip_scan import MAX_SUMMARY_BYTES, extract_js
+
+    js = (
+        b'const r=[{path:"/home",component:()=>import("./a.js")}];'
+        b"function boot(){return 1;}"
+        b'const svc={baseURL:"/api",method:"Get",url:"items"};'
+    )
+
+    async def fetch(url: str) -> bytes:
+        if url == LOGIN:
+            return _html("/app/main-app/main.js")
+        return js
+
+    result = asyncio.run(scan(fetch, extract_js, _params()))
+    text = json.dumps(result, ensure_ascii=False)
+
+    assert len(text.encode("utf-8")) < MAX_SUMMARY_BYTES
+    for token in ("import ", "function(", "=>"):
+        assert token not in text
