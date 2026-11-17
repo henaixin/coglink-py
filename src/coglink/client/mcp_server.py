@@ -489,7 +489,14 @@ class LjbTools:
         params = dict(args or {})
         target = params.pop("target", None)
         # action 合法性先于会话解析：无会话时的未知 action 也必须是 E_INVALID_PARAMS（契约）。
-        allowed = set(CALL_ACTIONS) | set((self.local_registry or {}).keys())
+        local_names: set[str]
+        if self.local_registry is None:
+            local_names = set()
+        elif isinstance(self.local_registry, ActionRegistry):
+            local_names = set(self.local_registry.actions())
+        else:
+            local_names = set(self.local_registry)
+        allowed = set(CALL_ACTIONS) | local_names
         if action not in allowed:
             return _invalid(
                 f"未知 action：{action}",
