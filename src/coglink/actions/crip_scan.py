@@ -30,9 +30,13 @@ MAX_MAX_FILES = 600
 MAX_SUMMARY_BYTES = 200 * 1024
 
 _LOGIN_PATH = "/app/main-app/user/login"
+_REGISTRY_PATH = "/mc/install_app_config"
 _SCRIPT_SRC_RE = re.compile(
     r"""<script\b[^>]*\bsrc\s*=\s*["'](?P<src>/app/main-app/[^"']+\.js)["']""",
     re.IGNORECASE,
+)
+_SUBAPP_SCRIPT_RE = (
+    r"""<script\b[^>]*\bsrc\s*=\s*["'](?P<src>/app/(?P<app>{app})/[^"']+\.js)["']"""
 )
 _ALLOWED_INCLUDE = frozenset({"menu", "routes", "apis"})
 _ALLOWED_TARGET = frozenset({"edge", "client"})
@@ -151,6 +155,44 @@ def _script_urls(html: bytes) -> list[str]:
     ]
 
 
+def _subapp_script_urls(html: bytes, app: str) -> list[str]:
+    """Bundles referenced by a sub-application's own entry page."""
+    pattern = re.compile(_SUBAPP_SCRIPT_RE.format(app=re.escape(app)), re.IGNORECASE)
+    return [
+        match.group("src") for match in pattern.finditer(html.decode("utf-8", "replace"))
+    ]
+
+
+def _registry_routes(menu: object) -> list[dict[str, object]]:
+    """Flatten the registry ``menu`` tree into route details."""
+    found: list[dict[str, object]] = []
+
+    def _walk(node: object) -> None:
+        if isinstance(node, dict):
+            entries = node.get("routes")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    value = entry.get("fullPath") or entry.get("path")
+                    if not isinstance(value, str) or not value:
+                        continue
+                    detail: dict[str, object] = {"path": value}
+                    title = entry.get("title")
+                    if isinstance(title, str) and title:
+                        detail["title"] = title
+                    found.append(detail)
+            for child in node.values():
+                if isinstance(child, (dict, list)):
+                    _walk(child)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(menu)
+    return found
+
+
 def _summary_bytes(summary: dict[str, object]) -> int:
     return len(json.dumps(summary, ensure_ascii=False).encode("utf-8"))
 
@@ -162,15 +204,18 @@ def _fit_summary(
     apis_total: int,
     skipped_over_limit: int,
     truncated: bool,
+    apps: int,
+    registry_error: bool,
 ) -> dict[str, object]:
     """Build the summary, shrinking the detail lists until it fits the byte cap."""
     while True:
         summary: dict[str, object] = {
-            "apps": 0,
+            "apps": apps,
             "routes": routes_total,
             "apis": apis_total,
             "skipped_over_limit": skipped_over_limit,
             "truncated": truncated,
+            "registry_error": registry_error,
             "routes_detail": routes,
             "apis_detail": apis,
         }
@@ -190,16 +235,43 @@ async def scan(
     extract: Callable[[str], tuple[Sequence[object], Sequence[object]]],
     params: ScanParams,
 ) -> dict[str, object]:
-    """Fetch the login page, walk its bundles and merge the extracted inventory."""
-    html = await fetch(_LOGIN_PATH)
-    script_urls = _script_urls(html)
-    del html
-
-    truncated = len(script_urls) > params.max_files
-
+    """Walk the app registry, the sub-app entries and the login bundles."""
     routes: list[object] = []
     apis: list[object] = []
     skipped_over_limit = 0
+    apps = 0
+    registry_error = False
+    script_urls: list[str] = []
+
+    try:
+        blob = await fetch(_REGISTRY_PATH)
+        registry = json.loads(blob.decode("utf-8", "replace"))
+        del blob
+    except Exception:  # 注册表不可读时降级：仍扫描 main-app
+        registry = None
+
+    if isinstance(registry, dict):
+        routes.extend(_registry_routes(registry.get("menu")))
+        register = registry.get("register")
+        if isinstance(register, dict):
+            apps = len(register)
+            for app in register:
+                if not isinstance(app, str) or not app:
+                    continue
+                try:
+                    entry = await fetch(f"/app/{app}/")
+                except Exception:  # 单个子应用入口不可达不影响整体
+                    continue
+                script_urls.extend(_subapp_script_urls(entry, app))
+                del entry
+    else:
+        registry_error = True
+
+    html = await fetch(_LOGIN_PATH)
+    script_urls.extend(_script_urls(html))
+    del html
+
+    truncated = len(script_urls) > params.max_files
 
     for url in script_urls[: params.max_files]:
         data = await fetch(url)
@@ -221,6 +293,8 @@ async def scan(
         len(apis),
         skipped_over_limit,
         truncated,
+        apps,
+        registry_error,
     )
 
 

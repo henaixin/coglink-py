@@ -19,6 +19,7 @@ from coglink.actions.crip_scan import (
 )
 
 LOGIN = "/app/main-app/user/login"
+REGISTRY = "/mc/install_app_config"
 
 
 def _params(**overrides: object) -> ScanParams:
@@ -86,8 +87,8 @@ def test_max_files_bounds() -> None:
 
     assert result["truncated"] is True
     assert result["routes"] == MAX_MAX_FILES
-    # login page + exactly max_files scripts
-    assert len(fetched) == MAX_MAX_FILES + 1
+    # login page + exactly max_files scripts (the registry probe is not a file)
+    assert len([url for url in fetched if url != REGISTRY]) == MAX_MAX_FILES + 1
 
 
 def test_scan_streams_not_accumulates() -> None:
@@ -188,6 +189,59 @@ def test_summary_only() -> None:
     assert len(text.encode("utf-8")) < MAX_SUMMARY_BYTES
     for token in ("import ", "function(", "=>"):
         assert token not in text
+
+
+def _detail_paths(detail: object) -> list[str]:
+    assert isinstance(detail, list)
+    return [item if isinstance(item, str) else str(item.get("path")) for item in detail]
+
+
+def test_scan_reads_app_registry() -> None:
+    """R10: the app registry supplies the sub-app count and menu routes."""
+    payload = {
+        "register": {"a": {}, "b": {}},
+        "menu": [{"routes": [{"fullPath": "/x#/y"}]}],
+    }
+
+    async def fetch(url: str) -> bytes:
+        if url == REGISTRY:
+            return json.dumps(payload).encode()
+        return b"<html><head></head></html>"
+
+    def extract(text: str) -> tuple[list[str], list[str]]:
+        return [], []
+
+    result = asyncio.run(scan(fetch, extract, _params()))
+
+    assert result["apps"] == 2
+    assert result["routes"] >= 1
+    assert result["registry_error"] is False
+    assert "/x#/y" in _detail_paths(result["routes_detail"])
+
+
+def test_scan_crawls_subapp_entry() -> None:
+    """R10: each registered app's entry page contributes its bundles."""
+    from coglink.actions.crip_scan import extract_js
+
+    payload = {"register": {"sub1": {}}, "menu": []}
+    entry = b'<html><head><script src="/app/sub1/app.js"></script></head></html>'
+    js = b'const r=[{path:"/sub1/page",component:()=>a}];'
+
+    async def fetch(url: str) -> bytes:
+        if url == REGISTRY:
+            return json.dumps(payload).encode()
+        if url == "/app/sub1/":
+            return entry
+        if url == "/app/sub1/app.js":
+            return js
+        if url == LOGIN:
+            return b"<html><head></head></html>"
+        raise AssertionError(f"unexpected url: {url}")
+
+    result = asyncio.run(scan(fetch, extract_js, _params()))
+
+    assert result["apps"] == 1
+    assert "/sub1/page" in _detail_paths(result["routes_detail"])
 
 
 # --- P10-03d: action handler -------------------------------------------------
