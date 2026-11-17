@@ -196,3 +196,75 @@ def test_capabilities_match_registry() -> None:
     assert any(item.startswith("os=") for item in reported)
     assert any(item.startswith("arch=") for item in reported)
     assert any(item.startswith("agent_version=") for item in reported)
+
+
+def test_slow_lane_does_not_block_probe() -> None:
+    """P10-020：SLOW 车道被占满时，FAST 车道的 tcp_probe 仍在 1 秒内完成。"""
+    import asyncio
+    import time
+
+    from coglink.common.ids import new_conn_id, new_request_id, new_task_id
+    from coglink.edge.runner import ActionRegistry, Lane, Runner
+    from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
+
+    def _task(action: str) -> TaskMessage:
+        return TaskMessage(
+            request_id=new_request_id(),
+            task_id=new_task_id(),
+            conn_id=new_conn_id(),
+            action=action,
+            params={},
+            heartbeat_interval_ms=60_000,
+            deadline_ms=60_000,
+            stale_ttl_ms=60_000,
+        )
+
+    async def scenario() -> None:
+        release = asyncio.Event()
+        probe_calls: list[str] = []
+
+        def succeeded(task: TaskMessage) -> ResultMessage:
+            return ResultMessage(
+                request_id=task.request_id,
+                task_id=task.task_id,
+                outcome=TaskOutcome.SUCCEEDED,
+            )
+
+        async def blocking_scan(task: TaskMessage, sink: object) -> ResultMessage:
+            await release.wait()
+            return succeeded(task)
+
+        async def fast_probe(task: TaskMessage, sink: object) -> ResultMessage:
+            probe_calls.append(task.task_id)
+            return succeeded(task)
+
+        registry = ActionRegistry(
+            {"crip_scan": blocking_scan, "tcp_probe": fast_probe, "crip_call": fast_probe}
+        )
+        assert registry.lane_of("crip_scan") is Lane.SLOW
+        assert registry.lane_of("crip_call") is Lane.FAST
+        assert registry.lane_of("tcp_probe") is Lane.FAST
+
+        runner = Runner(registry, slow_lane=2, fast_lane=1, queue_size=8)
+        await runner.start()
+        try:
+            blockers = [asyncio.create_task(runner.handle(_task("crip_scan"))) for _ in range(2)]
+            for _ in range(200):
+                if runner.lane_stats(Lane.SLOW).running == 2:
+                    break
+                await asyncio.sleep(0.005)
+            assert runner.lane_stats(Lane.SLOW).running == 2, "SLOW 车道应已被两个扫描占满"
+
+            started = time.monotonic()
+            result = await asyncio.wait_for(runner.handle(_task("tcp_probe")), timeout=1.0)
+            elapsed = time.monotonic() - started
+
+            assert result.outcome is TaskOutcome.SUCCEEDED
+            assert probe_calls, "FAST 车道的 handler 必须被调用"
+            assert elapsed < 1.0, f"慢池占满拖住了快池：{elapsed:.3f}s"
+        finally:
+            release.set()
+            await asyncio.gather(*blockers, return_exceptions=True)
+            await runner.stop()
+
+    asyncio.run(scenario())

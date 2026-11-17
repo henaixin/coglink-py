@@ -73,7 +73,7 @@ def test_run_local_dispatches_to_registry() -> None:
 # ------------------------------------------------------- P10-04b：接线（本机）
 
 
-def test_local_connect_no_ws_frames() -> None:
+def test_local_connect_no_ws() -> None:
     """P10-013：`ljb_connect("local")` 一次都不碰远端连接通道。"""
     calls: list[tuple[object, ...]] = []
 
@@ -257,3 +257,35 @@ def test_explicit_client_beats_remote_session() -> None:
     assert result["data"]["executed_on"] == "client"
     assert result["data"]["target_reason"] == "explicit"
     assert remote_calls == []
+
+
+# ------------------------------------------------------- P10-014：会话异常族
+
+
+@pytest.mark.parametrize(
+    "code_name",
+    [
+        "E_SESSION_EXPIRED",
+        "E_SESSION_PEER_GONE",
+        "E_SESSION_SERVER_GONE",
+        "E_SESSION_FOREIGN",
+    ],
+)
+def test_session_error_family(code_name: str) -> None:
+    """P10-014：四种会话异常各自原样折成错误体，不得收敛成同一个码。"""
+    from coglink.client.sessions import SessionError
+    from coglink.protocol.errors import ErrorCode
+
+    class ExplodingTable:
+        """解析会话时固定抛某一种 `SessionError` 的替身。"""
+
+        def resolve(self, conn_id: str | None) -> object:
+            del conn_id
+            raise SessionError(code_name, f"替身抛出 {code_name}")
+
+    tools = LjbTools(sessions=ExplodingTable())  # type: ignore[arg-type]
+    result = asyncio.run(tools.ljb_call(action="tcp_probe", args={"target": "edge"}))
+
+    error = result["error"]
+    assert error["code"] == code_name  # type: ignore[index]
+    assert error["code"] == ErrorCode(code_name).value  # type: ignore[index]

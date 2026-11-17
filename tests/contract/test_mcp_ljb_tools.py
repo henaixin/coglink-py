@@ -853,6 +853,21 @@ def test_call_actions_match_the_frozen_contract() -> None:
     )
 
 
+def test_call_actions() -> None:
+    """P10-019：`ljb_call` 的 action 枚举与 center 已实现动作集合完全一致。"""
+    from coglink.center.forward.tasks import SUPPORTED_ACTIONS
+
+    assert CALL_ACTIONS == (
+        "tcp_probe",
+        "http_request",
+        "exec",
+        "ssh_exec",
+        "crip_call",
+        "crip_scan",
+    )
+    assert set(CALL_ACTIONS) == set(SUPPORTED_ACTIONS)
+
+
 # --------------------------------------------------------------------- 会话表单元
 
 

@@ -486,3 +486,56 @@ def test_scan_propagates_auth_error() -> None:
         asyncio.run(scan(fetch, extract, _params()))
 
     assert excinfo.value.kind == "auth"
+
+
+def test_error_mapping(monkeypatch) -> None:
+    """P10-012：登录 401 / 超时 / 不可达三种传输失败各自折成对应错误体。"""
+    import httpx
+
+    from coglink.actions import crip_scan as crip_scan_module
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    # ① 登录 401 → E_AUTH_UNAUTHORIZED
+    public_key = _public_key()
+
+    def unauthorized(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        return httpx.Response(401, json={"errorCode": 401, "message": "bad creds"})
+
+    auth = _run_scan(monkeypatch, unauthorized)
+    assert auth.outcome is TaskOutcome.FAILED
+    assert auth.error is not None
+    assert auth.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+
+    # ② kind="timeout" → E_TASK_FAILED + details["timed_out"]
+    # 动作层先登录再扫描，所以这里要让登录成功，才能走到被替身替换的 scan。
+    def healthy(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
+        return httpx.Response(200, content=b"<html><head></head></html>")
+
+    async def timed_out(*args: object, **kwargs: object) -> object:
+        raise ScanHttpError("timeout", "请求超时")
+
+    monkeypatch.setattr(crip_scan_module, "scan", timed_out)
+    timed = _run_scan(monkeypatch, healthy)
+    assert timed.outcome is TaskOutcome.FAILED
+    assert timed.error is not None
+    assert timed.error.code == ErrorCode.E_TASK_FAILED
+    assert timed.error.details == {"timed_out": True}
+
+    # ③ kind="reachable" → E_TASK_FAILED + details["reachable"]
+    async def unreachable(*args: object, **kwargs: object) -> object:
+        raise ScanHttpError("reachable", "连不上")
+
+    monkeypatch.setattr(crip_scan_module, "scan", unreachable)
+    down = _run_scan(monkeypatch, healthy)
+    assert down.outcome is TaskOutcome.FAILED
+    assert down.error is not None
+    assert down.error.code == ErrorCode.E_TASK_FAILED
+    assert down.error.details == {"reachable": False}
