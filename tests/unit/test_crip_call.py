@@ -218,3 +218,123 @@ def test_no_plaintext_credentials(caplog) -> None:
     assert result["user_id"] == "u1"
     assert len(seen) == 2
     assert "s3cret" not in seen[-1].content.decode()
+
+
+# --- P10-012: handler 与错误映射 --------------------------------------------
+
+
+def _task(params: dict[str, object]) -> object:
+    from coglink.common.ids import new_conn_id, new_request_id, new_task_id
+    from coglink.protocol.ws import TaskMessage
+
+    return TaskMessage(
+        request_id=new_request_id(),
+        task_id=new_task_id(),
+        conn_id=new_conn_id(),
+        action="crip_call",
+        params=params,
+        heartbeat_interval_ms=0,
+        deadline_ms=1_800_000,
+        stale_ttl_ms=60_000,
+    )
+
+
+def _sink() -> object:
+    from coglink.common.ids import new_task_id
+    from coglink.edge.runner import ProgressSink
+    from coglink.protocol.ws import ProgressMessage
+
+    async def _discard(message: ProgressMessage) -> None:
+        return None
+
+    return ProgressSink(task_id=new_task_id(), send=_discard)
+
+
+def _run_action(monkeypatch, params: dict[str, object], handler) -> object:
+    import asyncio
+
+    import httpx
+
+    from coglink.actions import crip_call
+
+    transport = httpx.MockTransport(handler)
+
+    def _build_client(timeout_ms: int) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    monkeypatch.setattr(crip_call, "build_client", _build_client)
+    return asyncio.run(crip_call.crip_call_action(_task(params), _sink()))
+
+
+def _login_handler(public_key: str, response: object) -> object:
+    """Public key succeeds; the login POST returns ``response``."""
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        assert isinstance(response, httpx.Response)
+        return response
+
+    return handler
+
+
+def test_login_rejects_bad_credentials_401(monkeypatch) -> None:
+    """P10-012 ②: 平台 401 必须折成 E_AUTH_UNAUTHORIZED，而不是成功。"""
+    import httpx
+
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    handler = _login_handler(
+        public_key, httpx.Response(401, json={"errorCode": 401, "message": "bad creds"})
+    )
+
+    result = _run_action(monkeypatch, _call_params(op="login"), handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+
+
+def test_login_rejects_bad_credentials_body_code(monkeypatch) -> None:
+    """P10-012 ②: 200 + body errorCode 非 0 同样是未认证。"""
+    import httpx
+
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    handler = _login_handler(public_key, httpx.Response(200, json={"errorCode": 210014001}))
+
+    result = _run_action(monkeypatch, _call_params(op="login"), handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+
+
+def test_platform_5xx_is_not_failure(monkeypatch) -> None:
+    """P10-012 ①: 5xx 带业务 errorCode 属正常回包，照常成功并回报状态码。"""
+    import httpx
+
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if request.url.path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
+        return httpx.Response(500, json={"data": {"errorCode": 111}})
+
+    result = _run_action(monkeypatch, _call_params(), handler)
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.error is None
+    assert result.data is not None
+    assert result.data["status"] == 500
+    assert result.data["op"] == "call"
+    assert result.data["executed_on"] == "edge"

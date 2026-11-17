@@ -5,17 +5,23 @@ No I/O in this module: HTTP, ResultMessage wiring and retries land in a later pa
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit
 
 import httpx
 
 from coglink.common import sm2
+from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
+from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
+
+if TYPE_CHECKING:
+    from coglink.edge.runner import ProgressSink
 
 FINGERPRINT_SECRET: Final = "7E#2p9!kLmNqR$sT&vWxYz@2024"
 
@@ -265,10 +271,13 @@ async def fetch_public_key(
     return str(payload["public_key"])
 
 
-async def login(
+async def _login_exchange(
     client: httpx.AsyncClient, params: CallParams, user_agent: str
-) -> dict[str, object]:
-    """Fetch the public key, then POST the SM2-encrypted credentials."""
+) -> httpx.Response:
+    """Fetch the public key, then POST the SM2-encrypted credentials.
+
+    Kept separate from :func:`login` so the handler can inspect the status code.
+    """
     public_key = await fetch_public_key(client, params, user_agent)
     response, _ = await _request(
         client,
@@ -280,7 +289,14 @@ async def login(
             "password": sm2.sm2_encrypt_b64(public_key, params.password),
         },
     )
-    payload: dict[str, object] = response.json()
+    return response
+
+
+async def login(
+    client: httpx.AsyncClient, params: CallParams, user_agent: str
+) -> dict[str, object]:
+    """Fetch the public key, then POST the SM2-encrypted credentials."""
+    payload: dict[str, object] = (await _login_exchange(client, params, user_agent)).json()
     return payload
 
 
@@ -302,3 +318,183 @@ async def call_api(
         "body": response.text,
         "duration_ms": duration_ms,
     }
+
+
+# --- P10-03: action handler ------------------------------------------------
+
+_USER_AGENT: Final[str] = "coglink-edge/1.0 (crip_call)"
+_TOKEN_PREFIX: Final[str] = "userToken="
+
+
+def _invalid_params_error(request_id: str, detail: str) -> ErrorObject:
+    return ErrorObject(
+        code=ErrorCode.E_INVALID_PARAMS,
+        message=f"crip_call 参数非法：{detail}",
+        retryable=False,
+        source=ErrorSource.EDGE_AGENT,
+        request_id=request_id,
+    )
+
+
+def _task_failed_error(
+    request_id: str, message: str, *, details: dict[str, object]
+) -> ErrorObject:
+    return ErrorObject(
+        code=ErrorCode.E_TASK_FAILED,
+        message=message,
+        retryable=False,
+        source=ErrorSource.EDGE_AGENT,
+        request_id=request_id,
+        details=details,
+    )
+
+
+def _unauthorized_error(request_id: str, message: str) -> ErrorObject:
+    return ErrorObject(
+        code=ErrorCode.E_AUTH_UNAUTHORIZED,
+        message=message,
+        retryable=False,
+        source=ErrorSource.EDGE_AGENT,
+        request_id=request_id,
+    )
+
+
+def _business_error(payload: object) -> bool:
+    """True when the login body carries a non-zero platform ``errorCode``."""
+    if not isinstance(payload, dict):
+        return False
+    code = payload.get("errorCode")
+    return isinstance(code, int) and not isinstance(code, bool) and code != 0
+
+
+def _user_token(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("user_token")
+    if not isinstance(value, str) or not value:
+        return None
+    return value[len(_TOKEN_PREFIX) :] if value.startswith(_TOKEN_PREFIX) else value
+
+
+def _login_data(
+    payload: dict[str, object], *, expose_token: bool, token: str | None
+) -> dict[str, object]:
+    """Business fields of the login body; credentials never leave the handler."""
+    data = {key: value for key, value in payload.items() if key not in {"user_token", "token"}}
+    if expose_token and token is not None:
+        data["token"] = token
+    return data
+
+
+def _base_data(op: str) -> dict[str, object]:
+    return {
+        "op": op,
+        "authenticated": True,
+        # 本轮固定在 edge 执行；下一包接 target 选择后再填真实值。
+        "executed_on": "edge",
+        "target_reason": "explicit",
+    }
+
+
+def _result(
+    task: TaskMessage,
+    outcome: TaskOutcome,
+    *,
+    data: dict[str, object] | None = None,
+    error: ErrorObject | None = None,
+) -> ResultMessage:
+    return ResultMessage(
+        request_id=task.request_id,
+        task_id=task.task_id,
+        outcome=outcome,
+        data=data,
+        error=error,
+    )
+
+
+async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
+    """`crip_call` 的 handler：登录后按 op 取 token 或转发一次业务 GET。"""
+    try:
+        params = parse_params(task.params)
+    except ParamError as exc:
+        _log.info("crip_call 参数非法 task_id=%s detail=%s", task.task_id, exc)
+        return _result(
+            task,
+            TaskOutcome.FAILED,
+            error=_invalid_params_error(task.request_id, str(exc)),
+        )
+
+    await sink.report("logging-in", None)
+
+    try:
+        async with build_client(params.timeout_ms) as client:
+            response = await _login_exchange(client, params, _USER_AGENT)
+            if response.status_code == 401:
+                return _result(
+                    task,
+                    TaskOutcome.FAILED,
+                    error=_unauthorized_error(
+                        task.request_id, "crip_call 登录被拒绝（HTTP 401）"
+                    ),
+                )
+
+            payload = response.json()
+            if response.status_code == 200 and _business_error(payload):
+                return _result(
+                    task,
+                    TaskOutcome.FAILED,
+                    error=_unauthorized_error(
+                        task.request_id, "crip_call 登录被拒绝（errorCode 非 0）"
+                    ),
+                )
+
+            token = _user_token(payload)
+            if params.op == "login":
+                data = _base_data(params.op)
+                data.update(
+                    _login_data(payload, expose_token=params.expose_token, token=token)
+                )
+                return _result(task, TaskOutcome.SUCCEEDED, data=data)
+
+            if token is None:
+                return _result(
+                    task,
+                    TaskOutcome.FAILED,
+                    error=_unauthorized_error(
+                        task.request_id, "crip_call 登录响应缺少 user_token"
+                    ),
+                )
+
+            # 平台 5xx 带业务 errorCode 也算正常回包（P10-012 ①）：原样回报状态码。
+            outcome = await call_api(client, params, token)
+            data = _base_data(params.op)
+            data.update(
+                {
+                    "status": outcome["status"],
+                    "headers": outcome["headers"],
+                    "body": outcome["body"],
+                    "body_truncated": bool(outcome.get("body_truncated", False)),
+                    "duration_ms": outcome["duration_ms"],
+                }
+            )
+            return _result(task, TaskOutcome.SUCCEEDED, data=data)
+    except asyncio.CancelledError:
+        raise
+    except CripHttpError as exc:
+        if exc.kind == "timeout":
+            _log.info("crip_call 超时 task_id=%s", task.task_id)
+            return _result(
+                task,
+                TaskOutcome.FAILED,
+                error=_task_failed_error(
+                    task.request_id, "crip_call 请求超时", details={"timed_out": True}
+                ),
+            )
+        _log.info("crip_call 不可达 task_id=%s", task.task_id)
+        return _result(
+            task,
+            TaskOutcome.FAILED,
+            error=_task_failed_error(
+                task.request_id, "crip_call 无法连接平台", details={"reachable": False}
+            ),
+        )
