@@ -27,6 +27,8 @@ from typing import Final, Protocol
 import websockets
 
 from coglink import __version__
+from coglink.actions.crip_call import crip_call_action
+from coglink.actions.crip_scan import crip_scan_action
 from coglink.actions.tcp_probe import tcp_probe
 from coglink.client.runtime import ssl_context_for
 from coglink.common.config import (
@@ -88,16 +90,19 @@ def resolve_default_config_path() -> Path:
 
 
 def build_registry() -> ActionRegistry:
-    """注册已实现的 action：`tcp_probe`、`exec`、`ssh_exec`、`http_request`。
+    """注册已实现的 action：`tcp_probe`、`exec`、`ssh_exec`、`http_request`、
+    `crip_call`、`crip_scan`。
 
-    四个都是 `ljb_call` 的 action，共用同一张注册表；未登记的动作仍由
-    `Runner.handle()` 回 `E_TASK_NOT_STARTED`（明确失败、不假装成功）。
+    共用同一张注册表；未登记的动作仍由 `Runner.handle()` 回
+    `E_TASK_NOT_STARTED`（明确失败、不假装成功）。
     """
     registry = ActionRegistry()
     registry.register("tcp_probe", tcp_probe)
     registry.register("exec", exec_action)
     registry.register("ssh_exec", ssh_exec_action)
     registry.register("http_request", http_request_action)
+    registry.register("crip_call", crip_call_action)
+    registry.register("crip_scan", crip_scan_action)
     return registry
 
 
@@ -342,10 +347,12 @@ def _record_runtime(config: EdgeConfig, *, connection: str, last_error: str | No
 
 
 def capabilities() -> list[str]:
-    """`05` §3.2：字符串数组；`os` / `arch` 按 §5 第 2 条以 `k=v` 塞进同一数组。"""
+    """`05` §3.2：字符串数组；`os` / `arch` 按 §5 第 2 条以 `k=v` 塞进同一数组。
+
+    action 部分直接来自注册表：注册了什么就上报什么，避免两份清单各写各的。
+    """
     return [
-        "tcp_probe",
-        "exec",
+        *build_registry().actions(),
         f"os={platform.system().lower()}",
         f"arch={platform.machine().lower()}",
         f"agent_version={CLIENT_VERSION}",

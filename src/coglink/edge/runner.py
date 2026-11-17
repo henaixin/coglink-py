@@ -57,8 +57,10 @@ class Lane(StrEnum):
 LANE_BY_ACTION: Final[dict[str, Lane]] = {
     "tcp_probe": Lane.FAST,
     "http_request": Lane.FAST,
+    "crip_call": Lane.FAST,
     "exec": Lane.SLOW,
     "ssh_exec": Lane.SLOW,
+    "crip_scan": Lane.SLOW,
 }
 
 
@@ -139,6 +141,10 @@ class ActionRegistry:
 
     def register(self, action: str, handler: ActionHandler) -> None:
         self._handlers[action] = handler
+
+    def actions(self) -> tuple[str, ...]:
+        """已注册的 action，按名字排序；`capabilities()` 据此如实上报。"""
+        return tuple(sorted(self._handlers))
 
     def get(self, action: str) -> ActionHandler | None:
         return self._handlers.get(action)

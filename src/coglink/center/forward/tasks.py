@@ -49,7 +49,9 @@ logger = get_logger(__name__)
 MAX_DEADLINE_MS: Final = 1_800_000
 
 #: 已实现的 action。它们都是 `ljb_call` 的 action，不是新工具；其余 action 仍在入口明确失败。
-SUPPORTED_ACTIONS: Final = frozenset({"tcp_probe", "exec", "ssh_exec", "http_request"})
+SUPPORTED_ACTIONS: Final = frozenset(
+    {"tcp_probe", "exec", "ssh_exec", "http_request", "crip_call", "crip_scan"}
+)
 
 #: `11` §2.2 的 `output_head_bytes` / `output_tail_bytes` 默认值（32768）。
 #: center 只保存审计用的首尾与 MD5，不保存完整正文（`11` §8.1）。
@@ -94,6 +96,22 @@ def _field_of(exc: ValidationError) -> str:
     if not errors:
         return "<frame>"
     return ".".join(str(part) for part in errors[0].get("loc", ())) or "<frame>"
+
+
+def _validate_crip_auth(params: dict[str, object], action: str) -> None:
+    """`crip_call` / `crip_scan` 共用的连接参数：base_url + 账号密码。"""
+    base_url = params.get("base_url")
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise _invalid("task", "params.base_url", f"{action} 缺少 base_url")
+    parsed = urlsplit(base_url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise _invalid(
+            "task", "params.base_url", f"{action} 的 base_url 只允许 http/https 且必须有主机名"
+        )
+    for name in ("username", "password"):
+        value = params.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise _invalid("task", f"params.{name}", f"{action} 缺少 {name}")
 
 
 def _invalid(message_type: str, field: str, text: str) -> CogLinkError:
@@ -178,6 +196,10 @@ class TaskManager:
             self._validate_ssh_params(message.params)
         elif message.action == "http_request":
             self._validate_http_params(message.params)
+        elif message.action == "crip_call":
+            self._validate_crip_call_params(message.params)
+        elif message.action == "crip_scan":
+            self._validate_crip_scan_params(message.params)
 
     @staticmethod
     def _validate_exec_params(params: dict[str, object]) -> None:
@@ -264,6 +286,38 @@ class TaskManager:
         tls_verify = params.get("tls_verify")
         if tls_verify is not None and not isinstance(tls_verify, bool):
             raise _invalid("task", "params.tls_verify", "tls_verify 必须是布尔值")
+
+    @staticmethod
+    def _validate_crip_call_params(params: dict[str, object]) -> None:
+        """P10-06：`crip_call` 只放行 login/call；call 的 method/path 在入口先拦一轮。"""
+        _validate_crip_auth(params, "crip_call")
+        op = params.get("op")
+        if op not in ("login", "call"):
+            raise _invalid("task", "params.op", "crip_call 的 op 必须是 login 或 call")
+        if op == "call":
+            if params.get("method") != "GET":
+                raise _invalid("task", "params.method", "crip_call 的 method 必须是 GET")
+            path = params.get("path")
+            if not isinstance(path, str) or not path.startswith("/"):
+                raise _invalid("task", "params.path", "crip_call 的 path 必须以 / 开头")
+            if path.startswith("//") or ".." in path:
+                raise _invalid(
+                    "task", "params.path", "crip_call 的 path 不能以 // 开头或包含 .."
+                )
+
+    @staticmethod
+    def _validate_crip_scan_params(params: dict[str, object]) -> None:
+        """P10-06：`crip_scan` 的连接参数同上；`max_files` 可选，范围 1..600。"""
+        _validate_crip_auth(params, "crip_scan")
+        max_files = params.get("max_files")
+        if max_files is not None and (
+            not isinstance(max_files, int)
+            or isinstance(max_files, bool)
+            or not 1 <= max_files <= 600
+        ):
+            raise _invalid(
+                "task", "params.max_files", "crip_scan 的 max_files 必须是 1..600 的整数"
+            )
 
     @staticmethod
     def _validate_probe_params(params: dict[str, object]) -> None:

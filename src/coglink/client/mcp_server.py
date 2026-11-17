@@ -66,9 +66,16 @@ from coglink.protocol.errors import ErrorCode
 from coglink.protocol.tools import ToolName
 
 logger = get_logger(__name__)
-#: `03` §二 `ljb_call` 的 `action` 枚举。四项均已实现（R7 / P7-02）；
+#: `03` §二 `ljb_call` 的 `action` 枚举。六项均已实现（R7 / P7-02 / P10-06）；
 #: 未知值仍明确回 `E_INVALID_PARAMS`，不下发。
-CALL_ACTIONS: Final[tuple[str, ...]] = ("tcp_probe", "http_request", "exec", "ssh_exec")
+CALL_ACTIONS: Final[tuple[str, ...]] = (
+    "tcp_probe",
+    "http_request",
+    "exec",
+    "ssh_exec",
+    "crip_call",
+    "crip_scan",
+)
 
 #: `ljb_devices` 分页：默认 20，上限 100（`03` §2.3）。
 DEFAULT_DEVICE_LIMIT: Final = 20

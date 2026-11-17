@@ -17,6 +17,7 @@ import pytest
 import yaml
 
 from coglink.common.config import EdgeConfig
+from coglink.edge.__main__ import build_registry, capabilities
 from coglink.edge.__main__ import main as edge_main
 
 DEVICE_SECRET = "device-secret-must-never-leak"
@@ -183,3 +184,15 @@ def test_doctor_flags_device_file_permissions(
     assert checks["device_file"]["mode"] == "0644"
     assert payload["status"] == "blocked"
     assert payload["next_action"] == "run_enroll"
+
+
+def test_capabilities_match_registry() -> None:
+    """P10-017：注册表里的每个 action 都必须出现在 capabilities 里，不能少报。"""
+    registry_actions = set(build_registry().actions())
+    reported = capabilities()
+
+    assert set(reported) & registry_actions == registry_actions
+    assert {"crip_call", "crip_scan"} <= registry_actions
+    assert any(item.startswith("os=") for item in reported)
+    assert any(item.startswith("arch=") for item in reported)
+    assert any(item.startswith("agent_version=") for item in reported)

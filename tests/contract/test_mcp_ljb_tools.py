@@ -842,8 +842,15 @@ async def test_ljb_call_rejects_non_object_args(two_devices: list[dict[str, obje
 
 
 def test_call_actions_match_the_frozen_contract() -> None:
-    """`ljb_call` 的 action 枚举来自 `03` §二 / `11` §8，四项不多不少。"""
-    assert CALL_ACTIONS == ("tcp_probe", "http_request", "exec", "ssh_exec")
+    """`ljb_call` 的 action 枚举来自 `03` §二 / `11` §8，六项不多不少。"""
+    assert CALL_ACTIONS == (
+        "tcp_probe",
+        "http_request",
+        "exec",
+        "ssh_exec",
+        "crip_call",
+        "crip_scan",
+    )
 
 
 # --------------------------------------------------------------------- 会话表单元
