@@ -790,3 +790,147 @@ def test_slow_lane_does_not_block_probe() -> None:
             await runner.stop()
 
     asyncio.run(scenario())
+
+
+# --- R10 终审：RC-10-05 残口 A/B + M-6 ---------------------------------------
+
+
+def test_login_page_200_error_code_aborts(monkeypatch) -> None:
+    """RC-10-05 残口 B：登录页 200+errorCode 必须上抛，不能返回部分清单。"""
+    import httpx
+
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    public_key = _public_key()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK"})
+        if path == REGISTRY:
+            return httpx.Response(200, json={"register": {}, "menu": []})
+        return httpx.Response(200, json={"errorCode": 40301, "message": "token invalid"})
+
+    result = _run_scan(monkeypatch, handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.data is None
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+
+
+def test_registry_200_error_code_aborts(monkeypatch) -> None:
+    """RC-10-05 残口 B：注册表 200+errorCode 必须上抛，不能返回部分清单。"""
+    import httpx
+
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    public_key = _public_key()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK"})
+        if path == REGISTRY:
+            return httpx.Response(200, json={"errorCode": 40301, "message": "token invalid"})
+        if path == LOGIN:
+            return httpx.Response(200, content=_html("/app/main-app/main.js"))
+        if path == "/app/main-app/main.js":
+            return httpx.Response(200, content=b'const r=[{path:"/home",component:()=>a}];')
+        raise AssertionError(f"unexpected url: {path}")
+
+    result = _run_scan(monkeypatch, handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.data is None
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+
+
+def test_login_page_5xx_degrades(monkeypatch) -> None:
+    """RC-10-05 残口 A：登录页 5xx 按没抓到处理，仍 SUCCEEDED。"""
+    import httpx
+
+    from coglink.protocol.ws import TaskOutcome
+
+    public_key = _public_key()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK"})
+        if path == REGISTRY:
+            return httpx.Response(
+                200,
+                json={"register": {}, "menu": [{"routes": [{"path": "/reg-home"}]}]},
+            )
+        if path == LOGIN:
+            return httpx.Response(500, json={"errorCode": 5001201, "message": "boom"})
+        raise AssertionError(f"unexpected url: {path}")
+
+    result = _run_scan(monkeypatch, handler)
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.error is None
+    assert result.data is not None
+    assert result.data["login_page_error"] is True
+    assert result.data["routes"] >= 1
+
+
+def test_scan_streams_body_instead_of_reading_all(monkeypatch) -> None:
+    """M-6：超限响应必须按块读并在越界时中止，不能整体读进内存。"""
+    import httpx
+
+    from coglink.actions import crip_call
+    from coglink.actions.crip_scan import crip_scan_action
+    from coglink.protocol.ws import TaskOutcome
+
+    public_key = _public_key()
+    huge = "/app/main-app/huge.js"
+    chunk = b"a" * (1024 * 1024)
+    total_chunks = 64
+    read_total = [0]
+
+    class _Chunks(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(total_chunks):
+                read_total[0] += len(chunk)
+                yield chunk
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("/um/get_public_key"):
+                return httpx.Response(200, json={"public_key": public_key})
+            if path.endswith("/um/user/login"):
+                return httpx.Response(200, json={"user_token": "userToken=TK"})
+            if path == LOGIN:
+                return httpx.Response(200, content=_html(huge))
+            if path == huge:
+                return httpx.Response(200, stream=_Chunks())
+            return httpx.Response(200, content=b"<html></html>")
+
+    transport = _Transport()
+
+    def _build_client(timeout_ms: int) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    monkeypatch.setattr(crip_call, "build_client", _build_client)
+    result = asyncio.run(crip_scan_action(_task(_scan_params()), _sink()))
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data is not None
+    assert result.data["skipped_over_limit"] == 1
+    limit = MAX_FILE_BYTES + 2 * 1024 * 1024
+    assert read_total[0] <= limit, (
+        f"实际读出 {read_total[0] / 1024 / 1024:.1f} MiB；"
+        f"超过上限后必须中止（全量 {total_chunks} MiB 说明被改回 response.content）"
+    )

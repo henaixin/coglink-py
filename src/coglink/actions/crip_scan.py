@@ -279,6 +279,7 @@ def _fit_summary(
     registry_error: bool,
     skipped_fetch_error: int = 0,
     platform_error_codes: Sequence[object] = (),
+    login_page_error: bool = False,
 ) -> dict[str, object]:
     """Build the summary, shrinking the detail lists until it fits the byte cap."""
     while True:
@@ -291,6 +292,7 @@ def _fit_summary(
             "platform_error_codes": list(platform_error_codes),
             "truncated": truncated,
             "registry_error": registry_error,
+            "login_page_error": login_page_error,
             "routes_detail": routes,
             "apis_detail": apis,
         }
@@ -340,6 +342,8 @@ async def scan(
     try:
         blob = await fetch(_REGISTRY_PATH)
     except ScanHttpError as exc:
+        if exc.kind == "auth":
+            raise
         if exc.kind == "platform":
             _note_platform(exc)
         registry = None
@@ -366,6 +370,10 @@ async def scan(
                 routes.setdefault(base, {"path": base})
                 try:
                     entry = await fetch(base)
+                except ScanHttpError as exc:
+                    if exc.kind == "auth":
+                        raise
+                    continue
                 except Exception:  # 单个子应用入口不可达不影响整体
                     continue
                 script_urls.extend(_subapp_script_urls(entry, app))
@@ -373,9 +381,17 @@ async def scan(
     else:
         registry_error = True
 
-    html = await fetch(_LOGIN_PATH)
-    script_urls.extend(_script_urls(html))
-    del html
+    login_page_error = False
+    try:
+        html = await fetch(_LOGIN_PATH)
+    except ScanHttpError as exc:
+        if exc.kind == "auth":
+            raise
+        # P10-012①：登录页 5xx / 不可解析时按“没抓到”处理，不判失败。
+        login_page_error = True
+    else:
+        script_urls.extend(_script_urls(html))
+        del html
 
     queue: list[str] = list(dict.fromkeys(script_urls))
     queued = set(queue)
@@ -450,6 +466,7 @@ async def scan(
         registry_error,
         skipped_fetch_error=skipped_fetch_error,
         platform_error_codes=platform_codes,
+        login_page_error=login_page_error,
     )
 
 
