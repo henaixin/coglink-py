@@ -3,7 +3,7 @@
 判据来自 `specs/R6-P6.md` §1/§2（注 5、注 8）与 `12` §8：
 
 - 四包解压前（包目录）都带 `LICENSE`；
-- `coglink`/`ask`/`remote`/`sync-data` 与 `_shared/` **只进 client 包**，
+- `coglink`/`ask`/`crip`/`remote`/`sync-data` 与 `_shared/` **只进 client 包**，
   `coglink/SKILL.md` 含「验证流程」；
 - admin 只带自己的 `skills/coglink-admin`；edge（被控端）与 center 不带任何 `skills/`；
 - 每个 `SKILL.md` 的 frontmatter 可解析，`name` 与目录名一致、`description` 非空；
@@ -26,7 +26,7 @@ import yaml
 from tools import assemble as assemble_mod
 
 FAKE_BINARY = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
-FOUR_SKILLS = ("coglink", "ask", "remote", "sync-data")
+SKILLS = ("coglink", "ask", "crip", "remote", "sync-data")
 SHARED_DOCS = ("knowledge-flow.md", "remote-flow.md", "sync-flow.md")
 
 
@@ -67,7 +67,7 @@ def test_client_ships_four_skills_and_verify_flow(fake_binary: Path, tmp_path: P
     package = assemble("client", fake_binary, tmp_path)
     skills = package / "skills"
     assert skills.is_dir(), "client 包缺 skills/"
-    for name in FOUR_SKILLS:
+    for name in SKILLS:
         assert (skills / name / "SKILL.md").is_file(), f"client 缺 skills/{name}/SKILL.md"
     for doc in SHARED_DOCS:
         assert (skills / "_shared" / doc).is_file(), f"client 缺 skills/_shared/{doc}"
@@ -101,12 +101,25 @@ def test_admin_ships_only_its_own_skill(fake_binary: Path, tmp_path: Path) -> No
 
 def test_client_skill_frontmatter_is_parseable(fake_binary: Path, tmp_path: Path) -> None:
     package = assemble("client", fake_binary, tmp_path)
-    for name in FOUR_SKILLS:
+    for name in SKILLS:
         path = package / "skills" / name / "SKILL.md"
         meta = frontmatter(path)
         assert meta.get("name") == name, f"{path} 的 name 与目录名不一致"
         description = meta.get("description")
         assert isinstance(description, str) and description.strip(), f"{path} 缺 description"
+
+
+def test_crip_skill_has_four_rules(fake_binary: Path, tmp_path: Path) -> None:
+    """P10-025：`crip` Skill 必须讲清设备码、`last_seen`、SPA 与两个 CRIP action。"""
+    package = assemble("client", fake_binary, tmp_path)
+    path = package / "skills" / "crip" / "SKILL.md"
+    assert path.is_file(), "client 包缺 skills/crip/SKILL.md"
+    text = path.read_text(encoding="utf-8")
+    assert "设备码" in text or "device_code" in text, "crip/SKILL.md 未说明设备码"
+    assert "last_seen" in text, "crip/SKILL.md 未说明 last_seen"
+    assert "index.html" in text or "SPA" in text, "crip/SKILL.md 未说明 index.html/SPA"
+    assert "crip_scan" in text, "crip/SKILL.md 未提到 crip_scan"
+    assert "crip_call" in text, "crip/SKILL.md 未提到 crip_call"
 
 
 def run_installer(package: Path, *args: str, home: Path) -> subprocess.CompletedProcess[str]:
@@ -155,14 +168,14 @@ def test_install_skills_dir_lands_four_skills(fake_binary: Path, tmp_path: Path)
         home=home,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    for name in FOUR_SKILLS:
+    for name in SKILLS:
         assert (skills_dir / name / "SKILL.md").is_file(), name
     assert (skills_dir / "_shared" / "knowledge-flow.md").is_file()
 
     receipt = receipt_of(result.stdout)
     assert receipt["skills_targets"] == [str(skills_dir)]
     installed = {item["name"] for item in receipt["skills"]}
-    assert set(FOUR_SKILLS) <= installed
+    assert set(SKILLS) <= installed
 
 
 def test_install_skills_dir_backs_up_existing(fake_binary: Path, tmp_path: Path) -> None:

@@ -1,6 +1,6 @@
 ---
 name: remote
-description: /remote 远程运维入口：发现设备、建立会话、选择四个 action（tcp_probe / exec / ssh_exec / http_request）之一执行，并按安全边界收尾。当用户输入 /remote、提到"远程运维 / 远程排查 / 客户内网 / 异地设备 / 连上那台设备"时使用。只允许调用 ljb_* 工具，不查知识库、不做同步。
+description: /remote 远程运维入口：发现设备、建立会话、选择六个 action（tcp_probe / exec / ssh_exec / http_request / crip_scan / crip_call）之一执行，并按安全边界收尾。当用户输入 /remote、提到"远程运维 / 远程排查 / 客户内网 / 异地设备 / 连上那台设备"时使用。只允许调用 ljb_* 工具，不查知识库、不做同步。
 ---
 
 # /remote 远程运维工作流
@@ -17,8 +17,9 @@ description: /remote 远程运维入口：发现设备、建立会话、选择�
 | ❌ | 一切 `kb_*`（知识库）、`sync_*`（同步） |
 
 - 需要查资料时："这需要查知识库，请用 `/ask`。" 需要沉淀结论时：请用 `/sync-data`。
-- `ljb_call` 的 `action` 只有四个：`tcp_probe`、`exec`、`ssh_exec`、`http_request`。
-  四项都已可用；写别的值会被明确拒绝（`E_INVALID_PARAMS`），不会下发。
+- `ljb_call` 的 `action` 只有六个：`tcp_probe`、`exec`、`ssh_exec`、`http_request`、
+  `crip_scan`、`crip_call`。六项都已可用；写别的值会被明确拒绝（`E_INVALID_PARAMS`），不会下发。
+- `crip_scan` 与 `crip_call` **不是新工具**，而是 `ljb_call` 的两个执行项。
 
 ## 五个工具
 
@@ -95,6 +96,12 @@ ljb_connect(device_id="dev-01JXXXX", password="483920", purpose="排查 CRIP 报
 只是问端口通不通 → tcp_probe；只是访问 HTTP(S) → http_request
 ```
 
+### `crip_scan` 与 `crip_call` 的分界
+
+查平台整体（设备清单、登录状态、路由与接口总览）→ `crip_scan`；查单个接口 →
+`crip_call` 且 `args.op="call"`；登录客户平台 → `crip_call` 且 `args.op="login"`。
+两者都是 `ljb_call` 的执行项，不是新工具。
+
 ### `exec` 与 `ssh_exec` 的分界
 
 **执行位置不同是唯一判据。** 语法、环境、权限、网络位置全都跟着执行位置变。
@@ -142,7 +149,7 @@ ljb_connect(device_id="dev-01JXXXX", password="483920", purpose="排查 CRIP 报
 只答三次握手与耗时；不建 TLS、不发应用层数据、不判断对端服务——"22 端口通"不代表
 "SSH 能登录"，"443 通"不代表"HTTP 200"。也不做扫描与批量探测：一次只答一个 `host:port`。
 
-## 四个 action 的参数速查
+## 六个 action 的参数速查
 
 **`tcp_probe`**
 
@@ -203,6 +210,7 @@ ljb_call(action="http_request", args={
 - 结果 `status`/`headers`/`body`/`body_truncated`/`duration_ms`；**4xx/5xx 也是成功执行**。
 - 失败给 `E_TASK_FAILED`，`details` 带 `reachable=false`/`error_type`（如 `connect_error`、
   `connect_timeout`）/脱敏 `url`（query 敏感值与 `user:pass@` 掩码成 `******`）。
+`crip_scan` / `crip_call` 的 `args` 形状见 `/crip` Skill。
 
 ## 输出与编码
 
@@ -249,7 +257,7 @@ ljb_call(action="http_request", args={
 
 | 错误码 | 原因 | 动作 |
 |---|---|---|
-| `E_INVALID_PARAMS` | action 名不在四项内，或 `args` 形状/范围不对 | 按 `hint` 改 |
+| `E_INVALID_PARAMS` | action 名不在六项内，或 `args` 形状/范围不对 | 按 `hint` 改 |
 | `E_TASK_NOT_STARTED` | 无活跃会话、控制端连接已断、edge 不支持该 action | 重新 `ljb_connect`；确认 edge 版本 |
 | `E_SESSION_EXPIRED` / `E_SESSION_PEER_GONE` | 会话失效 / 对端或控制端连接已断 | 重新 `ljb_connect`，别复用旧 `conn_id` |
 | `E_SESSION_FOREIGN` | `conn_id` 不属于当前客户端 | 用 `ljb_session` 看真实列表 |

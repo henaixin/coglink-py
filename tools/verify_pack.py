@@ -64,9 +64,9 @@ EDGE_TOKEN_ASSIGNMENT = re.compile(
     r"""(?i)edge[_-]token["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]{7,})"""
 )
 
-#: 各包允许的 `skills/` 子目录（R6 注 5）：四个 Skill 只给 client，admin 只带自己的。
+#: 各包允许的 `skills/` 子目录（R6 注 5）：五个 Skill 只给 client，admin 只带自己的。
 SKILLS_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
-    "client": ("coglink", "ask", "remote", "sync-data", "_shared"),
+    "client": ("coglink", "ask", "crip", "remote", "sync-data", "_shared"),
     "admin": ("coglink-admin",),
     "edge": (),
     "center": (),
