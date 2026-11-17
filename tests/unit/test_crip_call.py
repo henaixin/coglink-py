@@ -338,3 +338,32 @@ def test_platform_5xx_is_not_failure(monkeypatch) -> None:
     assert result.data["status"] == 500
     assert result.data["op"] == "call"
     assert result.data["executed_on"] == "edge"
+
+
+def test_fingerprint_header_matches_sent_ua() -> None:
+    """P10-003 补充: 实际发出的 UA 必须就是算指纹用的 UA，平台按此校验指纹。"""
+    import asyncio
+
+    import httpx
+
+    from coglink.actions import crip_call
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"public_key": "pk"})
+
+    async def fetch() -> None:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            params = crip_call.parse_params(_call_params())
+            await crip_call.fetch_public_key(client, params, crip_call._USER_AGENT)
+
+    asyncio.run(fetch())
+
+    assert len(seen) == 1
+    request = seen[0]
+    expected = crip_call.fingerprint(crip_call._USER_AGENT)
+    assert request.headers["user-agent"] == crip_call._USER_AGENT
+    assert request.headers["x-fingerprint"] == expected

@@ -242,7 +242,7 @@ async def _request(
         response = await client.request(
             method,
             f"{base_url}{path}",
-            headers=headers,
+            headers={"User-Agent": _USER_AGENT, **(headers or {})},
             json=json_body,
             params=query,
         )
