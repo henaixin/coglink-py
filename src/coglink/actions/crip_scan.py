@@ -230,6 +230,7 @@ def _fit_summary(
     truncated: bool,
     apps: int,
     registry_error: bool,
+    skipped_fetch_error: int = 0,
 ) -> dict[str, object]:
     """Build the summary, shrinking the detail lists until it fits the byte cap."""
     while True:
@@ -238,6 +239,7 @@ def _fit_summary(
             "routes": routes_total,
             "apis": apis_total,
             "skipped_over_limit": skipped_over_limit,
+        "skipped_fetch_error": skipped_fetch_error,
             "truncated": truncated,
             "registry_error": registry_error,
             "routes_detail": routes,
@@ -263,6 +265,7 @@ async def scan(
     routes: list[object] = []
     apis: list[object] = []
     skipped_over_limit = 0
+    skipped_fetch_error = 0
     apps = 0
     registry_error = False
     script_urls: list[str] = []
@@ -302,7 +305,13 @@ async def scan(
     while cursor < len(queue) and cursor < params.max_files:
         url = queue[cursor]
         cursor += 1
-        data = await fetch(url)
+        try:
+            data = await fetch(url)
+        except ScanHttpError as exc:
+            if exc.kind == "auth":
+                raise
+            skipped_fetch_error += 1
+            continue
         if len(data) > MAX_FILE_BYTES:
             skipped_over_limit += 1
             del data
@@ -329,6 +338,7 @@ async def scan(
         truncated,
         apps,
         registry_error,
+        skipped_fetch_error=skipped_fetch_error,
     )
 
 

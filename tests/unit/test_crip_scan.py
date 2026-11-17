@@ -418,3 +418,50 @@ def test_token_prefix_is_preserved_in_authorization() -> None:
     from coglink.actions import crip_scan
 
     assert crip_scan._user_token({"user_token": "userToken=ABC"}) == "userToken=ABC"
+
+
+def test_scan_tolerates_per_file_failure() -> None:
+    """P5-R10: one unfetchable chunk must not sink the whole scan."""
+    from coglink.actions.crip_scan import extract_js
+
+    payload = {"register": {"demo": {}}, "menu": []}
+    entry = b'<html><head><script src="/app/demo/app.js"></script></head></html>'
+    app_js = (
+        b't.u=function(e){return"chunks/"+e+".1.ea320d4a."+{78:"3a95cc33"}[e]+".js"};'
+        b'const q="/am";const s={method:"get",url:"/x/y",baseURL:q};'
+    )
+
+    async def fetch(url: str) -> bytes:
+        if url == REGISTRY:
+            return json.dumps(payload).encode()
+        if url == "/app/demo/":
+            return entry
+        if url == "/app/demo/app.js":
+            return app_js
+        if url.startswith("/app/demo/chunks/"):
+            raise ScanHttpError("reachable", "chunk 404")
+        if url == LOGIN:
+            return b"<html><head></head></html>"
+        raise AssertionError(f"unexpected url: {url}")
+
+    result = asyncio.run(scan(fetch, extract_js, _params()))
+
+    assert result["skipped_fetch_error"] == 1
+    endpoints = [
+        item.get("endpoint") for item in result["apis_detail"] if isinstance(item, dict)
+    ]
+    assert "/am/x/y" in endpoints
+
+def test_scan_propagates_auth_error() -> None:
+    """A fetch-level auth failure aborts the scan instead of returning a partial list."""
+
+    async def fetch(url: str) -> bytes:
+        raise ScanHttpError("auth", "login rejected")
+
+    def extract(text: str) -> tuple[list[str], list[str]]:
+        raise AssertionError("extract must not run")
+
+    with pytest.raises(ScanHttpError) as excinfo:
+        asyncio.run(scan(fetch, extract, _params()))
+
+    assert excinfo.value.kind == "auth"
