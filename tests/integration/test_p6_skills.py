@@ -308,7 +308,7 @@ SERIAL_SKILL_DIR = Path(__file__).resolve().parents[2] / "ops" / "packaging" / "
 PACKAGING_DIR = Path(__file__).resolve().parents[2] / "ops" / "packaging"
 
 
-def test_remote_skill_has_serial_playbook() -> None:
+def test_crip_serial_playbook() -> None:
     """P12-022：`/remote` 技能含串口 playbook（白名单、一次性、写需确认）。"""
     skill = (SERIAL_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
     assert "serial_exec" in skill
