@@ -142,6 +142,9 @@ def load_pyserial() -> object | None:
     if not _PYSERIAL_LOADED:
         try:
             _PYSERIAL = importlib.import_module("serial")
+            # `import serial` 不会带出子模块；`serial.tools.list_ports` 必须显式导入，
+            # 否则真实 pyserial 上 `serial.tools` 会 AttributeError（假模块测试发现不了）。
+            importlib.import_module("serial.tools.list_ports")
         except ImportError:
             _PYSERIAL = None
         _PYSERIAL_LOADED = True

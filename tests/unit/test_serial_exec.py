@@ -762,3 +762,17 @@ async def test_injected_allow_takes_priority(monkeypatch: pytest.MonkeyPatch) ->
     assert result.error.code is ErrorCode.E_INVALID_PARAMS
     assert "未配置串口白名单" in result.error.message
     assert fake.serial_kwargs == []
+
+
+@pytest.mark.skipif(serial_exec.load_pyserial() is None, reason="本机未安装 pyserial（可选依赖）")
+def test_real_pyserial_exposes_tools_list_ports() -> None:
+    """真实 pyserial 上 `serial.tools.list_ports` 必须可用。
+
+    `import serial` 不带子模块；只导入 `serial` 时 `serial.tools` 会 AttributeError，
+    而假模块自带 `tools`，所以这条只能对真实模块断言。
+    """
+    module = serial_exec.load_pyserial()
+    assert module is not None
+    assert hasattr(module, "tools")
+    assert hasattr(module.tools, "list_ports")
+    assert callable(module.tools.list_ports.comports)
