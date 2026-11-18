@@ -82,7 +82,7 @@ REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
         "mcp/trae-work.snippet.json",
         *_SKILL_FILES,
     ),
-    "edge": (f"bin/coglink-edge{EXE_SUFFIX}", "config/edge.example.yaml"),
+    "edge": (f"bin/coglink-edge{EXE_SUFFIX}",),
     "center": (
         "Dockerfile",
         "compose.yaml",

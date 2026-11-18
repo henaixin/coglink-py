@@ -30,3 +30,16 @@ def test_client_config_shipped_verbatim(fake_binary: Path, tmp_path: Path) -> No
     assert shipped.read_bytes() == source.read_bytes(), "包内配置与构建源不是逐字节一致"
     # 样例仍需保留，供旧部署对照/迁移
     assert (package / "config" / "client.example.yaml").is_file()
+
+
+def test_no_config_in_package(tmp_path: Path) -> None:
+    """P14-020：edge 包内不存在 config/edge.yaml（配置已内嵌进二进制）。"""
+    from tools import assemble as assemble_mod
+
+    binary = tmp_path / "fake-coglink-edge"
+    binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    binary.chmod(0o755)
+    pack = assemble_mod.assemble_pack("edge", binary=binary, output_root=tmp_path / "packs")
+
+    assert not (pack / "config" / "edge.yaml").exists()
+    assert not any(path.name == "edge.yaml" for path in pack.rglob("*") if path.is_file())

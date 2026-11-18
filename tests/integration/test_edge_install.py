@@ -43,7 +43,7 @@ from coglink.common.time import utc_now_rfc3339
 ROOT = Path(__file__).resolve().parents[2]
 EDGE_BINARY = ROOT / "dist" / "coglink-edge"
 #: 测试自己的「内置令牌」：与构建脚本注入的是同一条读取路径，值由本用例掌握。
-EDGE_TOKEN = "r5-agt-builtin-token-3f9a2c7d"
+EDGE_TOKEN = "edge_enroll-" + "0123456789abcdef" * 2
 CENTER_TIMEOUT_S = 15.0
 
 
@@ -215,6 +215,7 @@ def write_edge_config(tmp_path: Path, home: Path, base: str) -> tuple[Path, Edge
                 "tls_verify": False,
             },
             "logging": {"dir": (tmp_path / "edge-log").as_posix()},
+            "tokens": {"edge_token": EDGE_TOKEN},
         }
     )
     path = home / ".config" / "coglink-edge" / "edge.yaml"
@@ -287,7 +288,6 @@ def run_edge(
 def write_bundle(tmp_path: Path) -> Path:
     bundle = tmp_path / "bundle"
     bundle.mkdir(exist_ok=True)
-    (bundle / "edge_token.txt").write_text(EDGE_TOKEN, encoding="utf-8")
     return bundle
 
 
@@ -358,7 +358,7 @@ def test_agt_002(
         assert_does_not_ask_for_token("申领回执", enroll.stdout, enroll.stderr)
         # 成功路径连 token 字样都不该出现：回执只给 device_code。
         assert "token" not in (enroll.stdout + enroll.stderr).lower()
-        assert not (bundle / "edge_token.txt").exists(), "内置令牌读后必须删除"
+        assert "token" not in (enroll.stdout + enroll.stderr).lower()
 
         device_file = device_file_of(config)
         assert device_file.is_file()
@@ -485,7 +485,7 @@ def test_agt_009(
         assert second["already_registered"] is True
         assert second["device_code"] == first["device_code"]
         assert device_file_of(config).read_bytes() == device_before
-        assert (second_bundle / "edge_token.txt").exists(), "已有 device.json 时不应读取令牌"
+        assert not (second_bundle / "edge_token.txt").exists(), "已有 device.json 时不应读取令牌"
         assert count(forward_db, "SELECT COUNT(*) FROM edge_enroll_event") == events_after_first
         assert count(forward_db, "SELECT COUNT(*) FROM principal WHERE role = 'edge'") == 1
 

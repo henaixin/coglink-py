@@ -16,13 +16,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import hmac
 import json
 import platform
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
 import websockets
 
@@ -57,12 +58,9 @@ from coglink.protocol.ws import ConnectRequestMessage, ProgressMessage, ResultMe
 
 logger = get_logger(__name__)
 
-#: `12` §4.4 的安装落点：root 装到 `/etc/coglink-edge/edge.yaml`。
-DEFAULT_CONFIG_PATH: Final = "/etc/coglink-edge/edge.yaml"
-CONFIG_HELP: Final = f"配置文件路径（--config > ${CONFIG_PATH_ENV} > {DEFAULT_CONFIG_PATH}）"
-
-#: 已停用的旧落点。只用于检测并提示迁移，**不读取**（本版本不实现旧版兼容）。
-RETIRED_CONFIG_PATH: Final = "/etc/coglink-agent/config.yaml"
+#: 内嵌配置在 PyInstaller 解包根下的文件名（`--add-data edge.yaml:.`）。
+EMBEDDED_CONFIG_NAME: Final = "edge.yaml"
+CONFIG_HELP: Final = f"配置文件路径（--config > ${CONFIG_PATH_ENV} > 内嵌 {EMBEDDED_CONFIG_NAME}）"
 
 #: 本版本的 agent 标识（`05` §3.2 的 `client_version`）。
 CLIENT_VERSION: Final = __version__
@@ -71,23 +69,49 @@ CLIENT_VERSION: Final = __version__
 DEFAULT_REGISTER_TIMEOUT_S: Final = 60
 
 
-def resolve_default_config_path() -> Path:
-    """未显式给 `--config` 时只返回新落点（P5-PKG-10）。
+def embedded_config_path() -> Path:
+    """返回内嵌 `edge.yaml` 的位置（P14-008/009/021）。
 
-    本版本不实现旧版兼容（`09` §3.1）：旧文件存在时只提示一句「请把配置移到
-    新路径」，随后以非零码退出——绝不读取旧文件，也不静默回退。
+    冻结产物只认 `sys._MEIPASS`（PyInstaller onefile 解包根）；源码树里退回构建期
+    配置文件 `ops/packaging/edge.yaml`。**绝不**在当前目录或 `/etc` 下寻找同名文件
+    ——外部放一份同名 `edge.yaml` 也不生效。
     """
-    current = Path(DEFAULT_CONFIG_PATH)
-    if current.exists():
-        return current
-    retired = Path(RETIRED_CONFIG_PATH)
-    if retired.exists():
-        print(
-            f"检测到旧配置 {retired}；请把配置移到新路径 {DEFAULT_CONFIG_PATH} 后重试。",
-            file=sys.stderr,
-        )
-        raise SystemExit(2)
-    return current
+    meipass = getattr(sys, "_MEIPASS", None)
+    if isinstance(meipass, str) and meipass:
+        return Path(meipass) / EMBEDDED_CONFIG_NAME
+    return Path(__file__).resolve().parents[3] / "ops" / "packaging" / EMBEDDED_CONFIG_NAME
+
+
+def resolve_default_config_path() -> Path:
+    """未显式给 `--config` 且无 `$COGLINK_CONFIG` 时的默认：内嵌配置。"""
+    return embedded_config_path()
+
+
+def config_sha256() -> str:
+    """内嵌配置的 sha256；`--version` 取前 12 位便于现场核对跑的是哪份配置。"""
+    path = embedded_config_path()
+    try:
+        payload = path.read_bytes()
+    except OSError as exc:
+        raise SystemExit(f"内嵌配置不可用：{path}（{exc}）") from exc
+    return hashlib.sha256(payload).hexdigest()
+
+
+class _VersionAction(argparse.Action):
+    """`--version`：版本号后追加内嵌配置摘要（P14-008）。"""
+
+    def __init__(self, option_strings: list[str], dest: str, **kwargs: Any) -> None:  # type: ignore[explicit-any]
+        super().__init__(option_strings, dest, nargs=0, **kwargs)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        print(f"{__version__}\nconfig_sha256={config_sha256()[:12]}")
+        parser.exit()
 
 
 def _with_serial_config(handler: ActionHandler, allow: list[str], max_read: int) -> ActionHandler:
@@ -405,7 +429,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coglink-agent", description="CogLink 被控端：注册、执行动作、回报进度与结果。"
     )
-    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--version", action=_VersionAction)
     sub = parser.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser("run", help="前台运行（systemd 用这个）")

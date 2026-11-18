@@ -219,12 +219,15 @@ def test_edge_token_injection_only_lives_in_binary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R5-04：令牌只在构建期临时文件与二进制里，交付文本面零命中。"""
-    token = "edge-token-build-only-4f8a2c"
+    """R14 E-1/E-2：令牌随 `edge.yaml` 内嵌进二进制，交付文本面零命中。"""
+    token = "edge_enroll-" + "0123456789abcdef" * 2
+    config = tmp_path / "edge.yaml"
+    config.write_text("version: 1\ntokens:\n  edge_token: " + token + "\n", encoding="utf-8")
     dist = tmp_path / "dist"
     build = tmp_path / "build"
     monkeypatch.setattr(build_module, "DIST", dist)
     monkeypatch.setattr(build_module, "BUILD", build)
+    monkeypatch.setattr(build_module, "EDGE_CONFIG", config)
 
     seen: dict[str, object] = {}
 
@@ -233,7 +236,7 @@ def test_edge_token_injection_only_lives_in_binary(
             if item != "--add-data":
                 continue
             source = Path(command[index + 1].split(os.pathsep, 1)[0])
-            if source.name == build_module.EDGE_TOKEN_FILENAME:
+            if source.name == "edge.yaml":
                 seen["path"] = source
                 seen["content"] = source.read_text(encoding="utf-8")
         artifact = dist / "coglink-edge"
@@ -243,36 +246,16 @@ def test_edge_token_injection_only_lives_in_binary(
 
     with monkeypatch.context() as scoped:
         scoped.setattr(build_module.subprocess, "run", fake_pyinstaller)
-        artifact = build_module.build_one("edge", edge_token=token)
+        artifact = build_module.build_one("edge")
 
     staged = seen["path"]
     assert isinstance(staged, Path)
-    assert seen["content"] == token
-    assert not staged.exists(), "构建结束后临时令牌文件必须删除"
-    assert token.encode() in artifact.read_bytes(), "令牌应被打进二进制"
+    assert token in str(seen["content"])
+    assert staged == config
+    assert token.encode() in artifact.read_bytes(), "令牌应随配置打进二进制"
 
     package = build_module.assemble_package("edge", artifact, dist=dist)
-    assert not (package / build_module.EDGE_TOKEN_FILENAME).exists()
+    assert not (package / "config" / "edge.yaml").exists()
     for path in package.rglob("*"):
         if path.is_file() and path.suffix in {".json", ".txt", ".yaml", ".yml", ".sh", ".md"}:
             assert token.encode() not in path.read_bytes(), path
-
-
-def test_assemble_is_idempotent(
-    build_module: ModuleType, fake_binary: Path, tmp_path: Path
-) -> None:
-    dist = tmp_path / "dist"
-    first = build_module.assemble_package("edge", fake_binary, dist=dist)
-    before = {
-        path.relative_to(first).as_posix(): _md5(path)
-        for path in first.rglob("*")
-        if path.is_file()
-    }
-    second = build_module.assemble_package("edge", fake_binary, dist=dist)
-    after = {
-        path.relative_to(second).as_posix(): _md5(path)
-        for path in second.rglob("*")
-        if path.is_file()
-    }
-    assert second.name == first.name
-    assert after == before

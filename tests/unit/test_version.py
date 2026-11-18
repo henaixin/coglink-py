@@ -3,25 +3,41 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
 import coglink
 from coglink.center.__main__ import main as center_main
 from coglink.client.__main__ import main as client_main
+from coglink.edge import __main__ as edge_module
 from coglink.edge.__main__ import CLIENT_VERSION
 from coglink.edge.__main__ import main as edge_main
 
 
 @pytest.mark.parametrize("entry", [center_main, edge_main, client_main])
 def test_version_flag_prints_package_version(
-    entry: Callable[[list[str] | None], int], capsys: pytest.CaptureFixture[str]
+    entry: Callable[[list[str] | None], int],
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if entry is edge_main:
+        config = tmp_path / "edge.yaml"
+        config.write_text("version: 1\n", encoding="utf-8")
+        monkeypatch.setattr(edge_module, "embedded_config_path", lambda: config)
+
     with pytest.raises(SystemExit) as exc:
         entry(["--version"])
 
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == coglink.__version__
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[0] == coglink.__version__
+    if entry is edge_main:
+        assert lines[1].startswith("config_sha256=")
+        assert len(lines[1].split("=", 1)[1]) == 12
+    else:
+        assert len(lines) == 1
 
 
 def test_edge_client_version_matches_package_version() -> None:

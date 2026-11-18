@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import platform
 import sys
 import time
@@ -31,7 +30,6 @@ from coglink.common.config import EdgeConfig
 from coglink.common.credentials import Secret
 from coglink.common.ids import new_request_id
 from coglink.common.time import utc_now_rfc3339
-from coglink.edge.bundled import consume_bundled_token
 from coglink.edge.state import (
     DEVICE_FILENAME,
     DeviceIdentity,
@@ -83,14 +81,13 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
         )
         return 0
 
-    raw_token = token
-    if not raw_token:
-        # 构建期注入优先于运行时 env：出厂形态不依赖现场环境变量。
-        raw_token = consume_bundled_token() or os.environ.get("COGLINK_EDGE_TOKEN", "")
+    raw_token = token or ""
+    if not raw_token and config.tokens is not None:
+        raw_token = config.tokens.edge_token.get_secret_value()
     if not raw_token:
         return _fail(
             as_json,
-            "缺少注册令牌：构建包未内置令牌，或传 --token 显式指定",
+            "缺少注册令牌：请在 edge.yaml 的 tokens.edge_token 配置，或用 --token 显式指定",
             code=None,
             next_action="abort_contact_vendor",
         )

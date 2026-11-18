@@ -171,7 +171,7 @@ async def serve_until_registered(
             await task
 
 
-def test_enroll_uses_and_removes_bundled_token(
+def test_enroll_uses_token_from_config(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R5-04：无 `--token` 时读构建期内置令牌，成功后立即删除该文件。"""
@@ -196,17 +196,14 @@ def test_enroll_uses_and_removes_bundled_token(
 
     with RunningCenter(center_config, free_port()) as base:
         edge_path, _ = write_edge_config(tmp_path, base)
-        resource_root = tmp_path / "bundle"
-        resource_root.mkdir()
-        token_file = resource_root / "edge_token.txt"
-        token_file.write_text(token, encoding="utf-8")
-        monkeypatch.setenv("COGLINK_RESOURCE_ROOT", str(resource_root))
+        raw = yaml.safe_load(edge_path.read_text(encoding="utf-8"))
+        raw["tokens"] = {"edge_token": token}
+        edge_path.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
         monkeypatch.delenv("COGLINK_EDGE_TOKEN", raising=False)
 
         assert edge_main(["enroll", "--config", str(edge_path), "--center", base, "--json"]) == 0
         captured = capsys.readouterr()
         assert json.loads(captured.out)["registered"] is True
-        assert not token_file.exists(), "内置令牌文件必须在读完后删除"
         assert token not in captured.out + captured.err
 
 

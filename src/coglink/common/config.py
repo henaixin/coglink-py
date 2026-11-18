@@ -430,6 +430,23 @@ class EdgeLogging(_Section):
     dir: str = Field(min_length=1)
 
 
+class EdgeTokens(_Section):
+    """构建期内嵌进 edge 二进制的注册令牌（`tokens.edge_token`）。
+
+    与 center 的 `tokens.edge_enroll` 同形：`edge_enroll-<32 位小写十六进制>`。
+    只用于首启登记，设备身份仍落在 `device.json`。
+    """
+
+    edge_token: SecretStr
+
+    @field_validator("edge_token")
+    @classmethod
+    def _check_edge_token(cls, value: SecretStr) -> SecretStr:
+        if not re.fullmatch(r"edge_enroll-[0-9a-f]{32}", value.get_secret_value()):
+            raise ValueError("tokens.edge_token 必须是 edge_enroll-<32 位小写十六进制>")
+        return value
+
+
 class EdgeConfig(_Config):
     agent: EdgeAgent
     center: EdgeCenter
@@ -437,6 +454,8 @@ class EdgeConfig(_Config):
     serial: SerialSetting = Field(default_factory=SerialSetting)
     upgrade: EdgeUpgrade = EdgeUpgrade()
     logging: EdgeLogging
+    #: 存量配置可没有该段；构建期 `edge.yaml` 总会写出。
+    tokens: EdgeTokens | None = None
 
 
 # ------------------------------------------------------------------------ loading

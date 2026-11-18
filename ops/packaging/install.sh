@@ -312,6 +312,9 @@ BIN_NAME="coglink-$KIND"
 BIN_REL="bin/$BIN_NAME"
 if [ "$KIND" = "admin" ]; then
     CONFIG_REL="connect/coglink-admin.json"
+elif [ "$KIND" = "edge" ]; then
+    # R14：edge 配置已内嵌进二进制，包内没有配置文件。
+    CONFIG_REL=""
 else
     CONFIG_REL="config/$KIND.example.yaml"
 fi
@@ -435,7 +438,7 @@ print_check() {
             _package_ok=1
         fi
     else
-        if [ -f "$BIN_SRC" ] && [ -f "$CONFIG_SRC" ] && [ -f "$MANIFEST_JSON" ]; then
+        if [ -f "$BIN_SRC" ] && { [ -z "$CONFIG_REL" ] || [ -f "$CONFIG_SRC" ]; } && [ -f "$MANIFEST_JSON" ]; then
             _package_ok=1
         fi
     fi
@@ -650,7 +653,9 @@ do_install() {
         [ -f "$SCRIPT_DIR/$CONFIG_REL" ] || die "包不完整：缺少 $CONFIG_REL"
     else
         [ -f "$SCRIPT_DIR/$BIN_REL" ] || die "包不完整：缺少 $BIN_REL"
-        [ -f "$SCRIPT_DIR/$CONFIG_REL" ] || die "包不完整：缺少 $CONFIG_REL"
+        if [ -n "$CONFIG_REL" ]; then
+            [ -f "$SCRIPT_DIR/$CONFIG_REL" ] || die "包不完整：缺少 $CONFIG_REL"
+        fi
     fi
 
     if ! can_write "$PREFIX"; then
@@ -701,7 +706,9 @@ do_install() {
         _config_state=present
     else
         copy_file "$SCRIPT_DIR/$BIN_REL" "$PREFIX/$BIN_REL" 0755
-        copy_file "$SCRIPT_DIR/$CONFIG_REL" "$PREFIX/$CONFIG_REL" 0644
+        if [ -n "$CONFIG_REL" ]; then
+            copy_file "$SCRIPT_DIR/$CONFIG_REL" "$PREFIX/$CONFIG_REL" 0644
+        fi
         # client 包随包分发真配置（运行期默认读它）；example 仍保留供对照。
         if [ "$KIND" = "client" ] && [ -f "$SCRIPT_DIR/config/client.yaml" ]; then
             copy_file "$SCRIPT_DIR/config/client.yaml" "$PREFIX/config/client.yaml" 0644
@@ -719,18 +726,20 @@ do_install() {
             fi
         fi
 
-        if ! can_write "$CONFIG_DIR"; then
-            report_unwritable "$CONFIG_DIR"
-            echo "install: next_action=rerun_as_root" >&2
-            exit 2
-        fi
-        mkdir -p "$CONFIG_DIR"
-        if [ ! -f "$CONFIG" ]; then
-            cp -- "$SCRIPT_DIR/$CONFIG_REL" "$CONFIG.tmp.$$"
-            chmod 0600 "$CONFIG.tmp.$$"
-            mv -- "$CONFIG.tmp.$$" "$CONFIG"
-            CHANGED=1
-            _config_state=created
+        if [ -n "$CONFIG_REL" ]; then
+            if ! can_write "$CONFIG_DIR"; then
+                report_unwritable "$CONFIG_DIR"
+                echo "install: next_action=rerun_as_root" >&2
+                exit 2
+            fi
+            mkdir -p "$CONFIG_DIR"
+            if [ ! -f "$CONFIG" ]; then
+                cp -- "$SCRIPT_DIR/$CONFIG_REL" "$CONFIG.tmp.$$"
+                chmod 0600 "$CONFIG.tmp.$$"
+                mv -- "$CONFIG.tmp.$$" "$CONFIG"
+                CHANGED=1
+                _config_state=created
+            fi
         fi
 
         mkdir -p "$STATE"

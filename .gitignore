@@ -24,3 +24,5 @@ specs/.handoff-*
 # R14：三端配置只提交 *.example.yaml，现场配置不入库。
 config/edge.yaml
 config/client.yaml
+# R14：edge 构建期配置含内置 token，只在本机构建时存在。
+ops/packaging/edge.yaml

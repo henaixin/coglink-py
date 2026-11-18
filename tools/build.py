@@ -36,7 +36,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from coglink.edge.bundled import EDGE_TOKEN_FILENAME  # noqa: E402
 from tools import assemble as assemble_mod  # noqa: E402
 from tools import package as package_mod  # noqa: E402
 from tools import release_common as rc  # noqa: E402
@@ -48,6 +47,9 @@ DIST: Final = rc.DIST
 BUILD: Final = rc.BUILD
 PACKS: Final = rc.PACKS
 PACKAGING: Final = ROOT / "ops" / "packaging"
+
+#: 构建期 edge 配置（含 tokens.edge_token，不入库；内嵌后不进包目录）。
+EDGE_CONFIG: Final = PACKAGING / "edge.yaml"
 
 #: Windows 产物带 `.exe`；其余平台为空串。装配与 install.json 都按它命名。
 EXE_SUFFIX: Final = ".exe" if sys.platform == "win32" else ""
@@ -88,8 +90,9 @@ def _pyinstaller_version() -> str:
 def build_one(target: str, *, edge_token: str | None = None) -> Path:
     """跑一次 PyInstaller，返回产物路径。构建日志留在 `build/<name>.log`。
 
-    `edge` 的 `edge_token` 只作为构建期临时资源注入：写入 `BUILD/edge_token.txt`，
-    通过 `--add-data` 打进 onefile，构建结束立即删除；它不会进入任何交付文本文件。
+    `edge` 的配置来自 `ops/packaging/edge.yaml`：用 `--add-data` 内嵌进 onefile，
+    源码目录那份不进入装配包，包内也没有可编辑的 `config/edge.yaml`。
+    `edge_token` 参数仅为兼容旧调用保留；令牌现由配置文件提供。
     """
     if target not in ENTRYPOINTS:
         raise SystemExit(f"{target} 没有 PyInstaller 入口")
@@ -102,11 +105,13 @@ def build_one(target: str, *, edge_token: str | None = None) -> Path:
     BUILD.mkdir(parents=True, exist_ok=True)
     log_path = BUILD / f"{name}.log"
 
-    staged_token: Path | None = None
-    if target == "edge" and edge_token:
-        staged_token = BUILD / EDGE_TOKEN_FILENAME
-        staged_token.write_text(edge_token, encoding="utf-8")
-        staged_token.chmod(0o600)
+    embedded_config: Path | None = None
+    if target == "edge":
+        embedded_config = EDGE_CONFIG
+        if not embedded_config.is_file():
+            raise SystemExit(
+                f"缺少构建期配置：{embedded_config}（含 tokens.edge_token，需现场准备，不入库）"
+            )
 
     command = [
         sys.executable,
@@ -134,16 +139,13 @@ def build_one(target: str, *, edge_token: str | None = None) -> Path:
         "--add-data",
         f"{MIGRATIONS}{os.pathsep}migrations",
     ]
-    if staged_token is not None:
-        command.extend(["--add-data", f"{staged_token}{os.pathsep}."])
+    if embedded_config is not None:
+        # 目标名固定为 `edge.yaml`：运行期在 `sys._MEIPASS/edge.yaml` 读取。
+        command.extend(["--add-data", f"{embedded_config}{os.pathsep}."])
     command.extend(["--log-level", "WARN", str(entry)])
 
     print(f"[build] {' '.join(command)}", flush=True)
-    try:
-        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
-    finally:
-        if staged_token is not None:
-            staged_token.unlink(missing_ok=True)
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
     if result.returncode != 0:
         sys.stderr.write(result.stdout)

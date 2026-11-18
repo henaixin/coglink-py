@@ -525,7 +525,8 @@ def _create_enroll_token(argv: list[str]) -> int:
     if config is None:
         return 2
 
-    token = secrets.token_urlsafe(ENROLL_TOKEN_BYTES)
+    # `12`/`11` 约定：令牌值形如 `<purpose>-<32 hex>`，便于从日志认出用途。
+    token = f"edge_enroll-{secrets.token_hex(16)}"
     enroll_id = new_ulid()
     database = _forward_database(config)
     conn = database.connect()
