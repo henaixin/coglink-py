@@ -693,6 +693,10 @@ async def _write_r2(
 
 async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
     """`crip_call` 的 handler：登录后按 op 取 token 或转发一次业务请求。"""
+    if isinstance(task.params, dict) and task.params.get("op") == "upload":
+        from coglink.actions import crip_upload
+
+        return await crip_upload.upload_action(task, sink)
     try:
         params = parse_params(task.params)
     except ParamError as exc:
