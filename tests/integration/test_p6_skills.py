@@ -221,3 +221,64 @@ def test_install_rejects_bad_frontmatter(fake_binary: Path, tmp_path: Path) -> N
     )
     assert result.returncode != 0
     assert not (tmp_path / "custom-skills" / "ask").exists()
+
+
+CRIP_SKILL_DIR = Path(__file__).resolve().parents[2] / "ops" / "packaging" / "skills" / "crip"
+
+
+def _read_crip(name: str) -> str:
+    return (CRIP_SKILL_DIR / name).read_text(encoding="utf-8")
+
+
+def _sections(text: str) -> dict[str, str]:
+    """按 `## ` 二级标题切分，返回 {标题: 正文}。"""
+    sections: dict[str, str] = {}
+    title = ""
+    body: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if title:
+                sections[title] = "\n".join(body)
+            title = line[3:].strip()
+            body = []
+        elif title:
+            body.append(line)
+    if title:
+        sections[title] = "\n".join(body)
+    return sections
+
+
+def test_crip_fields_dict() -> None:
+    """P11-016：fields.md 覆盖四类对象并有接口映射与置信度分级。"""
+    text = _read_crip("references/fields.md")
+    headings = [line for line in text.splitlines() if line.startswith("## ")]
+    for topic in ("算法包", "摄像头", "任务", "阈值"):
+        assert any(topic in heading for heading in headings), topic
+    assert "接口映射表" in text
+    assert "置信度" in text
+
+
+def test_crip_low_confidence_guard() -> None:
+    """P11-017：低置信字段必须标注待现场确认，并要求 acknowledge_unverified。"""
+    fields = _read_crip("references/fields.md")
+    skill = _read_crip("SKILL.md")
+    assert "待现场确认" in fields
+    assert "待现场确认" in skill
+    assert "acknowledge_unverified" in skill
+
+
+def test_crip_playbooks_present() -> None:
+    """P11-018：摄像头/任务/阈值三个 playbook 都写清了回读步骤。"""
+    sections = _sections(_read_crip("references/playbooks.md"))
+    for topic in ("摄像头", "任务", "阈值"):
+        matched = [body for title, body in sections.items() if topic in title]
+        assert matched, topic
+        assert any("回读" in body for body in matched), topic
+
+
+def test_crip_confirmation_tiers() -> None:
+    """P11-019：SKILL.md 定义 R0/R1/R2 三档与 confirm_token。"""
+    skill = _read_crip("SKILL.md")
+    for tier in ("R0", "R1", "R2"):
+        assert f"**{tier}**" in skill, tier
+    assert "confirm_token" in skill

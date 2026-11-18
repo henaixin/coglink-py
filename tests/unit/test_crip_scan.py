@@ -934,3 +934,58 @@ def test_scan_streams_body_instead_of_reading_all(monkeypatch) -> None:
         f"实际读出 {read_total[0] / 1024 / 1024:.1f} MiB；"
         f"超过上限后必须中止（全量 {total_chunks} MiB 说明被改回 response.content）"
     )
+
+
+def test_subapp_auth_aborts(monkeypatch) -> None:
+    """P11-023：只有子应用入口 200+errorCode 时也必须中止整体扫描。"""
+    import httpx
+
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    public_key = _public_key()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK"})
+        if path == REGISTRY:
+            return httpx.Response(200, json={"register": {"sub1": {}}, "menu": []})
+        if path == LOGIN:
+            return httpx.Response(200, content=_html("/app/main-app/main.js"))
+        if path == "/app/main-app/main.js":
+            return httpx.Response(200, content=b"const r=[];")
+        if path == "/app/sub1/":
+            return httpx.Response(200, json={"errorCode": 40301, "message": "token invalid"})
+        raise AssertionError(f"unexpected url: {path}")
+
+    result = _run_scan(monkeypatch, handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.data is None
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+
+
+def test_include_menu_only() -> None:
+    """P11-024：include=["menu"] 只回菜单路由，apis/routes 均为 0。"""
+    payload = {
+        "register": {},
+        "menu": [{"routes": [{"path": "/menu/a"}, {"fullPath": "/menu/b#/c"}]}],
+    }
+
+    async def fetch(url: str) -> bytes:
+        if url == REGISTRY:
+            return json.dumps(payload).encode()
+        return b"<html><head></head></html>"
+
+    def extract(text: str) -> tuple[list[str], list[str]]:
+        return [], []
+
+    result = asyncio.run(scan(fetch, extract, _params(include={"menu"})))
+
+    assert result["apis"] == 0
+    assert result["routes"] == 0
+    assert _detail_paths(result["routes_detail"]) == ["/menu/a", "/menu/b#/c"]

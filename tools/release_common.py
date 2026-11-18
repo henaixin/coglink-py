@@ -62,6 +62,8 @@ _SKILL_FILES: Final[tuple[str, ...]] = (
     "skills/sync-data/SKILL.md",
     "skills/crip/SKILL.md",
     "skills/crip/references/endpoints.md",
+    "skills/crip/references/fields.md",
+    "skills/crip/references/playbooks.md",
     "skills/_shared/knowledge-flow.md",
     "skills/_shared/remote-flow.md",
     "skills/_shared/sync-flow.md",

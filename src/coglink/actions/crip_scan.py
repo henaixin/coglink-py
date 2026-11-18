@@ -210,33 +210,31 @@ def _subapp_script_urls(html: bytes, app: str) -> list[str]:
 
 
 def _registry_routes(menu: object) -> list[dict[str, object]]:
-    """Flatten the registry ``menu`` tree into route details."""
+    """Flatten ``install_app_config.menu[].routes[]`` into route details.
+
+    只取一级菜单项自己的 ``routes``，不递归子路由（R11 §1.2 的 menu 口径）。
+    """
+    if not isinstance(menu, list):
+        return []
     found: list[dict[str, object]] = []
-
-    def _walk(node: object) -> None:
-        if isinstance(node, dict):
-            entries = node.get("routes")
-            if isinstance(entries, list):
-                for entry in entries:
-                    if not isinstance(entry, dict):
-                        continue
-                    for key in ("path", "fullPath"):
-                        value = entry.get(key)
-                        if not isinstance(value, str) or not value:
-                            continue
-                        detail: dict[str, object] = {"path": value}
-                        title = entry.get("title")
-                        if isinstance(title, str) and title:
-                            detail["title"] = title
-                        found.append(detail)
-            for child in node.values():
-                if isinstance(child, (dict, list)):
-                    _walk(child)
-        elif isinstance(node, list):
-            for item in node:
-                _walk(item)
-
-    _walk(menu)
+    for node in menu:
+        if not isinstance(node, dict):
+            continue
+        entries = node.get("routes")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("path", "fullPath"):
+                value = entry.get(key)
+                if not isinstance(value, str) or not value:
+                    continue
+                detail: dict[str, object] = {"path": value}
+                title = entry.get("title")
+                if isinstance(title, str) and title:
+                    detail["title"] = title
+                found.append(detail)
     return found
 
 
@@ -323,6 +321,7 @@ async def scan(
 ) -> dict[str, object]:
     """Walk the app registry, the sub-app entries and the login bundles."""
     routes: dict[str, object] = {}
+    menu_routes: dict[str, object] = {}
     apis: dict[str, object] = {}
     skipped_over_limit = 0
     skipped_fetch_error = 0
@@ -359,7 +358,9 @@ async def scan(
     if isinstance(registry, dict):
         if "menu" in params.include:
             for detail in _registry_routes(registry.get("menu")):
-                routes.setdefault(_entry_key(detail, "path"), detail)
+                key = _entry_key(detail, "path")
+                menu_routes.setdefault(key, detail)
+                routes.setdefault(key, detail)
         register = registry.get("register")
         if isinstance(register, dict):
             apps = len(register)
@@ -452,13 +453,18 @@ async def scan(
 
     truncated = cursor < len(queue)
 
-    route_items = [] if "routes" not in params.include else list(routes.values())
+    menu_only = "menu" in params.include and "routes" not in params.include
+    if menu_only:
+        route_items = list(menu_routes.values())
+    else:
+        route_items = [] if "routes" not in params.include else list(routes.values())
     api_items = [] if "apis" not in params.include else list(apis.values())
+    routes_total = 0 if menu_only else len(route_items)
 
     return _fit_summary(
         route_items,
         api_items,
-        len(route_items),
+        routes_total,
         len(api_items),
         skipped_over_limit,
         truncated,
