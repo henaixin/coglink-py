@@ -37,6 +37,8 @@ _OPS: Final[frozenset[str]] = frozenset({"login", "call", "threshold", "batch"})
 _BATCH_OPS: Final[frozenset[str]] = frozenset({"call", "threshold"})
 _MAX_BATCH_ITEMS: Final[int] = 20
 _BATCH_MESSAGE_LIMIT: Final[int] = 200
+# P13-007：逐条 before/after 的字节上限，超过则摘要化为 preview。
+_BATCH_VALUE_LIMIT: Final[int] = 512
 # item 未显式给出时，从批次顶层继承的连接参数。
 _BATCH_INHERIT: Final[tuple[str, ...]] = (
     "base_url",
@@ -360,6 +362,13 @@ def _batch_items(params: dict[str, object], target: str | None) -> list[CallPara
         if item.risk == "R2":
             raise ParamError(
                 f"批量不允许 R2：第 {number} 条（{item.method} {item.path}）必须单条执行"
+            )
+        # P13-016：与单条 R1 相同的未验证字段检查，ack 只看 item 自身。
+        unverified = _unverified_fields(item)
+        if item.method not in (None, "GET") and unverified and not item.acknowledge_unverified:
+            raise ParamError(
+                f"批量第 {number} 条 item 含未验证字段，需要 item 级 "
+                f"acknowledge_unverified=true：{', '.join(unverified)}"
             )
         items.append(item)
     return items
@@ -1150,11 +1159,29 @@ async def _threshold_rw(
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
 
 
+def _summarize_value(value: object) -> object:
+    """P13-007：逐条 before/after 超过 512 字节时只留 preview，控制整包 < 32 KB。"""
+    if value is None:
+        return None
+    encoded = json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")
+    if len(encoded) <= _BATCH_VALUE_LIMIT:
+        return value
+    return {
+        "truncated": True,
+        "preview": encoded[:_BATCH_VALUE_LIMIT].decode("utf-8", "ignore"),
+    }
+
+
 def _write_verdict(data: dict[str, object]) -> dict[str, object]:
-    """R11 §1.3：写结果带 before/after/verified 时原样透传到逐条结果。"""
+    """R11 §1.3 + P13-007：摘要化透传 before/after/verified/unverified_fields。"""
     if "verified" not in data:
         return {}
-    return {name: data.get(name) for name in ("before", "after", "verified")}
+    return {
+        "before": _summarize_value(data.get("before")),
+        "after": _summarize_value(data.get("after")),
+        "verified": data.get("verified"),
+        "unverified_fields": data.get("unverified_fields", []),
+    }
 
 
 def _batch_entry(

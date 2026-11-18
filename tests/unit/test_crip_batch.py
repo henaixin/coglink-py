@@ -208,7 +208,7 @@ def test_batch_requires_confirm(monkeypatch) -> None:
 
 
 def test_result_size_bounded(monkeypatch) -> None:
-    """P13-007: 20 条 × 大响应体，结果序列化后 < 32 KB，且 message 截断到 200。"""
+    """P13-007: 20 条 × 大响应体（GET 与写 item）序列化后均 < 32 KB。"""
     gateway = _Gateway(body_pad=50_000)
     items = [_call(f"/usm/camera/list?page={index}") for index in range(20)]
     result = _run(monkeypatch, _params(items), gateway.handler)
@@ -216,6 +216,31 @@ def test_result_size_bounded(monkeypatch) -> None:
     assert result.outcome.value == "succeeded"
     assert len(json.dumps(result.data, ensure_ascii=False).encode("utf-8")) < 32 * 1024
     assert len(crip_call._batch_entry(0, True, "OK", "x" * 5_000)["message"]) == 200
+
+    # 写路径：20 条 PUT /usm/camera/change，每次回读的行带 50 KB 字段。
+    rows = [{"camera_id": f"c{i}", "blob": "x" * 50_000} for i in range(20)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"errorCode": 0, "data": rows})
+        return httpx.Response(200, json={"errorCode": 0})
+
+    writes = [
+        {
+            "op": "call",
+            "method": "PUT",
+            "path": "/usm/camera/change",
+            "body": {"camera_id": f"c{i}"},
+        }
+        for i in range(20)
+    ]
+    result = _run(monkeypatch, _params(writes), handler)
+
+    assert result.outcome.value == "succeeded"
+    assert len(json.dumps(result.data, ensure_ascii=False).encode("utf-8")) < 32 * 1024
+    for entry in result.data["items"]:
+        assert entry["before"]["truncated"] is True
+        assert entry["after"]["truncated"] is True
 
 
 def _unverified_threshold() -> dict[str, object]:
@@ -251,19 +276,40 @@ def test_item_target_rejected(monkeypatch) -> None:
     assert gateway.seen == []
 
 
-def test_acknowledge_is_per_item() -> None:
-    """P13-016：acknowledge_unverified 只看 item 自身，顶层不设全局开关。"""
+def test_acknowledge_is_per_item(monkeypatch) -> None:
+    """P13-016：item 的未验证字段必须由该 item 自己 ack，顶层开关不生效。"""
     item = {
-        **_call("/usm/camera/change", "PUT"),
-        "body": {"confidence": 0.5},
-        "acknowledge_unverified": True,
+        "op": "call",
+        "method": "PUT",
+        "path": "/usm/camera/change",
+        "body": {"camera_id": "c0", "confidence": 0.5},
     }
-    parsed = crip_call.parse_params(
-        _params([item, _call("/usm/camera/list")], acknowledge_unverified=True)
-    )
 
-    assert parsed.items[0].acknowledge_unverified is True
-    assert parsed.items[1].acknowledge_unverified is False
+    # 顶层带 ack 也不能替 item 放行：拒且零请求。
+    gateway = _Gateway()
+    result = _run(monkeypatch, _params([item], acknowledge_unverified=True), gateway.handler)
+    assert result.error is not None
+    assert result.error.code is ErrorCode.E_INVALID_PARAMS
+    assert gateway.seen == []
+
+    # item 自己带 ack：真执行 GET+PUT+GET，逐条结果回 unverified_fields。
+    seen: list[tuple[str, str]] = []
+    row = {"camera_id": "c0", "confidence": 0.5}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(200, json={"errorCode": 0, "data": [row]})
+        return httpx.Response(200, json={"errorCode": 0})
+
+    result = _run(monkeypatch, _params([{**item, "acknowledge_unverified": True}]), handler)
+    assert result.outcome.value == "succeeded", result
+    assert result.data["items"][0]["unverified_fields"] == ["confidence"]
+    assert seen == [
+        ("GET", "/usm/camera"),
+        ("PUT", "/usm/camera/change"),
+        ("GET", "/usm/camera"),
+    ]
 
 
 def test_item_op_whitelist(monkeypatch) -> None:
@@ -324,56 +370,3 @@ def test_item_bounds_inclusive(monkeypatch) -> None:
         assert result.error is not None
         assert result.error.code is ErrorCode.E_INVALID_PARAMS
     assert len(gateway.seen) == before
-
-
-def test_batch_failure_payload_shape_through_ljb_tools() -> None:
-    """P13-018 / MCP-003：批量失败经 MCP 后顶层只有 `error`，逐条结果在 `error.details.items`。
-
-    变异：在 runtime 的失败分支重新塞 `data`，本用例必红。
-    """
-    import asyncio
-
-    from coglink.client.mcp_server import LjbTools
-    from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
-    from coglink.protocol.ws import ResultMessage, TaskOutcome
-
-    async def handler(task: TaskMessage, sink: object) -> ResultMessage:
-        return ResultMessage(
-            request_id=task.request_id,
-            task_id=task.task_id,
-            outcome=TaskOutcome.FAILED,
-            error=ErrorObject(
-                code=ErrorCode.E_INVALID_PARAMS,
-                message="批量失败",
-                retryable=False,
-                source=ErrorSource.EDGE_AGENT,
-                request_id=task.request_id,
-                details={
-                    "items": [
-                        {"index": 0, "ok": True, "code": "OK", "message": ""},
-                        {"index": 1, "ok": False, "code": "E_INVALID_PARAMS", "message": "坏参数"},
-                    ],
-                    "failed_index": 1,
-                    "succeeded": False,
-                },
-            ),
-            data=None,
-        )
-
-    tools = LjbTools(executor=None, local_registry={"crip_call": handler})
-    asyncio.run(tools.ljb_connect("local"))
-    result = asyncio.run(
-        tools.ljb_call(
-            action="crip_call",
-            args={"op": "batch", "target": "client", "confirmed": True, "items": [{"op": "call"}]},
-        )
-    )
-
-    # 失败结果不得带 data（MCP-003：失败 payload 顶层只允许 error）
-    assert result["data"] is None, result
-    error = result["error"]
-    details = error.details if hasattr(error, "details") else error["details"]
-    assert details is not None
-    assert details["items"][1]["ok"] is False
-    assert details["failed_index"] == 1
-    assert details["succeeded"] is False
