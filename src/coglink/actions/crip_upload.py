@@ -8,11 +8,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import secrets
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, BinaryIO, Final
+from typing import TYPE_CHECKING, BinaryIO, Final, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -64,6 +66,14 @@ class UploadTimeout(RuntimeError):
     def __init__(self, chunk_index: int) -> None:
         super().__init__(f"分片 {chunk_index} 上传超时")
         self.chunk_index = chunk_index
+
+
+class SourceTempUnavailable(RuntimeError):
+    """系统临时目录不可写，无法为 `source_url` 落盘。"""
+
+
+class SourceDownloadFailed(RuntimeError):
+    """`source_url` 下载失败（非 200 或网络错误）。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +249,98 @@ def _file_size(handle: BinaryIO) -> int:
     return size
 
 
+def _open_write(path: str) -> BinaryIO:
+    """打开临时文件写入；注入点便于测试模拟目录不可写。"""
+    return open(path, "wb")  # noqa: SIM115
+
+
+def _discard(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        return
+
+
+async def _download_source(client: httpx.AsyncClient, params: UploadParams) -> str:
+    """P11-032：把 `source_url` 边下边写到系统临时目录，返回临时路径。
+
+    失败时自行删除半成品；成功时由调用方在分片上传结束后删除。
+    """
+    url = params.source_url
+    if url is None:
+        raise UploadParamError("缺少 source_url")
+
+    path = os.path.join(tempfile.gettempdir(), f"crip-upload-{secrets.token_hex(8)}.bin")
+    timeout = params.chunk_timeout_ms / 1000
+    written = 0
+
+    try:
+        try:
+            handle = _open_write(path)
+        except OSError as exc:
+            raise SourceTempUnavailable(str(exc)) from exc
+
+        with handle:
+            try:
+                async with client.stream("GET", url, timeout=timeout) as response:
+                    if response.status_code != 200:
+                        raise SourceDownloadFailed(f"HTTP {response.status_code}")
+                    async for piece in response.aiter_bytes():
+                        written += len(piece)
+                        if written > MAX_PACKAGE_BYTES:
+                            raise UploadParamError("source_url 包大小超过 4 GiB 上限")
+                        handle.write(piece)
+            except httpx.HTTPError as exc:
+                raise SourceDownloadFailed(str(exc)) from exc
+    except BaseException:
+        _discard(path)
+        raise
+
+    return path
+
+
+class _ChunkReader:
+    """共享句柄上的定长只读视图，交给 httpx 按 64 KiB 流式读盘。
+
+    不把整片读进 bytes，避免分片对象在引用环里滞留抬高峰值内存。
+    """
+
+    __slots__ = ("_handle", "_offset", "_size", "_pos")
+
+    def __init__(self, handle: BinaryIO, offset: int, size: int) -> None:
+        self._handle = handle
+        self._offset = offset
+        self._size = size
+        self._pos = 0
+        self._handle.seek(offset)
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self._size - self._pos
+        if remaining <= 0:
+            return b""
+        count = remaining if size < 0 else min(size, remaining)
+        data = self._handle.read(count)
+        self._pos += len(data)
+        return data
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET:
+            position = offset
+        elif whence == os.SEEK_CUR:
+            position = self._pos + offset
+        elif whence == os.SEEK_END:
+            position = self._size + offset
+        else:
+            raise ValueError(f"非法 whence：{whence}")
+        position = max(0, min(position, self._size))
+        self._pos = position
+        self._handle.seek(self._offset + position)
+        return self._pos
+
+    def tell(self) -> int:
+        return self._pos
+
+
 async def _uploaded_indices(
     client: httpx.AsyncClient, params: UploadParams, token: str
 ) -> set[int]:
@@ -273,10 +375,11 @@ async def _upload_chunk(
     index: int,
     chunk_bytes: int,
     total: int,
+    size: int,
 ) -> None:
     """单分片：首次 + 最多 3 次重试，退避 0.5s×n；耗尽抛 :class:`UploadTimeout`。"""
-    handle.seek((index - 1) * chunk_bytes)
-    data = handle.read(chunk_bytes)
+    offset = (index - 1) * chunk_bytes
+    length = min(chunk_bytes, size - offset)
     url = f"{params.base_url}{params.upload_path}"
     timeout = params.chunk_timeout_ms / 1000
 
@@ -285,7 +388,12 @@ async def _upload_chunk(
             response = await client.post(
                 url,
                 headers=_auth(token),
-                files={"file": (f"chunk-{index}", data)},
+                files={
+                    "file": (
+                        f"chunk-{index}",
+                        cast(BinaryIO, _ChunkReader(handle, offset, length)),
+                    )
+                },
                 data={"index": str(index), "total": str(total)},
                 timeout=timeout,
             )
@@ -337,31 +445,40 @@ async def upload_package(
     open_file: Callable[[str], BinaryIO] | None = None,
 ) -> dict[str, object]:
     """分片上传（可续传）→ 合并，返回合并摘要；save 属 T2。"""
+    temp_path: str | None = None
     source = params.local_path
     if source is None:
-        raise UploadParamError("source_url 下载留给下一批（P11-032）")
+        temp_path = await _download_source(client, params)
+        source = temp_path
 
-    owned = open_file is None
-    # 句柄统一在 finally 关闭；注入进来的句柄归调用方，不能交给 with 管理。
-    handle = open(source, "rb") if open_file is None else open_file(source)  # noqa: SIM115
     try:
-        size = _file_size(handle)
-        chunk_bytes = params.chunk_size_mb * 1024 * 1024
-        total = (size + chunk_bytes - 1) // chunk_bytes
+        owned = open_file is None
+        # 句柄统一在 finally 关闭；注入进来的句柄归调用方，不能交给 with 管理。
+        handle = open(source, "rb") if open_file is None else open_file(source)  # noqa: SIM115
+        try:
+            size = _file_size(handle)
+            chunk_bytes = params.chunk_size_mb * 1024 * 1024
+            total = (size + chunk_bytes - 1) // chunk_bytes
 
-        uploaded = await _uploaded_indices(client, params, token) if params.skip_existing else set()
+            uploaded = (
+                await _uploaded_indices(client, params, token) if params.skip_existing else set()
+            )
 
-        skipped = 0
-        for index in range(1, total + 1):
-            if index in uploaded:
-                skipped += 1
-                continue
-            await _upload_chunk(client, params, token, handle, index, chunk_bytes, total)
+            skipped = 0
+            for index in range(1, total + 1):
+                if index in uploaded:
+                    skipped += 1
+                    continue
+                await _upload_chunk(client, params, token, handle, index, chunk_bytes, total, size)
 
-        return await _merge(client, params, token, total=total, size=size, skipped=skipped)
+            return await _merge(client, params, token, total=total, size=size, skipped=skipped)
+        finally:
+            if owned:
+                handle.close()
     finally:
-        if owned:
-            handle.close()
+        # source_url 的临时文件无论成功失败都删除。
+        if temp_path is not None:
+            _discard(temp_path)
 
 
 # --- R2：① ② 在 T1，③ ④ 在 T2 ---------------------------------------------
@@ -692,6 +809,30 @@ async def upload_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
             return await _plan(client, params, token, task, sink, raw)
         except UploadParamError as exc:
             return _invalid_params(task, str(exc))
+        except SourceTempUnavailable as exc:
+            return _failed(
+                task,
+                ErrorObject(
+                    code=ErrorCode.E_TASK_FAILED,
+                    message=f"crip_upload 临时目录不可写：{exc}",
+                    retryable=False,
+                    source=ErrorSource.EDGE_AGENT,
+                    request_id=task.request_id,
+                    details={"reason": "no_temp_space"},
+                ),
+            )
+        except SourceDownloadFailed as exc:
+            return _failed(
+                task,
+                ErrorObject(
+                    code=ErrorCode.E_TASK_FAILED,
+                    message=f"crip_upload 源下载失败：{exc}",
+                    retryable=False,
+                    source=ErrorSource.EDGE_AGENT,
+                    request_id=task.request_id,
+                    details={"reachable": False},
+                ),
+            )
         except UploadTimeout as exc:
             return _failed(
                 task,

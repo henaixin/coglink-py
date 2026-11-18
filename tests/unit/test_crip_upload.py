@@ -381,3 +381,116 @@ def test_upload_result_summary_only(monkeypatch: pytest.MonkeyPatch, tmp_path: o
     summary = json.dumps(data2, ensure_ascii=False, default=str).encode()
     assert len(summary) < 2048
     assert b"PK\x03\x04" not in summary
+
+
+# --- P11-032 / P11-022：source_url 临时目录与分片读盘 ----------------------
+
+
+def test_source_url_temp_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: object) -> None:
+    payload = b"PK\x03\x04" + b"\x00" * 4092
+    temp_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/pkg.zip":
+            return httpx.Response(200, content=payload)
+        if request.method == "GET" and path == UPLOAD_PATH:
+            return httpx.Response(200, json={"uploaded": []})
+        if path == MERGE_PATH:
+            return httpx.Response(
+                200,
+                json={
+                    "name": "pkg",
+                    "version": "v1",
+                    "bytes": len(payload),
+                    "chunks": 1,
+                    "merge_status": "ok",
+                },
+            )
+        if path == INSTALLED_PATH:
+            return httpx.Response(200, json={"data": []})
+        if request.method == "POST" and path == UPLOAD_PATH:
+            temp_seen.extend(item.name for item in tmp_path.iterdir())  # type: ignore[union-attr]
+        return httpx.Response(200, json={"ok": True})
+
+    # 实现必须在下载时调用 tempfile.gettempdir()，这里把它指到 tmp_path。
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        crip_upload,
+        "build_client",
+        lambda _ms: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+    async def _fake_login(*args: object, **kwargs: object) -> dict[str, object]:
+        return {"user_token": "tok"}
+
+    monkeypatch.setattr(crip_upload, "login", _fake_login)
+
+    raw = _raw()
+    raw.pop("local_path")
+    raw["source_url"] = f"{BASE_URL}/pkg.zip"
+
+    result = asyncio.run(crip_upload.upload_action(_task(raw), _Sink()))
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    # 下载期间确实落到临时目录，且文件名是随机化的 crip-upload-<hex>.bin。
+    assert any(name.startswith("crip-upload-") and name.endswith(".bin") for name in temp_seen)
+    # 传完即删：临时目录最终为空。
+    assert list(tmp_path.iterdir()) == []  # type: ignore[union-attr]
+
+    def _deny(_path: str) -> object:
+        raise OSError("read-only")
+
+    monkeypatch.setattr(crip_upload, "_open_write", _deny)
+    failed = asyncio.run(crip_upload.upload_action(_task(raw), _Sink()))
+    assert failed.outcome is TaskOutcome.FAILED
+    assert failed.error is not None
+    assert failed.error.code is ErrorCode.E_TASK_FAILED
+    assert failed.error.details is not None
+    assert failed.error.details.get("reason") == "no_temp_space"
+
+
+def test_upload_streams_from_disk(tmp_path: object) -> None:
+    import gc
+    import tracemalloc
+
+    size = 4 * 1024**3
+    package = tmp_path / "package.bin"  # type: ignore[operator]
+    with package.open("wb") as handle:
+        handle.truncate(size)  # 稀疏文件：不真正写 4 GiB
+
+    chunk_bytes = crip_upload._DEFAULT_CHUNK_SIZE_MB * 1024 * 1024
+    expected = (size + chunk_bytes - 1) // chunk_bytes
+    chunk_posts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # MockTransport 会把每片 5 MiB 的请求体整片读进内存再交给 handler；
+        # 及时回收上一片的引用环，tracemalloc 才能量到「活数据」而不是未回收的垃圾。
+        gc.collect()
+        path = request.url.path
+        if request.method == "GET" and path == UPLOAD_PATH:
+            return httpx.Response(200, json={"uploaded": []})
+        if path == MERGE_PATH:
+            return httpx.Response(
+                200,
+                json={"chunks": expected, "bytes": size, "merge_status": "ok"},
+            )
+        chunk_posts.append(1)
+        return httpx.Response(200, json={"ok": True})
+
+    async def scenario() -> None:
+        async with _client(handler) as client:
+            await crip_upload.upload_package(
+                client,
+                crip_upload.parse_upload_params(_raw(local_path=str(package))),
+                "token",
+            )
+
+    tracemalloc.start()
+    try:
+        asyncio.run(scenario())
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert len(chunk_posts) == expected
+    assert peak < 128 * 1024**2
