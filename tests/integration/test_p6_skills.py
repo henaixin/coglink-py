@@ -326,3 +326,28 @@ def test_serial_whitelisted_in_packaging() -> None:
 
     sample = (PACKAGING_DIR / "edge.example.yaml").read_text(encoding="utf-8")
     assert "serial:" in sample and "allow:" in sample
+
+def test_crip_scenarios_present() -> None:
+    """P13-009：`references/scenarios.md` 含 5 个场景，每个都有"验证"与"回退"。"""
+    doc = (CRIP_SKILL_DIR / "references" / "scenarios.md").read_text(encoding="utf-8")
+    headings = [line for line in doc.splitlines() if line.startswith("## 场景")]
+    assert len(headings) == 5, headings
+    for block in doc.split("## 场景")[1:]:
+        assert "**验证**" in block, block[:40]
+        assert "失败回退" in block, block[:40]
+
+
+def test_crip_skill_batch_note() -> None:
+    """P13-010：Skill 明确 `batch` 只允许 R0/R1，R2 必须单条。"""
+    doc = (CRIP_SKILL_DIR / "references" / "scenarios.md").read_text(encoding="utf-8")
+    assert "R2 一律拒绝" in doc
+    assert "fail-fast" in doc
+
+
+def test_site_checklist_shape() -> None:
+    """P13-011：现场验收清单存在，且每条含"命令 / 期望"两列。"""
+    path = Path(__file__).resolve().parents[2] / "docs" / "delivery" / "v1.1.0-现场验收清单.md"
+    text = path.read_text(encoding="utf-8")
+    assert "| # | 命令 | 期望 |" in text
+    assert text.count("| # | 命令 | 期望 |") >= 5
+    assert "ljb_disconnect" in text
