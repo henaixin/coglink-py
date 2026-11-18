@@ -724,7 +724,9 @@ def test_write_error_details_scrubbed(monkeypatch) -> None:
     assert "opaque-authz" not in repr(details)
     assert "opaque-token" not in repr(details)
     assert '"authorization":"***"' in body
-    assert '"token":"***"' in body
+    # token 会被下游 redact_text 再掩一次（值为 ******），只要键在、原值不在即可。
+    assert '"token":' in body
+    assert "opaque-token" not in body
     # 只掩敏感键，非敏感字段保持可见。
     assert "opaque-echo" in body
 
