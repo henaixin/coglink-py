@@ -722,6 +722,22 @@ def test_write_error_details_scrubbed(monkeypatch) -> None:
     assert "token" not in details
 
 
+def test_scrub_details_drops_secret_keys() -> None:
+    """M14: 值不触发兜底时，敏感键必须由 _SECRET_KEYS 键名过滤单独挡掉。
+
+    写失败 details 的 body 是原始文本，键过滤作用在 details 这一层，
+    因此直接钉住 _scrub_details 的键过滤语义。
+    """
+    from coglink.actions import crip_call
+
+    cleaned = crip_call._scrub_details(
+        {"authorization": "opaque-authz", "token": "opaque-token", "keep": 1},
+        (),
+    )
+
+    assert cleaned == {"keep": 1}
+
+
 def test_unverified_field_guard(monkeypatch) -> None:
     """P11-031: R1 结果与 R2 plan 都要回传未验证字段，缺确认一律拦截。"""
     import httpx
