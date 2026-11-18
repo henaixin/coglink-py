@@ -52,7 +52,17 @@
 | 删除（批量） | `DELETE /usm/camera/deletes`（**R2**） |
 | 导入/导出 | `POST /usm/camera/import`、`POST /usm/camera/export` |
 
-**待现场确认的字段**（不要猜，现场看一次 `GET /usm/camera` 的返回体再填）：名称、编码、RTSP/GB28181 地址、分组 ID、经纬度、算法绑定列表。
+字段级清单（来源：平台前端 bundle 静态代码，括号内为出现次数）：
+
+| 字段 | 类型 | 来源 | 置信度 |
+|---|---|---|---|
+| `cameraName` / `camera_name` | string | bundle（×223 / ×96） | 高 |
+| `group_id` | string | bundle（×98） | 高 |
+| `algorithmId` | string | bundle（×128） | 高 |
+| `rtsp` | string（URL） | bundle（×13） | 中 |
+| `camera_type` | int（枚举） | bundle（×2） | 待现场确认 |
+
+> 新增/修改时**以现场 `GET /usm/camera` 的返回体为准**：上表只证明这些键在前端代码里存在，不证明当前平台版本的必填项与取值域。
 
 ---
 
@@ -66,7 +76,18 @@
 | 图片任务 | `POST /vam/image/analyze/jobs/addAndRun`（**R2**：含 `/run`）、`POST .../run`、`POST .../stop` |
 | 任务配置 | `GET /vam/stream/job/combination/cfg`、`GET .../config/camera`、`GET .../config/algorithm` |
 
-**待现场确认的字段**：任务名、摄像头与算法的关联字段、ROI 结构、调度参数。
+字段级清单（来源：前端 bundle）：
+
+| 字段 | 类型 | 来源 | 置信度 |
+|---|---|---|---|
+| `camera_ids` | array<string> | bundle（×67） | 高 |
+| `algorithm_ids` | array<string> | bundle（×60） | 高 |
+| `roi` | object（多边形） | bundle（×536） | 高 |
+| `schedule` | object | bundle（×328） | 中 |
+| `stream_url` | string | bundle（×32） | 中 |
+| `job_name` / `jobName` | string | bundle（×11 / ×3） | 中 |
+
+> `roi` 与 `schedule` 的**内部结构**没有静态确证（只知道是对象），写入前必须现场读一次。
 
 ---
 
@@ -76,7 +97,17 @@
 - 已知算法侧配置：`GET /acm/algorithm/config`、`PUT /acm/algorithm/degree`
 - **阈值写入接口未在静态代码中定位**（前端可能走配置提交接口而非专用阈值接口）
 
-> 结论：**本类业务的"调整阈值"目前只有读接口可确证**。要写入，必须现场抓一次页面操作，拿到真实的 `method + path + body` 后再补进本节。在此之前，Skill 必须要求现场确认，不允许盲写。
+字段级清单（来源：前端 bundle）：
+
+| 字段 | 类型 | 来源 | 置信度 |
+|---|---|---|---|
+| `threshold` | number | bundle（×484） | 高 |
+| `iou` | number（0–1） | bundle（×1228） | 高 |
+| `degree` | number | bundle（×260）+ 接口 `PUT /acm/algorithm/degree` | 高 |
+| `confidence` | number（0–1） | bundle（×4） | 待现场确认 |
+
+> 结论：**字段名可确证，写入接口只有 `PUT /acm/algorithm/degree` 一条是明确的**（按算法维度调"度"）；`threshold`/`iou`/`confidence` 走哪个接口（配置提交？任务参数？）**仍未确证**。
+> 要写入，必须现场抓一次页面操作拿到真实的 `method + path + body`。在此之前，Skill 必须要求现场确认，不允许盲写。
 
 ---
 
