@@ -28,11 +28,27 @@ if str(ROOT) not in sys.path:
 
 #: 假二进制里带一个 token 字面量，供 verify_pack 的「token 只在二进制」分支通过。
 EDGE_TOKEN = "test-edge-token-4f8a2c"
-FAKE_BINARY = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
+
+
+def _release_version() -> str:
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    loaded = yaml.safe_load((root / "release.yaml").read_text(encoding="utf-8"))
+    return str(loaded["version"])
+
+
+_PACK_VERSION = _release_version()
+
+FAKE_BINARY = (
+    f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo {_PACK_VERSION}; exit 0; fi\nexit 0\n'
+)
 EDGE_FAKE_BINARY = (
     "#!/bin/sh\n# build token: "
     + EDGE_TOKEN
-    + '\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
+    + f'\nif [ "$1" = "--version" ]; then echo {_PACK_VERSION}; exit 0; fi\nexit 0\n'
 )
 PACK_NAMES = ("coglink-client", "coglink-edge", "coglink-center", "coglink-admin")
 
@@ -230,7 +246,7 @@ def test_verify_pack_names_whitelist_violation(
     assemble_module: ModuleType, verify_module: ModuleType, fake_binary: Path, tmp_path: Path
 ) -> None:
     _assemble_all(assemble_module, fake_binary, tmp_path)
-    rogue = tmp_path / "packs" / "coglink-edge-1.0.0-linux-x86_64" / "debug.log"
+    rogue = tmp_path / "packs" / f"coglink-edge-{_PACK_VERSION}-linux-x86_64" / "debug.log"
     rogue.write_text("not allowed\n", encoding="utf-8")
 
     report = verify_module.verify(tmp_path / "packs")

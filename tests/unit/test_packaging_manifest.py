@@ -41,7 +41,23 @@ REGISTERED_ERROR_CODES = {
     "E_EDGE_ENROLL_CONFLICT",
     "E_CLIENT_PERM",
 }
-FAKE_BINARY = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
+
+
+def _release_version() -> str:
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    loaded = yaml.safe_load((root / "release.yaml").read_text(encoding="utf-8"))
+    return str(loaded["version"])
+
+
+_PACK_VERSION = _release_version()
+
+FAKE_BINARY = (
+    f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo {_PACK_VERSION}; exit 0; fi\nexit 0\n'
+)
 
 
 def _load_build_module() -> ModuleType:
@@ -85,9 +101,9 @@ def test_assemble_writes_consistent_manifest_checksums_and_zip(
 
     assert install["schema"] == "coglink.pack/v1"
     assert install["kind"] == target
-    assert install["version"] == "1.0.0"
+    assert install["version"] == _PACK_VERSION
     assert manifest["pack"] == f"coglink-{target}"
-    assert manifest["version"] == "1.0.0"
+    assert manifest["version"] == _PACK_VERSION
     assert manifest["reproducible"] is False
     assert manifest["build"]["commit"]
 

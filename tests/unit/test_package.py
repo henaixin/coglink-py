@@ -5,9 +5,14 @@ from __future__ import annotations
 
 def test_package_importable() -> None:
     """包可导入并暴露版本号（`07` P0-01「可安装空包」）。"""
+    import tomllib
+    from pathlib import Path
+
     import coglink
 
-    assert coglink.__version__ == "1.0.0"
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    expected = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    assert coglink.__version__ == expected
 
 
 def test_subpackages_importable() -> None:

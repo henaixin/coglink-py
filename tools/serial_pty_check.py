@@ -40,7 +40,7 @@ def responder():
         if not chunk:
             break
         buf += chunk
-        if b"ping" in buf:
+        if b"ping\r" in buf:
             os.write(master, b"pong\r\n")
             buf = b""
 
@@ -58,7 +58,7 @@ def task():
             "op": "exec",
             "port": port,
             "baudrate": 115200,
-            "write": "ping\\r",
+            "write": "ping\r",
             "encoding": "text",
             "expect": "pong",
             "read_timeout_ms": 3000,
@@ -86,7 +86,13 @@ async def main():
     print("[result] rx_text =", repr(d.get("rx_text")))
     print("[result] rx_hex  =", d.get("rx_hex"))
     print("[result] bytes_written =", d.get("bytes_written"), "elapsed_ms =", d.get("elapsed_ms"))
-    return d.get("matched") is True and "pong" in (d.get("rx_text") or "")
+    if d.get("bytes_written") != 5:
+        print("[result] 警告：写出应为 5 字节（ping + CR），实际", d.get("bytes_written"))
+    return (
+        d.get("matched") is True
+        and "pong" in (d.get("rx_text") or "")
+        and d.get("bytes_written") == 5
+    )
 
 
 ok = asyncio.run(main())
