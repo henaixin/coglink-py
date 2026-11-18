@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from coglink.actions import confirmation
-from coglink.actions.crip_call import CallParams, build_client, login
+from coglink.actions.crip_call import UNVERIFIED_FIELDS, CallParams, build_client, login
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
 
@@ -92,6 +92,7 @@ class UploadParams:
     chunk_timeout_ms: int
     skip_existing: bool
     target: str
+    acknowledge_unverified: bool = False
     metadata: dict[str, object] = field(default_factory=dict)
 
 
@@ -204,6 +205,10 @@ def parse_upload_params(raw: dict[str, object]) -> UploadParams:
         raise UploadParamError(f"target 只允许 'edge' 或 'client'，收到 {target!r}")
 
     _declared_size(raw)
+    if local_path is not None and os.path.isfile(local_path):
+        actual = os.path.getsize(local_path)
+        if actual > MAX_PACKAGE_BYTES:
+            raise UploadParamError(f"包大小超过 4 GiB 上限：{actual} 字节")
 
     return UploadParams(
         base_url=_url(raw, "base_url"),
@@ -228,6 +233,7 @@ def parse_upload_params(raw: dict[str, object]) -> UploadParams:
         ),
         skip_existing=_bool_param(raw, "skip_existing", default=True),
         target=target,
+        acknowledge_unverified=_bool_param(raw, "acknowledge_unverified", default=False),
         metadata=_metadata(raw),
     )
 
@@ -609,6 +615,11 @@ def _impact(params: UploadParams, merge_result: dict[str, object]) -> list[str]:
     ]
 
 
+def _unverified_fields(params: UploadParams) -> list[str]:
+    """metadata 中命中 fields.md「待现场确认」的字段（P11-031）。"""
+    return sorted(key for key in params.metadata if key in UNVERIFIED_FIELDS)
+
+
 def _before_with_fallback(
     read: tuple[str | None, str], raw: dict[str, object]
 ) -> tuple[object, str]:
@@ -688,6 +699,7 @@ async def _plan(
                 "merge_result": merge_result,
                 "before": before,
                 "impact": _impact(params, merge_result),
+                "unverified_fields": _unverified_fields(params),
             },
             "confirm_token": confirm_token,
             "risk_level": "R2",
@@ -737,7 +749,7 @@ async def _commit(
                 "issued_at": _rfc3339(issued_at),
                 "used_at": _rfc3339(_now_ms()),
             },
-            "unverified_fields": [],
+            "unverified_fields": _unverified_fields(params),
             "risk_level": "R2",
         }
     )
@@ -754,6 +766,12 @@ async def upload_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
     raw = task.params
     if not params.save_path:
         return _invalid_params(task, "op=upload 必须提供 save_path")
+
+    unverified = _unverified_fields(params)
+    if unverified and not params.acknowledge_unverified:
+        return _invalid_params(
+            task, f"未验证字段需要 acknowledge_unverified=true：{', '.join(unverified)}"
+        )
 
     confirm_token = raw.get("confirm_token")
     if confirm_token is not None and (not isinstance(confirm_token, str) or not confirm_token):

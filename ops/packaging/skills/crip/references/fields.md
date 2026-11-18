@@ -25,15 +25,15 @@
 
 算法包上传的元数据映射，来自算法管理前端的 `fieldMap`（逆向确证）：
 
-| 平台字段 | 含义 | 来源 |
-|---|---|---|
-| `algorithm_id` | 平台内部 ID | merge 返回 |
-| `algorithm_uuid` | 包 UUID | merge 返回 |
-| `publish_uuid` | 发布记录 UUID | merge 返回 |
-| `name` | 包名 | merge 解析 |
-| `version` | 版本 | merge 解析 |
-| `arch` | 架构（如 `x86_64`） | merge 解析 |
-| `chip_platform` | 芯片平台 | merge 解析 |
+| 字段 | 类型 | 来源 | 置信度 |
+|---|---|---|---|
+| `algorithm_id` | string | merge 返回 | 高 |
+| `algorithm_uuid` | string | merge 返回 | 高 |
+| `publish_uuid` | string | merge 返回 | 高 |
+| `name` | string | merge 解析 | 高 |
+| `version` | string | merge 解析 | 高 |
+| `arch` | string | merge 解析 | 高 |
+| `chip_platform` | string | merge 解析 | 高 |
 
 `merge` 返回还包含 `bytes` / `chunks` / `md5` / `skipped` / `merge_status`（T2 摘要的统计来源）。
 

@@ -311,6 +311,12 @@ class TaskManager:
                 raise _invalid(
                     "task", "params.target", "upload 必须显式指定 target：edge 或 client"
                 )
+            for key in ("upload_path", "merge_path"):
+                value = params.get(key)
+                if not isinstance(value, str) or not value.strip():
+                    raise _invalid("task", f"params.{key}", f"upload 的 {key} 必填")
+                if not value.startswith("/") or value.startswith("//") or ".." in value:
+                    raise _invalid("task", f"params.{key}", f"{key} 必须是站内绝对路径")
             chunk_size_mb = params.get("chunk_size_mb")
             if chunk_size_mb is not None and (
                 not isinstance(chunk_size_mb, int)

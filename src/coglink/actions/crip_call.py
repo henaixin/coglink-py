@@ -48,26 +48,18 @@ _R2_MARKERS: Final[tuple[str, ...]] = (
     "/stop",
 )
 _RISK_ORDER: Final[dict[str, int]] = {"R0": 0, "R1": 1, "R2": 2}
-# W-0 的「对象类型 → 详情接口」映射表；未收录时读原值直接 GET 写入的 path。
-_DETAIL_PATHS: Final[dict[str, str]] = {
-    "/usm/camera/name": "/usm/camera/detail",
+# fields.md 第一节：写入接口 → (列表接口, 主键字段)；未收录的写路径不读原值。
+_WRITE_LIST_PATHS: Final[dict[str, tuple[str, str]]] = {
+    "/usm/camera/add": ("/usm/camera", "camera_id"),
+    "/usm/camera/change": ("/usm/camera", "camera_id"),
+    "/usm/camera/deletes": ("/usm/camera", "camera_id"),
+    "/vam/stream/job/run": ("/vam/stream/job/allocations/list", "job_id"),
+    "/vam/stream/jobs": ("/vam/stream/job/allocations/list", "job_id"),
+    "/am/algorithm/publish/action": ("/am/algorithm/installed/list", "algorithm_uuid"),
 }
 
-# 来自 fields.md 第五节：置信度为「待现场确认」的字段（示例项，现场核验后补齐）。
-UNVERIFIED_FIELDS: Final[frozenset[str]] = frozenset(
-    {
-        "camera.name",
-        "camera.ip",
-        "camera.port",
-        "camera.username",
-        "task.priority",
-        "task.timeout",
-        "task.retry",
-        "threshold.sensitivity",
-        "threshold.confidence",
-        "threshold.interval",
-    }
-)
+# fields.md 里标注「待现场确认」的字段名（P11-031）。
+UNVERIFIED_FIELDS: Final[frozenset[str]] = frozenset({"camera_type", "confidence"})
 # 写失败 details 中按关键字过滤的敏感键（不区分大小写），P11-004。
 _SECRET_KEYS: Final[frozenset[str]] = frozenset({"password", "token", "authorization"})
 # 平台 body errorCode → 协议码（§1.3「5xx 语义」）；未收录一律 E_INTERNAL。
@@ -460,15 +452,36 @@ async def call_api(client: httpx.AsyncClient, params: CallParams, token: str) ->
     }
 
 
-def _detail_path(path: str) -> str:
-    """Read-before endpoint; W-0 的映射表未收录时读写入 path 自身。"""
-    return _DETAIL_PATHS.get(path, path)
+def _read_target(path: str) -> tuple[str, str | None]:
+    """Write path → (list path, primary key); empty list path means no read."""
+    entry = _WRITE_LIST_PATHS.get(path)
+    if entry is None:
+        return "", None
+    return entry
+
+
+def _list_entries(payload: object) -> list[dict[str, object]]:
+    """Extract record rows from a list response, tolerating the usual wrappers."""
+    rows: object = payload if isinstance(payload, list) else None
+    if rows is None and isinstance(payload, dict):
+        for key in ("data", "items", "list", "rows", "records"):
+            candidate = payload.get(key)
+            if isinstance(candidate, list):
+                rows = candidate
+                break
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
 
 
 async def _read_value(
-    client: httpx.AsyncClient, params: CallParams, token: str, path: str
+    client: httpx.AsyncClient,
+    params: CallParams,
+    token: str,
+    path: str,
+    key: str | None = None,
 ) -> tuple[object, str]:
-    """GET one value for before/after; empty source when it is not readable."""
+    """GET before/after; for list paths, return the row matching the body key."""
     response, _ = await _request(
         client,
         params.base_url,
@@ -480,9 +493,18 @@ async def _read_value(
     if response.status_code >= 400:
         return None, ""
     try:
-        return response.json(), "api"
+        payload: object = response.json()
     except ValueError:
         return response.text, "api"
+    if key is None:
+        return payload, "api"
+    wanted = params.body.get(key)
+    if wanted is None:
+        return None, "api"
+    for row in _list_entries(payload):
+        if row.get(key) == wanted:
+            return row, "api"
+    return None, "api"
 
 
 def _verify(after: object, body: dict[str, object]) -> bool:
@@ -610,12 +632,12 @@ async def _write_r1(
     sink: ProgressSink,
 ) -> ResultMessage:
     """R1：一次调用内读原值 → 写 → 回读（§1.3）。"""
-    detail = _detail_path(params.path or "")
-    if (params.path or "") in _DETAIL_PATHS:
+    list_path, key = _read_target(params.path or "")
+    if list_path:
         await sink.report("reading-before", None)
-        before, before_source = await _read_value(client, params, token, detail)
+        before, before_source = await _read_value(client, params, token, list_path, key)
     else:
-        # 无详情接口：不读原值，采用调用方提供的 before（P11-034）。
+        # 无列表接口：不读原值，采用调用方提供的 before（P11-034）。
         before, before_source = _before_value(params, (None, ""))
     await sink.report("writing", None)
     outcome = await call_api(client, params, token)
@@ -623,7 +645,7 @@ async def _write_r1(
     if isinstance(status_value, int) and status_value >= 400:
         return _write_failure(task, params, token, outcome)
     await sink.report("reading-after", None)
-    after, _ = await _read_value(client, params, token, detail)
+    after, _ = await _read_value(client, params, token, list_path or (params.path or ""), key)
 
     data = _call_data(params, outcome)
     data.update(
@@ -769,11 +791,13 @@ async def _write_r2_plan(
     sink: ProgressSink,
 ) -> ResultMessage:
     """T1：读 before 后返回 plan + 自包含 token，绝不发出写请求。"""
-    await sink.report("reading-before", None)
-    before, _ = _before_value(
-        params,
-        await _read_value(client, params, token, _detail_path(params.path or "")),
-    )
+    list_path, key = _read_target(params.path or "")
+    before: object = None
+    before_source = ""
+    if list_path:
+        await sink.report("reading-before", None)
+        before, before_source = await _read_value(client, params, token, list_path, key)
+    before, _ = _before_value(params, (before, before_source))
     confirm_token = confirmation.issue(_params_core(params))
     data = _base_data(params.op)
     data.update(
@@ -784,6 +808,7 @@ async def _write_r2_plan(
                 "body": params.body,
                 "before": before,
                 "impact": _impact(params),
+                "unverified_fields": _unverified_fields(params),
             },
             "confirm_token": confirm_token,
             "risk_level": params.risk,
@@ -800,16 +825,20 @@ async def _write_r2(
     sink: ProgressSink,
 ) -> ResultMessage:
     """T2：重读 before → 写 → 回读，并回传 confirmation。"""
-    detail = _detail_path(params.path or "")
-    await sink.report("reading-before", None)
-    before, before_source = _before_value(params, await _read_value(client, params, token, detail))
+    list_path, key = _read_target(params.path or "")
+    before: object = None
+    before_source = ""
+    if list_path:
+        await sink.report("reading-before", None)
+        before, before_source = await _read_value(client, params, token, list_path, key)
+    before, before_source = _before_value(params, (before, before_source))
     await sink.report("writing", None)
     outcome = await call_api(client, params, token)
     status_value = outcome["status"]
     if isinstance(status_value, int) and status_value >= 400:
         return _write_failure(task, params, token, outcome)
     await sink.report("reading-after", None)
-    after, _ = await _read_value(client, params, token, detail)
+    after, _ = await _read_value(client, params, token, list_path or (params.path or ""), key)
 
     confirm_token = params.confirm_token or ""
     issued_at = confirmation.issued_at_ms(confirm_token) or _now_ms()

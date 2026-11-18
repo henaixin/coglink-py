@@ -256,6 +256,8 @@ def test_crip_fields_dict() -> None:
         assert any(topic in heading for heading in headings), topic
     assert "接口映射表" in text
     assert "置信度" in text
+    assert "| 字段 | 类型 | 来源 | 置信度 |" in text
+    assert "| `chip_platform` | string | merge 解析 | 高 |" in text
 
 
 def test_crip_low_confidence_guard() -> None:

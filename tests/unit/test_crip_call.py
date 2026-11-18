@@ -427,7 +427,7 @@ def test_token_prefix_is_preserved_in_authorization() -> None:
 
 
 def _write_params(**overrides: object) -> dict[str, object]:
-    params = _call_params(method="PUT", path="/usm/camera/name", target="client")
+    params = _call_params(method="PUT", path="/usm/camera/change", target="client")
     params.update(overrides)
     return params
 
@@ -543,7 +543,12 @@ def test_r1_reads_before_and_after(monkeypatch) -> None:
 
     _, public_key = _new_keypair()
     calls: list[str] = []
-    reads = iter([{"name": "old-name"}, {"name": "cam-01"}])
+    reads = iter(
+        [
+            [{"camera_id": "cam-1", "name": "old-name"}],
+            [{"camera_id": "cam-1", "name": "cam-01"}],
+        ]
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -558,7 +563,7 @@ def test_r1_reads_before_and_after(monkeypatch) -> None:
 
     result = _run_action(
         monkeypatch,
-        _write_params(body={"name": "cam-01"}, confirmed=True),
+        _write_params(body={"camera_id": "cam-1", "name": "cam-01"}, confirmed=True),
         handler,
     )
 
@@ -567,8 +572,8 @@ def test_r1_reads_before_and_after(monkeypatch) -> None:
     data = result.data
     assert data is not None
     assert data["risk_level"] == "R1"
-    assert data["before"] == {"name": "old-name"}
-    assert data["after"] == {"name": "cam-01"}
+    assert data["before"] == {"camera_id": "cam-1", "name": "old-name"}
+    assert data["after"] == {"camera_id": "cam-1", "name": "cam-01"}
     assert data["verified"] is True
     assert data["before_source"] == "api"
 
@@ -607,12 +612,26 @@ def test_center_validation_allows_write_methods() -> None:
             "password": "p",
             "target": "client",
             "local_path": "/tmp/x.bin",
+            "upload_path": "/am/algorithm/large_file_upload",
+            "merge_path": "/am/algorithm/large_file_merge",
             "chunk_size_mb": 32,
             "chunk_timeout_ms": 120000,
         }
     )
     with pytest.raises(CogLinkError):
         validator({**base, "method": "PUT"})  # 缺 target 必须拒绝
+    with pytest.raises(CogLinkError):
+        validator(
+            {
+                "op": "upload",
+                "base_url": "https://example.com",
+                "username": "u",
+                "password": "p",
+                "target": "client",
+                "local_path": "/tmp/x.bin",
+                "merge_path": "/am/algorithm/large_file_merge",
+            }
+        )  # 缺 upload_path 必须拒绝
 
 
 # --- P6 第2批: 5xx 映射 / 敏感字段 / 未验证字段 -------------------------------
@@ -693,7 +712,7 @@ def test_write_error_details_scrubbed(monkeypatch) -> None:
 
 
 def test_unverified_field_guard(monkeypatch) -> None:
-    """P11-031: 未验证字段需 acknowledge_unverified=true，并在结果中列出。"""
+    """P11-031: R1 结果与 R2 plan 都要回传未验证字段，缺确认一律拦截。"""
     import httpx
 
     from coglink.actions import crip_call
@@ -701,7 +720,10 @@ def test_unverified_field_guard(monkeypatch) -> None:
     from coglink.protocol.ws import TaskOutcome
 
     _, public_key = _new_keypair()
-    field = sorted(crip_call.UNVERIFIED_FIELDS)[0]
+    field = "camera_type"
+    # 字段名按 fields.md 的「待现场确认」项固定，不从常量自身取值。
+    assert field in crip_call.UNVERIFIED_FIELDS
+    assert "confidence" in crip_call.UNVERIFIED_FIELDS
 
     blocked = _run_action(
         monkeypatch,
@@ -720,7 +742,7 @@ def test_unverified_field_guard(monkeypatch) -> None:
         if path.endswith("/um/user/login"):
             return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
         if request.method == "GET":
-            return httpx.Response(200, json={field: "v"})
+            return httpx.Response(200, json=[{field: "v"}])
         return httpx.Response(200, json={})
 
     allowed = _run_action(
@@ -731,6 +753,19 @@ def test_unverified_field_guard(monkeypatch) -> None:
     assert allowed.outcome is TaskOutcome.SUCCEEDED
     assert allowed.data is not None
     assert allowed.data["unverified_fields"] == [field]
+
+    r2_params = _call_params(
+        method="PUT", path="/am/algorithm/package", target="client", body={field: "v"}
+    )
+    r2_blocked = _run_action(monkeypatch, r2_params, handler)
+    assert r2_blocked.outcome is TaskOutcome.FAILED
+    assert r2_blocked.error is not None
+    assert r2_blocked.error.code == ErrorCode.E_INVALID_PARAMS
+
+    r2_plan = _run_action(monkeypatch, {**r2_params, "acknowledge_unverified": True}, handler)
+    assert r2_plan.outcome is TaskOutcome.SUCCEEDED
+    assert r2_plan.data is not None
+    assert r2_plan.data["plan"]["unverified_fields"] == [field]
 
 
 # --- P6 第3批: 日志脱敏 / 写请求不重试 ----------------------------------------
@@ -766,6 +801,7 @@ def test_write_logs_no_plaintext_values(monkeypatch, caplog) -> None:
 
     assert result.outcome is TaskOutcome.SUCCEEDED
     assert password not in caplog.text
+    assert "userToken=TK" not in caplog.text
 
 
 def test_write_no_auto_retry(monkeypatch) -> None:
@@ -800,3 +836,52 @@ def test_write_no_auto_retry(monkeypatch) -> None:
     assert result.error is not None
     assert result.error.code is ErrorCode.E_TASK_UNKNOWN
     assert result.error.retryable is False
+
+
+def test_upload_unverified_field_guard() -> None:
+    """P11-031: op=upload 也解析 acknowledge_unverified，命中未验证字段即拦截。"""
+    import asyncio
+
+    from coglink.actions import crip_upload
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    params: dict[str, object] = {
+        "op": "upload",
+        "base_url": "https://example.com",
+        "username": "u",
+        "password": "p",
+        "local_path": "/tmp/coglink-upload.bin",
+        "upload_path": "/am/algorithm/large_file_upload",
+        "merge_path": "/am/algorithm/large_file_merge",
+        "save_path": "/am/algorithm/publish/action",
+        "target": "client",
+        "metadata": {"camera_type": 1},
+    }
+    result = asyncio.run(crip_upload.upload_action(_task(params), _sink()))
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_INVALID_PARAMS
+    assert "未验证字段" in result.error.message
+
+
+def test_upload_rejects_oversized_local_file(tmp_path) -> None:
+    """P11-030: local_path 实际文件 > 4 GiB 时参数层直接拒绝。"""
+    import pytest
+
+    from coglink.actions import crip_upload
+
+    path = tmp_path / "big.bin"
+    with open(path, "wb") as handle:
+        handle.truncate(crip_upload.MAX_PACKAGE_BYTES + 1)
+    params: dict[str, object] = {
+        "base_url": "https://example.com",
+        "username": "u",
+        "password": "p",
+        "local_path": str(path),
+        "upload_path": "/am/algorithm/large_file_upload",
+        "merge_path": "/am/algorithm/large_file_merge",
+        "target": "client",
+    }
+    with pytest.raises(crip_upload.UploadParamError):
+        crip_upload.parse_upload_params(params)

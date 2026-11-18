@@ -64,9 +64,9 @@ def _r2_params(**overrides: object) -> dict[str, object]:
         "username": "operator",
         "password": "s3cret",
         "method": "PUT",
-        "path": "/am/algorithm/package",
+        "path": "/am/algorithm/publish/action",
         "target": "client",
-        "body": {"version": "2.0"},
+        "body": {"algorithm_uuid": "alg-1", "version": "2.0"},
     }
     params.update(overrides)
     return params
@@ -75,8 +75,8 @@ def _r2_params(**overrides: object) -> dict[str, object]:
 def _core(**overrides: object) -> dict[str, object]:
     core: dict[str, object] = {
         "method": "PUT",
-        "path": "/am/algorithm/package",
-        "body": {"version": "2.0"},
+        "path": "/am/algorithm/publish/action",
+        "body": {"algorithm_uuid": "alg-1", "version": "2.0"},
         "risk": "R2",
         "target": "client",
     }
@@ -92,7 +92,15 @@ def _handler(read_values: list[object], seen: list[tuple[str, str]]):
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append((request.method, request.url.path))
         if request.method == "GET":
-            return httpx.Response(200, json=next(values))
+            value = next(values)
+            if isinstance(value, dict):
+                # 列表读取按主键匹配；把测试数据补成一行列表。
+                if request.url.path == "/usm/camera":
+                    value = {"camera_id": "cam-1", **value}
+                else:
+                    value = {"algorithm_uuid": "alg-1", **value}
+                return httpx.Response(200, json=[value])
+            return httpx.Response(200, json=value)
         return httpx.Response(200, json={"ok": True})
 
     return handler
@@ -154,8 +162,8 @@ def test_r2_executes_with_valid_token(monkeypatch) -> None:
     data = second.data
     assert data is not None
     assert data["risk_level"] == "R2"
-    assert data["before"] == {"version": "1.0"}
-    assert data["after"] == {"version": "2.0"}
+    assert data["before"] == {"algorithm_uuid": "alg-1", "version": "1.0"}
+    assert data["after"] == {"algorithm_uuid": "alg-1", "version": "2.0"}
     assert data["verified"] is True
     assert data["before_source"] == "api"
     assert [method for method, _ in seen] == ["GET", "PUT", "GET"]
@@ -176,9 +184,10 @@ def test_plan_contents(monkeypatch) -> None:
     plan = data["plan"]
     assert {"method", "path", "body", "before", "impact"} <= set(plan)
     assert plan["method"] == "PUT"
-    assert plan["path"] == "/am/algorithm/package"
-    assert plan["body"] == {"version": "2.0"}
-    assert plan["before"] == {"version": "1.0"}
+    assert plan["path"] == "/am/algorithm/publish/action"
+    assert plan["body"] == {"algorithm_uuid": "alg-1", "version": "2.0"}
+    assert plan["before"] == {"algorithm_uuid": "alg-1", "version": "1.0"}
+    assert plan["unverified_fields"] == []
     assert isinstance(plan["impact"], list) and plan["impact"]
     assert all(isinstance(item, str) and item for item in plan["impact"])
 
@@ -247,8 +256,8 @@ def test_before_drift_not_blocking(monkeypatch) -> None:
 
     assert result.outcome is TaskOutcome.SUCCEEDED
     assert result.data is not None
-    assert result.data["before"] == {"version": "1.1"}
-    assert result.data["before"] != {"version": "1.0"}
+    assert result.data["before"] == {"algorithm_uuid": "alg-1", "version": "1.1"}
+    assert result.data["before"] != {"algorithm_uuid": "alg-1", "version": "1.0"}
 
 
 def test_token_binds_params_only(monkeypatch) -> None:
@@ -330,9 +339,9 @@ def _r1_params(**overrides: object) -> dict[str, object]:
         "username": "operator",
         "password": "s3cret",
         "method": "PUT",
-        "path": "/usm/camera/name",
+        "path": "/usm/camera/change",
         "target": "client",
-        "body": {"name": "cam-01"},
+        "body": {"camera_id": "cam-1", "name": "cam-01"},
         "confirmed": True,
     }
     params.update(overrides)
@@ -347,13 +356,21 @@ def test_verified_false_no_rollback(monkeypatch) -> None:
     result = _run(
         monkeypatch,
         _r1_params(),
-        _handler([{"name": "old-name"}, {"name": "still-old"}], seen),
+        _handler(
+            [
+                [{"camera_id": "cam-1", "name": "old-name"}],
+                [{"camera_id": "cam-1", "name": "still-old"}],
+            ],
+            seen,
+        ),
     )
 
     assert result.outcome is TaskOutcome.SUCCEEDED
     assert result.data is not None
     assert result.data["verified"] is False
-    assert result.data["after"] == {"name": "still-old"}
+    assert result.data["before"] == {"camera_id": "cam-1", "name": "old-name"}
+    assert result.data["after"] == {"camera_id": "cam-1", "name": "still-old"}
+    assert result.data["before"] != result.data["after"]
     assert [method for method, _ in seen].count("PUT") == 1
 
 
@@ -388,15 +405,22 @@ def test_before_from_api(monkeypatch) -> None:
     result = _run(
         monkeypatch,
         _r1_params(),
-        _handler([{"name": "old-name"}, {"name": "cam-01"}], seen),
+        _handler(
+            [
+                [{"camera_id": "cam-1", "name": "old-name"}],
+                [{"camera_id": "cam-1", "name": "cam-01"}],
+            ],
+            seen,
+        ),
     )
 
     assert result.outcome is TaskOutcome.SUCCEEDED
     assert result.data is not None
     assert result.data["before_source"] == "api"
-    assert result.data["before"] == {"name": "old-name"}
+    assert result.data["before"] == {"camera_id": "cam-1", "name": "old-name"}
     assert [method for method, _ in seen] == ["GET", "PUT", "GET"]
-    assert seen[0][1] == "/usm/camera/detail"
+    assert seen[0][1] == "/usm/camera"
+    assert seen[0][0] == "GET"
 
 
 def test_risk_upgrade_takes_effect(monkeypatch) -> None:
