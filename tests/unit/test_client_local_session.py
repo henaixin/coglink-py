@@ -724,20 +724,39 @@ def test_serial_allow_from_executor(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     writer = SingleWriter(database, name="client-serial-allow-test")
     runtime = ClientRuntime(config, socket=None, writer=writer)
 
-    async def _scenario() -> dict[str, object]:
+    async def _call(args: dict[str, object]) -> dict[str, object]:
+        return await runtime.tools.ljb_call(action="serial_exec", args=args)
+
+    async def _scenario() -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
         await writer.start()
         try:
             await runtime.start()
             await runtime.tools.ljb_connect("local")
-            return await runtime.tools.ljb_call(
-                action="serial_exec",
-                args={"op": "exec", "port": "/dev/ttyUSB0", "target": "client"},
+            # ① 白名单外的端口 → 拒，且没打开
+            denied = await _call({"op": "exec", "port": "/dev/ttyUSB0", "target": "client"})
+            # ② 任务入参自带 allow 也不能绕过执行端配置
+            bypass = await _call(
+                {
+                    "op": "exec",
+                    "port": "/dev/ttyUSB0",
+                    "target": "client",
+                    "allow": ["/dev/ttyUSB*"],
+                }
             )
+            # ③ 白名单内的端口 → 放行（不打开、只到解析层即返回 succeeded 或后续错误）
+            allowed = await _call({"op": "list", "target": "client", "allow": ["/dev/ttyUSB*"]})
+            return denied, bypass, allowed
         finally:
             await runtime.close()
             await writer.close()
 
-    result = asyncio.run(_scenario())
+    denied, bypass, allowed = asyncio.run(_scenario())
 
-    assert "E_INVALID_PARAMS" in str(result)
+    # ① 执行端白名单（/dev/ttyS*）不含 /dev/ttyUSB0 → 拒
+    assert "E_INVALID_PARAMS" in str(denied)
+    # ② 入参 allow 不生效 → 同样拒
+    assert "E_INVALID_PARAMS" in str(bypass)
+    # ③ 执行端配置生效：list 只枚举，返回 succeeded
+    assert "succeeded" in str(allowed) or "SUCCEEDED" in str(allowed)
+    # 三次调用都没有真正打开端口
     assert opened == []
