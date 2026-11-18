@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -49,6 +50,34 @@ _R2_MARKERS: Final[tuple[str, ...]] = (
 _RISK_ORDER: Final[dict[str, int]] = {"R0": 0, "R1": 1, "R2": 2}
 # W-0 的「对象类型 → 详情接口」映射表；未收录时读原值直接 GET 写入的 path。
 _DETAIL_PATHS: Final[dict[str, str]] = {}
+
+# 来自 fields.md 第五节：置信度为「待现场确认」的字段（示例项，现场核验后补齐）。
+UNVERIFIED_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "camera.name",
+        "camera.ip",
+        "camera.port",
+        "camera.username",
+        "task.priority",
+        "task.timeout",
+        "task.retry",
+        "threshold.sensitivity",
+        "threshold.confidence",
+        "threshold.interval",
+    }
+)
+# 写失败 details 中按关键字过滤的敏感键（不区分大小写），P11-004。
+_SECRET_KEYS: Final[frozenset[str]] = frozenset({"password", "token", "authorization"})
+# 平台 body errorCode → 协议码（§1.3「5xx 语义」）；未收录一律 E_INTERNAL。
+_BODY_CODE_MAP: Final[dict[int, ErrorCode]] = {
+    40001: ErrorCode.E_INVALID_PARAMS,
+    40101: ErrorCode.E_AUTH_UNAUTHORIZED,
+    40301: ErrorCode.E_AUTH_FORBIDDEN,
+    40401: ErrorCode.E_NOT_FOUND,
+    40901: ErrorCode.E_CONFLICT,
+    42901: ErrorCode.E_RATE_LIMITED,
+    50001: ErrorCode.E_INTERNAL,
+}
 
 
 def classify_risk(method: str, path: str) -> str:
@@ -93,6 +122,7 @@ class CallParams:
     confirmed: bool = False
     confirm_token: str | None = None
     before: object | None = None
+    acknowledge_unverified: bool = False
 
 
 def _text(params: dict[str, object], name: str) -> str:
@@ -196,6 +226,15 @@ def _expose_token(params: dict[str, object]) -> bool:
     return value
 
 
+def _acknowledge_unverified(params: dict[str, object]) -> bool:
+    value = params.get("acknowledge_unverified")
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise ParamError(f"acknowledge_unverified 必须是 bool，收到 {type(value).__name__}")
+    return value
+
+
 def _body(params: dict[str, object]) -> dict[str, object]:
     value = params.get("body")
     if value is None:
@@ -256,6 +295,7 @@ def parse_params(params: dict[str, object]) -> CallParams:
     risk = "R0"
     confirmed = False
     confirm_token: str | None = None
+    acknowledge_unverified = False
     target = _target(params)
     if op == "call":
         method = _method(params)
@@ -266,6 +306,7 @@ def parse_params(params: dict[str, object]) -> CallParams:
         risk = _risk(params, method, path)
         confirmed = _confirmed(params)
         confirm_token = _confirm_token(params)
+        acknowledge_unverified = _acknowledge_unverified(params)
         if risk == "R1" and not confirmed:
             raise ParamError("R1 需要确认：写操作必须显式带 confirmed=true")
 
@@ -285,6 +326,7 @@ def parse_params(params: dict[str, object]) -> CallParams:
         confirmed=confirmed,
         confirm_token=confirm_token,
         before=_before(params),
+        acknowledge_unverified=acknowledge_unverified,
     )
 
 
@@ -565,6 +607,9 @@ async def _write_r1(
     before, before_source = await _read_value(client, params, token, detail)
     await sink.report("writing", None)
     outcome = await call_api(client, params, token)
+    status_value = outcome["status"]
+    if isinstance(status_value, int) and status_value >= 400:
+        return _write_failure(task, params, token, outcome)
     await sink.report("reading-after", None)
     after, _ = await _read_value(client, params, token, detail)
 
@@ -575,6 +620,7 @@ async def _write_r1(
             "after": after,
             "verified": _verify(after, params.body),
             "before_source": before_source,
+            "unverified_fields": _unverified_fields(params),
         }
     )
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
@@ -597,6 +643,85 @@ def _params_core(params: CallParams) -> dict[str, object]:
         "risk": params.risk,
         "target": params.target,
     }
+
+
+def _json_payload(text: object) -> object:
+    """Parse a response body, returning ``None`` when it is not JSON."""
+    if not isinstance(text, str):
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def _body_error_code(payload: object) -> int | None:
+    """Read ``errorCode`` from the body top level or ``data.errorCode``."""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("errorCode")
+    if raw is None:
+        data = payload.get("data")
+        if isinstance(data, dict):
+            raw = data.get("errorCode")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
+def _scrub_details(details: dict[str, object], secrets: tuple[str, ...]) -> dict[str, object]:
+    """Drop secret keys, then redact wholesale if a secret value still leaks."""
+
+    def strip(value: object) -> object:
+        if isinstance(value, dict):
+            return {
+                str(key): strip(item)
+                for key, item in value.items()
+                if not (isinstance(key, str) and key.lower() in _SECRET_KEYS)
+            }
+        if isinstance(value, list):
+            return [strip(item) for item in value]
+        return value
+
+    cleaned = strip(details)
+    assert isinstance(cleaned, dict)
+    if any(secret and secret in repr(cleaned) for secret in secrets):
+        return {"redacted": True}
+    return cleaned
+
+
+def _write_failure(
+    task: TaskMessage, params: CallParams, token: str, outcome: dict[str, object]
+) -> ResultMessage:
+    """Map a failed write by body ``errorCode``; never E_TASK_FAILED on 5xx alone."""
+    status_raw = outcome["status"]
+    status = status_raw if isinstance(status_raw, int) else 0
+    raw_code = _body_error_code(_json_payload(outcome.get("body")))
+    code = (
+        ErrorCode.E_INTERNAL
+        if raw_code is None
+        else _BODY_CODE_MAP.get(raw_code, ErrorCode.E_INTERNAL)
+    )
+    details: dict[str, object] = {"status": status, "body": outcome.get("body", "")}
+    if raw_code is not None:
+        details["error_code"] = raw_code
+    details = _scrub_details(details, (params.password, token, f"Bearer {token}"))
+    return _result(
+        task,
+        TaskOutcome.FAILED,
+        error=ErrorObject(
+            code=code,
+            message=f"crip_call 写请求失败（HTTP {status}）",
+            retryable=False,
+            source=ErrorSource.EDGE_AGENT,
+            request_id=task.request_id,
+            details=details,
+        ),
+    )
+
+
+def _unverified_fields(params: CallParams) -> list[str]:
+    return sorted(key for key in params.body if key in UNVERIFIED_FIELDS)
 
 
 def _rfc3339(epoch_ms: int) -> str:
@@ -668,6 +793,9 @@ async def _write_r2(
     before, before_source = _before_value(params, await _read_value(client, params, token, detail))
     await sink.report("writing", None)
     outcome = await call_api(client, params, token)
+    status_value = outcome["status"]
+    if isinstance(status_value, int) and status_value >= 400:
+        return _write_failure(task, params, token, outcome)
     await sink.report("reading-after", None)
     after, _ = await _read_value(client, params, token, detail)
 
@@ -685,7 +813,7 @@ async def _write_r2(
                 "issued_at": _rfc3339(issued_at),
                 "used_at": _rfc3339(_now_ms()),
             },
-            "unverified_fields": [],
+            "unverified_fields": _unverified_fields(params),
         }
     )
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
@@ -705,6 +833,17 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
             task,
             TaskOutcome.FAILED,
             error=_invalid_params_error(task.request_id, str(exc)),
+        )
+
+    unverified = _unverified_fields(params)
+    if params.method not in (None, "GET") and unverified and not params.acknowledge_unverified:
+        return _result(
+            task,
+            TaskOutcome.FAILED,
+            error=_invalid_params_error(
+                task.request_id,
+                f"未验证字段需要 acknowledge_unverified=true：{', '.join(unverified)}",
+            ),
         )
 
     # T2：先验 token（签名 → 参数 → 过期 → 重放），任何失败都不发请求。

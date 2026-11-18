@@ -613,3 +613,121 @@ def test_center_validation_allows_write_methods() -> None:
     )
     with pytest.raises(CogLinkError):
         validator({**base, "method": "PUT"})  # 缺 target 必须拒绝
+
+
+# --- P6 第2批: 5xx 映射 / 敏感字段 / 未验证字段 -------------------------------
+
+
+def _write_5xx_handler(public_key: str, status: int, payload: dict[str, object]) -> object:
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
+        if request.method == "GET":
+            return httpx.Response(200, json={"name": "old-name"})
+        return httpx.Response(status, json=payload)
+
+    return handler
+
+
+def test_write_5xx_uses_body_code(monkeypatch) -> None:
+    """P11-003 ①: 5xx 写失败按 body errorCode 映射，不直接判 E_TASK_FAILED。"""
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    result = _run_action(
+        monkeypatch,
+        _write_params(body={"name": "cam-01"}, confirmed=True),
+        _write_5xx_handler(public_key, 500, {"errorCode": 40301}),
+    )
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code != ErrorCode.E_TASK_FAILED
+    assert result.error.details["error_code"] == 40301
+    assert result.error.details["status"] == 500
+
+
+def test_unknown_body_code_maps_to_internal(monkeypatch) -> None:
+    """P11-003 ②: 未知 errorCode -> E_INTERNAL，但保留原值与 status。"""
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    result = _run_action(
+        monkeypatch,
+        _write_params(body={"name": "cam-01"}, confirmed=True),
+        _write_5xx_handler(public_key, 500, {"errorCode": 99999}),
+    )
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_INTERNAL
+    assert result.error.details["error_code"] == 99999
+    assert result.error.details["status"] == 500
+
+
+def test_write_error_details_scrubbed(monkeypatch) -> None:
+    """P11-004: 写失败 details 不得泄漏 password / authorization 值。"""
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    result = _run_action(
+        monkeypatch,
+        _write_params(body={"name": "cam-01"}, confirmed=True),
+        _write_5xx_handler(
+            public_key, 500, {"errorCode": 50001, "echo": "s3cret", "auth": "Bearer userToken=TK"}
+        ),
+    )
+
+    assert result.outcome is TaskOutcome.FAILED
+    rendered = repr(result.error.details if result.error else None)
+    assert "s3cret" not in rendered
+    assert "userToken=TK" not in rendered
+    assert "Bearer" not in rendered
+
+
+def test_unverified_field_guard(monkeypatch) -> None:
+    """P11-031: 未验证字段需 acknowledge_unverified=true，并在结果中列出。"""
+    import httpx
+
+    from coglink.actions import crip_call
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    field = sorted(crip_call.UNVERIFIED_FIELDS)[0]
+
+    blocked = _run_action(
+        monkeypatch,
+        _write_params(body={field: "v"}, confirmed=True),
+        _write_5xx_handler(public_key, 200, {}),
+    )
+    assert blocked.outcome is TaskOutcome.FAILED
+    assert blocked.error is not None
+    assert blocked.error.code == ErrorCode.E_INVALID_PARAMS
+    assert "未验证字段" in blocked.error.message
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
+        if request.method == "GET":
+            return httpx.Response(200, json={field: "v"})
+        return httpx.Response(200, json={})
+
+    allowed = _run_action(
+        monkeypatch,
+        _write_params(body={field: "v"}, confirmed=True, acknowledge_unverified=True),
+        handler,
+    )
+    assert allowed.outcome is TaskOutcome.SUCCEEDED
+    assert allowed.data is not None
+    assert allowed.data["unverified_fields"] == [field]
