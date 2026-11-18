@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -337,6 +338,85 @@ async def test_expect_timeout_not_failure(monkeypatch: pytest.MonkeyPatch) -> No
     assert result.data is not None
     assert result.data["matched"] is False
     assert result.data["rx_hex"] == ""
+    # 静默设备也必须读满 read_timeout_ms（MF-2）：以前 50ms 就返回。
+    assert result.data["elapsed_ms"] >= MIN_TIMEOUT_MS - 20
+
+
+class _DelayedSerialPort:
+    """模拟真机：`read()` 阻塞一个切片；`reply_after_s` 之前一律返回空。"""
+
+    _SLICE = 0.05
+
+    def __init__(self, payload: bytes, reply_after_s: float) -> None:
+        self._payload = payload
+        self._reply_after = reply_after_s
+        self._started: float | None = None
+        self._pos = 0
+        self.closed = 0
+
+    def _ready(self) -> bool:
+        if self._started is None:
+            return False
+        return time.monotonic() - self._started >= self._reply_after
+
+    @property
+    def in_waiting(self) -> int:
+        return len(self._payload) - self._pos if self._ready() else 0
+
+    def read(self, size: int) -> bytes:
+        if self._started is None:
+            self._started = time.monotonic()
+        time.sleep(self._SLICE)
+        if not self._ready():
+            return b""
+        chunk = self._payload[self._pos : self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+    def write(self, data: bytes) -> int:
+        return len(data)
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+class _DelayedSerialModule:
+    tools = SimpleNamespace(list_ports=SimpleNamespace(comports=lambda: []))
+
+    def __init__(self, port: _DelayedSerialPort) -> None:
+        self._port = port
+        self.created: list[_DelayedSerialPort] = []
+
+    def Serial(self, **kwargs: object) -> _DelayedSerialPort:  # noqa: N802 - 对齐 pyserial
+        del kwargs
+        self.created.append(self._port)
+        return self._port
+
+
+async def test_expect_late_reply_matches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MF-2：设备 200ms 后才回包，`read_timeout_ms=1000` 仍要命中。"""
+    fake = _DelayedSerialModule(_DelayedSerialPort(b"pong", reply_after_s=0.2))
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: fake)
+
+    result = await _run(_exec_params(expect="pong", read_timeout_ms=1000), fake)
+
+    assert result.data is not None
+    assert result.data["matched"] is True
+    assert result.data["rx_hex"] == "70 6f 6e 67"
+    assert result.data["elapsed_ms"] < 1000
+
+
+async def test_silent_device_waits_full_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MF-2 / P12-011：静默设备必须等满 `read_timeout_ms`，不能提前 break。"""
+    fake = _DelayedSerialModule(_DelayedSerialPort(b"", reply_after_s=60.0))
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: fake)
+
+    result = await _run(_exec_params(expect="pong", read_timeout_ms=1000), fake)
+
+    assert result.data is not None
+    assert result.data["matched"] is False
+    assert result.data["rx_hex"] == ""
+    assert result.data["elapsed_ms"] >= 800
 
 
 async def test_read_truncated(monkeypatch: pytest.MonkeyPatch) -> None:

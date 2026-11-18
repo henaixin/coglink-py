@@ -32,7 +32,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 import ssl
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
@@ -137,7 +136,10 @@ class ClientRuntime:
         self.tools = LjbTools(
             connect_executor=self._connect_over_ws,
             executor=self._call_over_ws,
-            local_registry=build_registry(serial_allow=_serial_allow_from_env()),
+            local_registry=build_registry(
+                serial_allow=config.serial.allow,
+                serial_max_read=config.serial.max_read_bytes,
+            ),
         )
         #: `kb_*` 与 `ljb_*` 共用同一个 MCP server，但**不共用连接**：这里只装本地
         #: 工作区与状态目录，工具本身没有任何 WS/HTTP 出口（`specs/R3-P3.md` 注 6）。
@@ -490,12 +492,6 @@ async def _close_quietly(socket: ClosableFrameSocket | None) -> None:
         await socket.aclose()
     except Exception:  # noqa: BLE001 - 关不掉的连接不值得让重连/退出失败
         logger.warning("关闭控制端连接失败（忽略）")
-
-
-def _serial_allow_from_env() -> list[str]:
-    """本机串口白名单：`COGLINK__SERIAL__ALLOW` 逗号分隔；读不到即空列表（默认拒绝）。"""
-    raw = os.environ.get("COGLINK__SERIAL__ALLOW", "")
-    return [item.strip() for item in raw.split(",") if item.strip()]
 
 
 def _positive_int(value: object, fallback: int) -> int:

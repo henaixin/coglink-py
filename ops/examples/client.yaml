@@ -33,6 +33,12 @@ tasks:
   deadline_ms: 1800000
   stale_ttl_ms: 65000
 
+serial:
+  # 本机串口白名单（`12` §1.4）：逐条列绝对路径 / COM；空列表 = 默认拒绝。
+  # 不要写 "*"：它不是放行，而是配置错误，启动即被拒。
+  allow: []
+  max_read_bytes: 65536
+
 logging:
   level: "info"
   file: "~/.local/state/coglink/logs/client.log"

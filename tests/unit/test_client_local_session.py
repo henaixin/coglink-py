@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import fields
+from pathlib import Path
 
 import pytest
 
@@ -594,12 +595,15 @@ def test_write_edge_without_session_fails() -> None:
     assert result.get("outcome") != "succeeded"
 
 
-def test_serial_runs_on_local(monkeypatch: pytest.MonkeyPatch) -> None:
-    """P12-020：本机会话 + target=client 经本地注册表执行 serial_exec。"""
+def test_serial_runs_on_local(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """P12-020 / MF-1：本机会话 + target=client，白名单取自 ClientConfig。"""
     from types import SimpleNamespace
 
     from coglink.actions import serial_exec
-    from coglink.edge.__main__ import build_registry
+    from coglink.client.runtime import ClientRuntime
+    from coglink.client.tasks import LocalTaskStore
+    from coglink.common.config import ClientConfig
+    from coglink.common.db import SingleWriter
 
     class FakePort:
         def __init__(self) -> None:
@@ -628,16 +632,46 @@ def test_serial_runs_on_local(monkeypatch: pytest.MonkeyPatch) -> None:
         def Serial(**kwargs: object) -> FakePort:
             return FakePort()
 
-    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: FakeSerialModule)
-    registry = build_registry(serial_allow=["/dev/ttyUSB*"], serial_max_read=1024)
-    tools = LjbTools(local_registry=registry)
-    asyncio.run(tools.ljb_connect("local"))
-    result = asyncio.run(
-        tools.ljb_call(
-            action="serial_exec",
-            args={"op": "exec", "port": "/dev/ttyUSB0", "target": "client"},
-        )
+    config = ClientConfig.model_validate(
+        {
+            "version": 1,
+            "client": {"id": "client-serial", "name": "serial"},
+            "center": {
+                "ws_url": "ws://127.0.0.1:1/ws/v1/client",
+                "api_url": "http://127.0.0.1:1/api/v1",
+            },
+            "credentials": {"token_store": "inline", "token": "test-token"},
+            "knowledge": {
+                "node_id": "client-serial",
+                "state_dir": (tmp_path / "state").as_posix(),
+            },
+            "logging": {"file": (tmp_path / "client.log").as_posix()},
+            "serial": {"allow": ["/dev/ttyUSB*"], "max_read_bytes": 1024},
+        }
     )
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: FakeSerialModule)
+
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    database = LocalTaskStore.database(state)
+    database.migrate()
+    writer = SingleWriter(database, name="client-serial-test")
+    runtime = ClientRuntime(config, socket=None, writer=writer)
+
+    async def _scenario() -> dict[str, object]:
+        await writer.start()
+        try:
+            await runtime.start()
+            await runtime.tools.ljb_connect("local")
+            return await runtime.tools.ljb_call(
+                action="serial_exec",
+                args={"op": "exec", "port": "/dev/ttyUSB0", "target": "client"},
+            )
+        finally:
+            await runtime.close()
+            await writer.close()
+
+    result = asyncio.run(_scenario())
 
     assert result["outcome"] == "succeeded"
     assert result["data"]["executed_on"] == "client"

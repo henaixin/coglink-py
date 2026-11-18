@@ -524,9 +524,19 @@ def _read_until(ser: _SerialPort, params: SerialParams) -> tuple[bytes, bool, bo
         except Exception:  # noqa: BLE001 - 假对象可能没有该属性
             waiting = 0
         want = min(_READ_CHUNK, remaining, waiting or 1)
+        read_started = time.monotonic()
         chunk = ser.read(want)
         if not chunk:
-            break
+            # 空读只是「这一片没有数据」，不等于整段读超时：真机常在收到命令后
+            # 100–500ms 才回包，提前 break 会让 read_timeout_ms 形同虚设。
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            # 真机 read 自己会阻塞到 timeout；但驱动/假对象可能立刻返回空，
+            # 此时补一段让出来，避免在 deadline 前忙等满 CPU。
+            if now - read_started < _READ_SLICE / 2:
+                time.sleep(min(_READ_SLICE / 2, max(deadline - now, 0.0)))
+            continue
         buffer.extend(chunk[:remaining])
         if len(chunk) > remaining:
             truncated = True

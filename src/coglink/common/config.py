@@ -229,12 +229,27 @@ def _mask(value: object, *, key: str) -> object:
     return value
 
 
+class SerialSetting(_Section):
+    """`12` §1.4：串口白名单。默认拒绝；`"*"` 是配置错误，不是放行。"""
+
+    allow: list[str] = Field(default_factory=list)
+    max_read_bytes: int = Field(default=65536, gt=0, le=65536)
+
+    @field_validator("allow")
+    @classmethod
+    def _no_wildcard(cls, value: list[str]) -> list[str]:
+        if "*" in value:
+            raise ValueError("serial.allow 不允许 '*'（必须逐条列出）")
+        return value
+
+
 class ClientConfig(_Config):
     client: ClientIdentity
     center: ClientCenter
     credentials: ClientCredentials
     knowledge: ClientKnowledge
     tasks: ClientTasks = ClientTasks()
+    serial: SerialSetting = Field(default_factory=SerialSetting)
     logging: ClientLogging
 
     @field_validator("knowledge")
@@ -382,20 +397,6 @@ class EdgeRuntime(_Section):
     default_deadline_ms: int = Field(default=1800000, gt=0)
 
 
-class SerialSetting(_Section):
-    """`12` §1.4：串口白名单。默认拒绝；`"*"` 是配置错误，不是放行。"""
-
-    allow: list[str] = Field(default_factory=list)
-    max_read_bytes: int = Field(default=65536, gt=0, le=65536)
-
-    @field_validator("allow")
-    @classmethod
-    def _no_wildcard(cls, value: list[str]) -> list[str]:
-        if "*" in value:
-            raise ValueError("serial.allow 不允许 '*'（必须逐条列出）")
-        return value
-
-
 class EdgeUpgrade(_Section):
     enabled: bool = True
     releases_dir: str = Field(default="/opt/coglink-agent/releases", min_length=1)
@@ -520,10 +521,21 @@ def _apply_env(
         if not isinstance(node, dict):
             raise ConfigError([(section, f"{section} 在配置文件里不是对象，无法被环境变量覆盖")])
         child = dict(node)
-        child[key] = env[name]
+        child[key] = _coerce_env_list(section, key, env[name])
         merged[section] = child
         overridden.add(f"{section}.{key}")
     return merged, frozenset(overridden)
+
+
+def _coerce_env_list(section: str, key: str, value: str) -> object:
+    """`serial.allow` 在环境变量里是逗号分隔串，转成列表再交给 pydantic。
+
+    其余字段保持原样：pydantic 的 lax 模式负责 `int` / `bool` / `Literal`，
+    手写转换只会把 `"false"` 变成真值这类坑重新引进来。
+    """
+    if section == "serial" and key == "allow":
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return value
 
 
 def _scan_forbidden(raw: Mapping[str, object], target: str) -> list[tuple[str, str]]:
