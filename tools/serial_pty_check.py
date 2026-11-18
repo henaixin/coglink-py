@@ -15,10 +15,11 @@ import pty
 import threading
 import time
 import tty
+
 from coglink.actions import serial_exec
 from coglink.common.ids import new_conn_id, new_request_id, new_task_id
 from coglink.edge.runner import ProgressSink
-from coglink.protocol.ws import ProgressMessage, TaskMessage
+from coglink.protocol.ws import TaskMessage
 
 master, slave = pty.openpty()
 tty.setraw(slave)
