@@ -770,7 +770,9 @@ async def upload_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
 
     unverified = _unverified_fields(params)
     # T2 已由 T1 校验过「知情同意」，这里不再重复拦截（规格 §1.3）。
-    if unverified and not params.acknowledge_unverified and raw.get("confirm_token") is None:
+    # upload 恒为 R2：token 存在即 T2，且 verify 失败时不发写请求。
+    is_t2 = raw.get("confirm_token") is not None
+    if unverified and not params.acknowledge_unverified and not is_t2:
         return _invalid_params(
             task, f"未验证字段需要 acknowledge_unverified=true：{', '.join(unverified)}"
         )

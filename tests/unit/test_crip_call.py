@@ -704,19 +704,24 @@ def test_write_error_details_scrubbed(monkeypatch) -> None:
             500,
             {
                 "errorCode": 50001,
-                "echo": "s3cret",
-                "auth": "Bearer userToken=TK",
-                "authorization": "authz-s3cret",
+                "echo": "opaque-echo",
+                "authorization": "opaque-authz",
+                "token": "opaque-token",
             },
         ),
     )
 
     assert result.outcome is TaskOutcome.FAILED
-    rendered = repr(result.error.details if result.error else None)
-    assert "s3cret" not in rendered
-    assert "userToken=TK" not in rendered
-    assert "Bearer" not in rendered
-    assert "authz-s3cret" not in rendered
+    assert result.error is not None
+    details = result.error.details
+    # 值里不含任何已泄漏 secret，不会触值级兜底的 {"redacted": True}；
+    # 因而只有键名过滤能挡掉这些键。
+    assert details.get("redacted") is not True
+    assert "body" in details
+    assert "authorization" not in details
+    assert "token" not in details
+    assert "opaque-authz" not in repr(details)
+    assert "opaque-token" not in repr(details)
 
 
 def test_unverified_field_guard(monkeypatch) -> None:
@@ -976,3 +981,31 @@ def test_upload_rejects_oversized_local_file(tmp_path) -> None:
     }
     with pytest.raises(crip_upload.UploadParamError):
         crip_upload.parse_upload_params(params)
+
+
+def test_r1_cannot_bypass_unverified_with_token(monkeypatch) -> None:
+    """R1 带假 confirm_token 不得跳过未验证字段拦截，且零写请求。"""
+    import pytest
+
+    from coglink.actions import crip_call
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    field = sorted(crip_call.UNVERIFIED_FIELDS)[0]
+    params = _write_params(body={field: 1}, confirmed=True, confirm_token="bogus-token")
+
+    with pytest.raises(crip_call.ParamError):
+        crip_call.parse_params(dict(params))
+
+    def handler(request: object) -> object:
+        import httpx
+
+        assert isinstance(request, httpx.Request)
+        raise AssertionError(f"不应发出任何请求：{request.method} {request.url.path}")
+
+    result = _run_action(monkeypatch, params, handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_INVALID_PARAMS
+    assert "未验证字段" in str(getattr(result.error, "message", "")) + repr(result.error.details)

@@ -300,6 +300,10 @@ def parse_params(params: dict[str, object]) -> CallParams:
         risk = _risk(params, method, path)
         confirmed = _confirmed(params)
         confirm_token = _confirm_token(params)
+        if risk != "R2" and confirm_token is not None:
+            raise ParamError(
+                "confirm_token 只允许用于 R2 二次确认；未验证字段需要 acknowledge_unverified=true"
+            )
         acknowledge_unverified = _acknowledge_unverified(params)
         if risk == "R1" and not confirmed:
             raise ParamError("R1 需要确认：写操作必须显式带 confirmed=true")
@@ -880,9 +884,9 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
     # T2 已由 T1 校验过「知情同意」，这里不再重复拦截（规格 §1.3）。
     if (
         params.method not in (None, "GET")
-        and params.confirm_token is None
         and unverified
         and not params.acknowledge_unverified
+        and not (params.risk == "R2" and params.confirm_token is not None)
     ):
         return _result(
             task,
