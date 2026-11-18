@@ -1,19 +1,23 @@
-"""P11: `op=upload` 的参数层、分片续传与合并（W-3）。
+"""P11: `op=upload` 的参数层、分片续传、合并与 R2 两次调用（W-3）。
 
-本批只落到 ①②（分片 + merge）；③ save / ④ 回读与 ``source_url`` 下载属下一批。
+① 分片 ② merge 在 T1 执行（只往平台存包）；③ save 与 ④ 回读在 T2 执行。
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, BinaryIO, Final
 from urllib.parse import urlsplit
 
 import httpx
 
+from coglink.actions import confirmation
 from coglink.actions.crip_call import CallParams, build_client, login
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
@@ -31,6 +35,23 @@ _CHUNK_ATTEMPTS: Final[int] = 4
 _INLINE_KEYS: Final[frozenset[str]] = frozenset({"chunk", "data", "content", "file_content"})
 _TARGETS: Final[frozenset[str]] = frozenset({"edge", "client"})
 _USER_AGENT: Final[str] = "coglink-edge/1.0 (crip_upload)"
+_SAVE_KEYS: Final[tuple[str, ...]] = (
+    "name",
+    "version",
+    "arch",
+    "publish_uuid",
+    "bytes",
+    "chunks",
+    "md5",
+    "merge_status",
+    "skipped",
+)
+_CONFIRM_FAILURE: Final[dict[str, str]] = {
+    "signature": "R2 需要确认：确认无效（签名不符）",
+    "params": "确认无效",
+    "expired": "确认已过期",
+    "replayed": "确认已使用",
+}
 
 
 class UploadParamError(ValueError):
@@ -315,7 +336,7 @@ async def upload_package(
     *,
     open_file: Callable[[str], BinaryIO] | None = None,
 ) -> dict[str, object]:
-    """分片上传（可续传）→ 合并，返回合并摘要；本批不做 save。"""
+    """分片上传（可续传）→ 合并，返回合并摘要；save 属 T2。"""
     source = params.local_path
     if source is None:
         raise UploadParamError("source_url 下载留给下一批（P11-032）")
@@ -343,6 +364,143 @@ async def upload_package(
             handle.close()
 
 
+# --- R2：① ② 在 T1，③ ④ 在 T2 ---------------------------------------------
+
+
+def _installed_path(params: UploadParams) -> str:
+    """④ 的已装清单：与 save 同级的 ``installed``（W-0 现场确认前的固定口径）。"""
+    if not params.save_path:
+        return ""
+    parent = params.save_path.rsplit("/", 1)[0]
+    return f"{parent}/installed" if parent else ""
+
+
+def _installed_entries(payload: object) -> list[dict[str, object]]:
+    rows: object
+    if isinstance(payload, list):
+        rows = payload
+    elif isinstance(payload, dict):
+        rows = None
+        for key in ("data", "items", "list", "rows", "records"):
+            candidate = payload.get(key)
+            if isinstance(candidate, list):
+                rows = candidate
+                break
+    else:
+        rows = None
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _installed_version(payload: object, name: object) -> str | None:
+    rows = _installed_entries(payload)
+    if not rows:
+        return None
+
+    target = name if isinstance(name, str) else ""
+    chosen: dict[str, object] = rows[0]
+    if target:
+        for row in rows:
+            if row.get("name") == target:
+                chosen = row
+                break
+
+    for key in ("version", "packageVersion", "pkgVersion"):
+        value = chosen.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+async def _read_installed(
+    client: httpx.AsyncClient, params: UploadParams, token: str, name: object
+) -> tuple[str | None, str]:
+    """GET 已装清单；读不到时返回 ``(None, "")``。"""
+    path = _installed_path(params)
+    if not path:
+        return None, ""
+    try:
+        response = await client.get(
+            f"{params.base_url}{path}",
+            headers=_auth(token),
+            timeout=params.chunk_timeout_ms / 1000,
+        )
+        if response.status_code >= 400:
+            return None, ""
+        payload: object = response.json()
+    except (httpx.HTTPError, ValueError):
+        return None, ""
+    return _installed_version(payload, name), "api"
+
+
+def _save_body(merge_result: dict[str, object]) -> dict[str, object]:
+    body: dict[str, object] = {"action": "save"}
+    for key in _SAVE_KEYS:
+        body[key] = merge_result.get(key)
+    return body
+
+
+async def _save(
+    client: httpx.AsyncClient,
+    params: UploadParams,
+    token: str,
+    body: dict[str, object],
+) -> None:
+    response = await client.post(
+        f"{params.base_url}{params.save_path}",
+        headers=_auth(token),
+        json=body,
+        timeout=params.chunk_timeout_ms / 1000,
+    )
+    response.raise_for_status()
+
+
+def _params_core(params: UploadParams, merge_result: dict[str, object]) -> dict[str, object]:
+    """§1.3：save 体不进 token；只绑用户输入与 merge_result 的 hash。"""
+    return {
+        "op": "upload",
+        "local_path": params.local_path,
+        "source_url": params.source_url,
+        "upload_path": params.upload_path,
+        "merge_path": params.merge_path,
+        "save_path": params.save_path,
+        "chunk_size_mb": params.chunk_size_mb,
+        "merge_result_hash": hashlib.sha256(confirmation.canonical_json(merge_result)).hexdigest(),
+    }
+
+
+def _rfc3339(epoch_ms: int) -> str:
+    moment = datetime.fromtimestamp(epoch_ms / 1000, tz=UTC)
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _impact(params: UploadParams, merge_result: dict[str, object]) -> list[str]:
+    name = merge_result.get("name", "")
+    version = merge_result.get("version", "")
+    return [
+        f"将安装算法包 {name} {version}".strip(),
+        (
+            f"上传 {merge_result.get('bytes')} 字节，共 {merge_result.get('chunks')} 片"
+            f"（跳过 {merge_result.get('skipped')} 片）"
+        ),
+        f"执行位置：{params.target}",
+    ]
+
+
+def _before_with_fallback(
+    read: tuple[str | None, str], raw: dict[str, object]
+) -> tuple[object, str]:
+    before, source = read
+    if not source and raw.get("before") is not None:
+        return raw["before"], "user"
+    return before, source
+
+
 def _failed(task: TaskMessage, error: ErrorObject) -> ResultMessage:
     return ResultMessage(
         request_id=task.request_id,
@@ -366,12 +524,135 @@ def _invalid_params(task: TaskMessage, detail: str) -> ResultMessage:
     )
 
 
+def _base_data() -> dict[str, object]:
+    return {
+        "op": "upload",
+        "authenticated": True,
+        "executed_on": "edge",
+        "target_reason": "explicit",
+    }
+
+
+def _succeeded(task: TaskMessage, data: dict[str, object]) -> ResultMessage:
+    return ResultMessage(
+        request_id=task.request_id,
+        task_id=task.task_id,
+        outcome=TaskOutcome.SUCCEEDED,
+        data=data,
+        error=None,
+    )
+
+
+async def _plan(
+    client: httpx.AsyncClient,
+    params: UploadParams,
+    token: str,
+    task: TaskMessage,
+    sink: ProgressSink,
+    raw: dict[str, object],
+) -> ResultMessage:
+    """T1：执行 ①②，读当前已装版本，返回 plan + token；不调 save、不产出摘要。"""
+    await sink.report("uploading", None)
+    merge_result = await upload_package(client, params, token)
+
+    await sink.report("reading-before", None)
+    before, _ = _before_with_fallback(
+        await _read_installed(client, params, token, merge_result.get("name")), raw
+    )
+
+    confirm_token = confirmation.issue(_params_core(params, merge_result))
+    data = _base_data()
+    data.update(
+        {
+            "plan": {
+                "method": "POST",
+                "path": params.save_path,
+                "body": _save_body(merge_result),
+                "merge_result": merge_result,
+                "before": before,
+                "impact": _impact(params, merge_result),
+            },
+            "confirm_token": confirm_token,
+            "risk_level": "R2",
+        }
+    )
+    return _succeeded(task, data)
+
+
+async def _commit(
+    client: httpx.AsyncClient,
+    params: UploadParams,
+    token: str,
+    task: TaskMessage,
+    sink: ProgressSink,
+    raw: dict[str, object],
+    confirm_token: str,
+    merge_result: dict[str, object],
+) -> ResultMessage:
+    """T2：只执行 ③④；分片统计全部来自回传的 ``merge_result``。"""
+    await sink.report("reading-before", None)
+    before, before_source = _before_with_fallback(
+        await _read_installed(client, params, token, merge_result.get("name")), raw
+    )
+
+    await sink.report("saving", None)
+    await _save(client, params, token, _save_body(merge_result))
+
+    await sink.report("reading-after", None)
+    after, _ = await _read_installed(client, params, token, merge_result.get("name"))
+    version = merge_result.get("version")
+
+    issued_at = confirmation.issued_at_ms(confirm_token) or _now_ms()
+    data = _base_data()
+    data.update(
+        {
+            "bytes": merge_result.get("bytes"),
+            "chunks": merge_result.get("chunks"),
+            "skipped": merge_result.get("skipped"),
+            "md5": merge_result.get("md5"),
+            "merge_status": merge_result.get("merge_status"),
+            "before": before,
+            "after": after,
+            "before_source": before_source,
+            "verified": isinstance(after, str) and isinstance(version, str) and after == version,
+            "confirmation": {
+                "token_sha256_prefix": hashlib.sha256(confirm_token.encode()).hexdigest()[:8],
+                "issued_at": _rfc3339(issued_at),
+                "used_at": _rfc3339(_now_ms()),
+            },
+            "unverified_fields": [],
+            "risk_level": "R2",
+        }
+    )
+    return _succeeded(task, data)
+
+
 async def upload_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
-    """`op=upload` 的 handler：登录 → 分片 → merge（save 留下一批）。"""
+    """`op=upload`：T1 做 ①②，T2（带 token）做 ③④。"""
     try:
         params = parse_upload_params(task.params)
     except UploadParamError as exc:
         return _invalid_params(task, str(exc))
+
+    raw = task.params
+    if not params.save_path:
+        return _invalid_params(task, "op=upload 必须提供 save_path")
+
+    confirm_token = raw.get("confirm_token")
+    if confirm_token is not None and (not isinstance(confirm_token, str) or not confirm_token):
+        return _invalid_params(task, "confirm_token 必须是非空字符串")
+
+    merge_result: dict[str, object] | None = None
+    if confirm_token is not None:
+        incoming = raw.get("merge_result")
+        if incoming is None:
+            return _invalid_params(task, "T2 必须回传 merge_result")
+        if not isinstance(incoming, dict):
+            return _invalid_params(task, "merge_result 必须是 dict")
+        merge_result = {str(key): value for key, value in incoming.items()}
+        reason = confirmation.verify(confirm_token, _params_core(params, merge_result))
+        if reason is not None:
+            return _invalid_params(task, _CONFIRM_FAILURE.get(reason, "确认无效"))
 
     await sink.report("logging-in", None)
     login_params = CallParams(
@@ -397,7 +678,18 @@ async def upload_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
             )
 
         try:
-            result = await upload_package(client, params, token)
+            if confirm_token is not None and merge_result is not None:
+                return await _commit(
+                    client,
+                    params,
+                    token,
+                    task,
+                    sink,
+                    raw,
+                    confirm_token,
+                    merge_result,
+                )
+            return await _plan(client, params, token, task, sink, raw)
         except UploadParamError as exc:
             return _invalid_params(task, str(exc))
         except UploadTimeout as exc:
@@ -412,18 +704,3 @@ async def upload_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
                     details={"timed_out": True, "scope": "chunk"},
                 ),
             )
-
-    data: dict[str, object] = {
-        "op": "upload",
-        "authenticated": True,
-        "executed_on": "edge",
-        "target_reason": "explicit",
-    }
-    data.update(result)
-    return ResultMessage(
-        request_id=task.request_id,
-        task_id=task.task_id,
-        outcome=TaskOutcome.SUCCEEDED,
-        data=data,
-        error=None,
-    )
