@@ -54,6 +54,33 @@ EDGE_CONFIG: Final = PACKAGING / "edge.yaml"
 #: Windows 产物带 `.exe`；其余平台为空串。装配与 install.json 都按它命名。
 EXE_SUFFIX: Final = ".exe" if sys.platform == "win32" else ""
 
+#: R14：edge 的 Qt 裁剪清单（首启向导只用 QtCore/QtGui/QtWidgets）。
+EDGE_QT_EXCLUDES: Final[tuple[str, ...]] = (
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets",
+    "PySide6.QtWebEngineQuick",
+    "PySide6.QtWebChannel",
+    "PySide6.Qt3DCore",
+    "PySide6.Qt3DRender",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
+    "PySide6.QtQuick",
+    "PySide6.QtQuickWidgets",
+    "PySide6.QtQml",
+    "PySide6.QtPdf",
+    "PySide6.QtPdfWidgets",
+    "PySide6.QtSql",
+    "PySide6.QtTest",
+    "PySide6.QtDesigner",
+    "PySide6.QtHelp",
+    "PySide6.QtOpenGL",
+    "PySide6.QtOpenGLWidgets",
+    "PySide6.QtPositioning",
+    "PySide6.QtBluetooth",
+    "PySide6.QtNetworkAuth",
+    "PySide6.QtSvgWidgets",
+)
+
 #: 需要 PyInstaller 的包 → 入口模块。包清单来自 release.yaml，入口是构建层信息。
 ENTRYPOINTS: Final[dict[str, str]] = {
     "edge": "src/coglink/edge/__main__.py",
@@ -139,6 +166,12 @@ def build_one(target: str, *, edge_token: str | None = None) -> Path:
         "--add-data",
         f"{MIGRATIONS}{os.pathsep}migrations",
     ]
+    if target == "edge":
+        # R14：裁掉用不到的 Qt 大模块并 strip，把体积压回 120 MB 以内（P14-022）。
+        for module in EDGE_QT_EXCLUDES:
+            command.extend(["--exclude-module", module])
+        command.append("--strip")
+
     if embedded_config is not None:
         # 目标名固定为 `edge.yaml`：运行期在 `sys._MEIPASS/edge.yaml` 读取。
         command.extend(["--add-data", f"{embedded_config}{os.pathsep}."])
