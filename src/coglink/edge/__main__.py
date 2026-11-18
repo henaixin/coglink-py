@@ -110,7 +110,8 @@ class _VersionAction(argparse.Action):
         values: object,
         option_string: str | None = None,
     ) -> None:
-        print(f"{__version__}\nconfig_sha256={config_sha256()[:12]}")
+        # `--version` 只输出版本号（契约：verify_pack 精确比对）；配置指纹见 `status`。
+        print(__version__)
         parser.exit()
 
 

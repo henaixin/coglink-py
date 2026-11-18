@@ -205,6 +205,16 @@ def doctor(config: EdgeConfig, *, as_json: bool) -> int:
     return 0
 
 
+def _config_sha256() -> str:
+    """内嵌 `edge.yaml` 的 sha256 前 12 位（`--version` 保持纯版本号，指纹放这里）。"""
+    from coglink.edge.__main__ import config_sha256
+
+    try:
+        return config_sha256()[:12]
+    except Exception:  # noqa: BLE001 - 指纹取不到不该让 status 失败
+        return ""
+
+
 def status(config: EdgeConfig, *, as_json: bool) -> int:
     """只读状态：掩码 `device_code`、连接状态、最近一次错误。不输出 `device_secret`。"""
     state_dir = Path(config.agent.state_dir)
@@ -216,6 +226,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             "version": __version__,
             "registered": False,
             "device_code": None,
+            "config_sha256": _config_sha256(),
             "center_url": _center_base(config.center.enroll_url),
             "connection": "unregistered",
             "last_error": reason,
