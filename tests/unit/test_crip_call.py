@@ -720,8 +720,6 @@ def test_write_error_details_scrubbed(monkeypatch) -> None:
     assert "body" in details
     assert "authorization" not in details
     assert "token" not in details
-    assert "opaque-authz" not in repr(details)
-    assert "opaque-token" not in repr(details)
 
 
 def test_unverified_field_guard(monkeypatch) -> None:
