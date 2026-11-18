@@ -322,6 +322,12 @@ class TaskManager:
                 number = index + 1
                 if not isinstance(item, dict):
                     raise _invalid("task", "params.items", f"batch 第 {number} 条必须是对象")
+                if "target" in item:
+                    raise _invalid(
+                        "task",
+                        "params.items",
+                        f"batch 第 {number} 条不允许 target（整批同端执行）",
+                    )
                 item_op = item.get("op")
                 if item_op not in ("call", "threshold"):
                     raise _invalid(
@@ -330,6 +336,20 @@ class TaskManager:
                         f"batch 第 {number} 条的 op 只允许 call 或 threshold",
                     )
                 if item_op == "threshold":
+                    algorithm_id = item.get("algorithm_id")
+                    if algorithm_id is None or isinstance(algorithm_id, bool):
+                        raise _invalid(
+                            "task",
+                            "params.items",
+                            f"batch 第 {number} 条的 threshold 必须带 algorithm_id",
+                        )
+                    patches = item.get("patches")
+                    if not isinstance(patches, list) or not patches:
+                        raise _invalid(
+                            "task",
+                            "params.items",
+                            f"batch 第 {number} 条的 threshold 必须带非空 patches",
+                        )
                     continue
                 method = item.get("method", "GET")
                 if not isinstance(method, str) or method.upper() not in {

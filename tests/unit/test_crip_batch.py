@@ -20,7 +20,7 @@ _CONFIGS = "/vam/stream/job/combination/configs"
 _THRESHOLD: dict[str, Any] = {
     "type": "param",
     "name": "params",
-    "vals": [{"type": "float", "name": "det_th", "vals": [0.4]}],
+    "vals": [{"type": "float", "name": "det_th", "vals": [0.5]}],
 }
 
 
@@ -216,3 +216,111 @@ def test_result_size_bounded(monkeypatch) -> None:
     assert result.outcome.value == "succeeded"
     assert len(json.dumps(result.data, ensure_ascii=False).encode("utf-8")) < 32 * 1024
     assert len(crip_call._batch_entry(0, True, "OK", "x" * 5_000)["message"]) == 200
+
+
+def _unverified_threshold() -> dict[str, object]:
+    item = _threshold()
+    item["patches"] = [{"name": "det_th", "vals": [0.6]}]
+    return item
+
+
+def test_item_results_carry_write_verdict(monkeypatch) -> None:
+    """P13-015：写 item 的逐条结果含 before/after/verified；未验上 → ok 但整批失败。"""
+    gateway = _Gateway()
+    result = _run(monkeypatch, _params([_unverified_threshold()]), gateway.handler)
+
+    assert result.outcome.value == "failed"
+    assert result.data is None
+    assert result.error is not None
+    entry = result.error.details["items"][0]
+    assert entry["index"] == 0
+    assert entry["ok"] is True
+    assert entry["verified"] is False
+    assert "before" in entry and "after" in entry
+    assert result.error.details["succeeded"] is False
+
+
+def test_item_target_rejected(monkeypatch) -> None:
+    """P13-016：item 内出现 target → E_INVALID_PARAMS，零请求。"""
+    gateway = _Gateway()
+    items = [{**_call("/usm/camera/list"), "target": "client"}]
+    result = _run(monkeypatch, _params(items), gateway.handler)
+
+    assert result.error is not None
+    assert result.error.code is ErrorCode.E_INVALID_PARAMS
+    assert gateway.seen == []
+
+
+def test_acknowledge_is_per_item() -> None:
+    """P13-016：acknowledge_unverified 只看 item 自身，顶层不设全局开关。"""
+    item = {
+        **_call("/usm/camera/change", "PUT"),
+        "body": {"confidence": 0.5},
+        "acknowledge_unverified": True,
+    }
+    parsed = crip_call.parse_params(
+        _params([item, _call("/usm/camera/list")], acknowledge_unverified=True)
+    )
+
+    assert parsed.items[0].acknowledge_unverified is True
+    assert parsed.items[1].acknowledge_unverified is False
+
+
+def test_item_op_whitelist(monkeypatch) -> None:
+    """P13-017：item op 只允许 call/threshold，其它一律零请求拒绝。"""
+    gateway = _Gateway()
+    for op in ("exec", "serial_exec", "bogus"):
+        items = [{**_call("/usm/camera/list"), "op": op}]
+        result = _run(monkeypatch, _params(items), gateway.handler)
+        assert result.error is not None
+        assert result.error.code is ErrorCode.E_INVALID_PARAMS
+    assert gateway.seen == []
+
+
+def test_index_and_unknown_semantics(monkeypatch) -> None:
+    """P13-018：index 从 0 开始，succeeded 是布尔，E_TASK_UNKNOWN 视为失败并停止。"""
+    calls: list[int] = []
+
+    async def fake(client, item, token, task, sink):
+        calls.append(1)
+        if len(calls) == 2:
+            return True, ErrorCode.E_TASK_UNKNOWN.value, "task unknown", {}
+        return True, "OK", "HTTP 200", {}
+
+    monkeypatch.setattr(crip_call, "_batch_item", fake)
+    items = [_call("/a"), _call("/b"), _call("/c")]
+    result = _run(monkeypatch, _params(items), _Gateway().handler)
+
+    assert result.error is not None
+    details = result.error.details
+    assert [entry["index"] for entry in details["items"]] == [0, 1]
+    assert [entry["ok"] for entry in details["items"]] == [True, False]
+    assert details["items"][1]["code"] == ErrorCode.E_TASK_UNKNOWN.value
+    assert details["succeeded"] is False
+    assert len(calls) == 2
+
+
+def test_item_bounds_inclusive(monkeypatch) -> None:
+    """P13-019：1 条与 20 条都成功；非法形状 → E_INVALID_PARAMS 且零请求。"""
+    gateway = _Gateway()
+    for count in (1, 20):
+        items = [_call("/usm/camera/list") for _ in range(count)]
+        result = _run(monkeypatch, _params(items), gateway.handler)
+        assert result.outcome.value == "succeeded"
+        assert result.data["succeeded"] is True
+        assert len(result.data["items"]) == count
+
+    before = len(gateway.seen)
+    invalid = [
+        "not-an-array",
+        [{"method": "GET", "path": "/usm/camera/list"}],
+        [{"op": "threshold", "job_id": "job-1", "algorithm_id": 7}],
+        [{"op": "threshold", "job_id": "job-1", "patches": [{"name": "det_th", "vals": [0.5]}]}],
+    ]
+    for items in invalid:
+        params = _params([])
+        params["items"] = items
+        result = _run(monkeypatch, params, gateway.handler)
+        assert result.error is not None
+        assert result.error.code is ErrorCode.E_INVALID_PARAMS
+    assert len(gateway.seen) == before

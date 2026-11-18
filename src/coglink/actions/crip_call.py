@@ -341,6 +341,9 @@ def _batch_items(params: dict[str, object], target: str | None) -> list[CallPara
         number = index + 1
         if not isinstance(entry, dict):
             raise ParamError(f"批量第 {number} 条 item 必须是对象")
+        # §1.1 写安全：整批同一 target，item 内不得再指定。
+        if "target" in entry:
+            raise ParamError(f"批量第 {number} 条 item 不允许 target（整批同端执行）")
         if entry.get("op") not in _BATCH_OPS:
             raise ParamError(f"批量第 {number} 条 item 的 op 只允许 call 或 threshold")
         merged = dict(entry)
@@ -1147,21 +1150,44 @@ async def _threshold_rw(
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
 
 
-def _batch_entry(index: int, ok: bool, code: str, message: str) -> dict[str, object]:
-    """逐条摘要：只留定位信息，message 截断到 200 字符。"""
-    return {"index": index, "ok": ok, "code": code, "message": message[:_BATCH_MESSAGE_LIMIT]}
+def _write_verdict(data: dict[str, object]) -> dict[str, object]:
+    """R11 §1.3：写结果带 before/after/verified 时原样透传到逐条结果。"""
+    if "verified" not in data:
+        return {}
+    return {name: data.get(name) for name in ("before", "after", "verified")}
+
+
+def _batch_entry(
+    index: int,
+    ok: bool,
+    code: str,
+    message: str,
+    verdict: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """逐条摘要：定位信息 + 写 item 的 before/after/verified，message 截断到 200 字符。"""
+    entry: dict[str, object] = {
+        "index": index,
+        "ok": ok,
+        "code": code,
+        "message": message[:_BATCH_MESSAGE_LIMIT],
+    }
+    if verdict:
+        entry.update(verdict)
+    return entry
 
 
 async def _batch_call_item(
     client: httpx.AsyncClient, item: CallParams, token: str, task: TaskMessage, sink: ProgressSink
-) -> tuple[bool, str, str]:
+) -> tuple[bool, str, str, dict[str, object]]:
     """单条 call：GET/R0 直接请求；R1 复用 ``_write_r1`` 的读改写。"""
     if item.method not in (None, "GET") and item.risk == "R1":
         result = await _write_r1(client, item, token, task, sink)
         if result.error is not None:
-            return False, result.error.code.value, result.error.message
-        status = (result.data or {}).get("status")
-        return True, "OK", f"HTTP {status}" if isinstance(status, int) else "OK"
+            return False, result.error.code.value, result.error.message, {}
+        data = result.data or {}
+        status = data.get("status")
+        message = f"HTTP {status}" if isinstance(status, int) else "OK"
+        return True, "OK", message, _write_verdict(data)
 
     outcome = await call_api(client, item, token)
     status = outcome["status"]
@@ -1172,23 +1198,23 @@ async def _batch_call_item(
             if raw_code is None
             else _BODY_CODE_MAP.get(raw_code, ErrorCode.E_INTERNAL)
         )
-        return False, code.value, f"HTTP {status}"
-    return True, "OK", f"HTTP {status}"
+        return False, code.value, f"HTTP {status}", {}
+    return True, "OK", f"HTTP {status}", {}
 
 
 async def _batch_item(
     client: httpx.AsyncClient, item: CallParams, token: str, task: TaskMessage, sink: ProgressSink
-) -> tuple[bool, str, str]:
+) -> tuple[bool, str, str, dict[str, object]]:
     try:
         if item.op == "threshold":
             result = await _threshold_rw(client, item, token, task, sink)
             if result.error is not None:
-                return False, result.error.code.value, result.error.message
-            return True, "OK", "阈值已写回"
+                return False, result.error.code.value, result.error.message, {}
+            return True, "OK", "阈值已写回", _write_verdict(result.data or {})
         return await _batch_call_item(client, item, token, task, sink)
     except CripHttpError as exc:
         message = "请求超时" if exc.kind == "timeout" else "无法连接平台"
-        return False, ErrorCode.E_TASK_FAILED.value, message
+        return False, ErrorCode.E_TASK_FAILED.value, message, {}
 
 
 async def _batch(
@@ -1201,11 +1227,19 @@ async def _batch(
     """§1.1：严格顺序执行，任一失败即停；失败时用 ``details.items`` 承载逐条结果。"""
     entries: list[dict[str, object]] = []
     failed: int | None = None
+    unverified = False
     for index, item in enumerate(params.items):
-        ok, code, message = await _batch_item(client, item, token, task, sink)
-        entries.append(_batch_entry(index, ok, code, message))
+        ok, code, message, verdict = await _batch_item(client, item, token, task, sink)
+        # E_TASK_UNKNOWN 表示不知道是否生效，按失败处理并停止。
+        if code == ErrorCode.E_TASK_UNKNOWN.value:
+            ok = False
+        entries.append(_batch_entry(index, ok, code, message, verdict))
         if not ok:
             failed = index
+            break
+        if verdict.get("verified") is False:
+            failed = index
+            unverified = True
             break
 
     data = _base_data(params.op)
@@ -1215,13 +1249,18 @@ async def _batch(
         return _result(task, TaskOutcome.SUCCEEDED, data=data)
 
     # MCP-003：失败结果顶层不得带 `data`，逐条结果只放 `error.details.items`。
+    reason = (
+        f"批量第 {failed + 1} 条写请求成功但未通过回读验证，后续未执行"
+        if unverified
+        else f"批量第 {failed + 1} 条失败，后续未执行"
+    )
     return _result(
         task,
         TaskOutcome.FAILED,
         error=_task_failed_error(
             task.request_id,
-            f"批量第 {failed + 1} 条失败，后续未执行",
-            details={"items": entries, "failed_index": failed},
+            reason,
+            details={"items": entries, "failed_index": failed, "succeeded": False},
         ),
     )
 
