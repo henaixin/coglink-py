@@ -16,7 +16,7 @@ ljb_call(action="serial_exec", args={
   "port": "/dev/ttyUSB0",        // Windows 用 "COM3"
   "baudrate": 115200,
   "target": "edge",              // 必填：串口只存在于某一台机器
-  "write": "show version\\r",     // 可选；非空时必须 confirmed=true
+  "write": "show version\r",      // 可选；非空时必须 confirmed=true
   "encoding": "text",            // text 按纯文本，hex 按 "01 03 00 00"
   "expect": "Version",           // 可选：正则，命中即返回
   "read_timeout_ms": 3000,

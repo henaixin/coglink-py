@@ -676,3 +676,68 @@ def test_serial_runs_on_local(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     assert result["outcome"] == "succeeded"
     assert result["data"]["executed_on"] == "client"
     assert result["data"]["rx_hex"] == "4f 4b 0d 0a"
+
+
+def test_serial_allow_from_executor(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """P12-029：白名单取自执行端 ClientConfig，任务入参无法绕过。"""
+    from types import SimpleNamespace
+
+    from coglink.actions import serial_exec
+    from coglink.client.runtime import ClientRuntime
+    from coglink.client.tasks import LocalTaskStore
+    from coglink.common.config import ClientConfig
+    from coglink.common.db import SingleWriter
+
+    opened: list[str] = []
+
+    class RefusingSerialModule:
+        tools = SimpleNamespace(list_ports=SimpleNamespace(comports=lambda: []))
+
+        @staticmethod
+        def Serial(**kwargs: object) -> object:
+            opened.append(str(kwargs["port"]))
+            raise AssertionError("白名单外端口不应被打开")
+
+    config = ClientConfig.model_validate(
+        {
+            "version": 1,
+            "client": {"id": "client-serial", "name": "serial"},
+            "center": {
+                "ws_url": "ws://127.0.0.1:1/ws/v1/client",
+                "api_url": "http://127.0.0.1:1/api/v1",
+            },
+            "credentials": {"token_store": "inline", "token": "test-token"},
+            "knowledge": {
+                "node_id": "client-serial",
+                "state_dir": (tmp_path / "state").as_posix(),
+            },
+            "logging": {"file": (tmp_path / "client.log").as_posix()},
+            "serial": {"allow": ["/dev/ttyS*"], "max_read_bytes": 1024},
+        }
+    )
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: RefusingSerialModule)
+
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    database = LocalTaskStore.database(state)
+    database.migrate()
+    writer = SingleWriter(database, name="client-serial-allow-test")
+    runtime = ClientRuntime(config, socket=None, writer=writer)
+
+    async def _scenario() -> dict[str, object]:
+        await writer.start()
+        try:
+            await runtime.start()
+            await runtime.tools.ljb_connect("local")
+            return await runtime.tools.ljb_call(
+                action="serial_exec",
+                args={"op": "exec", "port": "/dev/ttyUSB0", "target": "client"},
+            )
+        finally:
+            await runtime.close()
+            await writer.close()
+
+    result = asyncio.run(_scenario())
+
+    assert "E_INVALID_PARAMS" in str(result)
+    assert opened == []

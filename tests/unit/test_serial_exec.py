@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -38,10 +39,17 @@ class FakePortInfo:
 
 
 class FakeSerialPort:
-    def __init__(self, rx: bytes = b"", *, fail: BaseException | None = None) -> None:
+    def __init__(
+        self,
+        rx: bytes = b"",
+        *,
+        fail: BaseException | None = None,
+        write_error: BaseException | None = None,
+    ) -> None:
         self._rx = rx
         self._pos = 0
         self._fail = fail
+        self._write_error = write_error
         self.writes: list[bytes] = []
         self.read_sizes: list[int] = []
         self.closed = 0
@@ -59,6 +67,8 @@ class FakeSerialPort:
         return chunk
 
     def write(self, data: bytes) -> int:
+        if self._write_error is not None:
+            raise self._write_error
         self.writes.append(bytes(data))
         return len(data)
 
@@ -74,6 +84,7 @@ class FakeSerialModule:
         rx: bytes = b"",
         open_error: BaseException | None = None,
         read_error: BaseException | None = None,
+        write_error: BaseException | None = None,
     ) -> None:
         self.created: list[FakeSerialPort] = []
         self.serial_kwargs: list[dict[str, object]] = []
@@ -81,13 +92,14 @@ class FakeSerialModule:
         self._rx = rx
         self._open_error = open_error
         self._read_error = read_error
+        self._write_error = write_error
         self.Serial = self._factory  # type: ignore[assignment]
 
     def _factory(self, **kwargs: object) -> FakeSerialPort:
         self.serial_kwargs.append(kwargs)
         if self._open_error is not None:
             raise self._open_error
-        port = FakeSerialPort(self._rx, fail=self._read_error)
+        port = FakeSerialPort(self._rx, fail=self._read_error, write_error=self._write_error)
         self.created.append(port)
         return port
 
@@ -462,6 +474,177 @@ async def test_param_bounds(monkeypatch: pytest.MonkeyPatch, overrides: dict[str
     assert result.error is not None
     assert result.error.code is ErrorCode.E_INVALID_PARAMS
     assert fake.serial_kwargs == []
+
+
+@pytest.mark.parametrize("overrides", [{"bytesize": 9}, {"parity": "X"}, {"stopbits": 3}])
+async def test_frame_params_bounds(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, object]
+) -> None:
+    """P12-025：帧参数（bytesize/parity/stopbits）越界 → E_INVALID_PARAMS，不打开端口。"""
+    fake = FakeSerialModule()
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: fake)
+
+    result = await _run(_exec_params(**overrides), fake)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code is ErrorCode.E_INVALID_PARAMS
+    assert fake.serial_kwargs == []
+
+
+async def test_result_fields_complete(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P12-026：exec 七字段且无 allow_configured；list 三字段且端口键恰为两项。"""
+    fake = FakeSerialModule(rx=b"hello", ports=[FakePortInfo("/dev/ttyUSB0", "USB Serial")])
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: fake)
+
+    result = await _run(_exec_params(expect="hello"), fake)
+    assert result.data is not None
+    assert set(result.data) == {
+        "op",
+        "matched",
+        "rx_hex",
+        "rx_text",
+        "bytes_written",
+        "elapsed_ms",
+        "truncated",
+    }
+    assert "allow_configured" not in result.data
+
+    listed = await _run({"op": "list", "target": "edge", "allow": ["/dev/ttyUSB*"]}, fake)
+    assert listed.data is not None
+    assert set(listed.data) == {"op", "ports", "allow_configured"}
+    ports = listed.data["ports"]
+    assert isinstance(ports, list)
+    assert ports
+    assert all(set(port) == {"device", "description"} for port in ports)
+
+
+async def test_config_max_read_applies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P12-027：配置 1024、请求 4096 → 实际只读 1024 且标记 truncated。"""
+    fake = FakeSerialModule(rx=b"A" * 4096)
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: fake)
+
+    params = _exec_params(max_read_bytes=4096)
+    params["_serial_max_read"] = 1024
+
+    result = await _run(params, fake)
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data is not None
+    assert result.data["truncated"] is True
+    assert len(str(result.data["rx_hex"]).split(" ")) == 1024
+
+
+async def test_missing_pyserial_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P12-028：未装 pyserial 时 op=list 也必须 E_TASK_NOT_STARTED（即使无白名单）。"""
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: None)
+
+    result = await _run({"op": "list", "target": "edge"}, FakeSerialModule())
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code is ErrorCode.E_TASK_NOT_STARTED
+    assert "未安装 pyserial" in result.error.message
+
+
+async def test_close_on_exception_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P12-030：非法正则不打开端口；读/写异常各 close 恰好一次并返回结构化错误。"""
+    fake = FakeSerialModule()
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: fake)
+    bad_expect = await _run(_exec_params(expect="(["), fake)
+    assert bad_expect.outcome is TaskOutcome.FAILED
+    assert bad_expect.error is not None
+    assert bad_expect.error.code is ErrorCode.E_INVALID_PARAMS
+    assert fake.created == [], "非法正则在校验阶段拒绝，端口不应被打开"
+
+    read_broken = FakeSerialModule(read_error=SerialException("rx boom"))
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: read_broken)
+    read_result = await _run(_exec_params(), read_broken)
+    assert read_result.outcome is TaskOutcome.FAILED
+    assert read_result.error is not None
+    assert read_result.error.code is ErrorCode.E_TASK_FAILED
+    assert read_broken.created[0].closed == 1
+
+    write_broken = FakeSerialModule(write_error=SerialException("tx boom"))
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: write_broken)
+    write_result = await _run(
+        _exec_params(write="ping", encoding="text", confirmed=True), write_broken
+    )
+    assert write_result.outcome is TaskOutcome.FAILED
+    assert write_result.error is not None
+    assert write_result.error.code is ErrorCode.E_TASK_FAILED
+    assert write_broken.created[0].closed == 1
+
+
+def test_windows_com_matching() -> None:
+    """P12-031：COM 端口大小写不敏感；COM 端口不会命中 POSIX 白名单。"""
+    check_allowlist("COM3", ["COM[0-9]*"])
+    check_allowlist("com3", ["COM[0-9]*"])
+    with pytest.raises(SerialParamError):
+        check_allowlist("COM3", ["/dev/*"])
+
+
+async def test_posix_realpath_resolves_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """§1.4：POSIX 先 realpath 再匹配；指向白名单外的符号链接必须被拒。"""
+    target = tmp_path / "outside"
+    target.write_text("x", encoding="utf-8")
+    link = tmp_path / "ttyLINK"
+    link.symlink_to(target)
+    fake = FakeSerialModule()
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: fake)
+
+    result = await _run(_exec_params(port=str(link), allow=[str(tmp_path / "tty*")]), fake)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code is ErrorCode.E_INVALID_PARAMS
+    assert "不在白名单" in result.error.message
+    assert fake.serial_kwargs == []
+
+
+async def test_rx_text_collapse_and_strip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """§1.3：换行转空格、连续空格折叠、去首尾，再截断。"""
+    fake = FakeSerialModule(rx=b"  a  b\r\n\r\nc  ")
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: fake)
+
+    result = await _run(_exec_params(), fake)
+
+    assert result.data is not None
+    assert result.data["rx_text"] == "a b c"
+
+
+def test_serial_whitelisted_in_packaging(tmp_path: Path) -> None:
+    """P12-032：serial.md 在打包白名单内；client 样例含 serial 段且能加载。"""
+    from tools.release_common import _SKILL_FILES
+
+    from coglink.common.config import load_client_config
+
+    assert "skills/remote/references/serial.md" in _SKILL_FILES
+
+    root = Path(__file__).resolve().parents[2]
+    sample = root / "ops" / "examples" / "client.yaml"
+    text = sample.read_text(encoding="utf-8")
+    assert "serial:" in text
+    assert load_client_config(sample).serial.allow == []
+
+    custom = tmp_path / "client.yaml"
+    custom.write_text(
+        "version: 1\n"
+        "client:\n  id: client-serial\n  name: serial\n"
+        "center:\n"
+        "  ws_url: ws://127.0.0.1:8080/ws/v1/client\n"
+        "  api_url: http://127.0.0.1:8080/api/v1\n"
+        "credentials:\n  token_store: inline\n  token: test-token\n"
+        "knowledge:\n  node_id: client-serial\n"
+        "logging:\n  file: client.log\n"
+        "serial:\n  allow:\n    - /dev/ttyUSB*\n  max_read_bytes: 1024\n",
+        encoding="utf-8",
+    )
+    config = load_client_config(custom)
+    assert config.serial.allow == ["/dev/ttyUSB*"]
+    assert config.serial.max_read_bytes == 1024
 
 
 async def test_missing_pyserial(monkeypatch: pytest.MonkeyPatch) -> None:

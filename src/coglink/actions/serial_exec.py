@@ -15,7 +15,7 @@ import asyncio
 import contextlib
 import fnmatch
 import importlib
-import posixpath
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -175,7 +175,11 @@ def _validate_port(raw: object) -> str:
         return port.upper()
     if not port.startswith("/"):
         raise SerialParamError(f"port 必须是绝对路径或 COM 端口：{port}")
-    return posixpath.normpath(port)
+    # §1.4：先解析符号链接，再在真实路径上判 .. / 绝对路径 / 白名单。
+    resolved = os.path.realpath(port)
+    if ".." in resolved or not resolved.startswith("/"):
+        raise SerialParamError(f"port 解析后不是合法的绝对路径：{port} -> {resolved}")
+    return resolved
 
 
 def parse_serial_params(raw: dict[str, object]) -> SerialParams:
@@ -317,7 +321,7 @@ def _normalize_for_match(value: str) -> str:
     if text.upper().startswith("COM"):
         return text.upper()
     if text.startswith("/"):
-        return posixpath.normpath(text)
+        return os.path.realpath(text)
     return text
 
 
@@ -387,7 +391,8 @@ def _open_reason(exc: BaseException) -> str:
 def _single_line(payload: bytes, encoding: str) -> str:
     text = payload.decode(encoding, errors="replace")
     text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    return text[:_RX_TEXT_LIMIT]
+    # §1.3：连续空格折叠成一个，再去首尾，最后才截断 2 KiB。
+    return re.sub(r" +", " ", text).strip()[:_RX_TEXT_LIMIT]
 
 
 # --------------------------------------------------------------------- 动作
@@ -420,6 +425,14 @@ async def serial_exec_action(task: TaskMessage, sink: ProgressSink) -> ResultMes
 
 
 def _list_ports(task: TaskMessage, params: SerialParams) -> ResultMessage:
+    # P12-028：能力缺失必须先于白名单判空——否则会伪造「成功但空列表」。
+    serial_mod = load_pyserial()
+    if serial_mod is None:
+        return _failed(
+            task,
+            ErrorCode.E_TASK_NOT_STARTED,
+            "未安装 pyserial：串口能力为可选依赖，请在目标机器安装后再执行",
+        )
     if any(item.strip() == "*" for item in params.allow):
         return _failed(
             task,
@@ -429,13 +442,6 @@ def _list_ports(task: TaskMessage, params: SerialParams) -> ResultMessage:
     if not params.allow:
         return _succeeded(task, {"op": "list", "ports": [], "allow_configured": False})
 
-    serial_mod = load_pyserial()
-    if serial_mod is None:
-        return _failed(
-            task,
-            ErrorCode.E_TASK_NOT_STARTED,
-            "未安装 pyserial：串口能力为可选依赖，请在目标机器安装后再执行",
-        )
     module = cast(_SerialModule, serial_mod)
     ports: list[dict[str, object]] = []
     for info in module.tools.list_ports.comports():
