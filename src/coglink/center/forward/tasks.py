@@ -292,8 +292,10 @@ class TaskManager:
         """R11：`crip_call` 放行 login/call/upload；写方法只做参数形状校验。"""
         _validate_crip_auth(params, "crip_call")
         op = params.get("op")
-        if op not in ("login", "call", "upload"):
-            raise _invalid("task", "params.op", "crip_call 的 op 必须是 login、call 或 upload")
+        if op not in ("login", "call", "upload", "threshold"):
+            raise _invalid(
+                "task", "params.op", "crip_call 的 op 必须是 login、call、upload 或 threshold"
+            )
         if op == "upload":
             local_path = params.get("local_path")
             source_url = params.get("source_url")
@@ -334,6 +336,36 @@ class TaskManager:
                     "task",
                     "params.chunk_timeout_ms",
                     "chunk_timeout_ms 必须在 1..120000 之间",
+                )
+            return
+        if op == "threshold":
+            job_id = params.get("job_id")
+            if not isinstance(job_id, str) or not job_id.strip():
+                raise _invalid("task", "params.job_id", "threshold 缺少 job_id")
+            algorithm_id = params.get("algorithm_id")
+            if isinstance(algorithm_id, bool) or not isinstance(algorithm_id, (int, str)):
+                raise _invalid("task", "params.algorithm_id", "threshold 的 algorithm_id 必填")
+            if isinstance(algorithm_id, str) and not algorithm_id.strip():
+                raise _invalid("task", "params.algorithm_id", "threshold 的 algorithm_id 不能为空")
+            patches = params.get("patches")
+            if not isinstance(patches, list) or not patches:
+                raise _invalid("task", "params.patches", "threshold 的 patches 必须是非空数组")
+            for item in patches:
+                if not isinstance(item, dict):
+                    raise _invalid("task", "params.patches", "patches 的每一项必须是对象")
+                name = item.get("name")
+                vals = item.get("vals")
+                if not isinstance(name, str) or not name:
+                    raise _invalid("task", "params.patches", "patches 的 name 必须是非空字符串")
+                if not isinstance(vals, list):
+                    raise _invalid("task", "params.patches", f"patches[{name}].vals 必须是数组")
+            if params.get("target") not in ("edge", "client"):
+                raise _invalid(
+                    "task", "params.target", "threshold 必须显式指定 target：edge 或 client"
+                )
+            if params.get("confirmed") is not True:
+                raise _invalid(
+                    "task", "params.confirmed", "R1 需要确认：threshold 必须带 confirmed=true"
                 )
             return
         method = params.get("method", "GET")

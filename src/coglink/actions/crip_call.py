@@ -6,6 +6,7 @@ No I/O in this module: HTTP, ResultMessage wiring and retries land in a later pa
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import json
@@ -31,7 +32,7 @@ FINGERPRINT_SECRET: Final = "7E#2p9!kLmNqR$sT&vWxYz@2024"
 
 _DEFAULT_TIMEOUT_MS: Final[int] = 30_000
 _MAX_TIMEOUT_MS: Final[int] = 120_000
-_OPS: Final[frozenset[str]] = frozenset({"login", "call"})
+_OPS: Final[frozenset[str]] = frozenset({"login", "call", "threshold"})
 _METHODS: Final[frozenset[str]] = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _TARGETS: Final[frozenset[str]] = frozenset({"edge", "client"})
 
@@ -118,6 +119,9 @@ class CallParams:
     confirm_token: str | None = None
     before: object | None = None
     acknowledge_unverified: bool = False
+    job_id: str | None = None
+    algorithm_id: int | str | None = None
+    patches: list[dict[str, object]] = field(default_factory=list)
 
 
 def _text(params: dict[str, object], name: str) -> str:
@@ -275,6 +279,40 @@ def _before(params: dict[str, object]) -> object | None:
     return params.get("before")
 
 
+def _threshold_text(params: dict[str, object], name: str) -> str:
+    value = params.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise ParamError(f"op=threshold 的 {name} 必填且必须是非空字符串")
+    return value
+
+
+def _algorithm_id(params: dict[str, object]) -> int | str:
+    value = params.get("algorithm_id")
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ParamError("op=threshold 的 algorithm_id 必填（整数或非空字符串）")
+    if isinstance(value, str) and not value.strip():
+        raise ParamError("op=threshold 的 algorithm_id 必填（整数或非空字符串）")
+    return value
+
+
+def _patches(params: dict[str, object]) -> list[dict[str, object]]:
+    value = params.get("patches")
+    if not isinstance(value, list) or not value:
+        raise ParamError("op=threshold 的 patches 必须是非空数组")
+    patches: list[dict[str, object]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ParamError("patches 的每一项都必须是 {name, vals} 对象")
+        name = item.get("name")
+        vals = item.get("vals")
+        if not isinstance(name, str) or not name:
+            raise ParamError("patches 的 name 必须是非空字符串")
+        if not isinstance(vals, list):
+            raise ParamError(f"patches[{name}].vals 必须是数组")
+        patches.append({"name": name, "vals": list(vals)})
+    return patches
+
+
 def parse_params(params: dict[str, object]) -> CallParams:
     """Validate ``params`` and normalize them into :class:`CallParams`."""
     if not isinstance(params, dict):
@@ -282,7 +320,7 @@ def parse_params(params: dict[str, object]) -> CallParams:
 
     op = _text(params, "op")
     if op not in _OPS:
-        raise ParamError(f"op 只允许 'login' 或 'call'，收到 {op!r}")
+        raise ParamError(f"op 只允许 'login'/'call'/'threshold'，收到 {op!r}")
 
     method: str | None = None
     path: str | None = None
@@ -292,6 +330,31 @@ def parse_params(params: dict[str, object]) -> CallParams:
     confirm_token: str | None = None
     acknowledge_unverified = False
     target = _target(params)
+    if op == "threshold":
+        job_id = _threshold_text(params, "job_id")
+        algorithm_id = _algorithm_id(params)
+        patches = _patches(params)
+        if target is None:
+            raise ParamError("op=threshold 写操作必须显式 target（'edge' 或 'client'）")
+        confirmed = _confirmed(params)
+        if not confirmed:
+            raise ParamError("R1 需要确认：写操作必须显式带 confirmed=true")
+        return CallParams(
+            op=op,
+            base_url=_base_url(params),
+            username=_credential(params, "username"),
+            password=_credential(params, "password"),
+            query=_query(params),
+            timeout_ms=_timeout_ms(params),
+            target=target,
+            expose_token=_expose_token(params),
+            risk="R1",
+            confirmed=confirmed,
+            before=_before(params),
+            job_id=job_id,
+            algorithm_id=algorithm_id,
+            patches=patches,
+        )
     if op == "call":
         method = _method(params)
         path = _path(params)
@@ -873,6 +936,153 @@ async def _write_r2(
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
 
 
+_THRESHOLD_CONFIGS: Final[str] = "/vam/stream/job/combination/configs"
+
+
+def _find_combination(payload: object, algorithm_id: object) -> dict[str, object] | None:
+    rows = _list_entries(payload)
+    if not rows and isinstance(payload, dict):
+        data = payload.get("data")
+        if isinstance(data, dict):
+            rows = _list_entries(data)
+    for row in rows:
+        if row.get("algorithm_id") == algorithm_id:
+            return row
+    return None
+
+
+def _threshold_doc(row: dict[str, object]) -> dict[str, object] | None:
+    raw = row.get("threshold_v4")
+    doc: object = raw
+    if isinstance(raw, str):
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("vals"), list):
+        return None
+    return doc
+
+
+def _threshold_values(doc: dict[str, object]) -> dict[str, object]:
+    values: dict[str, object] = {}
+    rows = doc.get("vals")
+    if isinstance(rows, list):
+        for item in rows:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                values[item["name"]] = item.get("vals")
+    return values
+
+
+async def _get_threshold_config(
+    client: httpx.AsyncClient, params: CallParams, token: str
+) -> dict[str, object] | None:
+    response, _ = await _request(
+        client,
+        params.base_url,
+        "GET",
+        _THRESHOLD_CONFIGS,
+        headers={"Authorization": f"Bearer {token}"},
+        query={"job_id": params.job_id or "", "page_size": "200"},
+    )
+    if response.status_code >= 400:
+        return None
+    try:
+        payload: object = response.json()
+    except ValueError:
+        return None
+    row = _find_combination(payload, params.algorithm_id)
+    if row is None:
+        return None
+    return _threshold_doc(row)
+
+
+async def _threshold_rw(
+    client: httpx.AsyncClient,
+    params: CallParams,
+    token: str,
+    task: TaskMessage,
+    sink: ProgressSink,
+) -> ResultMessage:
+    """§1.6：读组合配置 → 按名改 vals → 整体写回 → 回读比对（R1）。"""
+    job_id = params.job_id or ""
+    names = [str(patch["name"]) for patch in params.patches]
+    await sink.report("reading-before", None)
+    doc = await _get_threshold_config(client, params, token)
+    if doc is None:
+        return _result(
+            task,
+            TaskOutcome.FAILED,
+            error=_invalid_params_error(
+                task.request_id,
+                f"任务 {job_id} 中找不到算法 {params.algorithm_id} 的阈值配置",
+            ),
+        )
+    before = _threshold_values(doc)
+    unknown = [name for name in names if name not in before]
+    if unknown:
+        return _result(
+            task,
+            TaskOutcome.FAILED,
+            error=_invalid_params_error(task.request_id, f"阈值中不存在参数：{', '.join(unknown)}"),
+        )
+    new_values = dict(before)
+    for patch in params.patches:
+        new_values[str(patch["name"])] = patch["vals"]
+    write_doc = copy.deepcopy(doc)
+    written_vals = write_doc.get("vals")
+    if isinstance(written_vals, list):
+        for item in written_vals:
+            if isinstance(item, dict) and item.get("name") in new_values:
+                item["vals"] = new_values[str(item["name"])]
+    write_body: dict[str, object] = {
+        "job_id": job_id,
+        "fields": ["threshold_v4"],
+        "algorithm_ids": [params.algorithm_id],
+        "threshold_v4": json.dumps(write_doc, ensure_ascii=False),
+    }
+    await sink.report("writing", None)
+    response, duration_ms = await _request(
+        client,
+        params.base_url,
+        "POST",
+        _THRESHOLD_CONFIGS,
+        headers={"Authorization": f"Bearer {token}"},
+        json_body=write_body,
+    )
+    if response.status_code >= 400:
+        return _result(
+            task,
+            TaskOutcome.FAILED,
+            error=_task_failed_error(
+                task.request_id,
+                f"crip_call 阈值写回失败（HTTP {response.status_code}）",
+                details={"status": response.status_code, "body": response.text},
+            ),
+        )
+    await sink.report("reading-after", None)
+    readback = await _get_threshold_config(client, params, token)
+    after_values = _threshold_values(readback) if readback is not None else {}
+    after = {name: after_values.get(name) for name in names}
+    verified = readback is not None and all(after[name] == new_values[name] for name in names)
+    data = _base_data(params.op)
+    data.update(
+        {
+            "status": response.status_code,
+            "duration_ms": duration_ms,
+            "risk_level": "R1",
+            "before": {name: before[name] for name in names},
+            "after": after,
+            "before_source": "api",
+            "verified": verified,
+            "changed": [name for name in names if before[name] != new_values[name]],
+            "patches": params.patches,
+            "unverified_fields": [],
+        }
+    )
+    return _result(task, TaskOutcome.SUCCEEDED, data=data)
+
+
 async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
     """`crip_call` 的 handler：登录后按 op 取 token 或转发一次业务请求。"""
     if isinstance(task.params, dict) and task.params.get("op") == "upload":
@@ -952,6 +1162,9 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
                     TaskOutcome.FAILED,
                     error=_unauthorized_error(task.request_id, "crip_call 登录响应缺少 user_token"),
                 )
+
+            if params.op == "threshold":
+                return await _threshold_rw(client, params, token, task, sink)
 
             if params.method != "GET" and params.risk == "R2":
                 if params.confirm_token is None:
