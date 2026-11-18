@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import coglink
 from coglink.edge import __main__ as entry
 
 TOKEN = "edge_enroll-" + "0123456789abcdef" * 2
@@ -32,15 +33,19 @@ def _write(path: Path, text: str = CONFIG) -> Path:
 
 
 def test_version_reports_config_hash(tmp_path: Path, monkeypatch, capsys) -> None:
+    """`--version` 只出版本号；配置指纹走 `status`（P14-008 修订）。"""
     config = _write(tmp_path / "edge.yaml")
     monkeypatch.setattr(entry, "embedded_config_path", lambda: config)
 
     with pytest.raises(SystemExit):
         entry.main(["--version"])
 
-    out = capsys.readouterr().out
+    out = capsys.readouterr().out.strip()
+    assert out == coglink.__version__, out
+    assert "config_sha256" not in out
+
     digest = hashlib.sha256(config.read_bytes()).hexdigest()[:12]
-    assert f"config_sha256={digest}" in out
+    assert entry.config_sha256()[:12] == digest
 
 
 def test_external_config_ignored(tmp_path: Path, monkeypatch) -> None:
