@@ -31,7 +31,21 @@ import yaml
 from coglink.common.config import EdgeConfig
 
 ROOT = Path(__file__).resolve().parents[2]
-FAKE_BINARY = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0.0; exit 0; fi\nexit 0\n'
+def _release_version() -> str:
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    return str(yaml.safe_load((root / "release.yaml").read_text(encoding="utf-8"))["version"])
+
+
+_RELEASE_VERSION = _release_version()
+
+FAKE_BINARY = (
+    f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo {_RELEASE_VERSION}; exit 0; fi\nexit 0\n'
+)
+
 
 
 def _load_build_module() -> ModuleType:
@@ -198,7 +212,7 @@ def test_pkg_005_non_root_install_lands_in_local(package_factory, tmp_path: Path
         timeout=30,
     )
     assert version.returncode == 0
-    assert version.stdout.strip() == "1.0.0"
+    assert version.stdout.strip() == _RELEASE_VERSION
     link = home / ".local" / "bin" / "coglink-edge"
     assert link.is_symlink() and link.resolve() == prefix / "bin" / "coglink-edge"
 

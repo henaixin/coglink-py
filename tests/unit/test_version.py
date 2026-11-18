@@ -33,11 +33,8 @@ def test_version_flag_prints_package_version(
     assert exc.value.code == 0
     lines = capsys.readouterr().out.strip().splitlines()
     assert lines[0] == coglink.__version__
-    if entry is edge_main:
-        assert lines[1].startswith("config_sha256=")
-        assert len(lines[1].split("=", 1)[1]) == 12
-    else:
-        assert len(lines) == 1
+    # R14：`--version` 只出版本号；配置指纹在 `status`。
+    assert len(lines) == 1
 
 
 def test_edge_client_version_matches_package_version() -> None:

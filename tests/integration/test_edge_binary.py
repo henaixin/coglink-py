@@ -24,6 +24,18 @@ EDGE_BINARY = ROOT / "dist" / "coglink-edge"
 EDGE_TOKEN = "r5-edge-012-builtin-token-6d1f4a"
 
 
+def _release_version() -> str:
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    return str(yaml.safe_load((root / "release.yaml").read_text(encoding="utf-8"))["version"])
+
+
+_RELEASE_VERSION = _release_version()
+
+
 def _load_build_module():
     import importlib.util
     from types import ModuleType
@@ -163,7 +175,7 @@ def test_edge_001(edge_binary: Path) -> None:
         timeout=60,
     )
     assert version.returncode == 0, version.stderr
-    assert version.stdout.strip() == "1.0.0"
+    assert version.stdout.strip() == _RELEASE_VERSION
 
 
 def test_edge_012(edge_binary: Path, build_module, tmp_path: Path) -> None:

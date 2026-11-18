@@ -37,6 +37,18 @@ ALLOWED_LIBS = {
 _LIB_LINE = re.compile(r"^\s*([^\s]+)(?:\s+=>| \(0x)")
 
 
+def _release_version() -> str:
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    return str(yaml.safe_load((root / "release.yaml").read_text(encoding="utf-8"))["version"])
+
+
+_RELEASE_VERSION = _release_version()
+
+
 def _libs_of(binary: Path) -> set[str]:
     completed = subprocess.run(
         ["ldd", str(binary)],
@@ -97,7 +109,7 @@ async def test_plat_001(tmp_path: Path) -> None:
         timeout=30,
     )
     assert version.returncode == 0, version.stderr
-    assert version.stdout.strip() == "1.0.0"
+    assert version.stdout.strip() == _RELEASE_VERSION
 
     config = _client_config(tmp_path)
     params = StdioServerParameters(
