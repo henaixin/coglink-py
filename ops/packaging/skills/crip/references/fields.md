@@ -91,25 +91,58 @@
 
 ---
 
-## 五、算法阈值（置信度：待现场确认）
+## 五、算法阈值（置信度：高，接口已实测）
 
-- 已知配置读取：`GET /vam/stream/job/combination/cfg`（含相机与算法的组合配置）
-- 已知算法侧配置：`GET /acm/algorithm/config`、`PUT /acm/algorithm/degree`
-- **阈值写入接口未在静态代码中定位**（前端可能走配置提交接口而非专用阈值接口）
+**阈值不是固定字段**：每个任务有「算法 × 摄像头」多条组合，每条各带一份 `threshold_v4`；参数名与数量随算法不同。
 
-字段级清单（来源：前端 bundle）：
+| 动作 | 请求 |
+|---|---|
+| 读当前配置 | `GET /vam/stream/job/combination/configs?job_id=<job_id>&page_size=200` |
+| 写回 | `POST /vam/stream/job/combination/configs` |
 
-| 字段 | 类型 | 来源 | 置信度 |
-|---|---|---|---|
-| `threshold` | number | bundle（×484） | 高 |
-| `iou` | number（0–1） | bundle（×1228） | 高 |
-| `degree` | number | bundle（×260）+ 接口 `PUT /acm/algorithm/degree` | 高 |
-| `confidence` | number（0–1） | bundle（×4） | 待现场确认 |
+写回体（`threshold_v4` 是**二次编码的 JSON 字符串**）：
 
-> 结论：**字段名可确证，写入接口只有 `PUT /acm/algorithm/degree` 一条是明确的**（按算法维度调"度"）；`threshold`/`iou`/`confidence` 走哪个接口（配置提交？任务参数？）**仍未确证**。
-> 要写入，必须现场抓一次页面操作拿到真实的 `method + path + body`。在此之前，Skill 必须要求现场确认，不允许盲写。
+```json
+{"job_id": "<job_id>", "fields": ["threshold_v4"],
+ "algorithm_ids": [7],
+ "threshold_v4": "{\"type\":\"param\",\"name\":\"params\",\"vals\":[...]}"}
+```
 
----
+实测样例（`172.19.11.152:8081`，烟火识别 `algorithm_id=7`，7 个参数）：
+
+| 参数 | 类型 | 实测值 |
+|---|---|---|
+| `mode_th` | int | 2 |
+| `det_th` | float | 0.4 |
+| `img_cls_th` | float | 0.99 |
+| `min_pixel_th` | int | 20 |
+| `iou_th` | float | 0.5 |
+| `iou_timeout_th` | int | 3600 |
+| `alarm_frames_th` | int | 3 |
+
+> 上表只是**某一次读取的真实值**，不同算法/任务各不相同。改阈值必须**先读当前配置**，不能套用这张表。
+
+### 怎么改（`op=threshold`）
+
+不要用两次 `crip_call`（先读再写）——中间有竞态，而且调用方很难自己拼出合法的 `threshold_v4`。
+用 `op=threshold`，它在**一次调用内**完成「读 → 改 → 写 → 回读」：
+
+```
+ljb_call(action="crip_call", args={
+  "op": "threshold",
+  "base_url": "...", "username": "...", "password": "...",
+  "job_id": "<job_id>", "algorithm_id": 7,
+  "patches": [{"name": "det_th", "vals": [0.5]}],
+  "target": "edge", "confirmed": true
+})
+```
+
+返回 `before`（改前全部参数）、`after`（回读值）、`changed`（改了哪些）、`verified`。
+
+规则：
+- `patches` 里出现**当前配置没有的参数名** → 直接拒（不猜、不新增）
+- 一次写回作用于该任务下**该算法的全部摄像头组合**
+- 回读不一致 → `verified=false`，不回滚
 
 ## 六、使用规则（Skill 必须遵守）
 

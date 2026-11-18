@@ -77,22 +77,34 @@
 
 ---
 
-## 场景四：调整算法阈值（R1，但字段未确证）
+## 场景四：调整算法阈值（R1，一次调用内读改写）
+
+阈值**不是固定字段**——先看平台当前这个任务、这个算法有哪些参数，再改。`op=threshold` 已经内置了"读改写"：
 
 ```
-① 读配置        GET /vam/stream/job/combination/cfg
-                GET /acm/algorithm/config
-② 确认写入接口   【当前未确证】阈值写入的 method+path+body 需要现场抓一次
-③ 写            ……
-④ 回读          再读 ① 的接口，比对
+① 读现状（可选，为了给用户看）
+   GET /vam/stream/job/combination/configs?job_id=<id>&page_size=200
+   → 找到目标 algorithm_id 那条，解析 threshold_v4
+
+② 改（一次调用 = 读 → 改 → 写 → 回读）
+   op=threshold,
+   job_id=<id>, algorithm_id=<算法>,
+   patches=[{"name":"det_th","vals":[0.5]}],
+   target="edge", confirmed=true
+
+③ 把结果念给用户
+   before / after / changed / verified
 ```
 
-> **现状**：阈值写入接口在静态代码里找不到（前端可能走配置提交）。**本版本不允许盲写阈值**；如果用户要求调阈值，按下面处理：
-> 1. 先读配置，把当前值报给用户；
-> 2. 请用户在页面上操作一次，抓出真实请求；
-> 3. 把请求补进 `fields.md` 第五节后，再按 R1 执行。
+**三条注意：**
 
----
+1. **参数名必须先读**：`det_th`、`iou_th`、`fall_cls_th`…每个算法都不一样。写一个不存在的名字会被直接拒。
+2. **一次写回影响该算法下所有摄像头**（平台原生语义），不是只改一台。
+3. **`verified=false` 要如实说**：写了但回读不符，action 不回滚。
+
+被拒时：
+- `E_INVALID_PARAMS` + 「阈值中不存在参数 XXX」→ 参数名不对，先读一次当前配置
+- `E_INVALID_PARAMS` + 「找不到算法 X 的阈值配置」→ 该任务没有这个算法
 
 ## 失败怎么处理
 
