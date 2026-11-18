@@ -667,7 +667,7 @@ def test_write_5xx_uses_body_code(monkeypatch) -> None:
 
     assert result.outcome is TaskOutcome.FAILED
     assert result.error is not None
-    assert result.error.code != ErrorCode.E_TASK_FAILED
+    assert result.error.code is ErrorCode.E_AUTH_FORBIDDEN
     assert result.error.details["error_code"] == 40301
     assert result.error.details["status"] == 500
 
@@ -700,7 +700,14 @@ def test_write_error_details_scrubbed(monkeypatch) -> None:
         monkeypatch,
         _write_params(body={"name": "cam-01"}, confirmed=True),
         _write_5xx_handler(
-            public_key, 500, {"errorCode": 50001, "echo": "s3cret", "auth": "Bearer userToken=TK"}
+            public_key,
+            500,
+            {
+                "errorCode": 50001,
+                "echo": "s3cret",
+                "auth": "Bearer userToken=TK",
+                "authorization": "authz-s3cret",
+            },
         ),
     )
 
@@ -709,6 +716,7 @@ def test_write_error_details_scrubbed(monkeypatch) -> None:
     assert "s3cret" not in rendered
     assert "userToken=TK" not in rendered
     assert "Bearer" not in rendered
+    assert "authz-s3cret" not in rendered
 
 
 def test_unverified_field_guard(monkeypatch) -> None:
@@ -766,6 +774,39 @@ def test_unverified_field_guard(monkeypatch) -> None:
     assert r2_plan.outcome is TaskOutcome.SUCCEEDED
     assert r2_plan.data is not None
     assert r2_plan.data["plan"]["unverified_fields"] == [field]
+
+
+def test_t2_skips_unverified_check(monkeypatch) -> None:
+    """P11-031: R2 的 T2 不重复校验 acknowledge_unverified，结果重算字段。"""
+    import httpx
+
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    field = "camera_type"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
+        if request.method == "GET":
+            return httpx.Response(200, json=[{field: "v"}])
+        return httpx.Response(200, json={})
+
+    r2_params = _call_params(
+        method="PUT", path="/am/algorithm/package", target="client", body={field: "v"}
+    )
+    plan = _run_action(monkeypatch, {**r2_params, "acknowledge_unverified": True}, handler)
+    assert plan.outcome is TaskOutcome.SUCCEEDED
+    assert plan.data is not None
+    token = plan.data["confirm_token"]
+
+    result = _run_action(monkeypatch, {**r2_params, "confirm_token": token}, handler)
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data is not None
+    assert result.data["unverified_fields"] == [field]
 
 
 # --- P6 第3批: 日志脱敏 / 写请求不重试 ----------------------------------------
@@ -863,6 +904,56 @@ def test_upload_unverified_field_guard() -> None:
     assert result.error is not None
     assert result.error.code == ErrorCode.E_INVALID_PARAMS
     assert "未验证字段" in result.error.message
+
+
+def test_upload_token_binds_target(monkeypatch, tmp_path) -> None:
+    """P11: token 绑定 target，T2 换执行位置必须判确认无效且零网络请求。"""
+    import asyncio
+
+    from coglink.actions import confirmation, crip_upload
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    local_path = tmp_path / "pkg.bin"
+    local_path.write_bytes(b"x")
+    base: dict[str, object] = {
+        "op": "upload",
+        "base_url": "https://example.com",
+        "username": "u",
+        "password": "p",
+        "local_path": str(local_path),
+        "upload_path": "/am/algorithm/large_file_upload",
+        "merge_path": "/am/algorithm/large_file_merge",
+        "save_path": "/am/algorithm/publish/action",
+        "target": "edge",
+    }
+    merge_result: dict[str, object] = {"name": "pkg", "version": "1.0.0", "bytes": 1}
+    token = confirmation.issue(
+        crip_upload._params_core(crip_upload.parse_upload_params(base), merge_result)
+    )
+
+    def _forbidden(*args: object, **kwargs: object) -> object:
+        raise AssertionError("验证未通过却发起了网络请求")
+
+    monkeypatch.setattr(crip_upload, "build_client", _forbidden)
+
+    result = asyncio.run(
+        crip_upload.upload_action(
+            _task(
+                {
+                    **base,
+                    "target": "client",
+                    "confirm_token": token,
+                    "merge_result": merge_result,
+                }
+            ),
+            _sink(),
+        )
+    )
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code is ErrorCode.E_INVALID_PARAMS
+    assert "确认无效" in result.error.message
 
 
 def test_upload_rejects_oversized_local_file(tmp_path) -> None:

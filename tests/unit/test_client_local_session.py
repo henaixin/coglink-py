@@ -559,7 +559,7 @@ def test_target_passed_through_to_action() -> None:
 
 
 def test_write_edge_without_session_fails() -> None:
-    """P11-009: 真实本机会话 + target=edge -> E_SESSION_PEER_GONE，不回落本机。"""
+    """P11-009: READY 本机会话 + target=edge -> E_SESSION_EXPIRED，不回落本机。"""
     seen: list[str] = []
 
     async def local_handler(task: TaskMessage, sink: object) -> ResultMessage:
@@ -572,8 +572,7 @@ def test_write_edge_without_session_fails() -> None:
         )
 
     table = SessionTable()
-    local = table.open_local()
-    table.mark_lost(local.conn_id)
+    table.open_local()
     tools = LjbTools(local_registry={"crip_call": local_handler})
     tools.sessions = table
 
@@ -591,5 +590,5 @@ def test_write_edge_without_session_fails() -> None:
 
     assert seen == []
     assert "error" in result
-    assert "E_SESSION_PEER_GONE" in str(result["error"])
+    assert "E_SESSION_EXPIRED" in str(result["error"])
     assert result.get("outcome") != "succeeded"

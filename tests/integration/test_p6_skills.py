@@ -256,8 +256,26 @@ def test_crip_fields_dict() -> None:
         assert any(topic in heading for heading in headings), topic
     assert "接口映射表" in text
     assert "置信度" in text
-    assert "| 字段 | 类型 | 来源 | 置信度 |" in text
-    assert "| `chip_platform` | string | merge 解析 | 高 |" in text
+    header = "| 字段 | 类型 | 来源 | 置信度 |"
+    anchors = {
+        "算法包": "| `chip_platform` | string | merge 解析 | 高 |",
+        "摄像头": "| `camera_type` | int（枚举） | bundle（×2） | 待现场确认 |",
+        "任务": "| `roi` | object（多边形） | bundle（×536） | 高 |",
+        "阈值": "| `iou` | number（0–1） | bundle（×1228） | 高 |",
+    }
+    sections = _sections(text)
+    for topic, anchor in anchors.items():
+        body = next((value for title, value in sections.items() if topic in title), None)
+        assert body is not None, topic
+        assert header in body, topic
+        assert anchor in body, topic
+
+
+def test_crip_skill_not_readonly() -> None:
+    """M11: crip Skill 必须描述变更流程，不能退化成只读说明。"""
+    skill = _read_crip("SKILL.md")
+    assert "只读" not in skill
+    assert "不支持变更" not in skill
 
 
 def test_crip_low_confidence_guard() -> None:

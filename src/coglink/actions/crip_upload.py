@@ -589,6 +589,7 @@ def _params_core(params: UploadParams, merge_result: dict[str, object]) -> dict[
         "merge_path": params.merge_path,
         "save_path": params.save_path,
         "chunk_size_mb": params.chunk_size_mb,
+        "target": params.target,
         "merge_result_hash": hashlib.sha256(confirmation.canonical_json(merge_result)).hexdigest(),
     }
 
@@ -768,7 +769,8 @@ async def upload_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
         return _invalid_params(task, "op=upload 必须提供 save_path")
 
     unverified = _unverified_fields(params)
-    if unverified and not params.acknowledge_unverified:
+    # T2 已由 T1 校验过「知情同意」，这里不再重复拦截（规格 §1.3）。
+    if unverified and not params.acknowledge_unverified and raw.get("confirm_token") is None:
         return _invalid_params(
             task, f"未验证字段需要 acknowledge_unverified=true：{', '.join(unverified)}"
         )

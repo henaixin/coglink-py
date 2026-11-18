@@ -877,7 +877,13 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
         )
 
     unverified = _unverified_fields(params)
-    if params.method not in (None, "GET") and unverified and not params.acknowledge_unverified:
+    # T2 已由 T1 校验过「知情同意」，这里不再重复拦截（规格 §1.3）。
+    if (
+        params.method not in (None, "GET")
+        and params.confirm_token is None
+        and unverified
+        and not params.acknowledge_unverified
+    ):
         return _result(
             task,
             TaskOutcome.FAILED,
