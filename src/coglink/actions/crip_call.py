@@ -32,7 +32,21 @@ FINGERPRINT_SECRET: Final = "7E#2p9!kLmNqR$sT&vWxYz@2024"
 
 _DEFAULT_TIMEOUT_MS: Final[int] = 30_000
 _MAX_TIMEOUT_MS: Final[int] = 120_000
-_OPS: Final[frozenset[str]] = frozenset({"login", "call", "threshold"})
+_OPS: Final[frozenset[str]] = frozenset({"login", "call", "threshold", "batch"})
+# §1.1：批量只允许 R0/R1 的两类 item；R2 必须单条两阶段。
+_BATCH_OPS: Final[frozenset[str]] = frozenset({"call", "threshold"})
+_MAX_BATCH_ITEMS: Final[int] = 20
+_BATCH_MESSAGE_LIMIT: Final[int] = 200
+# item 未显式给出时，从批次顶层继承的连接参数。
+_BATCH_INHERIT: Final[tuple[str, ...]] = (
+    "base_url",
+    "username",
+    "password",
+    "query",
+    "timeout_ms",
+    "target",
+    "expose_token",
+)
 _METHODS: Final[frozenset[str]] = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _TARGETS: Final[frozenset[str]] = frozenset({"edge", "client"})
 
@@ -122,6 +136,7 @@ class CallParams:
     job_id: str | None = None
     algorithm_id: int | str | None = None
     patches: list[dict[str, object]] = field(default_factory=list)
+    items: list[CallParams] = field(default_factory=list)
 
 
 def _text(params: dict[str, object], name: str) -> str:
@@ -313,6 +328,40 @@ def _patches(params: dict[str, object]) -> list[dict[str, object]]:
     return patches
 
 
+def _batch_items(params: dict[str, object], target: str | None) -> list[CallParams]:
+    """校验 items 并复用单条 ``parse_params``；任何 R2 在发请求前整批拒绝。"""
+    raw = params.get("items")
+    if not isinstance(raw, list):
+        raise ParamError("op=batch 的 items 必须是数组")
+    if not 1 <= len(raw) <= _MAX_BATCH_ITEMS:
+        raise ParamError(f"op=batch 的 items 必须是 1..{_MAX_BATCH_ITEMS} 条，收到 {len(raw)} 条")
+
+    items: list[CallParams] = []
+    for index, entry in enumerate(raw):
+        number = index + 1
+        if not isinstance(entry, dict):
+            raise ParamError(f"批量第 {number} 条 item 必须是对象")
+        if entry.get("op") not in _BATCH_OPS:
+            raise ParamError(f"批量第 {number} 条 item 的 op 只允许 call 或 threshold")
+        merged = dict(entry)
+        for name in _BATCH_INHERIT:
+            value = params.get(name)
+            if name not in merged and value is not None:
+                merged[name] = value
+        # 整批一次确认，条目不再各自要求 confirmed。
+        merged["confirmed"] = True
+        try:
+            item = parse_params(merged)
+        except ParamError as exc:
+            raise ParamError(f"批量第 {number} 条 item：{exc}") from exc
+        if item.risk == "R2":
+            raise ParamError(
+                f"批量不允许 R2：第 {number} 条（{item.method} {item.path}）必须单条执行"
+            )
+        items.append(item)
+    return items
+
+
 def parse_params(params: dict[str, object]) -> CallParams:
     """Validate ``params`` and normalize them into :class:`CallParams`."""
     if not isinstance(params, dict):
@@ -320,7 +369,7 @@ def parse_params(params: dict[str, object]) -> CallParams:
 
     op = _text(params, "op")
     if op not in _OPS:
-        raise ParamError(f"op 只允许 'login'/'call'/'threshold'，收到 {op!r}")
+        raise ParamError(f"op 只允许 'login'/'call'/'threshold'/'batch'，收到 {op!r}")
 
     method: str | None = None
     path: str | None = None
@@ -330,6 +379,21 @@ def parse_params(params: dict[str, object]) -> CallParams:
     confirm_token: str | None = None
     acknowledge_unverified = False
     target = _target(params)
+    if op == "batch":
+        if not _confirmed(params):
+            raise ParamError("op=batch 需要确认：必须显式带 confirmed=true")
+        return CallParams(
+            op=op,
+            base_url=_base_url(params),
+            username=_credential(params, "username"),
+            password=_credential(params, "password"),
+            query=_query(params),
+            timeout_ms=_timeout_ms(params),
+            target=target,
+            expose_token=_expose_token(params),
+            confirmed=True,
+            items=_batch_items(params, target),
+        )
     if op == "threshold":
         job_id = _threshold_text(params, "job_id")
         algorithm_id = _algorithm_id(params)
@@ -1083,6 +1147,85 @@ async def _threshold_rw(
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
 
 
+def _batch_entry(index: int, ok: bool, code: str, message: str) -> dict[str, object]:
+    """逐条摘要：只留定位信息，message 截断到 200 字符。"""
+    return {"index": index, "ok": ok, "code": code, "message": message[:_BATCH_MESSAGE_LIMIT]}
+
+
+async def _batch_call_item(
+    client: httpx.AsyncClient, item: CallParams, token: str, task: TaskMessage, sink: ProgressSink
+) -> tuple[bool, str, str]:
+    """单条 call：GET/R0 直接请求；R1 复用 ``_write_r1`` 的读改写。"""
+    if item.method not in (None, "GET") and item.risk == "R1":
+        result = await _write_r1(client, item, token, task, sink)
+        if result.error is not None:
+            return False, result.error.code.value, result.error.message
+        status = (result.data or {}).get("status")
+        return True, "OK", f"HTTP {status}" if isinstance(status, int) else "OK"
+
+    outcome = await call_api(client, item, token)
+    status = outcome["status"]
+    if isinstance(status, int) and status >= 400:
+        raw_code = _body_error_code(_json_payload(outcome.get("body")))
+        code = (
+            ErrorCode.E_INTERNAL
+            if raw_code is None
+            else _BODY_CODE_MAP.get(raw_code, ErrorCode.E_INTERNAL)
+        )
+        return False, code.value, f"HTTP {status}"
+    return True, "OK", f"HTTP {status}"
+
+
+async def _batch_item(
+    client: httpx.AsyncClient, item: CallParams, token: str, task: TaskMessage, sink: ProgressSink
+) -> tuple[bool, str, str]:
+    try:
+        if item.op == "threshold":
+            result = await _threshold_rw(client, item, token, task, sink)
+            if result.error is not None:
+                return False, result.error.code.value, result.error.message
+            return True, "OK", "阈值已写回"
+        return await _batch_call_item(client, item, token, task, sink)
+    except CripHttpError as exc:
+        message = "请求超时" if exc.kind == "timeout" else "无法连接平台"
+        return False, ErrorCode.E_TASK_FAILED.value, message
+
+
+async def _batch(
+    client: httpx.AsyncClient,
+    params: CallParams,
+    token: str,
+    task: TaskMessage,
+    sink: ProgressSink,
+) -> ResultMessage:
+    """§1.1：严格顺序执行，任一失败即停；失败时用 ``details.items`` 承载逐条结果。"""
+    entries: list[dict[str, object]] = []
+    failed: int | None = None
+    for index, item in enumerate(params.items):
+        ok, code, message = await _batch_item(client, item, token, task, sink)
+        entries.append(_batch_entry(index, ok, code, message))
+        if not ok:
+            failed = index
+            break
+
+    data = _base_data(params.op)
+    data.update({"count": len(params.items), "executed": len(entries), "items": entries})
+    if failed is None:
+        data["succeeded"] = True
+        return _result(task, TaskOutcome.SUCCEEDED, data=data)
+
+    data["succeeded"] = False
+    return _result(
+        task,
+        TaskOutcome.FAILED,
+        error=_task_failed_error(
+            task.request_id,
+            f"批量第 {failed + 1} 条失败，后续未执行",
+            details={"items": entries, "failed_index": failed},
+        ),
+    )
+
+
 async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
     """`crip_call` 的 handler：登录后按 op 取 token 或转发一次业务请求。"""
     if isinstance(task.params, dict) and task.params.get("op") == "upload":
@@ -1162,6 +1305,9 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
                     TaskOutcome.FAILED,
                     error=_unauthorized_error(task.request_id, "crip_call 登录响应缺少 user_token"),
                 )
+
+            if params.op == "batch":
+                return await _batch(client, params, token, task, sink)
 
             if params.op == "threshold":
                 return await _threshold_rw(client, params, token, task, sink)

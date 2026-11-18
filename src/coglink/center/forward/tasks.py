@@ -299,13 +299,63 @@ class TaskManager:
 
     @staticmethod
     def _validate_crip_call_params(params: dict[str, object]) -> None:
-        """R11：`crip_call` 放行 login/call/upload；写方法只做参数形状校验。"""
+        """R13：`crip_call` 放行 login/call/upload/threshold/batch；写方法只做参数形状校验。"""
         _validate_crip_auth(params, "crip_call")
         op = params.get("op")
-        if op not in ("login", "call", "upload", "threshold"):
+        if op not in ("login", "call", "upload", "threshold", "batch"):
             raise _invalid(
-                "task", "params.op", "crip_call 的 op 必须是 login、call、upload 或 threshold"
+                "task",
+                "params.op",
+                "crip_call 的 op 必须是 login、call、upload、threshold 或 batch",
             )
+        if op == "batch":
+            items = params.get("items")
+            if not isinstance(items, list):
+                raise _invalid("task", "params.items", "batch 的 items 必须是数组")
+            if not 1 <= len(items) <= 20:
+                raise _invalid("task", "params.items", "batch 的 items 必须是 1..20 条")
+            if params.get("confirmed") is not True:
+                raise _invalid(
+                    "task", "params.confirmed", "R1 需要确认：batch 必须带 confirmed=true"
+                )
+            for index, item in enumerate(items):
+                number = index + 1
+                if not isinstance(item, dict):
+                    raise _invalid("task", "params.items", f"batch 第 {number} 条必须是对象")
+                item_op = item.get("op")
+                if item_op not in ("call", "threshold"):
+                    raise _invalid(
+                        "task",
+                        "params.items",
+                        f"batch 第 {number} 条的 op 只允许 call 或 threshold",
+                    )
+                if item_op == "threshold":
+                    continue
+                method = item.get("method", "GET")
+                if not isinstance(method, str) or method.upper() not in {
+                    "GET",
+                    "POST",
+                    "PUT",
+                    "PATCH",
+                    "DELETE",
+                }:
+                    raise _invalid(
+                        "task",
+                        "params.items",
+                        f"batch 第 {number} 条的 method 必须是 GET/POST/PUT/PATCH/DELETE",
+                    )
+                path = item.get("path")
+                if not isinstance(path, str) or not path.startswith("/"):
+                    raise _invalid(
+                        "task", "params.items", f"batch 第 {number} 条的 path 必须以 / 开头"
+                    )
+                if path.startswith("//") or ".." in path:
+                    raise _invalid(
+                        "task",
+                        "params.items",
+                        f"batch 第 {number} 条的 path 不能以 // 开头或包含 ..",
+                    )
+            return
         if op == "upload":
             local_path = params.get("local_path")
             source_url = params.get("source_url")
