@@ -714,12 +714,19 @@ def test_write_error_details_scrubbed(monkeypatch) -> None:
     assert result.outcome is TaskOutcome.FAILED
     assert result.error is not None
     details = result.error.details
-    # 值里不含任何已泄漏 secret，不会触值级兜底的 {"redacted": True}；
-    # 因而只有键名过滤能挡掉这些键。
-    assert details.get("redacted") is not True
-    assert "body" in details
+    # 顶层键仍被键名过滤挡掉。
     assert "authorization" not in details
     assert "token" not in details
+    # body 是字符串，键过滤管不到；必须对 body 内联掩码，值不得出现。
+    assert details.get("redacted") is not True
+    body = details["body"]
+    assert isinstance(body, str)
+    assert "opaque-authz" not in repr(details)
+    assert "opaque-token" not in repr(details)
+    assert '"authorization":"***"' in body
+    assert '"token":"***"' in body
+    # 只掩敏感键，非敏感字段保持可见。
+    assert "opaque-echo" in body
 
 
 def test_scrub_details_drops_secret_keys() -> None:

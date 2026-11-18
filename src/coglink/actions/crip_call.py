@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -707,8 +708,14 @@ def _body_error_code(payload: object) -> int | None:
     return None
 
 
+_SECRET_TEXT = re.compile(
+    r'"(password|token|authorization|user_token)"\s*:\s*"[^"]*"',
+    re.IGNORECASE,
+)
+
+
 def _scrub_details(details: dict[str, object], secrets: tuple[str, ...]) -> dict[str, object]:
-    """Drop secret keys, then redact wholesale if a secret value still leaks."""
+    """Drop secret keys, mask them inside strings, then redact wholesale if a value leaks."""
 
     def strip(value: object) -> object:
         if isinstance(value, dict):
@@ -719,6 +726,8 @@ def _scrub_details(details: dict[str, object], secrets: tuple[str, ...]) -> dict
             }
         if isinstance(value, list):
             return [strip(item) for item in value]
+        if isinstance(value, str):
+            return _SECRET_TEXT.sub(r'"\1":"***"', value)
         return value
 
     cleaned = strip(details)
