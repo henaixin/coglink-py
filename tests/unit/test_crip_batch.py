@@ -325,6 +325,7 @@ def test_item_bounds_inclusive(monkeypatch) -> None:
         assert result.error.code is ErrorCode.E_INVALID_PARAMS
     assert len(gateway.seen) == before
 
+
 def test_batch_failure_payload_shape_through_ljb_tools() -> None:
     """P13-018 / MCP-003：批量失败经 MCP 后顶层只有 `error`，逐条结果在 `error.details.items`。
 
@@ -333,9 +334,8 @@ def test_batch_failure_payload_shape_through_ljb_tools() -> None:
     import asyncio
 
     from coglink.client.mcp_server import LjbTools
-    from coglink.common.ids import new_request_id, new_task_id
     from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
-    from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
+    from coglink.protocol.ws import ResultMessage, TaskOutcome
 
     async def handler(task: TaskMessage, sink: object) -> ResultMessage:
         return ResultMessage(
@@ -371,7 +371,9 @@ def test_batch_failure_payload_shape_through_ljb_tools() -> None:
 
     # 失败结果不得带 data（MCP-003：失败 payload 顶层只允许 error）
     assert result["data"] is None, result
-    details = result["error"]["details"]
+    error = result["error"]
+    details = error.details if hasattr(error, "details") else error["details"]
+    assert details is not None
     assert details["items"][1]["ok"] is False
     assert details["failed_index"] == 1
     assert details["succeeded"] is False
