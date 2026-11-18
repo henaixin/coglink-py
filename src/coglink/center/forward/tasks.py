@@ -50,7 +50,15 @@ MAX_DEADLINE_MS: Final = 1_800_000
 
 #: 已实现的 action。它们都是 `ljb_call` 的 action，不是新工具；其余 action 仍在入口明确失败。
 SUPPORTED_ACTIONS: Final = frozenset(
-    {"tcp_probe", "exec", "ssh_exec", "http_request", "crip_call", "crip_scan"}
+    {
+        "tcp_probe",
+        "exec",
+        "ssh_exec",
+        "http_request",
+        "crip_call",
+        "crip_scan",
+        "serial_exec",
+    }
 )
 
 #: `11` §2.2 的 `output_head_bytes` / `output_tail_bytes` 默认值（32768）。
@@ -200,6 +208,8 @@ class TaskManager:
             self._validate_crip_call_params(message.params)
         elif message.action == "crip_scan":
             self._validate_crip_scan_params(message.params)
+        elif message.action == "serial_exec":
+            self._validate_serial_params(message.params)
 
     @staticmethod
     def _validate_exec_params(params: dict[str, object]) -> None:
@@ -401,6 +411,48 @@ class TaskManager:
             raise _invalid(
                 "task", "params.max_files", "crip_scan 的 max_files 必须是 1..600 的整数"
             )
+
+    @staticmethod
+    def _validate_serial_params(params: dict[str, object]) -> None:
+        """R12：串口参数在 center 入口先拦一轮（白名单仍由目标机器判定）。"""
+        op = params.get("op")
+        if op not in ("list", "exec"):
+            raise _invalid("task", "params.op", "serial_exec 的 op 必须是 list 或 exec")
+        if params.get("target") not in ("edge", "client"):
+            raise _invalid(
+                "task", "params.target", "serial_exec 必须显式指定 target：edge 或 client"
+            )
+        port = params.get("port")
+        if port is None:
+            if op == "exec":
+                raise _invalid("task", "params.port", "op=exec 时 port 必填")
+        elif not isinstance(port, str) or not port.strip():
+            raise _invalid("task", "params.port", "serial_exec 的 port 必须是非空字符串")
+        elif ".." in port:
+            raise _invalid("task", "params.port", "serial_exec 的 port 不能包含 '..'")
+        write = params.get("write")
+        if write is not None and not isinstance(write, str):
+            raise _invalid("task", "params.write", "serial_exec 的 write 必须是字符串")
+        if isinstance(write, str) and write and params.get("confirmed") is not True:
+            raise _invalid(
+                "task", "params.confirmed", "write 非空时需要确认：必须传 confirmed=true"
+            )
+        read_timeout_ms = params.get("read_timeout_ms")
+        if read_timeout_ms is not None and (
+            not isinstance(read_timeout_ms, int)
+            or isinstance(read_timeout_ms, bool)
+            or not 100 <= read_timeout_ms <= 30_000
+        ):
+            raise _invalid(
+                "task", "params.read_timeout_ms", "read_timeout_ms 必须在 100..30000 之间"
+            )
+        baudrate = params.get("baudrate")
+        if baudrate is not None and (
+            not isinstance(baudrate, int)
+            or isinstance(baudrate, bool)
+            or not 1 <= baudrate <= 4_000_000
+        ):
+            raise _invalid("task", "params.baudrate", "baudrate 必须在 1..4000000 之间")
 
     @staticmethod
     def _validate_probe_params(params: dict[str, object]) -> None:

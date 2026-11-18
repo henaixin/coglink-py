@@ -382,6 +382,20 @@ class EdgeRuntime(_Section):
     default_deadline_ms: int = Field(default=1800000, gt=0)
 
 
+class SerialSetting(_Section):
+    """`12` §1.4：串口白名单。默认拒绝；`"*"` 是配置错误，不是放行。"""
+
+    allow: list[str] = Field(default_factory=list)
+    max_read_bytes: int = Field(default=65536, gt=0, le=65536)
+
+    @field_validator("allow")
+    @classmethod
+    def _no_wildcard(cls, value: list[str]) -> list[str]:
+        if "*" in value:
+            raise ValueError("serial.allow 不允许 '*'（必须逐条列出）")
+        return value
+
+
 class EdgeUpgrade(_Section):
     enabled: bool = True
     releases_dir: str = Field(default="/opt/coglink-agent/releases", min_length=1)
@@ -399,6 +413,7 @@ class EdgeConfig(_Config):
     agent: EdgeAgent
     center: EdgeCenter
     runtime: EdgeRuntime = EdgeRuntime()
+    serial: SerialSetting = Field(default_factory=SerialSetting)
     upgrade: EdgeUpgrade = EdgeUpgrade()
     logging: EdgeLogging
 

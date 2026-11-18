@@ -75,6 +75,7 @@ CALL_ACTIONS: Final[tuple[str, ...]] = (
     "ssh_exec",
     "crip_call",
     "crip_scan",
+    "serial_exec",
 )
 
 #: `ljb_devices` 分页：默认 20，上限 100（`03` §2.3）。

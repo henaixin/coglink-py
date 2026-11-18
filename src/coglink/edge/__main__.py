@@ -29,6 +29,7 @@ import websockets
 from coglink import __version__
 from coglink.actions.crip_call import crip_call_action
 from coglink.actions.crip_scan import crip_scan_action
+from coglink.actions.serial_exec import serial_exec_action
 from coglink.actions.tcp_probe import tcp_probe
 from coglink.client.runtime import ssl_context_for
 from coglink.common.config import (
@@ -46,13 +47,13 @@ from coglink.edge.commands import enroll as enroll_command
 from coglink.edge.commands import status as status_command
 from coglink.edge.exec import exec_action
 from coglink.edge.http_request import http_request_action
-from coglink.edge.runner import ActionRegistry
+from coglink.edge.runner import ActionHandler, ActionRegistry, ProgressSink
 from coglink.edge.runner import Runner as EdgeRunner
 from coglink.edge.ssh_exec import ssh_exec_action
 from coglink.edge.state import StateError, read_device, write_runtime
 from coglink.edge.ws import EdgeConnectionError, EdgeWs
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
-from coglink.protocol.ws import ConnectRequestMessage, ProgressMessage
+from coglink.protocol.ws import ConnectRequestMessage, ProgressMessage, ResultMessage, TaskMessage
 
 logger = get_logger(__name__)
 
@@ -89,12 +90,27 @@ def resolve_default_config_path() -> Path:
     return current
 
 
-def build_registry() -> ActionRegistry:
+def _with_serial_config(handler: ActionHandler, allow: list[str], max_read: int) -> ActionHandler:
+    """调用前注入 `serial` 配置段；注入值优先于入参里的 `allow`。"""
+
+    async def wrapped(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
+        params = dict(task.params)
+        params["_serial_allow"] = list(allow)
+        params["_serial_max_read"] = max_read
+        return await handler(task.model_copy(update={"params": params}), sink)
+
+    return wrapped
+
+
+def build_registry(
+    *, serial_allow: list[str] | None = None, serial_max_read: int = 65536
+) -> ActionRegistry:
     """注册已实现的 action：`tcp_probe`、`exec`、`ssh_exec`、`http_request`、
-    `crip_call`、`crip_scan`。
+    `crip_call`、`crip_scan`、`serial_exec`。
 
     共用同一张注册表；未登记的动作仍由 `Runner.handle()` 回
-    `E_TASK_NOT_STARTED`（明确失败、不假装成功）。
+    `E_TASK_NOT_STARTED`（明确失败、不假装成功）。`serial_exec` 的白名单由配置注入，
+    未给时是空列表（默认拒绝）。
     """
     registry = ActionRegistry()
     registry.register("tcp_probe", tcp_probe)
@@ -103,6 +119,10 @@ def build_registry() -> ActionRegistry:
     registry.register("http_request", http_request_action)
     registry.register("crip_call", crip_call_action)
     registry.register("crip_scan", crip_scan_action)
+    registry.register(
+        "serial_exec",
+        _with_serial_config(serial_exec_action, serial_allow or [], serial_max_read),
+    )
     return registry
 
 
@@ -262,7 +282,10 @@ async def serve_once(config: EdgeConfig, *, stop: asyncio.Event | None = None) -
                 await sender(message)
 
         runner = EdgeRunner(
-            build_registry(),
+            build_registry(
+                serial_allow=config.serial.allow,
+                serial_max_read=config.serial.max_read_bytes,
+            ),
             fast_lane=config.runtime.fast_lane,
             slow_lane=config.runtime.slow_lane,
             queue_size=config.runtime.queue_size,

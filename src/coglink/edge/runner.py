@@ -58,6 +58,7 @@ LANE_BY_ACTION: Final[dict[str, Lane]] = {
     "tcp_probe": Lane.FAST,
     "http_request": Lane.FAST,
     "crip_call": Lane.FAST,
+    "serial_exec": Lane.FAST,
     "exec": Lane.SLOW,
     "ssh_exec": Lane.SLOW,
     "crip_scan": Lane.SLOW,

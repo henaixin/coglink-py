@@ -252,7 +252,12 @@ def parse_serial_params(raw: dict[str, object]) -> SerialParams:
             f"实际 {read_timeout_ms}"
         )
 
-    max_read_config = _as_int(raw.get("max_read_config", MAX_READ_CAP), "max_read_config")
+    max_read_raw = (
+        raw["_serial_max_read"]
+        if "_serial_max_read" in raw
+        else raw.get("max_read_config", MAX_READ_CAP)
+    )
+    max_read_config = _as_int(max_read_raw, "max_read_config")
     if max_read_config < 1 or max_read_config > MAX_READ_CAP:
         raise SerialParamError(f"max_read_config 必须在 1..{MAX_READ_CAP} 之间")
 
@@ -276,7 +281,11 @@ def parse_serial_params(raw: dict[str, object]) -> SerialParams:
         max_read_bytes=max_read_bytes,
         target=target,
         confirmed=raw.get("confirmed") is True,
-        allow=_parse_allow(raw.get("allow")),
+        allow=(
+            _parse_allow(raw["_serial_allow"])
+            if "_serial_allow" in raw
+            else _parse_allow(raw.get("allow"))
+        ),
         max_read_config=max_read_config,
     )
 

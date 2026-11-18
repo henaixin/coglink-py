@@ -592,3 +592,53 @@ def test_write_edge_without_session_fails() -> None:
     assert "error" in result
     assert "E_SESSION_EXPIRED" in str(result["error"])
     assert result.get("outcome") != "succeeded"
+
+
+def test_serial_runs_on_local(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P12-020：本机会话 + target=client 经本地注册表执行 serial_exec。"""
+    from types import SimpleNamespace
+
+    from coglink.actions import serial_exec
+    from coglink.edge.__main__ import build_registry
+
+    class FakePort:
+        def __init__(self) -> None:
+            self._sent = False
+
+        @property
+        def in_waiting(self) -> int:
+            return 0
+
+        def read(self, size: int) -> bytes:
+            if self._sent:
+                return b""
+            self._sent = True
+            return b"OK\r\n"
+
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def close(self) -> None:
+            return None
+
+    class FakeSerialModule:
+        tools = SimpleNamespace(list_ports=SimpleNamespace(comports=lambda: []))
+
+        @staticmethod
+        def Serial(**kwargs: object) -> FakePort:
+            return FakePort()
+
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: FakeSerialModule)
+    registry = build_registry(serial_allow=["/dev/ttyUSB*"], serial_max_read=1024)
+    tools = LjbTools(local_registry=registry)
+    asyncio.run(tools.ljb_connect("local"))
+    result = asyncio.run(
+        tools.ljb_call(
+            action="serial_exec",
+            args={"op": "exec", "port": "/dev/ttyUSB0", "target": "client"},
+        )
+    )
+
+    assert result["outcome"] == "succeeded"
+    assert result["data"]["executed_on"] == "client"
+    assert result["data"]["rx_hex"] == "4f 4b 0d 0a"

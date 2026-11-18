@@ -455,3 +455,21 @@ async def test_invalid_params_not_persisted(
     assert result.error.code is ErrorCode.E_INVALID_PARAMS
     assert result.data is None, "失败结果不得带 data，避免被落库成成功"
     assert fake.serial_kwargs == []
+
+
+async def test_injected_allow_takes_priority(monkeypatch: pytest.MonkeyPatch) -> None:
+    """配置注入的 `_serial_allow` 优先于入参 `allow`：空注入即默认拒绝。"""
+    fake = FakeSerialModule()
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: fake)
+
+    params = _exec_params(allow=["/dev/ttyUSB*"])
+    params["_serial_allow"] = []
+    params["_serial_max_read"] = 1024
+
+    result = await _run(params, fake)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code is ErrorCode.E_INVALID_PARAMS
+    assert "未配置串口白名单" in result.error.message
+    assert fake.serial_kwargs == []
