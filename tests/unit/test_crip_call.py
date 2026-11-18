@@ -731,3 +731,72 @@ def test_unverified_field_guard(monkeypatch) -> None:
     assert allowed.outcome is TaskOutcome.SUCCEEDED
     assert allowed.data is not None
     assert allowed.data["unverified_fields"] == [field]
+
+
+# --- P6 第3批: 日志脱敏 / 写请求不重试 ----------------------------------------
+
+
+def test_write_logs_no_plaintext_values(monkeypatch, caplog) -> None:
+    """P11-005: R1 写请求的日志只记白名单字段，绝不出现密码值。"""
+    import logging
+
+    import httpx
+
+    from coglink.protocol.ws import TaskOutcome
+
+    caplog.set_level(logging.DEBUG)
+    _, public_key = _new_keypair()
+    password = "Lit3ral-Passw0rd-XYZ"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
+        if request.method == "GET":
+            return httpx.Response(200, json={"name": "old-name"})
+        return httpx.Response(200, json={"ok": True})
+
+    result = _run_action(
+        monkeypatch,
+        _write_params(password=password, body={"name": "cam-01"}, confirmed=True),
+        handler,
+    )
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert password not in caplog.text
+
+
+def test_write_no_auto_retry(monkeypatch) -> None:
+    """P11-025: 写请求失联（E_TASK_UNKNOWN）后只发一次写，不自动重试。"""
+    import httpx
+
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    writes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
+        if request.method == "GET":
+            return httpx.Response(200, json={"name": "old-name"})
+        writes.append(request.method)
+        raise httpx.ReadTimeout("write outcome unknown", request=request)
+
+    result = _run_action(
+        monkeypatch,
+        _write_params(body={"name": "cam-01"}, confirmed=True),
+        handler,
+    )
+
+    assert writes == ["PUT"]
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code is ErrorCode.E_TASK_UNKNOWN
+    assert result.error.retryable is False

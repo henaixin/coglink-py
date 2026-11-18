@@ -493,7 +493,6 @@ def test_default_local_fallback_works_without_registry() -> None:
     assert edge_calls == []
 
 
-
 class _FakeSessions:
     def __init__(self, session: Session | None) -> None:
         self._session = session
@@ -554,3 +553,39 @@ def test_target_passed_through_to_action() -> None:
         )
     )
     assert edge_seen and edge_seen[-1]["target"] == "edge"
+
+
+# --- P6 第3批: target=edge 无会话不得回落本机 --------------------------------
+
+
+def test_write_edge_without_session_fails() -> None:
+    """P11-009: 本机会话 + target=edge 且无 edge 会话 -> 报错不回落。"""
+    seen: list[str] = []
+
+    async def local_handler(task: TaskMessage, sink: object) -> ResultMessage:
+        seen.append(task.action)
+        return ResultMessage(
+            request_id=task.request_id,
+            task_id=task.task_id,
+            outcome=TaskOutcome.SUCCEEDED,
+            data={"from": "local"},
+        )
+
+    tools = LjbTools(local_registry={"crip_call": local_handler})
+    tools.sessions = _FakeSessions(None)  # type: ignore[assignment]
+
+    result = asyncio.run(
+        tools.ljb_call(
+            action="crip_call",
+            args={
+                "op": "call",
+                "method": "PUT",
+                "path": "/usm/camera/name",
+                "target": "edge",
+            },
+        )
+    )
+
+    assert seen == []
+    assert "error" in result
+    assert result.get("outcome") != "succeeded"

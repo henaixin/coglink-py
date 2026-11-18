@@ -49,7 +49,9 @@ _R2_MARKERS: Final[tuple[str, ...]] = (
 )
 _RISK_ORDER: Final[dict[str, int]] = {"R0": 0, "R1": 1, "R2": 2}
 # W-0 的「对象类型 → 详情接口」映射表；未收录时读原值直接 GET 写入的 path。
-_DETAIL_PATHS: Final[dict[str, str]] = {}
+_DETAIL_PATHS: Final[dict[str, str]] = {
+    "/usm/camera/name": "/usm/camera/detail",
+}
 
 # 来自 fields.md 第五节：置信度为「待现场确认」的字段（示例项，现场核验后补齐）。
 UNVERIFIED_FIELDS: Final[frozenset[str]] = frozenset(
@@ -505,9 +507,15 @@ def _invalid_params_error(request_id: str, detail: str) -> ErrorObject:
     )
 
 
-def _task_failed_error(request_id: str, message: str, *, details: dict[str, object]) -> ErrorObject:
+def _task_failed_error(
+    request_id: str,
+    message: str,
+    *,
+    details: dict[str, object],
+    code: ErrorCode = ErrorCode.E_TASK_FAILED,
+) -> ErrorObject:
     return ErrorObject(
-        code=ErrorCode.E_TASK_FAILED,
+        code=code,
         message=message,
         retryable=False,
         source=ErrorSource.EDGE_AGENT,
@@ -603,8 +611,12 @@ async def _write_r1(
 ) -> ResultMessage:
     """R1：一次调用内读原值 → 写 → 回读（§1.3）。"""
     detail = _detail_path(params.path or "")
-    await sink.report("reading-before", None)
-    before, before_source = await _read_value(client, params, token, detail)
+    if (params.path or "") in _DETAIL_PATHS:
+        await sink.report("reading-before", None)
+        before, before_source = await _read_value(client, params, token, detail)
+    else:
+        # 无详情接口：不读原值，采用调用方提供的 before（P11-034）。
+        before, before_source = _before_value(params, (None, ""))
     await sink.report("writing", None)
     outcome = await call_api(client, params, token)
     status_value = outcome["status"]
@@ -913,7 +925,15 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
                 task,
                 TaskOutcome.FAILED,
                 error=_task_failed_error(
-                    task.request_id, "crip_call 请求超时", details={"timed_out": True}
+                    task.request_id,
+                    "crip_call 请求超时",
+                    details={"timed_out": True},
+                    # 写请求失联后无法判断是否已生效：E_TASK_UNKNOWN，且永不自动重试。
+                    code=(
+                        ErrorCode.E_TASK_FAILED
+                        if params.method in (None, "GET")
+                        else ErrorCode.E_TASK_UNKNOWN
+                    ),
                 ),
             )
         _log.info("crip_call 不可达 task_id=%s", task.task_id)

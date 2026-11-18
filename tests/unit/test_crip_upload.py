@@ -85,10 +85,11 @@ def test_source_xor() -> None:
         crip_upload.parse_upload_params(raw)
 
 
-def test_rejects_inline_chunks() -> None:
-    # 禁止 client 切片：字段名精确等于 chunk
+@pytest.mark.parametrize("key", ["chunk", "data", "content", "file_content"])
+def test_rejects_inline_chunks(key: str) -> None:
+    # 禁止 client 切片：四个内联键名任缺一个都必须红。
     with pytest.raises(crip_upload.UploadParamError):
-        crip_upload.parse_upload_params(_raw(chunk=b"PK\x03\x04"))
+        crip_upload.parse_upload_params(_raw(**{key: b"PK\x03\x04"}))
 
     # chunk_size_mb 只是尺寸参数，不受影响
     parsed = crip_upload.parse_upload_params(_raw(chunk_size_mb=8))
@@ -494,3 +495,42 @@ def test_upload_streams_from_disk(tmp_path: object) -> None:
 
     assert len(chunk_posts) == expected
     assert peak < 128 * 1024**2
+
+
+# --- P6 第3批: 单分片超时重试 ------------------------------------------------
+
+
+def test_chunk_timeout_retries_then_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: object
+) -> None:
+    """P11-015: 单分片连续超时 -> 同片共 4 次请求，最终 E_TASK_FAILED。"""
+    package = tmp_path / "package.zip"  # type: ignore[operator]
+    package.write_bytes(b"PK\x03\x04")
+    posts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == UPLOAD_PATH:
+            return httpx.Response(200, json={"uploaded": []})
+        posts.append(path)
+        raise httpx.ReadTimeout("chunk timeout", request=request)
+
+    monkeypatch.setattr(
+        crip_upload,
+        "build_client",
+        lambda _ms: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+    async def _fake_login(*args: object, **kwargs: object) -> dict[str, object]:
+        return {"user_token": "tok"}
+
+    monkeypatch.setattr(crip_upload, "login", _fake_login)
+
+    result = asyncio.run(crip_upload.upload_action(_task(_raw(local_path=str(package))), _Sink()))
+
+    assert len(posts) == 4
+    assert all(path == UPLOAD_PATH for path in posts)
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code is ErrorCode.E_TASK_FAILED
+    assert result.error.details == {"timed_out": True, "scope": "chunk"}

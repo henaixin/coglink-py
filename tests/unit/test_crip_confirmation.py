@@ -318,3 +318,97 @@ def test_token_invalid_after_key_rotation(monkeypatch) -> None:
     assert result.error is not None
     assert "确认无效（签名不符）" in result.error.message
     assert seen == []
+
+
+# --- P6 第3批: 回读不一致 / before 来源 / 档位提升 ---------------------------
+
+
+def _r1_params(**overrides: object) -> dict[str, object]:
+    params: dict[str, object] = {
+        "op": "call",
+        "base_url": "https://camera.example.com",
+        "username": "operator",
+        "password": "s3cret",
+        "method": "PUT",
+        "path": "/usm/camera/name",
+        "target": "client",
+        "body": {"name": "cam-01"},
+        "confirmed": True,
+    }
+    params.update(overrides)
+    return params
+
+
+def test_verified_false_no_rollback(monkeypatch) -> None:
+    """P11-033: 回读与写入不一致 -> verified=false，且不再发写请求。"""
+    from coglink.protocol.ws import TaskOutcome
+
+    seen: list[tuple[str, str]] = []
+    result = _run(
+        monkeypatch,
+        _r1_params(),
+        _handler([{"name": "old-name"}, {"name": "still-old"}], seen),
+    )
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data is not None
+    assert result.data["verified"] is False
+    assert result.data["after"] == {"name": "still-old"}
+    assert [method for method, _ in seen].count("PUT") == 1
+
+
+def test_before_from_user(monkeypatch) -> None:
+    """P11-034: 无详情接口 + 入参 before -> before_source=user，写前无 GET。"""
+    from coglink.protocol.ws import TaskOutcome
+
+    seen: list[tuple[str, str]] = []
+    result = _run(
+        monkeypatch,
+        _r1_params(
+            path="/usm/camera/threshold",
+            body={"threshold": 5},
+            before={"threshold": 3},
+        ),
+        _handler([{"threshold": 5}], seen),
+    )
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data is not None
+    assert result.data["before_source"] == "user"
+    assert result.data["before"] == {"threshold": 3}
+    # 写请求之前没有 GET；写之后只有一次回读 GET。
+    assert [method for method, _ in seen] == ["PUT", "GET"]
+
+
+def test_before_from_api(monkeypatch) -> None:
+    """P11-041: 有详情接口 -> before_source=api，且发出读原值 GET。"""
+    from coglink.protocol.ws import TaskOutcome
+
+    seen: list[tuple[str, str]] = []
+    result = _run(
+        monkeypatch,
+        _r1_params(),
+        _handler([{"name": "old-name"}, {"name": "cam-01"}], seen),
+    )
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data is not None
+    assert result.data["before_source"] == "api"
+    assert result.data["before"] == {"name": "old-name"}
+    assert [method for method, _ in seen] == ["GET", "PUT", "GET"]
+    assert seen[0][1] == "/usm/camera/detail"
+
+
+def test_risk_upgrade_takes_effect(monkeypatch) -> None:
+    """P11-038: R1 路径传 risk=R2 -> risk_level=R2、先出 plan、无 token 不写。"""
+    from coglink.protocol.ws import TaskOutcome
+
+    seen: list[tuple[str, str]] = []
+    result = _run(monkeypatch, _r1_params(risk="R2"), _handler([{"name": "old-name"}], seen))
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data is not None
+    assert result.data["risk_level"] == "R2"
+    assert result.data["confirm_token"]
+    assert result.data["plan"]["method"] == "PUT"
+    assert "PUT" not in [method for method, _ in seen]

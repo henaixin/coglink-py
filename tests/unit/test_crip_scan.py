@@ -989,3 +989,34 @@ def test_include_menu_only() -> None:
     assert result["apis"] == 0
     assert result["routes"] == 0
     assert _detail_paths(result["routes_detail"]) == ["/menu/a", "/menu/b#/c"]
+
+
+def test_menu_routes_deep_walk() -> None:
+    """P11-026: 两级嵌套菜单也要收集深层 path（只取一级会漏掉）。"""
+    payload = {
+        "register": {},
+        "menu": [
+            {
+                "routes": [
+                    {
+                        "path": "/menu/l1",
+                        "children": [{"path": "/menu/l2", "title": "deep"}],
+                    }
+                ]
+            }
+        ],
+    }
+
+    async def fetch(url: str) -> bytes:
+        if url == REGISTRY:
+            return json.dumps(payload).encode()
+        return b"<html><head></head></html>"
+
+    def extract(text: str) -> tuple[list[str], list[str]]:
+        return [], []
+
+    result = asyncio.run(scan(fetch, extract, _params(include={"menu"})))
+
+    paths = _detail_paths(result["routes_detail"])
+    assert "/menu/l1" in paths
+    assert "/menu/l2" in paths
