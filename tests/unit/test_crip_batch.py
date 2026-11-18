@@ -324,3 +324,54 @@ def test_item_bounds_inclusive(monkeypatch) -> None:
         assert result.error is not None
         assert result.error.code is ErrorCode.E_INVALID_PARAMS
     assert len(gateway.seen) == before
+
+def test_batch_failure_payload_shape_through_ljb_tools() -> None:
+    """P13-018 / MCP-003：批量失败经 MCP 后顶层只有 `error`，逐条结果在 `error.details.items`。
+
+    变异：在 runtime 的失败分支重新塞 `data`，本用例必红。
+    """
+    import asyncio
+
+    from coglink.client.mcp_server import LjbTools
+    from coglink.common.ids import new_request_id, new_task_id
+    from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
+    from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
+
+    async def handler(task: TaskMessage, sink: object) -> ResultMessage:
+        return ResultMessage(
+            request_id=task.request_id,
+            task_id=task.task_id,
+            outcome=TaskOutcome.FAILED,
+            error=ErrorObject(
+                code=ErrorCode.E_INVALID_PARAMS,
+                message="批量失败",
+                retryable=False,
+                source=ErrorSource.EDGE_AGENT,
+                request_id=task.request_id,
+                details={
+                    "items": [
+                        {"index": 0, "ok": True, "code": "OK", "message": ""},
+                        {"index": 1, "ok": False, "code": "E_INVALID_PARAMS", "message": "坏参数"},
+                    ],
+                    "failed_index": 1,
+                    "succeeded": False,
+                },
+            ),
+            data=None,
+        )
+
+    tools = LjbTools(executor=None, local_registry={"crip_call": handler})
+    asyncio.run(tools.ljb_connect("local"))
+    result = asyncio.run(
+        tools.ljb_call(
+            action="crip_call",
+            args={"op": "batch", "target": "client", "confirmed": True, "items": [{"op": "call"}]},
+        )
+    )
+
+    # 失败结果不得带 data（MCP-003：失败 payload 顶层只允许 error）
+    assert result["data"] is None, result
+    details = result["error"]["details"]
+    assert details["items"][1]["ok"] is False
+    assert details["failed_index"] == 1
+    assert details["succeeded"] is False
