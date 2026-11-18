@@ -299,6 +299,32 @@ async def test_expect_match_early_return(monkeypatch: pytest.MonkeyPatch) -> Non
     assert len(fake.created[0].read_sizes) == 1, "命中后不该继续读"
 
 
+async def test_read_size_capped_by_available_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P12-010：`read()` 只能要「已经到手的字节」。
+
+    真机上 `serial.Serial.read(n)` 会阻塞到读满 n 或超时——若按 4096 要，
+    `expect` 即便马上命中也要等满 `read_timeout_ms`。这条测试钉死这个回归：
+    可读字节只有 64 时，任何一次 `read` 的 size 都不得大于 64。
+    """
+    payload = b"pong" + b" " * 60
+    fake = FakeSerialModule(rx=payload)
+    monkeypatch.setattr(serial_exec, "load_pyserial", lambda: fake)
+
+    result = await _run(
+        _exec_params(
+            write="ping", encoding="text", expect="pong", read_timeout_ms=3000, confirmed=True
+        ),
+        fake,
+    )
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data is not None
+    assert result.data["matched"] is True
+    sizes = fake.created[0].read_sizes
+    assert sizes, "至少读一次"
+    assert all(size <= len(payload) for size in sizes), sizes
+
+
 async def test_expect_timeout_not_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """P12-011：expect 未命中 → matched=false，仍是成功执行，不是动作失败。"""
     fake = FakeSerialModule(rx=b"")

@@ -53,6 +53,8 @@ _ENCODINGS: Final[frozenset[str]] = frozenset({"hex", "text"})
 
 _RX_TEXT_LIMIT: Final = 2 * 1024
 _READ_CHUNK: Final = 4_096
+# 单次 read 的阻塞上限：必须远小于 read_timeout_ms，否则 expect 命中也要等到读满/超时。
+_READ_SLICE: Final = 0.05
 _COM_PATTERN: Final = re.compile(r"COM\d+", re.IGNORECASE)
 
 _PYSERIAL: object | None = None
@@ -457,7 +459,7 @@ async def _exec(
             bytesize=params.bytesize,
             parity=params.parity,
             stopbits=params.stopbits,
-            timeout=params.read_timeout_ms / 1000,
+            timeout=_READ_SLICE,
         )
     except Exception as exc:  # noqa: BLE001 - 打开失败必须变成结果帧
         reason = _open_reason(exc)
@@ -516,7 +518,13 @@ def _read_until(ser: _SerialPort, params: SerialParams) -> tuple[bytes, bool, bo
         if remaining <= 0:
             truncated = bool(getattr(ser, "in_waiting", 0)) or truncated
             break
-        chunk = ser.read(min(_READ_CHUNK, remaining))
+        # 只读「已经到手的字节」，没有就阻塞一个切片——保证 expect 一命中就返回。
+        try:
+            waiting = int(getattr(ser, "in_waiting", 0) or 0)
+        except Exception:  # noqa: BLE001 - 假对象可能没有该属性
+            waiting = 0
+        want = min(_READ_CHUNK, remaining, waiting or 1)
+        chunk = ser.read(want)
         if not chunk:
             break
         buffer.extend(chunk[:remaining])
