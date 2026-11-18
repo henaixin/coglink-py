@@ -1218,6 +1218,7 @@ async def _batch(
     return _result(
         task,
         TaskOutcome.FAILED,
+        data=data,
         error=_task_failed_error(
             task.request_id,
             f"批量第 {failed + 1} 条失败，后续未执行",

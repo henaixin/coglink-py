@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from typing import Any
 
@@ -121,29 +122,47 @@ def test_item_count_bounds(monkeypatch) -> None:
 
 
 def test_r2_item_rejected_upfront(monkeypatch) -> None:
-    """P13-002: items 含 R2（DELETE）→ 整批拒绝，零请求。"""
+    """P13-002: items 含 R2（DELETE 或 /run）→ 整批拒绝，零请求。"""
     gateway = _Gateway()
-    items = [_call("/usm/camera/change", "PUT"), _call("/usm/camera/deletes", "DELETE")]
-    result = _run(monkeypatch, _params(items), gateway.handler)
+    for second in (
+        _call("/usm/camera/deletes", "DELETE"),
+        _call("/vam/stream/job/run", "POST"),
+    ):
+        items = [_call("/usm/camera/change", "PUT"), second]
+        result = _run(monkeypatch, _params(items), gateway.handler)
 
-    assert result.error is not None
-    assert result.error.code is ErrorCode.E_INVALID_PARAMS
-    assert "批量不允许 R2" in result.error.message
-    assert "第 2 条" in result.error.message
+        assert result.error is not None
+        assert result.error.code is ErrorCode.E_INVALID_PARAMS
+        assert "批量不允许 R2" in result.error.message
+        assert "第 2 条" in result.error.message
     assert gateway.seen == []
 
 
 def test_sequential_order(monkeypatch) -> None:
-    """P13-003: 请求顺序与 items 顺序一致。"""
-    gateway = _Gateway()
+    """P13-003: 严格顺序——第 1 条处理期间第 2 条不得开始（并发实现会红）。"""
+    state: dict[str, object] = {"in_flight": 0, "max_in_flight": 0, "order": []}
+    second_started = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        order = state["order"]
+        assert isinstance(order, list)
+        order.append(request.url.path)
+        state["in_flight"] = int(state["in_flight"]) + 1
+        state["max_in_flight"] = max(int(state["max_in_flight"]), int(state["in_flight"]))
+        if len(order) >= 2:
+            second_started.set()
+        # 顺序实现下第二条永远不来，等 0.3s 后放行；并发实现下这里会等到第二条。
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(second_started.wait(), timeout=0.3)
+        state["in_flight"] = int(state["in_flight"]) - 1
+        return httpx.Response(200, json={"errorCode": 0})
+
     items = [_call("/usm/camera/list"), _call("/vam/stream/job/allocations/list")]
-    result = _run(monkeypatch, _params(items), gateway.handler)
+    result = _run(monkeypatch, _params(items), handler)
 
     assert result.outcome.value == "succeeded"
-    assert [path for _, path in gateway.seen] == [
-        "/usm/camera/list",
-        "/vam/stream/job/allocations/list",
-    ]
+    assert state["order"] == ["/usm/camera/list", "/vam/stream/job/allocations/list"]
+    assert state["max_in_flight"] == 1
 
 
 def test_fail_fast_stops_remaining(monkeypatch) -> None:
@@ -158,10 +177,12 @@ def test_fail_fast_stops_remaining(monkeypatch) -> None:
 
     assert result.outcome.value == "failed"
     assert [path for _, path in gateway.seen] == ["/usm/camera/list", "/am/algorithm/config"]
+    assert result.data is not None
+    assert result.data["succeeded"] is False
+    assert [item["ok"] for item in result.data["items"]] == [True, False]
     assert result.error is not None
-    items_out = result.error.details["items"]
-    assert items_out[1]["ok"] is False
-    assert len(items_out) == 2
+    assert result.error.details["items"] == result.data["items"]
+    assert result.error.details["failed_index"] == 1
 
 
 def test_all_ok(monkeypatch) -> None:

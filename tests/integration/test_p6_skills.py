@@ -303,6 +303,7 @@ def test_crip_confirmation_tiers() -> None:
         assert f"**{tier}**" in skill, tier
     assert "confirm_token" in skill
 
+
 SERIAL_SKILL_DIR = Path(__file__).resolve().parents[2] / "ops" / "packaging" / "skills" / "remote"
 PACKAGING_DIR = Path(__file__).resolve().parents[2] / "ops" / "packaging"
 
@@ -327,6 +328,7 @@ def test_serial_whitelisted_in_packaging() -> None:
     sample = (PACKAGING_DIR / "edge.example.yaml").read_text(encoding="utf-8")
     assert "serial:" in sample and "allow:" in sample
 
+
 def test_crip_scenarios_present() -> None:
     """P13-009：`references/scenarios.md` 含 5 个场景，每个都有"验证"与"回退"。"""
     doc = (CRIP_SKILL_DIR / "references" / "scenarios.md").read_text(encoding="utf-8")
@@ -340,14 +342,31 @@ def test_crip_scenarios_present() -> None:
 def test_crip_skill_batch_note() -> None:
     """P13-010：Skill 明确 `batch` 只允许 R0/R1，R2 必须单条。"""
     doc = (CRIP_SKILL_DIR / "references" / "scenarios.md").read_text(encoding="utf-8")
+    assert "只适合**一串 R0/R1**" in doc
+    assert "批量只允许 R0/R1" in doc
     assert "R2 一律拒绝" in doc
-    assert "fail-fast" in doc
+    assert "两阶段" in doc
 
 
 def test_site_checklist_shape() -> None:
-    """P13-011：现场验收清单存在，且每条含"命令 / 期望"两列。"""
+    """P13-011：每条数据行的「命令」与「期望」都必须有内容。"""
     path = Path(__file__).resolve().parents[2] / "docs" / "delivery" / "v1.1.0-现场验收清单.md"
     text = path.read_text(encoding="utf-8")
-    assert "| # | 命令 | 期望 |" in text
-    assert text.count("| # | 命令 | 期望 |") >= 5
-    assert "ljb_disconnect" in text
+    lines = text.splitlines()
+    rows: list[list[str]] = []
+    for index, line in enumerate(lines):
+        if not line.strip().startswith("| # | 命令 | 期望 |"):
+            continue
+        cursor = index + 2  # 跳过 `|---|` 分隔行
+        while cursor < len(lines) and lines[cursor].startswith("|"):
+            cells = [cell.strip() for cell in lines[cursor].strip().strip("|").split("|")]
+            if cells and cells[0] and set(cells[0]) - set("-: "):
+                rows.append(cells)
+            cursor += 1
+    assert len(rows) >= 15, rows
+    for cells in rows:
+        assert len(cells) >= 3, cells
+        command, expectation = cells[1], cells[2]
+        assert len(command) >= 2, cells
+        assert len(expectation) >= 2, cells
+    assert any("ljb_" in cells[1] for cells in rows)
