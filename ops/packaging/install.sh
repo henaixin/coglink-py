@@ -702,6 +702,10 @@ do_install() {
     else
         copy_file "$SCRIPT_DIR/$BIN_REL" "$PREFIX/$BIN_REL" 0755
         copy_file "$SCRIPT_DIR/$CONFIG_REL" "$PREFIX/$CONFIG_REL" 0644
+        # client 包随包分发真配置（运行期默认读它）；example 仍保留供对照。
+        if [ "$KIND" = "client" ] && [ -f "$SCRIPT_DIR/config/client.yaml" ]; then
+            copy_file "$SCRIPT_DIR/config/client.yaml" "$PREFIX/config/client.yaml" 0644
+        fi
         if [ "$KIND" = "client" ] && [ -d "$SCRIPT_DIR/mcp" ]; then
             mkdir -p "$PREFIX/mcp"
             cp -R "$SCRIPT_DIR/mcp/." "$PREFIX/mcp/"

@@ -52,7 +52,30 @@ from coglink.common.resources import resource_root
 from coglink.protocol.tools import ToolName
 
 DEFAULT_CONFIG_PATH: Final = "~/.config/coglink/client.yaml"
-CONFIG_HELP: Final = f"配置文件路径（--config > ${CONFIG_PATH_ENV} > {DEFAULT_CONFIG_PATH}）"
+CONFIG_HELP: Final = (
+    f"配置文件路径（--config > ${CONFIG_PATH_ENV} > 包内 config/client.yaml > "
+    f"{DEFAULT_CONFIG_PATH}）"
+)
+
+
+def _bundled_config() -> Path | None:
+    """找随包分发的 `config/client.yaml`（onefile 解包目录或安装前缀）。"""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if isinstance(meipass, str):
+        candidates.append(Path(meipass) / "config" / "client.yaml")
+    # 安装布局：<prefix>/bin/coglink-client 与 <prefix>/config/client.yaml
+    candidates.append(Path(sys.argv[0]).resolve().parent.parent / "config" / "client.yaml")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _default_config_path() -> Path:
+    """默认配置：优先包内真配置，没有才回退用户目录。"""
+    bundled = _bundled_config()
+    return bundled if bundled is not None else Path(DEFAULT_CONFIG_PATH).expanduser()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -238,7 +261,7 @@ def _write_private(path: Path, text: str) -> None:
 def _init(args: argparse.Namespace) -> int:
     """`coglink-client init --token-file`：唯一写 `client_token` 的入口。"""
     token_path = args.token_file.expanduser()
-    config_path = resolve_config_path(args.config, DEFAULT_CONFIG_PATH)
+    config_path = resolve_config_path(args.config, _default_config_path)
     try:
         token = token_path.read_text(encoding="utf-8").strip()
     except OSError as exc:
@@ -307,7 +330,7 @@ def _install_mcp(args: argparse.Namespace) -> int:
         home=home,
         prefix=args.prefix.expanduser(),
         binary=args.binary.expanduser(),
-        config=resolve_config_path(args.config, DEFAULT_CONFIG_PATH),
+        config=resolve_config_path(args.config, _default_config_path),
         explicit_target=args.target,
         explicit_config=args.mcp_config,
         env_config=os.environ.get("COGLINK_MCP_CONFIG"),
@@ -336,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "install-mcp":
         return _install_mcp(args)
 
-    config_path = resolve_config_path(args.config, DEFAULT_CONFIG_PATH)
+    config_path = resolve_config_path(args.config, _default_config_path)
     try:
         loaded = load_client_layers(config_path)
     except ConfigError as exc:

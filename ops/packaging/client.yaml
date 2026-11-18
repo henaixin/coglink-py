@@ -1,0 +1,47 @@
+# CogLink 控制端真配置（构建时原样进包：<prefix>/config/client.yaml）
+#
+# 装完改这里：
+#   - client.id / client.name：本机在 center 的身份
+#   - center.ws_url / center.api_url：指向你的 center
+#   - credentials.token：把占位值换成 center 签发的 client_token（<purpose>-<32 hex>）
+# 改完不必重装；`coglink-client doctor` 可先自检。
+version: 1
+client:
+  id: "client-home"
+  name: "corerain-laptop"
+
+center:
+  ws_url: "wss://coglink.example.com/ws/v1/client"
+  api_url: "https://coglink.example.com/api/v1"
+  tls_verify: true
+  connect_timeout_ms: 10000
+  reconnect_min_ms: 1000
+  reconnect_max_ms: 60000
+
+credentials:
+  token_store: "inline"
+  # 占位 token：装完改这里（保持 client-<32 hex> 形态）
+  token: "client-0123456789abcdef0123456789abcdef"
+
+knowledge:
+  node_id: "client-home"        # 必须等于 client.id
+  workspace: "~/.local/state/coglink/workspace"
+  state_dir: "~/.local/state/coglink"
+  ignore_file: ".coglinkignore"
+  version_check_timeout_ms: 5000
+  download_timeout_ms: 60000
+  max_bundle_mb: 200
+  max_file_mb: 5
+
+tasks:
+  heartbeat_interval_ms: 30000
+  deadline_ms: 1800000
+  stale_ttl_ms: 65000
+
+serial:
+  allow: []
+  max_read_bytes: 65536
+
+logging:
+  level: "info"
+  file: "~/.local/state/coglink/logs/client.log"

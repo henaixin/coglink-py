@@ -16,6 +16,8 @@ packs:
         to: "bin/coglink-client"
       - from: "ops/packaging/install.sh"
         to: "install.sh"
+      - from: "ops/packaging/client.yaml"
+        to: "config/client.yaml"
       - from: "ops/examples/client.yaml"
         to: "config/client.example.yaml"
       - from: "ops/packaging/mcp"
