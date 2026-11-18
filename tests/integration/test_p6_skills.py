@@ -302,3 +302,27 @@ def test_crip_confirmation_tiers() -> None:
     for tier in ("R0", "R1", "R2"):
         assert f"**{tier}**" in skill, tier
     assert "confirm_token" in skill
+
+SERIAL_SKILL_DIR = Path(__file__).resolve().parents[2] / "ops" / "packaging" / "skills" / "remote"
+PACKAGING_DIR = Path(__file__).resolve().parents[2] / "ops" / "packaging"
+
+
+def test_remote_skill_has_serial_playbook() -> None:
+    """P12-022：`/remote` 技能含串口 playbook（白名单、一次性、写需确认）。"""
+    skill = (SERIAL_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    assert "serial_exec" in skill
+    assert "references/serial.md" in skill
+
+    doc = (SERIAL_SKILL_DIR / "references" / "serial.md").read_text(encoding="utf-8")
+    for needle in ("白名单", "一次性", "confirmed=true", "read_timeout_ms"):
+        assert needle in doc, needle
+
+
+def test_serial_whitelisted_in_packaging() -> None:
+    """P12-023：`remote/references/serial.md` 进入打包白名单，且 edge 样例含 serial 段。"""
+    from tools.release_common import _SKILL_FILES
+
+    assert "skills/remote/references/serial.md" in _SKILL_FILES
+
+    sample = (PACKAGING_DIR / "edge.example.yaml").read_text(encoding="utf-8")
+    assert "serial:" in sample and "allow:" in sample

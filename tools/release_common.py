@@ -59,6 +59,7 @@ _SKILL_FILES: Final[tuple[str, ...]] = (
     "skills/coglink/SKILL.md",
     "skills/ask/SKILL.md",
     "skills/remote/SKILL.md",
+    "skills/remote/references/serial.md",
     "skills/sync-data/SKILL.md",
     "skills/crip/SKILL.md",
     "skills/crip/references/endpoints.md",

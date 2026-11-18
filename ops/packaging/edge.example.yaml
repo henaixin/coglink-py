@@ -36,3 +36,10 @@ upgrade:
 logging:
   level: "info"
   dir: "/var/log/coglink-edge"
+
+serial:
+  # 串口白名单：为空 = 全部拒绝（不是"允许所有"）；不接受 "*"。
+  allow:
+    - "/dev/ttyUSB*"
+    - "/dev/ttyACM*"
+  max_read_bytes: 65536

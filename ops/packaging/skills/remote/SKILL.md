@@ -1,6 +1,6 @@
 ---
 name: remote
-description: /remote 远程运维入口：发现设备、建立会话、选择六个 action（tcp_probe / exec / ssh_exec / http_request / crip_scan / crip_call）之一执行，并按安全边界收尾。当用户输入 /remote、提到"远程运维 / 远程排查 / 客户内网 / 异地设备 / 连上那台设备"时使用。只允许调用 ljb_* 工具，不查知识库、不做同步。
+description: /remote 远程运维入口：发现设备、建立会话、选择七个 action（tcp_probe / exec / ssh_exec / http_request / crip_scan / crip_call / serial_exec）之一执行，并按安全边界收尾。当用户输入 /remote、提到"远程运维 / 远程排查 / 客户内网 / 异地设备 / 连上那台设备"时使用。只允许调用 ljb_* 工具，不查知识库、不做同步。
 ---
 
 # /remote 远程运维工作流
@@ -17,9 +17,11 @@ description: /remote 远程运维入口：发现设备、建立会话、选择�
 | ❌ | 一切 `kb_*`（知识库）、`sync_*`（同步） |
 
 - 需要查资料时："这需要查知识库，请用 `/ask`。" 需要沉淀结论时：请用 `/sync-data`。
-- `ljb_call` 的 `action` 只有六个：`tcp_probe`、`exec`、`ssh_exec`、`http_request`、
-  `crip_scan`、`crip_call`。六项都已可用；写别的值会被明确拒绝（`E_INVALID_PARAMS`），不会下发。
-- `crip_scan` 与 `crip_call` **不是新工具**，而是 `ljb_call` 的两个执行项。
+- `ljb_call` 的 `action` 只有七个：`tcp_probe`、`exec`、`ssh_exec`、`http_request`、
+  `crip_scan`、`crip_call`、`serial_exec`。七项都已可用；写别的值会被明确拒绝（`E_INVALID_PARAMS`），不会下发。
+- `crip_scan` / `crip_call` / `serial_exec` **不是新工具**，而是 `ljb_call` 的三个执行项。
+- 串口是一次性语义（发一条、看回什么、立即关闭）：白名单默认拒绝、`write` 非空必须 `confirmed=true`、
+  必须显式 `target`。完整用法与排障见 `references/serial.md`。
 
 ## 五个工具
 

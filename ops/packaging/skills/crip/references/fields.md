@@ -110,15 +110,19 @@
 
 实测样例（`172.19.11.152:8081`，烟火识别 `algorithm_id=7`，7 个参数）：
 
-| 参数 | 类型 | 实测值 |
-|---|---|---|
-| `mode_th` | int | 2 |
-| `det_th` | float | 0.4 |
-| `img_cls_th` | float | 0.99 |
-| `min_pixel_th` | int | 20 |
-| `iou_th` | float | 0.5 |
-| `iou_timeout_th` | int | 3600 |
-| `alarm_frames_th` | int | 3 |
+| 字段 | 类型 | 来源 | 置信度 |
+|---|---|---|---|
+| `threshold` | number | bundle（×484） | 高 |
+| `iou` | number（0–1） | bundle（×1228） | 高 |
+| `degree` | number | bundle（×260）+ `PUT /acm/algorithm/degree` | 高 |
+| `confidence` | number（0–1） | bundle（×4） | 待现场确认 |
+| `mode_th` | int | `threshold_v4`（实测 2） | 高 |
+| `det_th` | float | `threshold_v4`（实测 0.4） | 高 |
+| `img_cls_th` | float | `threshold_v4`（实测 0.99） | 高 |
+| `min_pixel_th` | int | `threshold_v4`（实测 20） | 高 |
+| `iou_th` | float | `threshold_v4`（实测 0.5） | 高 |
+| `iou_timeout_th` | int | `threshold_v4`（实测 3600） | 高 |
+| `alarm_frames_th` | int | `threshold_v4`（实测 3） | 高 |
 
 > 上表只是**某一次读取的真实值**，不同算法/任务各不相同。改阈值必须**先读当前配置**，不能套用这张表。
 
