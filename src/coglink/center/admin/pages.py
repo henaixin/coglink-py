@@ -115,19 +115,87 @@ _PURGE_PENDING: dict[str, tuple[float, str]] = {}
 _PURGE_USED: dict[str, float] = {}
 
 _STYLE = (
-    "body{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;margin:2rem;color:#1f2328}"
-    "nav{margin-bottom:1rem;padding:.5rem 0;border-bottom:1px solid #d0d7de}"
-    "nav a{margin-right:1rem}"
-    "table{border-collapse:collapse;width:100%;margin-top:1rem}"
-    "th,td{border:1px solid #d0d7de;padding:.4rem .6rem;text-align:left;vertical-align:top}"
-    "th{background:#f6f8fa}"
-    ".warn{background:#fff8c5;border:1px solid #d4a72c;padding:.75rem 1rem;border-radius:6px}"
-    ".muted{color:#57606a}"
-    ".danger{background:#ffebe9;border:1px solid #cf222e;padding:.5rem .75rem;border-radius:6px}"
-    "code,pre{background:#f6f8fa;padding:.1rem .3rem;border-radius:4px}"
+    ":root{color-scheme:light}"
+    "*{box-sizing:border-box}"
+    "body{margin:0;background:#f6f8fa;color:#1f2328;"
+    "font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:15px;line-height:1.6}"
+    "main{max-width:1100px;margin:0 auto;padding:1.5rem 1.25rem 3rem}"
+    "h1{font-size:1.5rem;line-height:1.3;margin:.25rem 0 1rem;color:#0d1117}"
+    "h2{font-size:1.125rem;margin:1.75rem 0 .75rem;padding-bottom:.35rem;"
+    "color:#0d1117;border-bottom:1px solid #d0d7de}"
+    "p{margin:.6rem 0}"
+    "a{color:#0969da;text-decoration:none}"
+    "a:hover{text-decoration:underline}"
+    ".muted{color:#656d76;font-size:.875rem}"
+    "nav{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem 1rem;"
+    "max-width:1100px;margin:0 auto;padding:1rem 1.25rem;background:#fff;"
+    "border-bottom:1px solid #d0d7de}"
+    "nav a{font-weight:500}"
+    "nav .muted{margin-left:auto}"
+    "table{border-collapse:collapse;width:100%;margin:1rem 0;background:#fff;"
+    "border:1px solid #d0d7de;border-radius:6px}"
+    "th,td{border-bottom:1px solid #d8dee4;padding:.5rem .7rem;text-align:left;"
+    "vertical-align:top}"
+    "thead th{position:sticky;top:0;z-index:1;background:#f6f8fa;color:#424a53;"
+    "font-weight:600;white-space:nowrap}"
+    "tbody tr:nth-child(even){background:#f6f8fa}"
+    "tbody tr:hover{background:#eef2f6}"
+    "tbody tr:last-child td{border-bottom:0}"
+    "td.st-ok,td.st-fail,td.st-run{font-weight:600;border-radius:4px}"
+    "td.st-ok{background:#dafbe1;color:#116329}"
+    "td.st-fail{background:#ffebe9;color:#cf222e}"
+    "td.st-run{background:#fff8c5;color:#7d4e00}"
+    "input,select,button{font:inherit;height:2.25rem;padding:0 .6rem;"
+    "border:1px solid #d0d7de;border-radius:6px;background:#fff;color:inherit}"
+    "input:focus-visible,select:focus-visible,button:focus-visible,"
+    "textarea:focus-visible{outline:2px solid #0969da;outline-offset:1px}"
+    "button{cursor:pointer;font-weight:600;background:#1f883d;color:#fff;"
+    "border-color:#1a7f37;padding:0 1rem}"
+    "button:hover{background:#1a7f37}"
+    "button:active{background:#176b30}"
+    "button:disabled{cursor:not-allowed;opacity:.6}"
+    "textarea{width:100%;min-height:14rem;padding:.6rem;font-family:ui-monospace,monospace;"
+    "border:1px solid #d0d7de;border-radius:6px}"
+    "code,pre{background:#f6f8fa;padding:.1rem .3rem;border-radius:4px;"
+    "font-family:ui-monospace,monospace}"
     "pre{overflow:auto;padding:.75rem}"
-    "textarea{width:100%;min-height:14rem;font-family:ui-monospace,monospace}"
     "form.inline{display:inline-block;margin-right:.5rem}"
+    ".warn{background:#fff8c5;border:1px solid #d4a72c;padding:.75rem 1rem;border-radius:6px}"
+    ".danger{background:#ffebe9;border:1px solid #cf222e;color:#82071e;"
+    "padding:.75rem 1rem;border-radius:6px}"
+    "body.login main{max-width:24rem;margin:8vh auto;padding:1.75rem;background:#fff;"
+    "border:1px solid #d0d7de;border-radius:10px;box-shadow:0 1px 3px rgba(31,35,40,.08)}"
+    "body.login h1{text-align:center;margin:0 0 1.25rem}"
+    "body.login label{display:block;margin-top:.5rem;font-size:.875rem;color:#424a53}"
+    "body.login input{width:100%;margin:.25rem 0 .9rem}"
+    "body.login button{width:100%}"
+    "@media (max-width:720px){"
+    "main{padding:1rem .75rem 2rem}"
+    "nav{padding:.75rem}"
+    "nav .muted{margin-left:0;flex-basis:100%}"
+    "table{display:block;overflow-x:auto;white-space:nowrap;border:0}"
+    "}"
+)
+
+#: 状态列配色：整格恰好等于这些值时套上对应色块类。
+_STATUS_COLORS = (
+    ("success", "st-ok"),
+    ("ok", "st-ok"),
+    ("accepted", "st-ok"),
+    ("completed", "st-ok"),
+    ("applied", "st-ok"),
+    ("active", "st-ok"),
+    ("online", "st-ok"),
+    ("failed", "st-fail"),
+    ("error", "st-fail"),
+    ("rejected", "st-fail"),
+    ("disabled", "st-fail"),
+    ("purged", "st-fail"),
+    ("running", "st-run"),
+    ("pending", "st-run"),
+    ("dispatched", "st-run"),
+    ("started", "st-run"),
+    ("in_progress", "st-run"),
 )
 
 
@@ -147,6 +215,14 @@ def _e(value: object) -> str:
     return html.escape(_text(value), quote=True)
 
 
+def _mark_status(body: str) -> str:
+    """给状态列的裸值加色块类；只命中整格恰好是状态词的情况。"""
+    rendered = body
+    for value, css in _STATUS_COLORS:
+        rendered = rendered.replace(f"<td>{value}</td>", f'<td class="{css}">{value}</td>')
+    return rendered
+
+
 def _items(payload: Mapping[str, object], key: str) -> list[object]:
     value = payload.get(key)
     return list(value) if isinstance(value, list) else []
@@ -161,7 +237,7 @@ def _csrf_token(request: Request) -> str:
     return request.cookies.get(CSRF_COOKIE_NAME, "")
 
 
-def _page(title: str, body: str, *, role: str | None = None) -> str:
+def _page(title: str, body: str, *, role: str | None = None, body_class: str = "") -> str:
     navigation = ""
     if role is not None:
         links = [
@@ -178,10 +254,13 @@ def _page(title: str, body: str, *, role: str | None = None) -> str:
             + "".join(_link(href, label) for label, href in links)
             + f'<span class="muted">角色：{_e(role)}</span></nav>'
         )
+    body_attr = f' class="{_e(body_class)}"' if body_class else ""
     return (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{_e(title)}</title><style>{_STYLE}</style></head>"
-        f"<body>{navigation}<main><h1>{_e(title)}</h1>{body}</main></body></html>"
+        f"<body{body_attr}>{navigation}<main><h1>{_e(title)}</h1>"
+        f"{_mark_status(body)}</main></body></html>"
     )
 
 
@@ -209,7 +288,10 @@ def _render_tasks(payload: object, *, role: str) -> str:
             "</tr>"
         )
     if not rows:
-        rows.append('<tr><td colspan="7" class="muted">暂无任务</td></tr>')
+        rows.append(
+            '<tr><td colspan="7" class="muted">'
+            "暂无任务。下一步：点击“刷新列表”，或确认设备已连接。</td></tr>"
+        )
     body = (
         '<p><a href="/admin/tasks">刷新列表</a></p>'
         "<table><thead><tr><th>task_id</th><th>action</th><th>device_id</th>"
@@ -299,11 +381,13 @@ def _error_page(
     data = _as_mapping(payload)
     error = _as_mapping(data.get("error"))
     code = _text(error.get("code")) or f"HTTP {status}"
-    message = _text(error.get("message"))
+    message = _text(error.get("message")) or "请求没有成功完成。"
     body = (
+        f'<p class="danger">{_e(message)}</p>'
+        f"<p>错误码：<code>{_e(code)}</code></p>"
+        '<p class="muted">下一步：请返回上一页重试；'
+        "如果问题持续，请联系管理员并提供上面的错误码。</p>"
         f"<p>{_link(back_href, back_label)}</p>"
-        f"<p><code>{_e(code)}</code></p>"
-        f'<p class="muted">{_e(message)}</p>'
     )
     return HTMLResponse(_page("请求失败", body), status_code=status)
 
@@ -351,12 +435,15 @@ def _render_login(*, next_path: str, username: str = "", error: str = "") -> str
         f"{notice}"
         f'<form method="post" action="{PAGE_LOGIN_PATH}">'
         f'<input type="hidden" name="next" value="{_e(next_path)}">'
-        f'<p><input name="username" placeholder="用户名" value="{_e(username)}" required></p>'
-        '<p><input name="password" type="password" placeholder="密码" required></p>'
-        '<p><button type="submit">登录</button></p>'
+        '<label for="login-username">用户名</label>'
+        f'<input id="login-username" name="username" placeholder="用户名" '
+        f'value="{_e(username)}" required>'
+        '<label for="login-password">密码</label>'
+        '<input id="login-password" name="password" type="password" placeholder="密码" required>'
+        '<button type="submit">登录</button>'
         "</form>"
     )
-    return _page("管理员登录", body)
+    return _page("管理员登录", body, body_class="login")
 
 
 def _forward_headers(request: Request, extra: Mapping[str, str] | None = None) -> dict[str, str]:
