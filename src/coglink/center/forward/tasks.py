@@ -289,14 +289,61 @@ class TaskManager:
 
     @staticmethod
     def _validate_crip_call_params(params: dict[str, object]) -> None:
-        """P10-06：`crip_call` 只放行 login/call；call 的 method/path 在入口先拦一轮。"""
+        """R11：`crip_call` 放行 login/call/upload；写方法只做参数形状校验。"""
         _validate_crip_auth(params, "crip_call")
         op = params.get("op")
-        if op not in ("login", "call"):
-            raise _invalid("task", "params.op", "crip_call 的 op 必须是 login 或 call")
+        if op not in ("login", "call", "upload"):
+            raise _invalid("task", "params.op", "crip_call 的 op 必须是 login、call 或 upload")
+        if op == "upload":
+            local_path = params.get("local_path")
+            source_url = params.get("source_url")
+            if (local_path is None) == (source_url is None):
+                raise _invalid(
+                    "task",
+                    "params.local_path",
+                    "upload 的 local_path 与 source_url 必须二选一",
+                )
+            for key in ("local_path", "source_url"):
+                value = params.get(key)
+                if value is not None and (not isinstance(value, str) or not value.strip()):
+                    raise _invalid("task", f"params.{key}", f"{key} 必须是非空字符串")
+            if params.get("target") not in ("edge", "client"):
+                raise _invalid(
+                    "task", "params.target", "upload 必须显式指定 target：edge 或 client"
+                )
+            chunk_size_mb = params.get("chunk_size_mb")
+            if chunk_size_mb is not None and (
+                not isinstance(chunk_size_mb, int)
+                or isinstance(chunk_size_mb, bool)
+                or not 1 <= chunk_size_mb <= 32
+            ):
+                raise _invalid("task", "params.chunk_size_mb", "chunk_size_mb 必须在 1..32 之间")
+            chunk_timeout_ms = params.get("chunk_timeout_ms")
+            if chunk_timeout_ms is not None and (
+                not isinstance(chunk_timeout_ms, int)
+                or isinstance(chunk_timeout_ms, bool)
+                or not 1 <= chunk_timeout_ms <= 120000
+            ):
+                raise _invalid(
+                    "task",
+                    "params.chunk_timeout_ms",
+                    "chunk_timeout_ms 必须在 1..120000 之间",
+                )
+            return
+        method = params.get("method", "GET")
+        if not isinstance(method, str) or method.upper() not in {
+            "GET",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE",
+        }:
+            raise _invalid(
+                "task", "params.method", "crip_call 的 method 必须是 GET/POST/PUT/PATCH/DELETE"
+            )
+        if method.upper() != "GET" and params.get("target") not in ("edge", "client"):
+            raise _invalid("task", "params.target", "写方法必须显式指定 target：edge 或 client")
         if op == "call":
-            if params.get("method") != "GET":
-                raise _invalid("task", "params.method", "crip_call 的 method 必须是 GET")
             path = params.get("path")
             if not isinstance(path, str) or not path.startswith("/"):
                 raise _invalid("task", "params.path", "crip_call 的 path 必须以 / 开头")

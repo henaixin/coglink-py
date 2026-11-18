@@ -5,7 +5,7 @@ description: /crip CRIP 平台操作：登录客户平台、摸清全站路由�
 
 # crip
 
-客户平台的只读巡检流程：先确认设备与连通性，再决定是扫全站还是查单个接口。全程只用 `ljb_*` 工具，产出结论而不是脚本。
+客户平台的巡检与变更流程：先确认设备与连通性，再决定是扫全站还是查单个接口。全程只用 `ljb_*` 工具，产出结论而不是脚本。
 
 ## 工具边界
 
@@ -61,7 +61,7 @@ description: /crip CRIP 平台操作：登录客户平台、摸清全站路由�
 
 装算法包时 `op=upload` 是**两次调用**：T1 做分片+合并并返回 `plan`，T2 带 `confirm_token` **且原样回传 `merge_result`** 才执行 `save`。
 
-任何写操作（`POST` / `PUT` / `DELETE` / `PATCH`）都会被参数校验直接拒掉，返回 `E_INVALID_PARAMS`，不会落库为成功。遇到用户要求改数据、提交表单、删除对象时，如实回一句：**当前版本不支持变更**，不要尝试换路径、换 method 大小写或拼 query 去模拟写操作。
+写操作按 R0 / R1 / R2 三档执行：R1 带 `confirmed=true` 直接做，R2 先取 `plan` 再带 `confirm_token` 确认；`POST` / `PUT` / `PATCH` / `DELETE` 必须显式 `target=edge` 或 `target=client`，缺 `target` 返回 `E_INVALID_PARAMS`。
 
 ## 两个 action 怎么选
 

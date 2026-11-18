@@ -491,3 +491,66 @@ def test_default_local_fallback_works_without_registry() -> None:
     assert "E_TASK_NOT_STARTED" in str(result["error"].code)
     assert result["data"] is None
     assert edge_calls == []
+
+
+
+class _FakeSessions:
+    def __init__(self, session: Session | None) -> None:
+        self._session = session
+
+    def resolve(self, conn_id: str | None) -> Session | None:
+        return self._session
+
+    def touch(self, conn_id: str) -> None:
+        return None
+
+
+def test_target_passed_through_to_action() -> None:
+    """R11：target 用于路由后必须原样随 params 下发给 action（本机 + edge）。"""
+    seen: list[dict[str, object]] = []
+
+    async def local_handler(task: object, sink: object) -> ResultMessage:
+        seen.append(dict(task.params))  # type: ignore[attr-defined]
+        return ResultMessage(
+            request_id=task.request_id,  # type: ignore[attr-defined]
+            task_id=task.task_id,  # type: ignore[attr-defined]
+            outcome=TaskOutcome.SUCCEEDED,
+            data={},
+        )
+
+    local_tools = LjbTools(local_registry={"crip_call": local_handler})
+    local_tools.sessions = _FakeSessions(None)  # type: ignore[assignment]
+    asyncio.run(
+        local_tools.ljb_call(
+            action="crip_call",
+            args={"op": "upload", "target": "client", "local_path": "/tmp/a.bin"},
+        )
+    )
+    assert seen and seen[-1]["target"] == "client"
+
+    edge_seen: list[dict[str, object]] = []
+
+    async def fake_edge(
+        conn_id: str, action: str, args: dict[str, object], options: dict[str, object]
+    ) -> dict[str, object]:
+        edge_seen.append(args)
+        return {"data": {}}
+
+    remote = Session(
+        conn_id="c1",
+        device_id="dev-remote",
+        device_name="remote",
+        purpose="crip",
+        state=SessionState.READY,
+        connected_at=0.0,
+        last_activity_at=0.0,
+    )
+    edge_tools = LjbTools(executor=fake_edge, local_registry=None)
+    edge_tools.sessions = _FakeSessions(remote)  # type: ignore[assignment]
+    asyncio.run(
+        edge_tools.ljb_call(
+            action="crip_call",
+            args={"op": "upload", "target": "edge", "local_path": "/tmp/a.bin"},
+        )
+    )
+    assert edge_seen and edge_seen[-1]["target"] == "edge"

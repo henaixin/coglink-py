@@ -490,7 +490,7 @@ class LjbTools:
         if args is not None and not isinstance(args, dict):
             return _invalid("args 必须是对象")
         params = dict(args or {})
-        target = params.pop("target", None)
+        target = params.get("target")
         # action 合法性先于会话解析：无会话时的未知 action 也必须是 E_INVALID_PARAMS（契约）。
         local_names: set[str]
         if self.local_registry is None:

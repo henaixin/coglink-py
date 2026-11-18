@@ -571,3 +571,45 @@ def test_r1_reads_before_and_after(monkeypatch) -> None:
     assert data["after"] == {"name": "cam-01"}
     assert data["verified"] is True
     assert data["before_source"] == "api"
+
+
+def test_center_validation_allows_write_methods() -> None:
+    """R11：center 入口放行 PUT/DELETE/upload，写方法必须显式 target。"""
+    import inspect
+
+    import pytest
+
+    from coglink.center.forward import tasks as tasks_mod
+    from coglink.common.errors import CogLinkError
+
+    validator = None
+    for _, cls in inspect.getmembers(tasks_mod, inspect.isclass):
+        if "_validate_crip_call_params" in cls.__dict__:
+            validator = cls._validate_crip_call_params
+            break
+    assert validator is not None
+
+    base = {
+        "op": "call",
+        "base_url": "https://example.com",
+        "username": "u",
+        "password": "p",
+        "path": "/api/x",
+    }
+    validator({**base, "method": "PUT", "target": "client"})
+    validator({**base, "method": "DELETE", "target": "edge"})
+    validator({**base, "method": "patch", "target": "client"})
+    validator(
+        {
+            "op": "upload",
+            "base_url": "https://example.com",
+            "username": "u",
+            "password": "p",
+            "target": "client",
+            "local_path": "/tmp/x.bin",
+            "chunk_size_mb": 32,
+            "chunk_timeout_ms": 120000,
+        }
+    )
+    with pytest.raises(CogLinkError):
+        validator({**base, "method": "PUT"})  # 缺 target 必须拒绝
