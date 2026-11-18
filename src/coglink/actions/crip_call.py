@@ -11,11 +11,13 @@ import hmac
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit
 
 import httpx
 
+from coglink.actions import confirmation
 from coglink.common import sm2
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
@@ -90,6 +92,7 @@ class CallParams:
     risk: str = "R0"
     confirmed: bool = False
     confirm_token: str | None = None
+    before: object | None = None
 
 
 def _text(params: dict[str, object], name: str) -> str:
@@ -233,6 +236,11 @@ def _confirm_token(params: dict[str, object]) -> str | None:
     return value
 
 
+def _before(params: dict[str, object]) -> object | None:
+    """调用方提供的原值（对象或 JSON 字符串），不进 ``params_core``。"""
+    return params.get("before")
+
+
 def parse_params(params: dict[str, object]) -> CallParams:
     """Validate ``params`` and normalize them into :class:`CallParams`."""
     if not isinstance(params, dict):
@@ -260,8 +268,6 @@ def parse_params(params: dict[str, object]) -> CallParams:
         confirm_token = _confirm_token(params)
         if risk == "R1" and not confirmed:
             raise ParamError("R1 需要确认：写操作必须显式带 confirmed=true")
-        if risk == "R2" and confirm_token is None:
-            raise ParamError("R2 需要确认：两阶段确认必须先取 plan 再带 confirm_token")
 
     return CallParams(
         op=op,
@@ -278,6 +284,7 @@ def parse_params(params: dict[str, object]) -> CallParams:
         risk=risk,
         confirmed=confirmed,
         confirm_token=confirm_token,
+        before=_before(params),
     )
 
 
@@ -573,6 +580,117 @@ async def _write_r1(
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
 
 
+_CONFIRM_FAILURE: Final[dict[str, str]] = {
+    "signature": "R2 需要确认：确认无效（签名不符）",
+    "params": "确认无效",
+    "expired": "确认已过期",
+    "replayed": "确认已使用",
+}
+
+
+def _params_core(params: CallParams) -> dict[str, object]:
+    """§1.3：token 只绑定用户输入；before/impact 随状态变化，不进 token。"""
+    return {
+        "method": params.method,
+        "path": params.path,
+        "body": params.body,
+        "risk": params.risk,
+        "target": params.target,
+    }
+
+
+def _rfc3339(epoch_ms: int) -> str:
+    moment = datetime.fromtimestamp(epoch_ms / 1000, tz=UTC)
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _impact(params: CallParams) -> list[str]:
+    items = [f"将执行 {params.method} {params.path}"]
+    if params.body:
+        items.append(f"将写入 {len(params.body)} 个字段：{', '.join(sorted(params.body))}")
+    if params.target:
+        items.append(f"执行位置：{params.target}")
+    return items
+
+
+def _before_value(params: CallParams, read: tuple[object, str]) -> tuple[object, str]:
+    before, source = read
+    if source == "" and params.before is not None:
+        return params.before, "user"
+    return before, source
+
+
+async def _write_r2_plan(
+    client: httpx.AsyncClient,
+    params: CallParams,
+    token: str,
+    task: TaskMessage,
+    sink: ProgressSink,
+) -> ResultMessage:
+    """T1：读 before 后返回 plan + 自包含 token，绝不发出写请求。"""
+    await sink.report("reading-before", None)
+    before, _ = _before_value(
+        params,
+        await _read_value(client, params, token, _detail_path(params.path or "")),
+    )
+    confirm_token = confirmation.issue(_params_core(params))
+    data = _base_data(params.op)
+    data.update(
+        {
+            "plan": {
+                "method": params.method,
+                "path": params.path,
+                "body": params.body,
+                "before": before,
+                "impact": _impact(params),
+            },
+            "confirm_token": confirm_token,
+            "risk_level": params.risk,
+        }
+    )
+    return _result(task, TaskOutcome.SUCCEEDED, data=data)
+
+
+async def _write_r2(
+    client: httpx.AsyncClient,
+    params: CallParams,
+    token: str,
+    task: TaskMessage,
+    sink: ProgressSink,
+) -> ResultMessage:
+    """T2：重读 before → 写 → 回读，并回传 confirmation。"""
+    detail = _detail_path(params.path or "")
+    await sink.report("reading-before", None)
+    before, before_source = _before_value(params, await _read_value(client, params, token, detail))
+    await sink.report("writing", None)
+    outcome = await call_api(client, params, token)
+    await sink.report("reading-after", None)
+    after, _ = await _read_value(client, params, token, detail)
+
+    confirm_token = params.confirm_token or ""
+    issued_at = confirmation.issued_at_ms(confirm_token) or _now_ms()
+    data = _call_data(params, outcome)
+    data.update(
+        {
+            "before": before,
+            "after": after,
+            "verified": _verify(after, params.body),
+            "before_source": before_source,
+            "confirmation": {
+                "token_sha256_prefix": hashlib.sha256(confirm_token.encode()).hexdigest()[:8],
+                "issued_at": _rfc3339(issued_at),
+                "used_at": _rfc3339(_now_ms()),
+            },
+            "unverified_fields": [],
+        }
+    )
+    return _result(task, TaskOutcome.SUCCEEDED, data=data)
+
+
 async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
     """`crip_call` 的 handler：登录后按 op 取 token 或转发一次业务请求。"""
     try:
@@ -585,16 +703,17 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
             error=_invalid_params_error(task.request_id, str(exc)),
         )
 
-    # R2 两阶段确认在下一批实现（confirmation.py）；本轮只保证不发写请求。
-    if params.risk == "R2":
-        return _result(
-            task,
-            TaskOutcome.FAILED,
-            error=_invalid_params_error(
-                task.request_id,
-                "R2 需要确认：两阶段确认尚未实现（下一批 confirmation.py）",
-            ),
-        )
+    # T2：先验 token（签名 → 参数 → 过期 → 重放），任何失败都不发请求。
+    if params.risk == "R2" and params.confirm_token is not None:
+        reason = confirmation.verify(params.confirm_token, _params_core(params))
+        if reason is not None:
+            return _result(
+                task,
+                TaskOutcome.FAILED,
+                error=_invalid_params_error(
+                    task.request_id, _CONFIRM_FAILURE.get(reason, "确认无效")
+                ),
+            )
 
     await sink.report("logging-in", None)
 
@@ -630,6 +749,11 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
                     TaskOutcome.FAILED,
                     error=_unauthorized_error(task.request_id, "crip_call 登录响应缺少 user_token"),
                 )
+
+            if params.method != "GET" and params.risk == "R2":
+                if params.confirm_token is None:
+                    return await _write_r2_plan(client, params, token, task, sink)
+                return await _write_r2(client, params, token, task, sink)
 
             if params.method != "GET" and params.risk == "R1":
                 return await _write_r1(client, params, token, task, sink)
