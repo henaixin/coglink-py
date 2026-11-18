@@ -21,3 +21,6 @@ specs/.prompt-*
 specs/.handoff-*
 .review-tmp/
 .opencode/
+# R14：三端配置只提交 *.example.yaml，现场配置不入库。
+config/edge.yaml
+config/client.yaml

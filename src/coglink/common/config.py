@@ -13,12 +13,13 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
-from typing import Final, Generic, Literal, Self, TypeVar
+from typing import Final, Generic, Literal, Self, TypeVar, get_args
 from urllib.parse import urlsplit
 
 import yaml
@@ -345,6 +346,23 @@ class CenterLogging(_Section):
     dir: str = Field(min_length=1)
 
 
+class CenterTokens(_Section):
+    """内嵌进被控端构建配置的令牌（只有 center 有这个段）。
+
+    `edge_enroll` 的格式固定为 `<purpose>-<32 hex>`，purpose 恒为 `edge_enroll`；
+    管理页不走这里，登录用会话，因此没有 `admin_ui` 之类的子键。
+    """
+
+    edge_enroll: str
+
+    @field_validator("edge_enroll")
+    @classmethod
+    def _check_edge_enroll(cls, value: str) -> str:
+        if not re.fullmatch(r"edge_enroll-[0-9a-f]{32}", value):
+            raise ValueError("tokens.edge_enroll 必须是 edge_enroll-<32 位小写十六进制>")
+        return value
+
+
 class CenterConfig(_Config):
     server: CenterServer
     storage: CenterStorage
@@ -353,6 +371,8 @@ class CenterConfig(_Config):
     tasks: CenterTasks = CenterTasks()
     knowledge: CenterKnowledge = CenterKnowledge()
     logging: CenterLogging
+    #: 没有内嵌令牌的存量配置仍可加载；生成器总会写出该段。
+    tokens: CenterTokens | None = None
 
 
 # -------------------------------------------------------------------- edge-agent
@@ -602,14 +622,28 @@ def field_paths(model: type[BaseModel]) -> frozenset[str]:
     def walk(current: type[BaseModel], prefix: str) -> None:
         for name, info in current.model_fields.items():
             path = f"{prefix}{name}"
-            annotation = info.annotation
-            if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-                walk(annotation, f"{path}.")
+            section = _section_type(info.annotation)
+            if section is not None:
+                walk(section, f"{path}.")
             else:
                 collected.add(path)
 
     walk(model, "")
     return frozenset(collected)
+
+
+def _section_type(annotation: object) -> type[BaseModel] | None:
+    """取注解里的段模型；`Foo | None` 这类可选段也要展开成 `section.key`。
+
+    `tokens` 对存量配置可选（没有内嵌令牌时整段不写），但它的键仍是真实字段，
+    `config show --origins` 必须能单独查到 `tokens.edge_enroll`。
+    """
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    for argument in get_args(annotation):
+        if isinstance(argument, type) and issubclass(argument, BaseModel):
+            return argument
+    return None
 
 
 def _leaves(node: object, prefix: str = "") -> Iterator[str]:

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Final
 
 import uvicorn
+from pydantic import ValidationError
 
 from coglink import __version__
 from coglink.center.app import create_app
@@ -34,6 +35,7 @@ from coglink.center.backup import BackupError, create_backup, restore_backup
 from coglink.common.config import (
     CONFIG_PATH_ENV,
     CenterConfig,
+    CenterServer,
     ConfigError,
     load_center_config,
     resolve_config_path,
@@ -62,6 +64,110 @@ BACKUP_COMMANDS: Final = frozenset({"backup", "restore"})
 ENROLL_TOKEN_COMMANDS: Final = frozenset({"create-enroll-token"})
 #: 内置 `edge_token` 与 `device_secret` 同口径：32 字节随机数（`05` §3.1）。
 ENROLL_TOKEN_BYTES: Final = 32
+#: P14 C-1：生成一份看得全的 `center.yaml`。
+INIT_CONFIG_COMMANDS: Final = frozenset({"init-config"})
+
+#: 生成器的完整模板：每个键上一行注释，段名也不落下。
+_CENTER_CONFIG_TEMPLATE: Final = """\
+# CogLink center 配置（由 `coglink-center init-config` 生成）
+# 每个键上方一行注释；改完后用 `coglink-center run --config <本文件>` 启动。
+version: 1
+
+# 服务监听与对外地址
+server:
+  # 监听地址：前置反向代理时保持 127.0.0.1，不要把端口直接暴露到公网
+  host: "127.0.0.1"
+  # 监听端口
+  port: 8080
+  # 对外访问地址：写进设备登记与客户端配置，必须是 http(s) 绝对 URL
+  public_url: "{public_url}"
+  # 是否信任反向代理传来的 X-Forwarded-* 头（部署在 Nginx 后面时设 true）
+  trust_proxy: true
+  # 请求体上限（MiB），超过返回 413
+  max_body_mb: 32
+
+# 三个 SQLite 库与知识库二进制目录
+storage:
+  # admin 库：管理员、会话、审计与幂等记录
+  admin_db: "/var/lib/coglink/admin.db"
+  # forward 库：设备登记与转发面状态
+  forward_db: "/var/lib/coglink/forward.db"
+  # knowledge 库：知识库发布事务
+  knowledge_db: "/var/lib/coglink/knowledge.db"
+  # 知识库二进制对象目录
+  blob_dir: "/var/lib/coglink/blobs"
+
+# 会话、CSRF 与登录策略
+security:
+  # 管理页会话有效期（小时）
+  session_hours: 12
+  # 管理 API token 默认有效期（天）
+  admin_token_ttl_days: 90
+  # CSRF 头名：写请求必须回带同名头
+  csrf_header: "X-CSRF-Token"
+  # 登录失败在窗口内允许的次数
+  max_login_attempts: 5
+  # 登录失败计数窗口（秒）
+  login_window_seconds: 300
+  # 会话签名密钥文件；不存在时服务拒绝启动（需现场生成）
+  secret_key_file: "/etc/coglink/secret_key"
+
+# 被控端登记配额与淘汰策略
+edge:
+  # 被控端身份总量上限；0 表示不限制
+  max_devices: 0
+  # 超限动作：evict_oldest 淘汰最久未活动，reject 直接拒绝登记
+  eviction: "evict_oldest"
+  # 淘汰宽限期（小时）：最近活动过的设备不参与淘汰
+  eviction_grace_hours: 24
+  # 淘汰冷却期（小时）：被淘汰设备在此期间重新登记会被拒绝
+  eviction_cooldown_hours: 24
+  # 单次 purge 最多处理的设备数
+  purge_batch_limit: 200
+
+# 任务面超时与输出保留
+tasks:
+  # watchdog 扫描间隔（秒）
+  watchdog_interval_seconds: 5
+  # 任务输出保留的头部字节数
+  output_head_bytes: 32768
+  # 任务输出保留的尾部字节数
+  output_tail_bytes: 32768
+  # 任务输出保留时长（小时）
+  output_retention_hours: 72
+  # 任务元数据保留天数
+  task_metadata_retention_days: 30
+
+# 知识库限额
+knowledge:
+  # 单文件上限（MiB）
+  max_file_mb: 5
+  # 单节点文件数上限
+  max_files: 20000
+  # 单次 bundle 上限（MiB）
+  max_bundle_mb: 200
+  # 单次提交文件数上限
+  max_submission_files: 200
+  # 是否只接受 Markdown
+  allow_markdown_only: true
+
+# 日志
+logging:
+  # 日志级别：debug / info / warning / error
+  level: "info"
+  # 日志目录
+  dir: "/var/log/coglink"
+
+# 令牌（只有 center 有这一段）
+tokens:
+  # 被控端内置注册令牌，格式 edge_enroll-<32 位十六进制>；只写进 edge 构建配置
+  edge_enroll: "{edge_enroll}"
+"""
+
+
+def render_center_config(*, public_url: str, edge_enroll: str) -> str:
+    """渲染完整 `center.yaml`；令牌由调用方生成，便于测试固定格式。"""
+    return _CENTER_CONFIG_TEMPLATE.format(public_url=public_url, edge_enroll=edge_enroll)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -101,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
         return _restore_command(args_list[1:])
     if args_list and args_list[0] in ENROLL_TOKEN_COMMANDS:
         return _create_enroll_token(args_list[1:])
+    if args_list and args_list[0] in INIT_CONFIG_COMMANDS:
+        return _init_config(args_list[1:])
 
     # 兼容 `08` §四 的 `coglink-center serve`：serve 只是默认行为的显式写法。
     if args_list and args_list[0] == "serve":
@@ -128,6 +236,43 @@ def main(argv: list[str] | None = None) -> int:
         # `request_id` 记日志（ERR-002），两套输出并存只会让排障时对不上号。
         access_log=False,
     )
+    return 0
+
+
+def _init_config(argv: list[str]) -> int:
+    """`coglink-center init-config`：写出一份带注释的完整 `center.yaml`（P14 C-1）。
+
+    已存在且没有 `--force` 时退出码 2 且一个字节都不动；`--public-url` 先过
+    `CenterServer` 的同一套校验，避免把非法地址写进文件。
+    """
+    parser = argparse.ArgumentParser(
+        prog="coglink-center init-config",
+        description="生成带注释的完整 center.yaml。",
+    )
+    parser.add_argument("--out", type=Path, required=True, help="输出路径")
+    parser.add_argument("--public-url", required=True, help="对外访问地址（http/https）")
+    parser.add_argument("--force", action="store_true", help="覆盖已存在的文件")
+    args = parser.parse_args(argv)
+
+    out = args.out.expanduser()
+    if out.exists() and not args.force:
+        print(f"配置文件已存在：{out}（未覆盖；确认覆盖请加 --force）", file=sys.stderr)
+        return 2
+    try:
+        CenterServer(public_url=args.public_url)
+    except ValidationError as exc:
+        print(f"--public-url 不合法：{exc.errors()[0]['msg']}", file=sys.stderr)
+        return 2
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        render_center_config(
+            public_url=args.public_url,
+            edge_enroll=f"edge_enroll-{secrets.token_hex(16)}",
+        ),
+        encoding="utf-8",
+    )
+    print(f"已生成：{out}")
     return 0
 
 
