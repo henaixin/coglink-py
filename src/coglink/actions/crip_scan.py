@@ -210,31 +210,31 @@ def _subapp_script_urls(html: bytes, app: str) -> list[str]:
 
 
 def _registry_routes(menu: object) -> list[dict[str, object]]:
-    """Flatten ``install_app_config.menu[].routes[]`` into route details.
+    """Flatten the registry ``menu`` tree into route details.
 
-    只取一级菜单项自己的 ``routes``，不递归子路由（R11 §1.2 的 menu 口径）。
+    深走整棵菜单树，收集任何含 ``path`` / ``fullPath`` 的条目——嵌套菜单同样
+    属于"菜单下发的路由条目"。只取一级实测会把 routes 从 179 掉到 117。
     """
-    if not isinstance(menu, list):
-        return []
     found: list[dict[str, object]] = []
-    for node in menu:
-        if not isinstance(node, dict):
-            continue
-        entries = node.get("routes")
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
+
+    def _walk(node: object) -> None:
+        if isinstance(node, dict):
             for key in ("path", "fullPath"):
-                value = entry.get(key)
-                if not isinstance(value, str) or not value:
-                    continue
-                detail: dict[str, object] = {"path": value}
-                title = entry.get("title")
-                if isinstance(title, str) and title:
-                    detail["title"] = title
-                found.append(detail)
+                value = node.get(key)
+                if isinstance(value, str) and value:
+                    detail: dict[str, object] = {"path": value}
+                    title = node.get("title")
+                    if isinstance(title, str) and title:
+                        detail["title"] = title
+                    found.append(detail)
+            for child in node.values():
+                if isinstance(child, (dict, list)):
+                    _walk(child)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(menu)
     return found
 
 
