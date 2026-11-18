@@ -85,10 +85,12 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
     if not raw_token and config.tokens is not None:
         raw_token = config.tokens.edge_token.get_secret_value()
     if not raw_token:
+        # `12:335`：二进制里读不到内置 token → exit 2 + E_EDGE_TOKEN，
+        # 且**不得向用户要 token**（用户手里没有）。
         return _fail(
             as_json,
             "缺少注册令牌：请在 edge.yaml 的 tokens.edge_token 配置，或用 --token 显式指定",
-            code=None,
+            code="E_EDGE_TOKEN",
             next_action="abort_contact_vendor",
         )
 
