@@ -21,7 +21,7 @@ from coglink.common.config import EdgeConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 EDGE_BINARY = ROOT / "dist" / "coglink-edge"
-EDGE_TOKEN = "r5-edge-012-builtin-token-6d1f4a"
+EDGE_TOKEN = "edge_enroll-" + "6d1f4a" + "0" * 26
 
 
 def _release_version() -> str:
@@ -95,25 +95,26 @@ def base_env(home: Path, *, resource_root: Path | None = None) -> dict[str, str]
 
 
 def write_edge_config(tmp_path: Path, home: Path, base: str) -> tuple[Path, EdgeConfig]:
-    config = EdgeConfig.model_validate(
-        {
-            "version": 1,
-            "agent": {
-                "name": "edge-r5-edge-012",
-                "state_dir": (home / ".local" / "state" / "coglink-edge").as_posix(),
-            },
-            "center": {
-                "ws_url": f"{base.replace('http://', 'ws://')}/ws/v1/edge",
-                "enroll_url": f"{base}/api/v1/edge/enroll",
-                "tls_verify": False,
-            },
-            "logging": {"dir": (tmp_path / "edge-log").as_posix()},
-        }
-    )
+    data = {
+        "version": 1,
+        "agent": {
+            "name": "edge-r5-edge-012",
+            "state_dir": (home / ".local" / "state" / "coglink-edge").as_posix(),
+        },
+        "center": {
+            "ws_url": f"{base.replace('http://', 'ws://')}/ws/v1/edge",
+            "enroll_url": f"{base}/api/v1/edge/enroll",
+            "tls_verify": False,
+        },
+        "logging": {"dir": (tmp_path / "edge-log").as_posix()},
+        "tokens": {"edge_token": EDGE_TOKEN},
+    }
+    config = EdgeConfig.model_validate(data)
     path = home / ".config" / "coglink-edge" / "edge.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
+    # 同上：SecretStr 不能经 model_dump 回写，否则令牌变成掩码。
     path.write_text(
-        yaml.safe_dump(config.model_dump(mode="json"), allow_unicode=True, sort_keys=False),
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
     return path, config

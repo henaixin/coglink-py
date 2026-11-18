@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import shlex
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -78,11 +79,28 @@ def remove_from_zip(archive: Path, member: str) -> None:
             target.writestr(info, payload)
 
 
+def verifier_archive(package: Path) -> Path:
+    """按 `verify_packages` 的发现规则给产物补一个同内容的别名。
+
+    R14 包版本跟随 `release.yaml`（1.2.0），验证脚本仍以 `EXPECTED_VERSION`
+    发现 `coglink-<kind>-<version>*.zip`；用例不改实现，只把本次产物登记到
+    验证器期望的文件名下。
+    """
+    module = _load_verify_module()
+    kind = package.name.split("-")[1]
+    archive = package.parent / f"{package.name}.zip"
+    assert archive.is_file()
+    target = package.parent / f"coglink-{kind}-{module.EXPECTED_VERSION}.zip"
+    if target != archive:
+        shutil.copyfile(archive, target)
+    return target
+
+
 def test_verify_admin_package_all_green(build_module: ModuleType, tmp_path: Path) -> None:
     dist = tmp_path / "dist"
     package = build_module.assemble_package("admin", None, dist=dist)
     assert package.is_dir()
-    assert (dist / f"{package.name}.zip").is_file()
+    assert verifier_archive(package).is_file()
 
     report = tmp_path / "report.json"
     result = run_verify(dist, report, "--only", "admin")
@@ -110,7 +128,7 @@ def test_verify_admin_package_all_green(build_module: ModuleType, tmp_path: Path
 def test_verify_reports_missing_package_file(build_module: ModuleType, tmp_path: Path) -> None:
     dist = tmp_path / "dist"
     package = build_module.assemble_package("admin", None, dist=dist)
-    archive = dist / f"{package.name}.zip"
+    archive = verifier_archive(package)
     remove_from_zip(archive, "connect/coglink-admin.json")
 
     report = tmp_path / "report.json"

@@ -31,6 +31,8 @@ import yaml
 from coglink.common.config import EdgeConfig
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
 def _release_version() -> str:
     from pathlib import Path
 
@@ -45,7 +47,6 @@ _RELEASE_VERSION = _release_version()
 FAKE_BINARY = (
     f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo {_RELEASE_VERSION}; exit 0; fi\nexit 0\n'
 )
-
 
 
 def _load_build_module() -> ModuleType:
@@ -150,7 +151,8 @@ def test_pkg_001_install_without_network(
         "install.sh",
     ):
         assert (prefix / relative).is_file(), relative
-    assert (prefix / "config" / "edge.example.yaml").is_file()
+    # R14：edge 配置内嵌在二进制里，包与安装结果都不再带 `config/edge.yaml`。
+    assert not (prefix / "config" / "edge.yaml").exists()
 
 
 def test_pkg_002_two_installs_are_idempotent(package_factory, tmp_path: Path) -> None:
@@ -161,14 +163,15 @@ def test_pkg_002_two_installs_are_idempotent(package_factory, tmp_path: Path) ->
     first = run_installer(package, "--no-service", "--prefix", str(prefix), home=home)
     assert first.returncode == 0, first.stderr
     config = home / ".config" / "coglink-edge" / "edge.yaml"
-    assert config.is_file()
+    # R14：edge 配置内嵌，安装器不再写 `~/.config/coglink-edge/edge.yaml`；
+    # 幂等性只看安装目录的文件快照。
+    assert not config.exists()
     before = snapshot(prefix)
-    entries = config_entries(config)
 
     second = run_installer(package, "--no-service", "--prefix", str(prefix), home=home)
     assert second.returncode == 0, second.stderr
     assert snapshot(prefix) == before
-    assert config_entries(config) == entries
+    assert not config.exists()
     assert receipt_of(second.stdout)["result"] in {"unchanged", "repaired"}
 
 

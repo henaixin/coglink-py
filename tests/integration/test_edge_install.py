@@ -202,26 +202,27 @@ def count(db_path: Path, sql: str, params: tuple[object, ...] = ()) -> int:
 
 
 def write_edge_config(tmp_path: Path, home: Path, base: str) -> tuple[Path, EdgeConfig]:
-    config = EdgeConfig.model_validate(
-        {
-            "version": 1,
-            "agent": {
-                "name": "edge-r5-agt（显示名不是身份）",
-                "state_dir": (home / ".local" / "state" / "coglink-edge").as_posix(),
-            },
-            "center": {
-                "ws_url": f"{base.replace('http://', 'ws://')}/ws/v1/edge",
-                "enroll_url": f"{base}/api/v1/edge/enroll",
-                "tls_verify": False,
-            },
-            "logging": {"dir": (tmp_path / "edge-log").as_posix()},
-            "tokens": {"edge_token": EDGE_TOKEN},
-        }
-    )
+    data = {
+        "version": 1,
+        "agent": {
+            "name": "edge-r5-agt（显示名不是身份）",
+            "state_dir": (home / ".local" / "state" / "coglink-edge").as_posix(),
+        },
+        "center": {
+            "ws_url": f"{base.replace('http://', 'ws://')}/ws/v1/edge",
+            "enroll_url": f"{base}/api/v1/edge/enroll",
+            "tls_verify": False,
+        },
+        "logging": {"dir": (tmp_path / "edge-log").as_posix()},
+        "tokens": {"edge_token": EDGE_TOKEN},
+    }
+    config = EdgeConfig.model_validate(data)
     path = home / ".config" / "coglink-edge" / "edge.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
+    # `tokens.edge_token` 是 SecretStr，不能用 model_dump 回写（会变成掩码），
+    # 否则 edge 重新加载配置时按非法令牌处理，走不到本用例要测的分支。
     path.write_text(
-        yaml.safe_dump(config.model_dump(mode="json"), allow_unicode=True, sort_keys=False),
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
     return path, config
