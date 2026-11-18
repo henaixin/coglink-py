@@ -177,11 +177,10 @@ def test_fail_fast_stops_remaining(monkeypatch) -> None:
 
     assert result.outcome.value == "failed"
     assert [path for _, path in gateway.seen] == ["/usm/camera/list", "/am/algorithm/config"]
-    assert result.data is not None
-    assert result.data["succeeded"] is False
-    assert [item["ok"] for item in result.data["items"]] == [True, False]
+    assert result.data is None, "MCP-003：失败结果不得带 top-level data"
     assert result.error is not None
-    assert result.error.details["items"] == result.data["items"]
+    assert [item["ok"] for item in result.error.details["items"]] == [True, False]
+    assert result.error.details["items"][1]["ok"] is False
     assert result.error.details["failed_index"] == 1
 
 

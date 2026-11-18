@@ -417,12 +417,9 @@ class ClientRuntime:
             # （`abandon_all()` 会把它塞进去）。以前这里只取 task_id/outcome/data，
             # 于是「结果未知」被当成一条成功返回：`outcome=unknown`、`data=None`、
             # 连 `error` 都没有，调用方根本看不出这是失败。
-            # 失败结果也可能带逐条 `data`（如 `op=batch` 的 `items`）：error 与 data
-            # 在协议里可以共存，这里不能把 data 丢掉。
-            payload: dict[str, object] = {"error": result.error.to_wire()}
-            if result.data is not None:
-                payload["data"] = result.data
-            return payload
+            # MCP-003：失败 payload 顶层只允许 `error`。逐条结果（如 `op=batch`）
+            # 由动作侧放进 `error.details.items`，这里不再附带 top-level `data`。
+            return {"error": result.error.to_wire()}
         return {
             "task_id": result.task_id,
             "outcome": result.outcome.value,

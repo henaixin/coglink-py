@@ -1214,11 +1214,10 @@ async def _batch(
         data["succeeded"] = True
         return _result(task, TaskOutcome.SUCCEEDED, data=data)
 
-    data["succeeded"] = False
+    # MCP-003：失败结果顶层不得带 `data`，逐条结果只放 `error.details.items`。
     return _result(
         task,
         TaskOutcome.FAILED,
-        data=data,
         error=_task_failed_error(
             task.request_id,
             f"批量第 {failed + 1} 条失败，后续未执行",
