@@ -51,7 +51,7 @@ from coglink.edge.http_request import http_request_action
 from coglink.edge.runner import ActionHandler, ActionRegistry, ProgressSink
 from coglink.edge.runner import Runner as EdgeRunner
 from coglink.edge.ssh_exec import ssh_exec_action
-from coglink.edge.state import StateError, read_device, write_runtime
+from coglink.edge.state import StateError, read_device, read_runtime, write_runtime
 from coglink.edge.ws import EdgeConnectionError, EdgeWs
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ConnectRequestMessage, ProgressMessage, ResultMessage, TaskMessage
@@ -425,6 +425,44 @@ async def run_forever(config: EdgeConfig) -> None:
         delay_ms = min(delay_ms * 2, config.center.reconnect_max_ms)
 
 
+def _serve_blocking(config: EdgeConfig) -> None:
+    """后台线程里跑常驻服务；窗口关闭不影响它。"""
+    try:
+        asyncio.run(run_forever(config))
+    except KeyboardInterrupt:
+        return
+
+
+def _run_gui(config: EdgeConfig) -> int:
+    """有显示环境：先开设备信息窗口，再让服务在后台运行。"""
+    import threading
+
+    from coglink.edge.gui import GuiState, run_gui
+
+    state_dir = Path(config.agent.state_dir)
+    try:
+        device = read_device(state_dir)
+    except StateError:
+        return run_gui(GuiState("", "", config.center.enroll_url, False, ""))
+    try:
+        runtime = read_runtime(state_dir)
+    except StateError:
+        runtime = None
+    password = "" if device.local_password is None else device.local_password.reveal()
+    state = GuiState(
+        device_code=device.device_code,
+        device_secret=password,
+        center_url=device.center_url or config.center.enroll_url,
+        online=runtime is not None and runtime.connection == "connected",
+        enrolled_at=device.enrolled_at or "",
+    )
+    worker = threading.Thread(
+        target=_serve_blocking, args=(config,), daemon=True, name="edge-service"
+    )
+    worker.start()
+    return run_gui(state)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coglink-agent", description="CogLink 被控端：注册、执行动作、回报进度与结果。"
@@ -439,6 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=CONFIG_HELP,
     )
+    run.add_argument("--no-gui", action="store_true", help="即使有显示环境也只跑 CLI（不开窗口）")
 
     enroll = sub.add_parser("enroll", help="用注册令牌申领设备身份（写 device.json，0600）")
     enroll.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
@@ -483,6 +522,11 @@ def main(argv: list[str] | None = None) -> int:
         return doctor_command(config, as_json=args.as_json)
     if args.command == "status":
         return status_command(config, as_json=args.as_json)
+    if args.command == "run":
+        from coglink.edge.gui import has_display
+
+        if has_display() and not args.no_gui:
+            return _run_gui(config)
 
     configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
     try:
