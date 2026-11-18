@@ -28,8 +28,39 @@ FINGERPRINT_SECRET: Final = "7E#2p9!kLmNqR$sT&vWxYz@2024"
 _DEFAULT_TIMEOUT_MS: Final[int] = 30_000
 _MAX_TIMEOUT_MS: Final[int] = 120_000
 _OPS: Final[frozenset[str]] = frozenset({"login", "call"})
-_METHODS: Final[frozenset[str]] = frozenset({"GET"})
+_METHODS: Final[frozenset[str]] = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _TARGETS: Final[frozenset[str]] = frozenset({"edge", "client"})
+
+# §1.3 判定表第 2/3 行：命中即 R2 的路径片段。
+_R2_MARKERS: Final[tuple[str, ...]] = (
+    "/delete",
+    "/remove",
+    "/purge",
+    "/batch",
+    "/install",
+    "/package",
+    "/publish",
+    "/job/run",
+    "/start",
+    "/stop",
+)
+_RISK_ORDER: Final[dict[str, int]] = {"R0": 0, "R1": 1, "R2": 2}
+# W-0 的「对象类型 → 详情接口」映射表；未收录时读原值直接 GET 写入的 path。
+_DETAIL_PATHS: Final[dict[str, str]] = {}
+
+
+def classify_risk(method: str, path: str) -> str:
+    """§1.3 档位判定：自上而下命中即止，无法判定一律 R2。"""
+    normalized = method.strip().upper() if isinstance(method, str) else ""
+    if normalized == "GET":
+        return "R0"
+    if normalized == "DELETE" or any(marker in path for marker in _R2_MARKERS):
+        return "R2"
+    if not path:
+        return "R2"
+    if normalized in {"POST", "PUT", "PATCH"}:
+        return "R1"
+    return "R2"
 
 
 def fingerprint(user_agent: str) -> str:
@@ -55,6 +86,10 @@ class CallParams:
     timeout_ms: int = _DEFAULT_TIMEOUT_MS
     target: str | None = None
     expose_token: bool = False
+    body: dict[str, object] = field(default_factory=dict)
+    risk: str = "R0"
+    confirmed: bool = False
+    confirm_token: str | None = None
 
 
 def _text(params: dict[str, object], name: str) -> str:
@@ -93,7 +128,8 @@ def _method(params: dict[str, object]) -> str:
     if not method:
         raise ParamError("op=call 时 method 必填，不能为空")
     if method not in _METHODS:
-        raise ParamError(f"op=call 时 method 只允许 GET，收到 {raw!r}")
+        allowed = "/".join(sorted(_METHODS))
+        raise ParamError(f"op=call 时 method 只允许 {allowed}，收到 {raw!r}")
     return method
 
 
@@ -157,6 +193,46 @@ def _expose_token(params: dict[str, object]) -> bool:
     return value
 
 
+def _body(params: dict[str, object]) -> dict[str, object]:
+    value = params.get("body")
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ParamError(f"body 必须是 dict，收到 {type(value).__name__}")
+    return dict(value)
+
+
+def _risk(params: dict[str, object], method: str, path: str) -> str:
+    """§1.3：入参 risk 只允许提升档位，等于或更高时采用。"""
+    computed = classify_risk(method, path)
+    raw = params.get("risk")
+    if raw is None:
+        return computed
+    if not isinstance(raw, str) or raw not in {"R1", "R2"}:
+        raise ParamError(f"risk 只允许 'R1' 或 'R2'（只许提升），收到 {raw!r}")
+    if _RISK_ORDER[raw] < _RISK_ORDER[computed]:
+        raise ParamError(f"risk={raw} 低于判定档位 {computed}，只允许提升")
+    return raw
+
+
+def _confirmed(params: dict[str, object]) -> bool:
+    value = params.get("confirmed")
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise ParamError(f"confirmed 必须是 bool，收到 {type(value).__name__}")
+    return value
+
+
+def _confirm_token(params: dict[str, object]) -> str | None:
+    value = params.get("confirm_token")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ParamError("confirm_token 必须是非空字符串")
+    return value
+
+
 def parse_params(params: dict[str, object]) -> CallParams:
     """Validate ``params`` and normalize them into :class:`CallParams`."""
     if not isinstance(params, dict):
@@ -168,9 +244,24 @@ def parse_params(params: dict[str, object]) -> CallParams:
 
     method: str | None = None
     path: str | None = None
+    body: dict[str, object] = {}
+    risk = "R0"
+    confirmed = False
+    confirm_token: str | None = None
+    target = _target(params)
     if op == "call":
         method = _method(params)
         path = _path(params)
+        body = _body(params)
+        if method != "GET" and target is None:
+            raise ParamError(f"写操作（method={method}）必须显式 target（'edge' 或 'client'）")
+        risk = _risk(params, method, path)
+        confirmed = _confirmed(params)
+        confirm_token = _confirm_token(params)
+        if risk == "R1" and not confirmed:
+            raise ParamError("R1 需要确认：写操作必须显式带 confirmed=true")
+        if risk == "R2" and confirm_token is None:
+            raise ParamError("R2 需要确认：两阶段确认必须先取 plan 再带 confirm_token")
 
     return CallParams(
         op=op,
@@ -181,8 +272,12 @@ def parse_params(params: dict[str, object]) -> CallParams:
         path=path,
         query=_query(params),
         timeout_ms=_timeout_ms(params),
-        target=_target(params),
+        target=target,
         expose_token=_expose_token(params),
+        body=body,
+        risk=risk,
+        confirmed=confirmed,
+        confirm_token=confirm_token,
     )
 
 
@@ -228,7 +323,7 @@ async def _request(
     path: str,
     *,
     headers: dict[str, str] | None = None,
-    json_body: dict[str, str] | None = None,
+    json_body: dict[str, object] | None = None,
     query: dict[str, str] | None = None,
 ) -> tuple[httpx.Response, int]:
     started = time.monotonic()
@@ -296,13 +391,14 @@ async def login(
 
 
 async def call_api(client: httpx.AsyncClient, params: CallParams, token: str) -> dict[str, object]:
-    """GET one business path with the bearer token and describe the response."""
+    """Issue one business request with the bearer token and describe the response."""
     response, duration_ms = await _request(
         client,
         params.base_url,
-        "GET",
+        params.method or "GET",
         params.path or "",
         headers={"Authorization": f"Bearer {token}"},
+        json_body=params.body or None,
         query=params.query or None,
     )
     return {
@@ -311,6 +407,38 @@ async def call_api(client: httpx.AsyncClient, params: CallParams, token: str) ->
         "body": response.text,
         "duration_ms": duration_ms,
     }
+
+
+def _detail_path(path: str) -> str:
+    """Read-before endpoint; W-0 的映射表未收录时读写入 path 自身。"""
+    return _DETAIL_PATHS.get(path, path)
+
+
+async def _read_value(
+    client: httpx.AsyncClient, params: CallParams, token: str, path: str
+) -> tuple[object, str]:
+    """GET one value for before/after; empty source when it is not readable."""
+    response, _ = await _request(
+        client,
+        params.base_url,
+        "GET",
+        path,
+        headers={"Authorization": f"Bearer {token}"},
+        query=params.query or None,
+    )
+    if response.status_code >= 400:
+        return None, ""
+    try:
+        return response.json(), "api"
+    except ValueError:
+        return response.text, "api"
+
+
+def _verify(after: object, body: dict[str, object]) -> bool:
+    """True when every written field shows up with the same value on read-back."""
+    if not body or not isinstance(after, dict):
+        return False
+    return all(after.get(key) == value for key, value in body.items())
 
 
 # --- P10-03: action handler ------------------------------------------------
@@ -402,8 +530,51 @@ def _result(
     )
 
 
+def _call_data(params: CallParams, outcome: dict[str, object]) -> dict[str, object]:
+    data = _base_data(params.op)
+    data.update(
+        {
+            "status": outcome["status"],
+            "headers": outcome["headers"],
+            "body": outcome["body"],
+            "body_truncated": bool(outcome.get("body_truncated", False)),
+            "duration_ms": outcome["duration_ms"],
+            "risk_level": params.risk,
+        }
+    )
+    return data
+
+
+async def _write_r1(
+    client: httpx.AsyncClient,
+    params: CallParams,
+    token: str,
+    task: TaskMessage,
+    sink: ProgressSink,
+) -> ResultMessage:
+    """R1：一次调用内读原值 → 写 → 回读（§1.3）。"""
+    detail = _detail_path(params.path or "")
+    await sink.report("reading-before", None)
+    before, before_source = await _read_value(client, params, token, detail)
+    await sink.report("writing", None)
+    outcome = await call_api(client, params, token)
+    await sink.report("reading-after", None)
+    after, _ = await _read_value(client, params, token, detail)
+
+    data = _call_data(params, outcome)
+    data.update(
+        {
+            "before": before,
+            "after": after,
+            "verified": _verify(after, params.body),
+            "before_source": before_source,
+        }
+    )
+    return _result(task, TaskOutcome.SUCCEEDED, data=data)
+
+
 async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
-    """`crip_call` 的 handler：登录后按 op 取 token 或转发一次业务 GET。"""
+    """`crip_call` 的 handler：登录后按 op 取 token 或转发一次业务请求。"""
     try:
         params = parse_params(task.params)
     except ParamError as exc:
@@ -412,6 +583,17 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
             task,
             TaskOutcome.FAILED,
             error=_invalid_params_error(task.request_id, str(exc)),
+        )
+
+    # R2 两阶段确认在下一批实现（confirmation.py）；本轮只保证不发写请求。
+    if params.risk == "R2":
+        return _result(
+            task,
+            TaskOutcome.FAILED,
+            error=_invalid_params_error(
+                task.request_id,
+                "R2 需要确认：两阶段确认尚未实现（下一批 confirmation.py）",
+            ),
         )
 
     await sink.report("logging-in", None)
@@ -449,19 +631,12 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
                     error=_unauthorized_error(task.request_id, "crip_call 登录响应缺少 user_token"),
                 )
 
+            if params.method != "GET" and params.risk == "R1":
+                return await _write_r1(client, params, token, task, sink)
+
             # 平台 5xx 带业务 errorCode 也算正常回包（P10-012 ①）：原样回报状态码。
             outcome = await call_api(client, params, token)
-            data = _base_data(params.op)
-            data.update(
-                {
-                    "status": outcome["status"],
-                    "headers": outcome["headers"],
-                    "body": outcome["body"],
-                    "body_truncated": bool(outcome.get("body_truncated", False)),
-                    "duration_ms": outcome["duration_ms"],
-                }
-            )
-            return _result(task, TaskOutcome.SUCCEEDED, data=data)
+            return _result(task, TaskOutcome.SUCCEEDED, data=_call_data(params, outcome))
     except asyncio.CancelledError:
         raise
     except CripHttpError as exc:

@@ -111,14 +111,9 @@ def test_fingerprint_derivation() -> None:
     assert crip_call.fingerprint(ua + " ") != expected
 
 
-def test_call_rejects_non_get() -> None:
-    """P10-004: op=call accepts GET only, normalizing the case."""
-    import pytest
-
+def test_call_accepts_get_and_normalizes_case() -> None:
+    """P10-004 -> P11-001: method 大小写不敏感，归一成大写。"""
     from coglink.actions import crip_call
-
-    with pytest.raises(crip_call.ParamError):
-        crip_call.parse_params(_call_params(method="POST"))
 
     assert crip_call.parse_params(_call_params(method="get")).method == "GET"
 
@@ -426,3 +421,153 @@ def test_token_prefix_is_preserved_in_authorization() -> None:
 
     assert len(seen) == 1
     assert seen[0].headers["authorization"] == "Bearer userToken=ABC"
+
+
+# --- R11: 写方法放行、档位判定与 R1 ------------------------------------------
+
+
+def _write_params(**overrides: object) -> dict[str, object]:
+    params = _call_params(method="PUT", path="/usm/camera/name", target="client")
+    params.update(overrides)
+    return params
+
+
+def test_rejects_unknown_method() -> None:
+    """P11-001 ①: 只接受 GET/POST/PUT/PATCH/DELETE，其余是参数错。"""
+    import pytest
+
+    from coglink.actions import crip_call
+
+    for method in ("CONNECT", "", "TRACE"):
+        with pytest.raises(crip_call.ParamError):
+            crip_call.parse_params(_write_params(method=method))
+
+    assert crip_call.parse_params(_write_params(method="post", confirmed=True)).method == "POST"
+
+
+def test_rejects_unknown_op() -> None:
+    """P11-001 ②: op 只允许 login/call。"""
+    import pytest
+
+    from coglink.actions import crip_call
+
+    with pytest.raises(crip_call.ParamError):
+        crip_call.parse_params(_call_params(op="delete"))
+
+
+def test_write_requires_explicit_target() -> None:
+    """P11-002: 写方法没有缺省执行位置必须报错，给了 target 才放行。"""
+    import pytest
+
+    from coglink.actions import crip_call
+
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        with pytest.raises(crip_call.ParamError):
+            crip_call.parse_params(
+                _write_params(method=method, target=None, confirmed=True, confirm_token="t")
+            )
+
+    allowed = crip_call.parse_params(_write_params(method="POST", target="client", confirmed=True))
+    assert allowed.target == "client"
+    assert crip_call.parse_params(_call_params()).target is None
+
+
+def test_risk_classification(monkeypatch) -> None:
+    """P11-035: 判定表抽样 + risk 只许提升 + 提升到 R2 先出占位 plan。"""
+    import httpx
+    import pytest
+
+    from coglink.actions import crip_call
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    assert crip_call.classify_risk("GET", "/usm/camera/list") == "R0"
+    assert crip_call.classify_risk("DELETE", "/usm/camera") == "R2"
+    assert crip_call.classify_risk("POST", "/am/algorithm/package") == "R2"
+    assert crip_call.classify_risk("PUT", "/usm/camera/name") == "R1"
+    assert crip_call.classify_risk("CONNECT", "/usm/camera") == "R2"
+    assert crip_call.classify_risk("PUT", "") == "R2"
+
+    # 降低档位两例
+    with pytest.raises(crip_call.ParamError):
+        crip_call.parse_params(_write_params(method="POST", risk="R0", confirmed=True))
+    with pytest.raises(crip_call.ParamError):
+        crip_call.parse_params(
+            _write_params(method="DELETE", path="/usm/camera", risk="R1", confirm_token="t")
+        )
+
+    # 提升一例：R1 路径传 R2 -> risk_level=R2，先给占位 plan，不发写请求
+    upgraded = crip_call.parse_params(_write_params(risk="R2", confirm_token="t"))
+    assert upgraded.risk == "R2"
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={})
+
+    result = _run_action(monkeypatch, _write_params(risk="R2", confirm_token="t"), handler)
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_INVALID_PARAMS
+    assert "R2 需要确认" in result.error.message
+    assert seen == []
+
+
+def test_r1_requires_confirmed(monkeypatch) -> None:
+    """P11-006: R1 不带 confirmed=true -> E_INVALID_PARAMS 且不发任何请求。"""
+    import httpx
+
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={})
+
+    result = _run_action(monkeypatch, _write_params(body={"name": "cam-01"}), handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_INVALID_PARAMS
+    assert "R1 需要确认" in result.error.message
+    assert seen == []
+
+
+def test_r1_reads_before_and_after(monkeypatch) -> None:
+    """P11-006: 顺序 GET(读原值) -> PUT(写) -> GET(回读)，before_source=api。"""
+    import httpx
+
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    calls: list[str] = []
+    reads = iter([{"name": "old-name"}, {"name": "cam-01"}])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
+        calls.append(request.method)
+        if request.method == "GET":
+            return httpx.Response(200, json=next(reads))
+        return httpx.Response(200, json={"ok": True})
+
+    result = _run_action(
+        monkeypatch,
+        _write_params(body={"name": "cam-01"}, confirmed=True),
+        handler,
+    )
+
+    assert calls == ["GET", "PUT", "GET"]
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    data = result.data
+    assert data is not None
+    assert data["risk_level"] == "R1"
+    assert data["before"] == {"name": "old-name"}
+    assert data["after"] == {"name": "cam-01"}
+    assert data["verified"] is True
+    assert data["before_source"] == "api"
