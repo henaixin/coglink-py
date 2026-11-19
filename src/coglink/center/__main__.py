@@ -22,7 +22,7 @@ import os
 import secrets
 import sqlite3
 import sys
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Final
 
@@ -62,6 +62,8 @@ ADMIN_COMMANDS: Final = frozenset({"create-admin", "create-user", "admin"})
 BACKUP_COMMANDS: Final = frozenset({"backup", "restore"})
 #: P5-PKG-06：签发被控端内置注册令牌（`08` §六、`12` §5.3）。
 ENROLL_TOKEN_COMMANDS: Final = frozenset({"create-enroll-token"})
+#: P5-R15：签发控制端 client_token（`08` §四）。
+CLIENT_TOKEN_COMMANDS: Final = frozenset({"create-client-token"})
 #: 内置 `edge_token` 与 `device_secret` 同口径：32 字节随机数（`05` §3.1）。
 ENROLL_TOKEN_BYTES: Final = 32
 #: P14 C-1：生成一份看得全的 `center.yaml`。
@@ -205,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
         if args_list[0] == "backup":
             return _backup_command(args_list[1:])
         return _restore_command(args_list[1:])
+    if args_list and args_list[0] in CLIENT_TOKEN_COMMANDS:
+        return _create_client_token(args_list[1:])
     if args_list and args_list[0] in ENROLL_TOKEN_COMMANDS:
         return _create_enroll_token(args_list[1:])
     if args_list and args_list[0] in INIT_CONFIG_COMMANDS:
@@ -483,12 +487,103 @@ def _admin_command(argv: list[str]) -> int:
     return 0
 
 
+def _require_db(path: Path) -> bool:
+    """CLI 不自动建库：库缺失说明这台机器还没 init/启动过，直接说清楚。"""
+    if path.is_file():
+        return True
+    print(f"数据库不存在：{path}", file=sys.stderr)
+    print(
+        "请先运行 coglink-center init-config 生成配置，并启动一次 coglink-center 完成建库。",
+        file=sys.stderr,
+    )
+    return False
+
+
+def _create_client_token(argv: list[str]) -> int:
+    """`coglink-center create-client-token`：签发控制端 client_token。
+
+    一次生成一套新的 `principal(role=client)` + `kb_node`，两处 id 同值；
+    明文只在本次输出里出现一次，库里只存 argon2id 哈希。
+    """
+    parser = argparse.ArgumentParser(
+        prog="coglink-center create-client-token",
+        description="签发控制端 client_token：明文只显示一次，库里只存哈希。",
+    )
+    parser.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
+    parser.add_argument("--node-name", default=None, help="节点显示名；缺省用 principal_id")
+    parser.add_argument("--json", action="store_true", help="只输出 JSON")
+    args = parser.parse_args(argv)
+
+    config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
+    if config is None:
+        return 2
+    forward_path = Path(config.storage.forward_db)
+    knowledge_path = Path(config.storage.knowledge_db)
+    if not _require_db(forward_path) or not _require_db(knowledge_path):
+        return 2
+
+    principal_id = new_ulid()
+    node_id = principal_id
+    name = args.node_name or f"client-{principal_id}"
+    token = secrets.token_urlsafe(32)
+    created_at = utc_now_rfc3339()
+
+    forward = Database(path=forward_path, migrations_dir=default_migrations_dir("center_forward"))
+    knowledge = Database(
+        path=knowledge_path, migrations_dir=default_migrations_dir("center_knowledge")
+    )
+    forward.migrate()
+    knowledge.migrate()
+
+    fconn = forward.connect()
+    try:
+        with fconn:
+            fconn.execute(
+                "INSERT INTO principal"
+                " (principal_id, role, entity_id, name, secret_hash, enabled, created_at)"
+                " VALUES (?, 'client', ?, ?, ?, 1, ?)",
+                (principal_id, principal_id, name, hash_secret(token), created_at),
+            )
+        kconn = knowledge.connect()
+        try:
+            with kconn:
+                kconn.execute(
+                    "INSERT INTO kb_node (node_id, name, enabled, created_at) VALUES (?, ?, 1, ?)",
+                    (node_id, name, created_at),
+                )
+        except sqlite3.Error:
+            # 两个库没有跨库事务；节点写失败时撤回 principal，避免留下半套身份。
+            with fconn:
+                fconn.execute("DELETE FROM principal WHERE principal_id = ?", (principal_id,))
+            raise
+        finally:
+            kconn.close()
+    except sqlite3.Error as exc:
+        print(f"签发失败：{exc}", file=sys.stderr)
+        return 1
+    finally:
+        fconn.close()
+
+    if args.json:
+        print(
+            json.dumps(
+                {"client_token": token, "principal_id": principal_id, "node_id": node_id},
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    print(f"principal_id: {principal_id}")
+    print(f"node_id: {node_id}")
+    print(f"client_token: {token}")
+    print("注意：明文只显示这一次，库里只保存哈希。", file=sys.stderr)
+    return 0
+
+
 def _create_enroll_token(argv: list[str]) -> int:
     """`coglink-center create-enroll-token`：签发被控端内置注册令牌（按批次）。
 
-    明文只在本次输出里出现一次；库里写 `fingerprint_secret()` 的 SHA-256 指纹
-    （`edge_enroll_token.token_hash` 需要按值检索，不能用加盐哈希，见
-    `common/credentials.py` 的分工说明）。
+    明文只在本次输出里出现一次；库里写 SHA-256 指纹（enroll 必须按值检索，
+    不能用带盐哈希，见 `common/credentials.py` 的分工说明）。
     """
     parser = argparse.ArgumentParser(
         prog="coglink-center create-enroll-token",
@@ -496,39 +591,44 @@ def _create_enroll_token(argv: list[str]) -> int:
     )
     parser.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     parser.add_argument("--batch", required=True, help="批次标签（打进设备包时用于对账）")
-    parser.add_argument(
-        "--max-uses",
-        type=int,
-        default=None,
-        help="该批次最多可登记的设备数；不传表示不限（`max_uses IS NULL`）",
-    )
-    expires = parser.add_mutually_exclusive_group()
-    expires.add_argument("--expires", default=None, help="到期时间（带时区的 RFC 3339）")
+    parser.add_argument("--max-uses", type=int, required=True, help="该批次最多可登记的设备数")
+    expires = parser.add_mutually_exclusive_group(required=True)
+    expires.add_argument("--expires", default=None, help="到期日期 YYYY-MM-DD")
     expires.add_argument("--expires-days", type=int, default=None, help="从今天起多少天后到期")
+    parser.add_argument("--json", action="store_true", help="只输出 JSON")
     args = parser.parse_args(argv)
 
-    if args.max_uses is not None and args.max_uses <= 0:
-        parser.error("--max-uses 必须大于 0")
-    if args.expires_days is not None and args.expires_days <= 0:
+    if args.max_uses < 1:
+        parser.error("--max-uses 必须大于等于 1")
+    if args.expires_days is not None and args.expires_days < 1:
         parser.error("--expires-days 必须大于 0")
 
-    expires_at: str | None = None
     if args.expires is not None:
         try:
-            expires_at = to_rfc3339(parse_rfc3339(args.expires))
-        except ValueError as exc:
-            parser.error(f"--expires 必须是带时区的 RFC 3339：{exc}")
-    elif args.expires_days is not None:
+            parsed = parse_rfc3339(args.expires)
+        except ValueError:
+            try:
+                day = date.fromisoformat(args.expires)
+            except ValueError:
+                parser.error("--expires 必须是 YYYY-MM-DD 或带时区的 RFC 3339")
+            if day <= date.today():
+                parser.error("--expires 必须是未来日期")
+            expires_at = f"{day.isoformat()}T23:59:59+00:00"
+        else:
+            expires_at = to_rfc3339(parsed)
+    else:
         expires_at = to_rfc3339(utc_now() + timedelta(days=args.expires_days))
 
     config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
     if config is None:
         return 2
+    forward_path = Path(config.storage.forward_db)
 
     # `12`/`11` 约定：令牌值形如 `<purpose>-<32 hex>`，便于从日志认出用途。
     token = f"edge_enroll-{secrets.token_hex(16)}"
     enroll_id = new_ulid()
-    database = _forward_database(config)
+    database = Database(path=forward_path, migrations_dir=default_migrations_dir("center_forward"))
+    database.migrate()
     conn = database.connect()
     try:
         conn.execute(
@@ -544,19 +644,36 @@ def _create_enroll_token(argv: list[str]) -> int:
                 utc_now_rfc3339(),
             ),
         )
+        conn.commit()
     except sqlite3.IntegrityError as exc:
         print(f"签发失败：{exc}", file=sys.stderr)
         return 1
     finally:
         conn.close()
 
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "edge_enroll_token": token,
+                    "token": token,
+                    "enroll_id": enroll_id,
+                    "batch": args.batch,
+                    "max_uses": args.max_uses,
+                    "expires_at": expires_at,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
     print(f"enroll_id: {enroll_id}")
     print(f"batch: {args.batch}")
-    print(f"max_uses: {'unlimited' if args.max_uses is None else args.max_uses}")
-    print(f"expires_at: {'never' if expires_at is None else expires_at}")
+    print(f"max_uses: {args.max_uses}")
+    print(f"expires_at: {expires_at}")
     # 明文只在这一刻打印一次：不进日志、不落库、不回显。
     print(f"token: {token}")
-    print(f"inject: COGLINK_EDGE_TOKEN={token}")
+    print(f"COGLINK_EDGE_TOKEN={token}")
+    print("把该值写入 ops/packaging/edge.yaml 的 tokens.edge_token 后重新构建 coglink-edge")
     print("注意：令牌明文只显示这一次，库里只保存哈希。", file=sys.stderr)
     return 0
 

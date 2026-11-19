@@ -164,6 +164,13 @@ def verify_secret(stored_hash: str, candidate: Secret | str) -> bool:
     value = candidate.reveal() if isinstance(candidate, Secret) else candidate
     if not value:
         return False
+    if len(stored_hash) == 64:
+        try:
+            int(stored_hash, 16)
+        except ValueError:
+            pass
+        else:
+            return hmac.compare_digest(stored_hash, fingerprint_secret(value))
     try:
         return _HASHER.verify(stored_hash, value)
     except (VerifyMismatchError, VerificationError, InvalidHashError):
