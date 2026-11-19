@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
@@ -45,6 +46,7 @@ from coglink.center.http import (
 from coglink.center.knowledge.api import build_kb_router
 from coglink.center.openapi import install_openapi
 from coglink.center.runtime import CenterRuntime
+from coglink.center.tokens_sync import sync_tokens
 from coglink.common.config import CenterConfig
 from coglink.common.log import bind_context
 from coglink.common.secret_key import load_secret_key
@@ -129,6 +131,14 @@ def create_app(config: CenterConfig) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await runtime.start()
+        try:
+            await sync_tokens(
+                config,
+                forward_db=runtime.forward_writer,
+                knowledge_db=runtime.knowledge_writer,
+            )
+        except Exception:  # noqa: BLE001 - tokens 配错不应阻断启动
+            logging.getLogger("coglink.center").exception("同步 tokens 失败，继续启动")
         try:
             # 重启恢复先于扫描循环：上一进程留下的在飞任务必须先收敛成 unknown，
             # 否则第一轮 sweep 会把它们当成「刚静默」的任务重新计时。

@@ -354,12 +354,21 @@ class CenterTokens(_Section):
     """
 
     edge_enroll: str
+    #: 客户端令牌；center 启动时同步进库。不限前缀，兼容存量 43 字符 base64url。
+    client: str | None = None
 
     @field_validator("edge_enroll")
     @classmethod
     def _check_edge_enroll(cls, value: str) -> str:
         if not re.fullmatch(r"edge_enroll-[0-9a-f]{32}", value):
             raise ValueError("tokens.edge_enroll 必须是 edge_enroll-<32 位小写十六进制>")
+        return value
+
+    @field_validator("client")
+    @classmethod
+    def _check_client(cls, value: str | None) -> str | None:
+        if value is not None and len(value) < 20:
+            raise ValueError("tokens.client 长度至少 20 个字符")
         return value
 
 

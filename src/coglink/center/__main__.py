@@ -162,14 +162,18 @@ logging:
 
 # 令牌（只有 center 有这一段）
 tokens:
+  # 客户端令牌，长度 >= 20；center 启动时同步进库，改这里重启即生效
+  client: "{client}"
   # 被控端内置注册令牌，格式 edge_enroll-<32 位十六进制>；只写进 edge 构建配置
   edge_enroll: "{edge_enroll}"
 """
 
 
-def render_center_config(*, public_url: str, edge_enroll: str) -> str:
+def render_center_config(*, public_url: str, client: str, edge_enroll: str) -> str:
     """渲染完整 `center.yaml`；令牌由调用方生成，便于测试固定格式。"""
-    return _CENTER_CONFIG_TEMPLATE.format(public_url=public_url, edge_enroll=edge_enroll)
+    return _CENTER_CONFIG_TEMPLATE.format(
+        public_url=public_url, client=client, edge_enroll=edge_enroll
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -272,6 +276,7 @@ def _init_config(argv: list[str]) -> int:
     out.write_text(
         render_center_config(
             public_url=args.public_url,
+            client=f"client-{secrets.token_hex(16)}",
             edge_enroll=f"edge_enroll-{secrets.token_hex(16)}",
         ),
         encoding="utf-8",
