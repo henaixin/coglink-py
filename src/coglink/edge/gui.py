@@ -330,13 +330,9 @@ def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> 
 
     from PySide6.QtWidgets import QPushButton
 
-    def _quit_on_close(event: object) -> None:  # pragma: no cover - GUI 事件
-        accept = getattr(event, "accept", None)
-        if callable(accept):
-            accept()
-        app.quit()
-
-    window.closeEvent = _quit_on_close  # type: ignore[method-assign]
+    # 关窗即退出：用 `lastWindowClosed` 信号，比给实例赋 closeEvent 可靠
+    # （PySide6 不会用 Python 属性覆盖 C++ 虚函数，之前那版实际没生效）。
+    app.lastWindowClosed.connect(app.quit)
 
     quit_button = window.findChild(QPushButton, "quitButton")
     if quit_button is not None:
@@ -351,7 +347,7 @@ def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> 
             latest = provider()
             if latest.online:
                 text = "已连接，等待控制中心指令"
-                note = "设备在线；关闭窗口不会停止后台服务。"
+                note = "设备在线；关闭本窗口将断开连接。"
             elif latest.device_code:
                 text = "当前离线：正在自动重连"
                 note = "请检查网络连接与控制中心地址；恢复后会自动回到在线。"
