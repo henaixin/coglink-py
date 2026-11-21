@@ -30,7 +30,24 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-COPY_DIRS = ("src", "migrations", "tools", "ops/packaging", "ops/examples")
+#: 两种包共用的源码树
+COMMON_DIRS = ("src", "migrations", "tools")
+COMMON_FILES = ("pyproject.toml", "uv.lock", "release.yaml", "README.md", "LICENSE")
+
+#: 每种包**只带自己需要的** `ops/` 内容（`release.yaml` 里该包 sources 引用到的）
+KIT_OPS: dict[str, tuple[str, ...]] = {
+    "client": (
+        "ops/packaging/install.sh",
+        "ops/packaging/client.yaml",
+        "ops/packaging/mcp",
+        "ops/packaging/skills",
+        "ops/examples/client.yaml",
+    ),
+    "edge": (
+        "ops/packaging/install.sh",
+        "ops/packaging/edge.yaml",
+    ),
+}
 COPY_FILES = (
     "pyproject.toml",
     "uv.lock",
@@ -54,17 +71,25 @@ def build_kit(kind: str, version: str, token: str, center_url: str, out: Path) -
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
 
-    for rel in COPY_DIRS:
+    for rel in COMMON_DIRS:
         src = ROOT / rel
         if not src.is_dir():
             raise SystemExit(f"缺少源码目录：{rel}")
-        dst = stage / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(src, dst, ignore=IGNORE)
-    for rel in COPY_FILES:
+        shutil.copytree(src, stage / rel, ignore=IGNORE)
+    for rel in COMMON_FILES:
         src = ROOT / rel
         if src.is_file():
             shutil.copy2(src, stage / rel)
+    for rel in KIT_OPS[kind]:
+        src = ROOT / rel
+        if not src.exists():
+            raise SystemExit(f"缺少打包源：{rel}（{kind} 包需要它）")
+        dst = stage / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            shutil.copytree(src, dst, ignore=IGNORE)
+        else:
+            shutil.copy2(src, dst)
 
     # 把真实 token / 中心地址写进包内的构建配置（仓库里仍是占位符）
     if kind == "client":
