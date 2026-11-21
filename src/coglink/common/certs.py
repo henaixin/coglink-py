@@ -76,4 +76,22 @@ def _install_bundled_ca() -> Path | None:
     return Path(name)
 
 
-__all__ = ["CA_FILENAME", "bundled_ca", "install_bundled_ca"]
+def ssl_context_for(ws_url: str, tls_verify: bool) -> ssl.SSLContext | bool | None:
+    """按 `ws_url` 的 scheme 决定要不要自带 `SSLContext`。
+
+    - `ws://`：返回 `None`（websockets 不接受 `ws://` + `ssl=`）。
+    - `wss://` + `tls_verify: true`：返回 `True`（建默认校验上下文；**不能返回 `None`**，
+      否则新版 websockets 抛 `ssl=None is incompatible with a wss:// URI`）。
+    - `wss://` + `tls_verify: false`：返回关闭校验的上下文。
+    """
+    if not ws_url.lower().startswith("wss://"):
+        return None
+    if tls_verify:
+        return True
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+__all__ = ["CA_FILENAME", "bundled_ca", "install_bundled_ca", "ssl_context_for"]

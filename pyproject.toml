@@ -10,26 +10,33 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Proprietary" }
 dependencies = [
+    # 三端共用的基座；各端的专属依赖放到下面的 extras（编译包按 kind 只装自己那组）。
     "pydantic>=2.7",
-    "fastapi>=0.111",
-    # `[standard]` 是 uvicorn 自身的 extras（`09` §四 只写 uvicorn），不是新增技术栈。
-    # 裸 `uvicorn` 不含 WS 实现，起真服务时 `/ws/v1/*` 一律 404——
-    # 验收报告 specs/.test-report-R2.md 专项① 实测到这一点。
-    "uvicorn[standard]>=0.30",
     "websockets>=12",
     "httpx>=0.27",
     "argon2-cffi>=23.1",
     "pyyaml>=6.0",
+    # `common/credentials.py` 在导入期就用 keyring，client 与 edge 都要，放基座。
     "keyring>=25.0",
-    # GUI（edge 首启向导 + 设备信息页）。放进主依赖而不是可选 extra：
-    # 编译包 `uv sync` 默认就会装，避免编出没有 Qt 的 edge 二进制。
-    "PySide6>=6.6",
-    "mcp>=1.2",
-    # P3-11 的 kb_extract 需要解析 PDF/DOCX/PPTX；纯 Python，无系统依赖。
-    # 决策记录见 IMPLEMENTATION-NOTES「P3-11 依赖」。
+    # kb_extract 解析 PDF/DOCX/PPTX；纯 Python，无系统依赖（P3-11 决策）。
     "pypdf>=4.0",
     "python-docx>=1.1",
     "python-pptx>=0.6.23",
+]
+
+[project.optional-dependencies]
+# 控制端：MCP server 与工具结果类型。
+client = [
+    "mcp>=1.2",
+]
+# 被控端：首启向导与设备信息页（PySide6 约 60-80 MB，只给 edge）。
+edge = [
+    "PySide6>=6.6",
+]
+# 中心端：HTTP/WS 服务。裸 `uvicorn` 不含 WS 实现，必须是 `[standard]`。
+center = [
+    "fastapi>=0.111",
+    "uvicorn[standard]>=0.30",
 ]
 
 # `08` §5 / §六 冻结了 local-client 与 edge-agent 的可执行文件名（`coglink-client` /

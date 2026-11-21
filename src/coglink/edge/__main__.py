@@ -32,8 +32,7 @@ from coglink.actions.crip_call import crip_call_action
 from coglink.actions.crip_scan import crip_scan_action
 from coglink.actions.serial_exec import serial_exec_action
 from coglink.actions.tcp_probe import tcp_probe
-from coglink.client.runtime import ssl_context_for
-from coglink.common.certs import install_bundled_ca
+from coglink.common.certs import install_bundled_ca, ssl_context_for
 from coglink.common.config import (
     CONFIG_PATH_ENV,
     ConfigError,
@@ -451,9 +450,7 @@ def _run_gui(config: EdgeConfig) -> int:
             "如需界面请用带 GUI 的安装包。",
             file=sys.stderr,
         )
-        configure_logging(
-            component="edge", level=config.logging.level, log_dir=config.logging.dir
-        )
+        configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
         try:
             asyncio.run(run_forever(config))
         except KeyboardInterrupt:

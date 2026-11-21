@@ -455,25 +455,12 @@ class ClientRuntime:
 
 
 def ssl_context_for(ws_url: str, tls_verify: bool) -> ssl.SSLContext | bool | None:
-    """按 `ws_url` 的 scheme 决定要不要自带 `SSLContext`（G-1）。
+    """兼容入口：实现已移到 `coglink.common.certs`（edge 也要用，不能依赖 client 包）。"""
+    from coglink.common.certs import ssl_context_for as implementation
 
-    - `ws://`：**永远**返回 `None`。`websockets` 收到 `ws://` + `ssl=` 会抛
-      `ValueError: ssl argument is incompatible with a ws:// URI`——本机联调就是
-      `ws://`，以前无条件传 `ssl=` 会让任何 `tls_verify: false` 的配置直接崩在启动。
-    - `wss://` + `tls_verify: true`：返回 `True`，让 `websockets` 建默认校验上下文。
-      **不能返回 `None`**：新版 `websockets` 对 `wss://` + 显式 `ssl=None` 会抛
-      `ValueError: ssl=None is incompatible with a wss:// URI`（R15 实测）。
-    - `wss://` + `tls_verify: false`：返回关掉校验的上下文，并记一条告警。
-    """
-    if not ws_url.lower().startswith("wss://"):
-        return None
-    if tls_verify:
-        return True
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    logger.warning("已按配置关闭 center TLS 证书校验（center.tls_verify=false）")
-    return context
+    if not tls_verify and ws_url.lower().startswith("wss://"):
+        logger.warning("已按配置关闭 center TLS 证书校验（center.tls_verify=false）")
+    return implementation(ws_url, tls_verify)
 
 
 def _closed_error() -> ErrorObject:
