@@ -14,8 +14,8 @@ packs:
     sources:
       - from: "dist/coglink-client"
         to: "bin/coglink-client"
-      - from: "ops/packaging/install.sh"
-        to: "install.sh"
+      - from: "ops/packaging/AGENT-INSTALL.md"
+        to: "AGENT-INSTALL.md"
       - from: "ops/packaging/client.yaml"
         to: "config/client.yaml"
       - from: "ops/packaging/mcp"
@@ -29,7 +29,7 @@ packs:
         generated: notices
     include:
       - "bin/coglink-client"
-      - "install.sh"
+      - "AGENT-INSTALL.md"
       - "install.json"
       - "manifest.json"
       - "checksums.txt"
@@ -72,6 +72,10 @@ packs:
         to: "bin/coglink-edge"
       - from: "ops/packaging/install.sh"
         to: "install.sh"
+      - from: "ops/packaging/start.sh"
+        to: "start.sh"
+      - from: "ops/packaging/start.cmd"
+        to: "start.cmd"
       - from: "LICENSE"
         to: "LICENSE"
       - from: "build/THIRD-PARTY-NOTICES.md"
@@ -79,6 +83,8 @@ packs:
         generated: notices
     include:
       - "bin/coglink-edge"
+      - "start.sh"
+      - "start.cmd"
       - "install.sh"
       - "install.json"
       - "manifest.json"

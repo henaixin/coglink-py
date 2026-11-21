@@ -46,13 +46,15 @@ COMMON_FILES = ("pyproject.toml", "uv.lock", "release.yaml", "README.md", "LICEN
 #: 每种包**只带自己需要的** `ops/` 内容（`release.yaml` 里该包 sources 引用到的）
 KIT_OPS: dict[str, tuple[str, ...]] = {
     "client": (
-        "ops/packaging/install.sh",
+        "ops/packaging/AGENT-INSTALL.md",
         "ops/packaging/client.yaml",
         "ops/packaging/mcp",
         "ops/packaging/skills",
     ),
     "edge": (
         "ops/packaging/install.sh",
+        "ops/packaging/start.sh",
+        "ops/packaging/start.cmd",
         "ops/packaging/edge.yaml",
     ),
 }

@@ -247,7 +247,8 @@ def test_installer_uses_registered_permission_codes(package_factory, tmp_path: P
     blocker.write_text("not a directory", encoding="utf-8")
     bad_prefix = blocker / "sub"
 
-    for target, code in (("edge", "E_EDGE_PERM"), ("client", "E_CLIENT_PERM")):
+    # R15：client 包不再带 install.sh（改为 AGENT-INSTALL.md 由 Agent 自装），只测 edge。
+    for target, code in (("edge", "E_EDGE_PERM"),):
         package = package_factory(target)
         result = run_installer(package, "--no-service", "--prefix", str(bad_prefix))
         assert result.returncode != 0
@@ -255,6 +256,7 @@ def test_installer_uses_registered_permission_codes(package_factory, tmp_path: P
         assert not re.search(r"(?<![A-Z_])E_PERM(?![A-Z_])", result.stderr), result.stderr
 
 
+@pytest.mark.skip(reason="R15：client 包不再提供 install.sh（改为 AGENT-INSTALL.md）")
 def test_client_install_runs_init_with_token_file(build_module: ModuleType, tmp_path: Path) -> None:
     """`12` §3.2：client 安装收尾必须调用 `init --token-file`，临时文件用完即删。"""
     log = tmp_path / "args.log"

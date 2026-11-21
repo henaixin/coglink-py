@@ -546,6 +546,7 @@ snapshot_version() {
     rm -rf "$_dest"
     mkdir -p "$_dest"
     for _rel in install.sh install.ps1 install.py install.json manifest.json checksums.txt \
+        start.sh start.cmd \
         README.md INSTALL.md AGENT-INSTALL.md THIRD-PARTY-NOTICES.md LICENSE; do
         copy_versioned_file "$SCRIPT_DIR" "$_dest" "$_rel"
     done
@@ -561,6 +562,7 @@ restore_version() {
     _version=$1
     _source="$PREFIX/versions/$_version"
     for _rel in install.sh install.ps1 install.py install.json manifest.json checksums.txt \
+        start.sh start.cmd \
         README.md INSTALL.md AGENT-INSTALL.md THIRD-PARTY-NOTICES.md LICENSE; do
         copy_versioned_file "$_source" "$PREFIX" "$_rel"
     done
@@ -706,6 +708,11 @@ do_install() {
         _config_state=present
     else
         copy_file "$SCRIPT_DIR/$BIN_REL" "$PREFIX/$BIN_REL" 0755
+        for _starter in start.sh start.cmd; do
+            if [ -f "$SCRIPT_DIR/$_starter" ]; then
+                copy_file "$SCRIPT_DIR/$_starter" "$PREFIX/$_starter" 0755
+            fi
+        done
         if [ -n "$CONFIG_REL" ]; then
             copy_file "$SCRIPT_DIR/$CONFIG_REL" "$PREFIX/$CONFIG_REL" 0644
         fi

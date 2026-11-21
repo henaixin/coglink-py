@@ -44,8 +44,9 @@ _ARCH_ALIASES: Final[dict[str, str]] = {
 }
 
 #: 四包都必须有的结构件；缺一个就说明装配不完整。
+#: `install.sh` 不在其中：client 包改为只带 `AGENT-INSTALL.md`（Agent 自装），
+#: 需要安装脚本的包在 `REQUIRED_BY_KIND` 里单独声明。
 REQUIRED_COMMON: Final[tuple[str, ...]] = (
-    "install.sh",
     "install.json",
     "checksums.txt",
     "manifest.json",
@@ -75,13 +76,19 @@ _SKILL_FILES: Final[tuple[str, ...]] = (
 REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
     "client": (
         f"bin/coglink-client{EXE_SUFFIX}",
+        "AGENT-INSTALL.md",
         "mcp/coglink.mcp.json",
         "mcp/coglink.mcp.toml",
         "mcp/targets.json",
         "mcp/trae-work.snippet.json",
         *_SKILL_FILES,
     ),
-    "edge": (f"bin/coglink-edge{EXE_SUFFIX}",),
+    "edge": (
+        f"bin/coglink-edge{EXE_SUFFIX}",
+        "install.sh",
+        "start.sh",
+        "start.cmd",
+    ),
     "center": (
         "Dockerfile",
         "compose.yaml",
