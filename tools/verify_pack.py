@@ -538,10 +538,15 @@ def _check_declared(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
     这一条把后者补上：`service/**` 这类只写在 yaml、装配器却静默跳过的声明会点名失败。
     """
     actual = [rc.strip_platform_suffix(relative) for relative in rc.iter_files(pack_dir)]
+    # 平台专属的安装/启动脚本按当前平台裁掉对方那套，不算「缺失」。
+    foreign = {"windows": {"install.sh", "start.sh"}, "posix": {"start.cmd"}}[
+        "windows" if rc.host_platform().startswith("windows") else "posix"
+    ]
     missing = [
         pattern
         for pattern in spec.include
-        if not any(rc.matches_any(relative, (pattern,)) for relative in actual)
+        if pattern not in foreign
+        and not any(rc.matches_any(relative, (pattern,)) for relative in actual)
     ]
     report.add(
         spec.kind,

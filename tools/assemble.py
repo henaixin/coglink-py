@@ -306,6 +306,25 @@ def _filter_whitelist(
     return allowed, rejected
 
 
+#: 只在该平台有意义的安装/启动文件。跨平台打包时按当前平台裁掉对方那套，
+#: 免得 Windows 包里躺着一个跑不了的 `install.sh`（R15 现场反馈）。
+_PLATFORM_ONLY_FILES: Final[dict[str, tuple[str, ...]]] = {
+    "windows": ("install.sh", "start.sh"),
+    "posix": ("start.cmd",),
+}
+
+
+def _drop_foreign_platform_files(package: Path, host: str) -> None:
+    drop = _PLATFORM_ONLY_FILES["windows" if host.startswith("windows") else "posix"]
+    for name in drop:
+        target = package / name
+        if target.is_file():
+            target.unlink()
+    # Windows 包没有安装器，`install.json` 只是给 `install.sh` 读的，一并去掉。
+    if host.startswith("windows") and (package / "install.json").is_file():
+        (package / "install.json").unlink()
+
+
 def assemble_pack(
     kind_or_name: str,
     *,
@@ -338,7 +357,9 @@ def assemble_pack(
     install_payload = _install_payload(spec, release.version, built_at, binary_md5)
     rc.write_json(package / "install.json", install_payload)
 
-    payload = sorted(files) + ["install.json"]
+    _drop_foreign_platform_files(package, rc.host_platform())
+    present = {p.relative_to(package).as_posix() for p in package.rglob("*") if p.is_file()}
+    payload = sorted({*files, "install.json"} & present)
     rc.write_checksums(package, payload)
 
     manifest_files = payload + ["checksums.txt"]
