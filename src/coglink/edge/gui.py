@@ -286,19 +286,15 @@ def build_window(state: GuiState) -> QMainWindow:
     status_card, status_layout = _card("运行状态", "cardStatus")
     if state.online:
         status_text = "已连接，等待控制中心指令"
-        detail = "设备在线；关闭窗口不会停止后台服务。"
+        detail = "设备在线；关闭本窗口将断开连接。"
     elif state.device_code:
         status_text = "当前离线：正在自动重连"
         detail = "请检查网络连接与控制中心地址；恢复后会自动回到在线。"
     else:
         status_text = "等待首次注册"
         detail = "完成注册后，这里会显示在线状态与设备信息。"
-    status_layout.addWidget(QLabel(status_text))
-    detail_label = QLabel(detail)
-    detail_label.setObjectName("hintText")
-    detail_label.setWordWrap(True)
-    status_layout.addWidget(detail_label)
     # R15：状态必须是活的。此前窗口只在启动时拍一次快照，连上以后仍显示「当前离线」。
+    # 注意只能建一次标签：早先这里还额外加过一对，导致界面上每个状态显示两遍。
     status_title = QLabel(status_text)
     status_title.setObjectName("statusTitle")
     status_detail = QLabel(detail)
@@ -334,10 +330,17 @@ def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> 
 
     from PySide6.QtWidgets import QPushButton
 
+    def _quit_on_close(event: object) -> None:  # pragma: no cover - GUI 事件
+        accept = getattr(event, "accept", None)
+        if callable(accept):
+            accept()
+        app.quit()
+
+    window.closeEvent = _quit_on_close  # type: ignore[method-assign]
+
     quit_button = window.findChild(QPushButton, "quitButton")
     if quit_button is not None:
-        # 关窗只是隐藏窗口，进程与 WS 连接仍在（常驻服务形态）；
-        # 想真正断开必须显式退出（R15 现场反馈：用户找不到退出方式）。
+        # 关窗即退出（R15 现场确认）；按钮作为显式退出入口保留。
         quit_button.clicked.connect(app.quit)
 
     if provider is not None:
