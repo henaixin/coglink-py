@@ -306,6 +306,11 @@ def build_window(state: GuiState) -> QMainWindow:
     status_detail.setWordWrap(True)
     status_layout.addWidget(status_title)
     status_layout.addWidget(status_detail)
+    from PySide6.QtWidgets import QPushButton
+
+    quit_button = QPushButton("断开连接并退出")
+    quit_button.setObjectName("quitButton")
+    status_layout.addWidget(quit_button)
     outer.addWidget(status_card)
     outer.addStretch(1)
 
@@ -314,7 +319,7 @@ def build_window(state: GuiState) -> QMainWindow:
 
 
 def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> int:
-    """构造窗口并进入事件循环；关窗不退出进程（常驻服务形态）。
+    """构造窗口并进入事件循环；**关窗只是隐藏**，要断开连接请点「断开连接并退出」。
 
     `provider` 给出时每 2 秒重读一次运行状态并刷新界面——否则窗口永远停在启动那一刻的
     快照上，连上中心也显示「当前离线」（R15 现场反馈）。
@@ -326,6 +331,14 @@ def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> 
     app.setQuitOnLastWindowClosed(False)
     window = build_window(state)
     window.show()
+
+    from PySide6.QtWidgets import QPushButton
+
+    quit_button = window.findChild(QPushButton, "quitButton")
+    if quit_button is not None:
+        # 关窗只是隐藏窗口，进程与 WS 连接仍在（常驻服务形态）；
+        # 想真正断开必须显式退出（R15 现场反馈：用户找不到退出方式）。
+        quit_button.clicked.connect(app.quit)
 
     if provider is not None:
         title = window.findChild(QLabel, "statusTitle")
