@@ -10,13 +10,12 @@
 包内容（不含 .venv / dist / packs）：
     src/ migrations/ tools/ ops/packaging/ pyproject.toml uv.lock release.yaml
     build-<kind>.sh  build-<kind>.cmd
-    <kind>-token.txt
     README.md  LICENSE  THIRD-PARTY-NOTICES.md
     SHA256SUMS
 
 约定（`12` §9.2.3）：
 - 编译脚本调 `tools/build.py --only <kind>`，不重复实现构建逻辑；
-- token 由参数注入到 `ops/packaging/{client,edge}.yaml`，包里保留一份明文供离线构建；
+- token 由参数注入到 `ops/packaging/{client,edge}.yaml`（**明文只在 yaml 里**，不另出 token 文件）；
 - 编译包**只做内部构建**，对外交付编译产物。
 """
 
@@ -80,7 +79,7 @@ def build_kit(kind: str, version: str, token: str, center_url: str, out: Path) -
             text = text.replace("https://coglink.example.com/api/v1", center_url + "/api/v1")
             text = text.replace("tls_verify: true", "tls_verify: true")
         cfg.write_text(text, encoding="utf-8")
-        token_file = "client-token.txt"
+        token_file = "ops/packaging/client.yaml"
     else:
         cfg = stage / "ops" / "packaging" / "edge.yaml"
         text = cfg.read_text(encoding="utf-8")
@@ -95,9 +94,7 @@ def build_kit(kind: str, version: str, token: str, center_url: str, out: Path) -
             )
             text = text.replace("tls_verify: true", "tls_verify: true")
         cfg.write_text(text, encoding="utf-8")
-        token_file = "edge-token.txt"
-
-    _write(stage / token_file, token + "\n")
+        token_file = "ops/packaging/edge.yaml"
 
     sh = f"""#!/usr/bin/env bash
 # 在本机编译 {kind}（需要 Python 3.12 + uv）。
@@ -137,7 +134,7 @@ build-{kind}.cmd           # Windows
 
 ## 包内已注入的凭据
 
-`{token_file}` 与 `ops/packaging/{kind}.yaml` 里已带本次部署的 token
+`{token_file}` 里已带本次部署的 token
 {"（client_token）" if kind == "client" else "（edge_enroll，编译期内嵌进二进制）"}；
 编译时无需再传。
 {
