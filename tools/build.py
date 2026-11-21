@@ -281,6 +281,20 @@ def main(argv: list[str] | None = None) -> int:
     edge_token = args.edge_token or os.environ.get("COGLINK_EDGE_TOKEN") or None
     binaries: dict[str, Path] = {}
 
+    # 编 edge 前先确认 Qt 在环境里：缺了会静默编出「没有页面」的二进制，
+    # 现场启动才崩（R15 在 Windows 上实际踩到）。
+    if "edge" in targets and not args.assemble_only:
+        import importlib.util
+
+        if importlib.util.find_spec("PySide6") is None:
+            print(
+                "[build] 编 edge 需要 PySide6（GUI 首启向导）。"
+                "请先 `uv sync` 或 `pip install PySide6`；"
+                "只想编无 GUI 的 CLI 版请加 --no-gui（暂不支持）。",
+                file=sys.stderr,
+            )
+            return 2
+
     for target in targets:
         if target not in ENTRYPOINTS:
             print(f"[build] {target} 无二进制，跳过 PyInstaller", flush=True)

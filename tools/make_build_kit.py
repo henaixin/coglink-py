@@ -148,7 +148,7 @@ if ! command -v uv >/dev/null 2>&1; then
   exit 1
 fi
 export PYINSTALLER_CONFIG_DIR="${{PYINSTALLER_CONFIG_DIR:-$PWD/.pyinstaller-cache}}"
-uv sync --frozen 2>/dev/null || uv sync
+uv sync
 uv run python tools/build.py --only {kind} "$@"
 rc=$?
 # 编译完打开产物目录（无图形环境时静默跳过）
@@ -204,7 +204,8 @@ exit /b %RC%
 build-{kind}.cmd           # Windows
 ```
 
-依赖：Python 3.12 + uv（脚本会 `uv sync` 装依赖）。
+依赖：Python 3.12 + uv（脚本会 `uv sync` 装依赖，**首次需要网络**）。
+edge 首次编译会安装 PySide6（界面所需），体积较大属正常。
 编译产物在 `dist/`，形如 `coglink-{kind}-{version}-<平台>.zip`。
 
 ## 包内已注入的凭据

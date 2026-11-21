@@ -435,10 +435,29 @@ def _serve_blocking(config: EdgeConfig) -> None:
 
 
 def _run_gui(config: EdgeConfig) -> int:
-    """有显示环境：先开设备信息窗口，再让服务在后台运行。"""
+    """有显示环境：先开设备信息窗口，再让服务在后台运行。
+
+    Qt 没打进二进制（或系统缺 Qt 库）时**不崩溃**：打印一行提示后回落到无界面运行，
+    否则现场只会看到一个 traceback（R15 在 Windows 上实际踩到）。
+    """
     import threading
 
-    from coglink.edge.gui import GuiState, run_gui
+    try:
+        from coglink.edge.gui import GuiState, run_gui
+    except ModuleNotFoundError as exc:
+        print(
+            f"[edge] 界面不可用（{exc.name} 缺失），转为无界面模式运行；"
+            "如需界面请用带 GUI 的安装包。",
+            file=sys.stderr,
+        )
+        configure_logging(
+            component="edge", level=config.logging.level, log_dir=config.logging.dir
+        )
+        try:
+            asyncio.run(run_forever(config))
+        except KeyboardInterrupt:
+            return 0
+        return 0
 
     state_dir = Path(config.agent.state_dir)
     try:

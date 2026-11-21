@@ -9,6 +9,14 @@ if not exist "%COGLINK__LOGGING__DIR%" mkdir "%COGLINK__LOGGING__DIR%"
 if not exist "%COGLINK__AGENT__STATE_DIR%\device.json" (
   echo [start] no device.json, enrolling...
   bin\coglink-edge.exe enroll
+  if errorlevel 1 (
+    echo.
+    echo [start] enroll failed. If the center uses a self-signed cert, either
+    echo         install that CA into "Trusted Root Certification Authorities",
+    echo         or set center.tls_verify: false in the edge config and rebuild.
+    pause
+    exit /b 1
+  )
 )
 bin\coglink-edge.exe run %*
 pause

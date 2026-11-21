@@ -156,7 +156,12 @@ def test_assemble_pack_has_required_metadata(
     binary = fake_binary if kind in {"client", "edge"} else None
     package = assemble_module.assemble_pack(kind, binary=binary, output_root=tmp_path / "packs")
 
-    assert (package / "install.sh").is_file()
+    # R15：client 包不再带 install.sh（改为 AGENT-INSTALL.md 由 Agent 自装）
+    if kind == "client":
+        assert (package / "AGENT-INSTALL.md").is_file()
+        assert not (package / "install.sh").exists()
+    else:
+        assert (package / "install.sh").is_file()
     assert (package / "checksums.txt").is_file()
     assert (package / "manifest.json").is_file()
     assert (package / "install.json").is_file()
