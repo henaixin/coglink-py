@@ -153,3 +153,55 @@ ljb_call(action="crip_call", args={
 1. 写操作前先按第一节的映射表读原值；表里"待确认"的主键，先读列表看清返回结构。
 2. 字段置信度为 `待现场确认` 时，**不得直接写**：要么现场核对，要么带 `acknowledge_unverified=true` 并在结果里记录 `unverified_fields`。
 3. 上表任何一条与现场实际不符时，**以现场为准**，并把差异补回本文件（不要改代码去迁就猜测）。
+
+---
+
+## 六、实机校正（2026-11-21，172.19.11.152:8081 / 3.14.0 实测）
+
+以下均在真实平台验证过；**与上文冲突时以本节为准**。
+
+### 6.1 摄像头（usm）
+
+| 用途 | 方法与路径 | 关键参数 | 实测 |
+|---|---|---|---|
+| 分组列表 | `GET /usm/camera/group` | — | 200，返回 `id`、`name`、`group_id`(UUID)、`parent_id` |
+| 相机列表 | `GET /usm/camera/list` | `current`、`page_size` | 200；`total=157` |
+| 单相机归属 | `GET /usm/camera/get_groups` | `camera_id`(UUID) | 200，返回整数分组 id 数组，如 `[6]` |
+| 新增 | `POST /usm/camera/add` | `camera_name`、`name`、`stream_url`、`group_ids`、`camera_types`、`source_id` | 200，返回新 `camera_id` |
+| 删除（批量） | `DELETE /usm/camera/deletes` | body `{"camera_ids":["<UUID>"]}` | 200，body=`1` |
+| 修改 | `PUT /usm/camera/change` | — | **500（该路由在本版本不可用）** |
+
+要点：
+
+- **`/usm/camera` 与 `/usm/v1/camera` 是两套路由**：`/usm/v1/camera` 的 list 可用，但 `/usm/camera`（无 `/list`）一律 500。
+- **`group_ids` 必须传整数分组 id**（如何乃鑫 = `6`），传 UUID 字符串必 500；传 `groups` 会被**静默忽略**，相机落到未分组。
+- **`camera_ids` 必须是 UUID 字符串数组**；传整数 `id` 或 `ids` 都 500。
+- 列表的 `group_id` 过滤只认整数 id，UUID 会被忽略并返回全量。
+- 已存在的流地址无法重复新增：返回 **409 / errorCode `210032010`「重复的流地址」**。
+
+### 6.2 流任务（vam）
+
+| 用途 | 方法与路径 | 关键参数 | 实测 |
+|---|---|---|---|
+| 任务列表 | `GET /vam/stream/jobs` | `current`、`page_size` | 200，`total=19` |
+| 任务对象字段 | — | — | `id, job_id, name, state, work_time_type, work_time, type, turn_camera_quantity, turn_interval, callback, demo_push_enable, demo_video_info, video_file_group_type, video_file_quantity, created_time, updated_time` |
+| 分页参数 | — | `current`/`page_size` | `pageNum`/`pageSize` 被忽略并回落 1/20 |
+
+不存在的路由（均返回 **404 / `210014008` 接口路由不存在**）：
+
+- `GET /vam/stream/job/list`
+- `GET /vam/v1/stream/jobs`
+- `GET /vam/v1/stream/job/allocations/list`
+- `GET /vam/stream/jobs/list`
+
+`GET /vam/stream/job/allocations/list` 存在但**空参或常规分页参数下均 500**，不要用它列任务；列任务用 `GET /vam/stream/jobs`。
+
+### 6.3 图片任务（vam）
+
+`GET /vam/image/analyze/jobs` → 200，`total=5`，含运行/停止状态（实测可用）。
+
+### 6.4 crip_call 参数要点
+
+- `op` 必填：`login` / `call` / `threshold` / `batch`（无 `upload` 以外的其它值）。
+- 写操作必须 `target`（`edge`/`client`）；R2 需先取 `confirm_token` 再带 token 重发。
+- `query` 的值必须是**字符串**（`page_size: "20"`），传数字会被拒。
