@@ -320,9 +320,8 @@ def _drop_foreign_platform_files(package: Path, host: str) -> None:
         target = package / name
         if target.is_file():
             target.unlink()
-    # Windows 包没有安装器，`install.json` 只是给 `install.sh` 读的，一并去掉。
-    if host.startswith("windows") and (package / "install.json").is_file():
-        (package / "install.json").unlink()
+    # 注意：`install.json` **不能删**——它在 `REQUIRED_COMMON` 里，所有包都必须有。
+    # 2026-11-21 的 Windows 构建就是因为它被删而报「缺少必填项：install.json」。
 
 
 def assemble_pack(
