@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""产出 client / edge 的**编译包**（到目标机现编，不是预编译产物）。
+
+用法：
+    python3 tools/make_build_kit.py --kind client --version 1.2.0 \
+        --token <client_token> [--center-url https://host:port] [--out dist/1.2.0]
+    python3 tools/make_build_kit.py --kind edge --version 1.2.0 \
+        --token <edge_enroll_token> [--center-url https://host:port] [--out dist/1.2.0]
+
+包内容（不含 .venv / dist / packs）：
+    src/ migrations/ tools/ ops/packaging/ pyproject.toml uv.lock release.yaml
+    build-<kind>.sh  build-<kind>.cmd
+    <kind>-token.txt
+    README.md  LICENSE  THIRD-PARTY-NOTICES.md
+    SHA256SUMS
+
+约定（`12` §9.2.3）：
+- 编译脚本调 `tools/build.py --only <kind>`，不重复实现构建逻辑；
+- token 由参数注入到 `ops/packaging/{client,edge}.yaml`，包里保留一份明文供离线构建；
+- 编译包**只做内部构建**，对外交付编译产物。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+COPY_DIRS = ("src", "migrations", "tools", "ops/packaging")
+COPY_FILES = (
+    "pyproject.toml",
+    "uv.lock",
+    "release.yaml",
+    "README.md",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md",
+)
+IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".venv", "dist", "packs", "build")
+
+
+def _write(path: Path, text: str, *, mode: int = 0o644) -> None:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+
+
+def build_kit(kind: str, version: str, token: str, center_url: str, out: Path) -> Path:
+    name = f"CogLink-{kind.capitalize()}-Build-{version}"
+    stage = out / name
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+
+    for rel in COPY_DIRS:
+        src = ROOT / rel
+        if not src.is_dir():
+            raise SystemExit(f"缺少源码目录：{rel}")
+        dst = stage / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, dst, ignore=IGNORE)
+    for rel in COPY_FILES:
+        src = ROOT / rel
+        if src.is_file():
+            shutil.copy2(src, stage / rel)
+
+    # 把真实 token / 中心地址写进包内的构建配置（仓库里仍是占位符）
+    if kind == "client":
+        cfg = stage / "ops" / "packaging" / "client.yaml"
+        text = cfg.read_text(encoding="utf-8")
+        text = re.sub(r'(?m)^(\s+)token:\s*".*"', rf'\g<1>token: "{token}"', text)
+        if center_url:
+            text = text.replace(
+                "wss://coglink.example.com/ws/v1/client",
+                center_url.replace("https://", "wss://") + "/ws/v1/client",
+            )
+            text = text.replace("https://coglink.example.com/api/v1", center_url + "/api/v1")
+            text = text.replace("tls_verify: true", "tls_verify: true")
+        cfg.write_text(text, encoding="utf-8")
+        token_file = "client-token.txt"
+    else:
+        cfg = stage / "ops" / "packaging" / "edge.yaml"
+        text = cfg.read_text(encoding="utf-8")
+        text = re.sub(r'(?m)^(\s+)edge_token:\s*".*"', rf'\g<1>edge_token: "{token}"', text)
+        if center_url:
+            text = text.replace(
+                "wss://coglink.example.com/ws/v1/edge",
+                center_url.replace("https://", "wss://") + "/ws/v1/edge",
+            )
+            text = text.replace(
+                "https://coglink.example.com/api/v1/edge/enroll", center_url + "/api/v1/edge/enroll"
+            )
+            text = text.replace("tls_verify: true", "tls_verify: true")
+        cfg.write_text(text, encoding="utf-8")
+        token_file = "edge-token.txt"
+
+    _write(stage / token_file, token + "\n")
+
+    sh = f"""#!/usr/bin/env bash
+# 在本机编译 {kind}（需要 Python 3.12 + uv）。
+set -eu
+cd "$(dirname "$0")"
+command -v uv >/dev/null 2>&1 || {{ echo "需要 uv（https://docs.astral.sh/uv/）" >&2; exit 1; }}
+uv sync --frozen 2>/dev/null || uv sync
+export PYINSTALLER_CONFIG_DIR="${{PYINSTALLER_CONFIG_DIR:-$PWD/.pyinstaller-cache}}"
+exec uv run python tools/build.py --only {kind} "$@"
+"""
+    _write(stage / f"build-{kind}.sh", sh, mode=0o755)
+
+    cmd = f"""@echo off
+REM 在 Windows 上编译 {kind}（需要 Python 3.12 + uv）。
+setlocal
+cd /d "%~dp0"
+where uv >nul 2>nul || (echo 需要 uv: https://docs.astral.sh/uv/ & exit /b 1)
+if "%PYINSTALLER_CONFIG_DIR%"=="" set PYINSTALLER_CONFIG_DIR=%CD%\\.pyinstaller-cache
+uv sync
+uv run python tools\\build.py --only {kind} %*
+"""
+    _write(stage / f"build-{kind}.cmd", cmd)
+
+    readme = f"""# CogLink {kind} 编译包 {version}
+
+**这是编译包，不是预编译产物**：在目标机（或 CI 的对应平台）上跑一次编译，产出该平台的安装包。
+
+## 编译
+
+```bash
+./build-{kind}.sh          # Linux / macOS
+build-{kind}.cmd           # Windows
+```
+
+依赖：Python 3.12 + uv（脚本会 `uv sync` 装依赖）。
+编译产物在 `dist/`，形如 `coglink-{kind}-{version}-<平台>.zip`。
+
+## 包内已注入的凭据
+
+`{token_file}` 与 `ops/packaging/{kind}.yaml` 里已带本次部署的 token
+{"（client_token）" if kind == "client" else "（edge_enroll，编译期内嵌进二进制）"}；
+编译时无需再传。
+{
+        ""
+        if kind == "client"
+        else '''
+> edge 的 token 会内嵌进二进制：编译后包内文本文件 grep 该 token
+> 必须 0 命中（`tools/build.py` 会校验）。
+'''
+    }
+## 不要做的事
+
+- 不要把本包（含 token）转发给客户：对外只交付编译产物。
+- 改 token 请改 `ops/packaging/{kind}.yaml` 后重新编译。
+"""
+    _write(stage / "README.md", readme)
+
+    sums = []
+    for path in sorted(stage.rglob("*")):
+        if path.is_file() and path.name != "SHA256SUMS":
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            sums.append(f"{digest}  {path.relative_to(stage).as_posix()}")
+    _write(stage / "SHA256SUMS", "\n".join(sums) + "\n")
+
+    archive = out / f"{name}.zip"
+    if archive.exists():
+        archive.unlink()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(stage.rglob("*")):
+            if path.is_file():
+                zf.write(path, path.relative_to(stage).as_posix())
+    return archive
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="产出 client/edge 编译包")
+    parser.add_argument("--kind", choices=("client", "edge"), required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--token", required=True, help="client_token 或 edge_enroll token")
+    parser.add_argument("--center-url", default="", help="如 https://8.160.112.188:10083")
+    parser.add_argument("--out", type=Path, default=None, help="输出目录（默认 dist/<版本>）")
+    args = parser.parse_args(argv)
+
+    out = args.out or (ROOT / "dist" / args.version)
+    out.mkdir(parents=True, exist_ok=True)
+    archive = build_kit(args.kind, args.version, args.token, args.center_url, out)
+    print(f"已生成：{archive}（{archive.stat().st_size / 1_048_576:.1f} MiB）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
