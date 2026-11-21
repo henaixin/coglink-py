@@ -524,8 +524,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    install_bundled_ca()  # 随包 CA 并入信任链（自签 center 免手工导入）
+    # 注意：CA 安装**不能**放在最前面——`--version` 这类纯本地命令不该碰 SSL/
+    # 临时文件，Windows 上曾因此 exit=1 且无输出（2026-11-21 实测）。
     args = build_parser().parse_args(argv)
+    install_bundled_ca()  # 随包 CA 并入信任链（自签 center 免手工导入）
+
     if args.command == "licenses":
         return print_licenses("edge", as_json=args.as_json)
 

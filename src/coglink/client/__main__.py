@@ -344,7 +344,7 @@ def _install_mcp(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    install_bundled_ca()  # 随包 CA 并入信任链（自签 center 免手工导入）
+    # 见 edge 同名注释：`--version` 等本地命令不碰 SSL。
     arguments = list(sys.argv[1:] if argv is None else argv)
     # 不接受命令行明文 token；错误信息里也不回显它。
     if any(item == "--token" or item.startswith("--token=") for item in arguments):
@@ -360,6 +360,8 @@ def main(argv: list[str] | None = None) -> int:
         return _init(args)
     if args.command == "install-mcp":
         return _install_mcp(args)
+
+    install_bundled_ca()  # 随包 CA 并入信任链（自签 center 免手工导入）
 
     config_path = resolve_config_path(args.config, _default_config_path)
     try:

@@ -396,7 +396,9 @@ def _check_versions(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
             output = result.stdout.strip()
             if result.returncode != 0 or output != report.version:
                 problems.append(
-                    f"--version exit={result.returncode} output={output!r} 期望={report.version!r}"
+                    f"--version exit={result.returncode} output={output!r}"
+                    f" stderr={(result.stderr or '').strip()[:300]!r}"
+                    f" 期望={report.version!r}"
                 )
         detail_suffix = f"；--version={report.version}"
     else:
