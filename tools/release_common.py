@@ -240,7 +240,29 @@ def is_allowed(relative: str, spec: PackSpec) -> bool:
     return any(matches_any(candidate, spec.include) for candidate in candidates)
 
 
+def host_platform() -> str:
+    """当前机器的平台标识，如 `windows-x86_64` / `linux-x86_64` / `macos-arm64`。"""
+    machine = platform.machine().lower()
+    arch = {"amd64": "x86_64", "x86-64": "x86_64", "arm64": "arm64"}.get(machine, machine)
+    if sys.platform == "win32":
+        return f"windows-{arch}"
+    if sys.platform == "darwin":
+        return f"macos-{arch}"
+    return f"linux-{arch}"
+
+
 def platform_for(spec: PackSpec) -> str:
+    """包名里的平台段。
+
+    `client` / `edge` 的产物与本机架构相关，**默认按当前机器命名**（在 Windows 上
+    编译就该叫 `windows-x86_64`，不能沿用 `release.yaml` 里的 linux）。
+    交叉构建时用 `COGLINK_TARGET_PLATFORM` 显式指定。
+    """
+    override = os.environ.get("COGLINK_TARGET_PLATFORM", "").strip()
+    if override:
+        return override
+    if spec.kind in _PLATFORM_SUFFIXED:
+        return host_platform()
     return spec.platforms[0]
 
 

@@ -30,7 +30,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-COPY_DIRS = ("src", "migrations", "tools", "ops/packaging")
+COPY_DIRS = ("src", "migrations", "tools", "ops/packaging", "ops/examples")
 COPY_FILES = (
     "pyproject.toml",
     "uv.lock",
@@ -107,7 +107,15 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 export PYINSTALLER_CONFIG_DIR="${{PYINSTALLER_CONFIG_DIR:-$PWD/.pyinstaller-cache}}"
 uv sync --frozen 2>/dev/null || uv sync
-exec uv run python tools/build.py --only {kind} "$@"
+uv run python tools/build.py --only {kind} "$@"
+rc=$?
+# 编译完打开产物目录（无图形环境时静默跳过）
+if [ "$rc" -eq 0 ]; then
+  if [ -n "${{DISPLAY:-}}" ] && command -v xdg-open >/dev/null 2>&1; then
+    xdg-open dist >/dev/null 2>&1 || true
+  fi
+fi
+exit "$rc"
 """
     _write(stage / f"build-{kind}.sh", sh, mode=0o755)
 
@@ -119,6 +127,10 @@ where uv >nul 2>nul || (echo [ERROR] uv not found: https://docs.astral.sh/uv/ ^&
 if "%PYINSTALLER_CONFIG_DIR%"=="" set PYINSTALLER_CONFIG_DIR=%CD%\\.pyinstaller-cache
 uv sync
 uv run python tools\\build.py --only {kind} %*
+set RC=%ERRORLEVEL%
+REM Open the output folder when the build succeeded.
+if "%RC%"=="0" start "" explorer "%CD%\\dist"
+exit /b %RC%
 """
     _write(stage / f"build-{kind}.cmd", cmd)
 
