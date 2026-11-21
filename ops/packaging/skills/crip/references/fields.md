@@ -205,3 +205,30 @@ ljb_call(action="crip_call", args={
 - `op` 必填：`login` / `call` / `threshold` / `batch`（无 `upload` 以外的其它值）。
 - 写操作必须 `target`（`edge`/`client`）；R2 需先取 `confirm_token` 再带 token 重发。
 - `query` 的值必须是**字符串**（`page_size: "20"`），传数字会被拒。
+
+### 6.5 流任务创建与启用（2026-11-21 二次实测）
+
+**本部署无 `/v1` 段**：`/vam/v1/...` 一律 `210014008`，实际路由是 `/vam/stream/...`。
+openAPI 3.14.0 快照里带 `/v1`，与部署不一致，**以实测为准**。
+
+| 用途 | 方法与路径 | 关键参数 | 实测 |
+|---|---|---|---|
+| 创建任务 | **`POST /vam/stream/jobs`** | `name`、`type`、`work_time_type`、`turn_camera_quantity`、`turn_interval`、`callback`、`video_file_group_type`、`video_file_quantity` | 200，返回 `job_id` |
+| 修改任务 | `PUT /vam/stream/jobs` | 同上 + `job_id` | 200 |
+| 添加组合 | `POST /vam/stream/job/combinations` | `job_id`、`add_combinations[{camera_id, algorithm_id}]` | 200，返回组合 id |
+| 查组合 | `GET /vam/stream/job/combinations` | `job_id` | 200 |
+| 就绪检查 | `GET /vam/stream/job/check/{job_id}` | path | 200，`is_ready` |
+| 启用 | `POST /vam/stream/job/run` | `job_id`（可带 `video_allocations`/`linkage_allocations`） | **500**（见下） |
+| 停止 | `POST /vam/stream/job/stop/{job_id}` | path | 200 |
+| 任务状态 | `GET /vam/stream/jobs` | `current`、`page_size` | 200，对象里的 `state`（`stop`/`running`） |
+
+要点：
+
+- **枚举必须是字符串**：`type:"video_analysis"`、`work_time_type:"everyday"`、`video_file_group_type:"auto"|"manual"`、`callback:false`。传整数枚举或空串 `callback` 都 **500**。
+- 服务端会覆盖部分入参（实测 `turn_camera_quantity` 落成 8、`turn_interval` 20、`video_file_group_type` 落成 `manual`）。
+- `manual` 分组型任务缺少手动分组时，启用前检查报 **`210050021 手动分组为空`**。
+- **启用接口实测 500**：`POST /vam/stream/job/run` 带 R2 confirm_token 重放后返回
+  `{"errorCode":500,"errorMsg":"服务器错误"}`，作业保持 `stop`；疑似还缺
+  `video_allocations{combination_id, engine_name, machine_id}` 等引擎分配信息，
+  **尚未验证成功路径**。
+- 创建后任务 `state` 初始为 `stop`；`GET /vam/stream/jobs` 的列表分页只认 `current`/`page_size`。
