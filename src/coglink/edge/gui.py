@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
@@ -297,6 +298,14 @@ def build_window(state: GuiState) -> QMainWindow:
     detail_label.setObjectName("hintText")
     detail_label.setWordWrap(True)
     status_layout.addWidget(detail_label)
+    # R15：状态必须是活的。此前窗口只在启动时拍一次快照，连上以后仍显示「当前离线」。
+    status_title = QLabel(status_text)
+    status_title.setObjectName("statusTitle")
+    status_detail = QLabel(detail)
+    status_detail.setObjectName("statusDetail")
+    status_detail.setWordWrap(True)
+    status_layout.addWidget(status_title)
+    status_layout.addWidget(status_detail)
     outer.addWidget(status_card)
     outer.addStretch(1)
 
@@ -304,10 +313,42 @@ def build_window(state: GuiState) -> QMainWindow:
     return window
 
 
-def run_gui(state: GuiState) -> int:
-    """构造窗口并进入事件循环；关窗不退出进程（常驻服务形态）。"""
+def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> int:
+    """构造窗口并进入事件循环；关窗不退出进程（常驻服务形态）。
+
+    `provider` 给出时每 2 秒重读一次运行状态并刷新界面——否则窗口永远停在启动那一刻的
+    快照上，连上中心也显示「当前离线」（R15 现场反馈）。
+    """
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QLabel
+
     app = _ensure_app()
     app.setQuitOnLastWindowClosed(False)
     window = build_window(state)
     window.show()
+
+    if provider is not None:
+        title = window.findChild(QLabel, "statusTitle")
+        detail = window.findChild(QLabel, "statusDetail")
+
+        def _refresh() -> None:
+            latest = provider()
+            if latest.online:
+                text = "已连接，等待控制中心指令"
+                note = "设备在线；关闭窗口不会停止后台服务。"
+            elif latest.device_code:
+                text = "当前离线：正在自动重连"
+                note = "请检查网络连接与控制中心地址；恢复后会自动回到在线。"
+            else:
+                text = "尚未注册"
+                note = "正在尝试自动注册，请稍候。"
+            if title is not None:
+                title.setText(text)
+            if detail is not None:
+                detail.setText(note)
+
+        timer = QTimer(window)
+        timer.timeout.connect(_refresh)
+        timer.start(2000)
+
     return int(app.exec())

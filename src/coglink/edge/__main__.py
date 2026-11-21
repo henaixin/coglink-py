@@ -23,7 +23,7 @@ import platform
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import websockets
 
@@ -56,6 +56,9 @@ from coglink.edge.state import StateError, read_device, read_runtime, write_runt
 from coglink.edge.ws import EdgeConnectionError, EdgeWs
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ConnectRequestMessage, ProgressMessage, ResultMessage, TaskMessage
+
+if TYPE_CHECKING:  # pragma: no cover - 仅类型
+    from coglink.edge.gui import GuiState
 
 logger = get_logger(__name__)
 
@@ -435,6 +438,28 @@ def _serve_blocking(config: EdgeConfig) -> None:
         return
 
 
+def _gui_state(config: EdgeConfig) -> GuiState:
+    """供窗口定时刷新用：重新读一次设备与运行态。"""
+    from coglink.edge.gui import GuiState
+
+    state_dir = Path(config.agent.state_dir)
+    try:
+        device = read_device(state_dir)
+    except StateError:
+        return GuiState("", "", config.center.enroll_url, False, "")
+    try:
+        runtime = read_runtime(state_dir)
+    except StateError:
+        runtime = None
+    return GuiState(
+        device_code=device.device_code,
+        device_secret="" if device.local_password is None else device.local_password.reveal(),
+        center_url=device.center_url or config.center.enroll_url,
+        online=runtime is not None and runtime.connection == "connected",
+        enrolled_at=device.enrolled_at or "",
+    )
+
+
 def _run_gui(config: EdgeConfig) -> int:
     """有显示环境：先开设备信息窗口，再让服务在后台运行。
 
@@ -470,7 +495,10 @@ def _run_gui(config: EdgeConfig) -> int:
         try:
             device = read_device(state_dir)
         except StateError:
-            return run_gui(GuiState("", "", config.center.enroll_url, False, ""))
+            return run_gui(
+                GuiState("", "", config.center.enroll_url, False, ""),
+                provider=lambda: _gui_state(config),
+            )
     try:
         runtime = read_runtime(state_dir)
     except StateError:
@@ -487,7 +515,7 @@ def _run_gui(config: EdgeConfig) -> int:
         target=_serve_blocking, args=(config,), daemon=True, name="edge-service"
     )
     worker.start()
-    return run_gui(state)
+    return run_gui(state, provider=lambda: _gui_state(config))
 
 
 def build_parser() -> argparse.ArgumentParser:
