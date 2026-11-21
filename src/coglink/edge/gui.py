@@ -319,7 +319,7 @@ def build_window(state: GuiState) -> QMainWindow:
 
 
 def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> int:
-    """构造窗口并进入事件循环；**关窗只是隐藏**，要断开连接请点「断开连接并退出」。
+    """构造窗口并进入事件循环；**关窗即退出**（普通桌面软件直觉，R15 现场确认）。
 
     `provider` 给出时每 2 秒重读一次运行状态并刷新界面——否则窗口永远停在启动那一刻的
     快照上，连上中心也显示「当前离线」（R15 现场反馈）。
@@ -328,7 +328,7 @@ def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> 
     from PySide6.QtWidgets import QLabel
 
     app = _ensure_app()
-    app.setQuitOnLastWindowClosed(False)
+    app.setQuitOnLastWindowClosed(True)
     window = build_window(state)
     window.show()
 

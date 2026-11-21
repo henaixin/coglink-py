@@ -541,7 +541,7 @@ def _check_declared(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
     """
     actual = [rc.strip_platform_suffix(relative) for relative in rc.iter_files(pack_dir)]
     # 平台专属的安装/启动脚本按当前平台裁掉对方那套，不算「缺失」。
-    foreign = {"windows": {"install.sh", "start.sh"}, "posix": {"start.cmd"}}[
+    foreign = {"windows": {"install.sh", "start.sh", "start.cmd"}, "posix": {"start.cmd"}}[
         "windows" if rc.host_platform().startswith("windows") else "posix"
     ]
     missing = [

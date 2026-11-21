@@ -309,7 +309,7 @@ def _filter_whitelist(
 #: 只在该平台有意义的安装/启动文件。跨平台打包时按当前平台裁掉对方那套，
 #: 免得 Windows 包里躺着一个跑不了的 `install.sh`（R15 现场反馈）。
 _PLATFORM_ONLY_FILES: Final[dict[str, tuple[str, ...]]] = {
-    "windows": ("install.sh", "start.sh"),
+    "windows": ("install.sh", "start.sh", "start.cmd"),
     "posix": ("start.cmd",),
 }
 
