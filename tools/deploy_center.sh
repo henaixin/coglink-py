@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# 把交付目录里的 center 部署包装到部署目录，并切换服务。
+#
+# 用法：
+#   bash tools/deploy_center.sh <版本> [交付目录] [部署根目录]
+#   bash tools/deploy_center.sh 1.2.0
+#   bash tools/deploy_center.sh 1.2.0 ~/dist/1.2.0 /opt/coglink-server
+#
+# 约定：
+# - 交付目录里必须有 `CogLink-Center-<版本>.zip`（由 CI 产出）；
+# - 解压到 `<部署根目录>/<版本>/`，**不覆盖**该目录下已有的 `data/` 与 `center.yaml`；
+# - 解压后按包内 `SHA256SUMS` 校验，任一不符即中止（保证部署内容与交付包一致）；
+# - 停掉部署根目录下其它版本的 compose，再启动新版本，等 `/admin/login` 返回 200。
+set -euo pipefail
+
+VERSION="${1:?用法: deploy_center.sh <版本> [交付目录] [部署根目录]}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DELIVERY="${2:-$ROOT/dist/$VERSION}"
+TARGET_ROOT="${3:-$HOME/software/coglink-py-server}"
+PKG="$DELIVERY/CogLink-Center-$VERSION.zip"
+TARGET="$TARGET_ROOT/$VERSION"
+
+[[ -f "$PKG" ]] || { echo "找不到交付包：$PKG" >&2; exit 1; }
+command -v docker >/dev/null || { echo "docker not found" >&2; exit 1; }
+command -v unzip >/dev/null || { echo "unzip not found" >&2; exit 1; }
+
+echo "== [1/5] 解压交付包到 $TARGET"
+mkdir -p "$TARGET"
+unzip -oq "$PKG" -d "$TARGET"
+# 交付包里没有 data/ 与 center.yaml：运行态的东西不覆盖
+if [[ ! -f "$TARGET/center.yaml" ]]; then
+  cp "$TARGET/center.yaml.example" "$TARGET/center.yaml"
+  echo "   已从模板生成 center.yaml（首次部署）"
+fi
+[[ -d "$TARGET/data" ]] || mkdir -p "$TARGET/data"
+
+echo "== [2/5] 校验部署内容与交付包一致"
+( cd "$TARGET" && sha256sum -c SHA256SUMS ) || { echo "校验失败：部署内容与交付包不一致" >&2; exit 1; }
+
+echo "== [3/5] 停止旧版本"
+for dir in "$TARGET_ROOT"/*/; do
+  [[ -f "$dir/compose.yaml" ]] || continue
+  [[ "$dir" -ef "$TARGET/" ]] && continue
+  if docker compose -f "$dir/compose.yaml" ps -q 2>/dev/null | grep -q .; then
+    echo "   停止 $(basename "$dir")"
+    docker compose -f "$dir/compose.yaml" down
+  fi
+done
+
+echo "== [4/5] 载入镜像并启动 $VERSION"
+docker load -i "$TARGET/images/coglink-center-$VERSION.tar" >/dev/null
+docker compose -f "$TARGET/compose.yaml" up -d
+
+echo "== [5/5] 健康检查"
+for _ in $(seq 1 30); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:8080/admin/login || true)
+  if [[ "$code" == "200" ]]; then
+    echo "== OK: $VERSION 已上线（http://127.0.0.1:8080/admin/login 200）"
+    exit 0
+  fi
+  sleep 2
+done
+echo "== WARN: 服务已启动，但 /admin/login 60s 内未返回 200" >&2
+docker logs coglink-center --tail 30 >&2 || true
+exit 1
