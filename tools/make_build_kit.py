@@ -161,15 +161,32 @@ exit "$rc"
 
     cmd = f"""@echo off
 REM Build CogLink {kind} on this machine (requires Python 3.12 + uv).
+REM The window stays open on success AND on failure: press any key to close.
 setlocal
 cd /d "%~dp0"
-where uv >nul 2>nul || (echo [ERROR] uv not found: https://docs.astral.sh/uv/ ^& exit /b 1)
+set RC=1
+where uv >nul 2>nul
+if errorlevel 1 (
+  echo [ERROR] uv not found: https://docs.astral.sh/uv/
+  goto :done
+)
 if "%PYINSTALLER_CONFIG_DIR%"=="" set PYINSTALLER_CONFIG_DIR=%CD%\\.pyinstaller-cache
 uv sync
+if errorlevel 1 goto :done
 uv run python tools\\build.py --only {kind} %*
 set RC=%ERRORLEVEL%
-REM Open the output folder when the build succeeded.
-if "%RC%"=="0" start "" explorer "%CD%\\dist"
+if "%RC%"=="0" (
+  echo.
+  echo Build succeeded. Artifacts: %CD%\\dist
+  start "" explorer "%CD%\\dist"
+) else (
+  echo.
+  echo Build FAILED with exit code %RC%. See the messages above.
+)
+:done
+echo.
+echo Press any key to close this window . .
+pause >nul
 exit /b %RC%
 """
     _write(stage / f"build-{kind}.cmd", cmd)
