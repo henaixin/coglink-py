@@ -178,6 +178,11 @@ def build_one(target: str, *, edge_token: str | None = None) -> Path:
         "--add-data",
         f"{MIGRATIONS}{os.pathsep}migrations",
     ]
+    if target == "edge" and sys.platform == "win32":
+        # R15：Windows 只出窗口版（无控制台黑框）；GUI 内部自己完成注册。
+        # Linux/macOS 保持控制台版，便于 enroll/status 排障。
+        command.append("--windowed")
+
     if target == "edge":
         # R14：裁掉用不到的 Qt 大模块并 strip，把体积压回 120 MB 以内（P14-022）。
         for module in EDGE_QT_EXCLUDES:

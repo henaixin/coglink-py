@@ -45,6 +45,7 @@ from coglink.common.licenses import print_licenses
 from coglink.common.log import configure_logging, get_logger
 from coglink.edge.commands import doctor as doctor_command
 from coglink.edge.commands import enroll as enroll_command
+from coglink.edge.commands import enroll as enroll_fn
 from coglink.edge.commands import status as status_command
 from coglink.edge.exec import exec_action
 from coglink.edge.http_request import http_request_action
@@ -461,7 +462,15 @@ def _run_gui(config: EdgeConfig) -> int:
     try:
         device = read_device(state_dir)
     except StateError:
-        return run_gui(GuiState("", "", config.center.enroll_url, False, ""))
+        # R15：窗口版没有终端，不能要求用户去命令行 enroll —— 在这里用内嵌令牌自动完成。
+        print("[edge] 尚未注册，正在自动注册…", flush=True)
+        code = enroll_fn(config, token=None, center=None, as_json=False)
+        if code != 0:
+            print("[edge] 自动注册失败，请检查中心地址/证书配置", file=sys.stderr)
+        try:
+            device = read_device(state_dir)
+        except StateError:
+            return run_gui(GuiState("", "", config.center.enroll_url, False, ""))
     try:
         runtime = read_runtime(state_dir)
     except StateError:
@@ -521,6 +530,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Windows 窗口版没有命令行：双击 exe 时 argv 为空，默认按 run 启动（内部会先注册）。
+    if argv is None and len(sys.argv) == 1:
+        argv = ["run"]
     # 注意：CA 安装**不能**放在最前面——`--version` 这类纯本地命令不该碰 SSL/
     # 临时文件，Windows 上曾因此 exit=1 且无输出（2026-11-21 实测）。
     args = build_parser().parse_args(argv)
