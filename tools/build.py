@@ -114,6 +114,18 @@ def _pyinstaller_version() -> str:
     return rc.pyinstaller_version()
 
 
+def _openssl_dlls() -> list[Path]:
+    """找出当前 Python 安装目录里的 OpenSSL DLL（Windows 打包 `_ssl` 必需）。"""
+    if sys.platform != "win32":
+        return []
+    base = Path(sys.base_prefix)
+    found: list[Path] = []
+    for pattern in ("libssl-*.dll", "libcrypto-*.dll"):
+        found.extend(base.glob(pattern))
+        found.extend((base / "DLLs").glob(pattern))
+    return sorted(set(found))
+
+
 def build_one(target: str, *, edge_token: str | None = None) -> Path:
     """跑一次 PyInstaller，返回产物路径。构建日志留在 `build/<name>.log`。
 
@@ -171,6 +183,13 @@ def build_one(target: str, *, edge_token: str | None = None) -> Path:
         for module in EDGE_QT_EXCLUDES:
             command.extend(["--exclude-module", module])
         command.append("--strip")
+
+    if EXE_SUFFIX == ".exe":
+        # Windows 打包实测：onefile 里 `_ssl.pyd` 依赖的 OpenSSL DLL 没被自动收集，
+        # 运行期报 `ImportError: DLL load failed while importing _ssl`。
+        # 这里显式把 Python 安装目录里的 libssl/libcrypto 一起带上。
+        for dll in _openssl_dlls():
+            command.extend(["--add-binary", f"{dll}{os.pathsep}."])
 
     if embedded_config is not None:
         # 目标名固定为 `edge.yaml`：运行期在 `sys._MEIPASS/edge.yaml` 读取。
