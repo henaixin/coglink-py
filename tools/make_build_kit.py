@@ -145,6 +145,11 @@ build-{kind}.cmd           # Windows
 > 必须 0 命中（`tools/build.py` 会校验）。
 '''
     }
+## 中心端管理页默认账号
+
+首次部署 center 时自动创建：`admin` / `Corerain@coglink2026`（登录后请立即修改）。
+本编译包不含账号，它属于 center 的运行数据。
+
 ## 不要做的事
 
 - 不要把本包（含 token）转发给客户：对外只交付编译产物。

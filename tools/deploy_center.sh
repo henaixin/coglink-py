@@ -53,15 +53,29 @@ echo "== [4/5] 载入镜像并启动 $VERSION"
 docker load -i "$TARGET/images/coglink-center-$VERSION.tar" >/dev/null
 docker compose -f "$TARGET/compose.yaml" up -d
 
-echo "== [5/5] 健康检查"
+echo "== [5/6] 健康检查"
+ok=0
 for _ in $(seq 1 30); do
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:8080/admin/login || true)
-  if [[ "$code" == "200" ]]; then
-    echo "== OK: $VERSION 已上线（http://127.0.0.1:8080/admin/login 200）"
-    exit 0
-  fi
+  if [[ "$code" == "200" ]]; then ok=1; break; fi
   sleep 2
 done
-echo "== WARN: 服务已启动，但 /admin/login 60s 内未返回 200" >&2
-docker logs coglink-center --tail 30 >&2 || true
-exit 1
+if [[ "$ok" -ne 1 ]]; then
+  echo "== WARN: 服务已启动，但 /admin/login 60s 内未返回 200" >&2
+  docker logs coglink-center --tail 30 >&2 || true
+  exit 1
+fi
+
+echo "== [6/6] 初始化管理员（仅当还没有 admin）"
+DEFAULT_ADMIN_PASSWORD="${COGLINK_DEFAULT_ADMIN_PASSWORD:-Corerain@coglink2026}"
+if echo "$DEFAULT_ADMIN_PASSWORD" | docker compose -f "$TARGET/compose.yaml" exec -T center \
+     coglink-center create-admin --config /etc/coglink/center.yaml --username admin >/tmp/coglink-admin-init.log 2>&1; then
+  echo "   管理员已创建：admin / $DEFAULT_ADMIN_PASSWORD（登录后请立即修改）"
+elif grep -q "已存在管理员" /tmp/coglink-admin-init.log 2>/dev/null; then
+  echo "   已有管理员，跳过初始化"
+else
+  echo "   管理员初始化未成功，日志：/tmp/coglink-admin-init.log" >&2
+  tail -5 /tmp/coglink-admin-init.log >&2 || true
+fi
+
+echo "== OK: $VERSION 已上线（http://127.0.0.1:8080/admin/login）"
