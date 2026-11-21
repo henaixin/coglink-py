@@ -169,6 +169,8 @@ build-{kind}.cmd           # Windows
         for path in sorted(stage.rglob("*")):
             if path.is_file():
                 zf.write(path, path.relative_to(stage).as_posix())
+    # 交付目录里只留 zip：staging 目录必须清掉，否则会被误当成交付物
+    shutil.rmtree(stage)
     return archive
 
 
