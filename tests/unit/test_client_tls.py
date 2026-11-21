@@ -26,8 +26,12 @@ def test_ws_url_never_gets_an_ssl_context() -> None:
 
 
 def test_wss_url_with_tls_verify_true_uses_the_library_default() -> None:
-    """默认不许关校验（`05` §二 末条）：不给上下文，交给库自己验。"""
-    assert ssl_context_for(WSS_CLIENT_URL, tls_verify=True) is None
+    """默认不许关校验（`05` §二 末条）：返回 `True` 让库建默认校验上下文。
+
+    **不能返回 `None`**：新版 `websockets` 对 `wss://` + 显式 `ssl=None` 会抛
+    `ValueError: ssl=None is incompatible with a wss:// URI`（R15 实测）。
+    """
+    assert ssl_context_for(WSS_CLIENT_URL, tls_verify=True) is True
 
 
 def test_wss_url_with_tls_verify_false_still_disables_verification() -> None:
