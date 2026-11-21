@@ -153,7 +153,7 @@ export PYINSTALLER_CONFIG_DIR="${{PYINSTALLER_CONFIG_DIR:-$PWD/.pyinstaller-cach
 uv sync
 uv run python tools/build.py --only {kind} "$@"
 rc=$?
-# 编译完打开产物目录（无图形环境时静默跳过）
+# Open the output folder when done (skipped in headless environments).
 if [ "$rc" -eq 0 ]; then
   if [ -n "${{DISPLAY:-}}" ] && command -v xdg-open >/dev/null 2>&1; then
     xdg-open dist >/dev/null 2>&1 || true
