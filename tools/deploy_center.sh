@@ -17,7 +17,9 @@ VERSION="${1:?用法: deploy_center.sh <版本> [交付目录] [部署根目录]
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DELIVERY="${2:-$ROOT/dist/$VERSION}"
 TARGET_ROOT="${3:-$HOME/software/coglink-py-server}"
-PKG="$DELIVERY/CogLink-Center-$VERSION.zip"
+# 交付目录里 center 的部署包在 `center-deploy/` 下（源码包在 `center-source/`）
+PKG="$DELIVERY/center-deploy/CogLink-Center-$VERSION.zip"
+[[ -f "$PKG" ]] || PKG="$DELIVERY/CogLink-Center-$VERSION.zip"   # 兼容旧布局
 TARGET="$TARGET_ROOT/$VERSION"
 
 [[ -f "$PKG" ]] || { echo "找不到交付包：$PKG" >&2; exit 1; }
