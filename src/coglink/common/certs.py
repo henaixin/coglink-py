@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 import os
-import ssl
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # pragma: no cover - 仅用于类型注解
+    import ssl
 import sys
 import tempfile
 from pathlib import Path
@@ -33,6 +36,8 @@ def bundled_ca() -> Path | None:
 
 def _default_bundle() -> str:
     """默认信任库的路径（任一可用即可）。"""
+    import ssl
+
     for candidate in ssl.get_default_verify_paths():
         if candidate and Path(candidate).is_file():
             return candidate
@@ -84,6 +89,8 @@ def ssl_context_for(ws_url: str, tls_verify: bool) -> ssl.SSLContext | bool | No
       否则新版 websockets 抛 `ssl=None is incompatible with a wss:// URI`）。
     - `wss://` + `tls_verify: false`：返回关闭校验的上下文。
     """
+    import ssl
+
     if not ws_url.lower().startswith("wss://"):
         return None
     if tls_verify:

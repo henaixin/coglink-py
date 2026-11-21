@@ -32,7 +32,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import ssl
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # pragma: no cover - 仅用于类型注解
+    import ssl
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
 
