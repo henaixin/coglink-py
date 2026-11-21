@@ -96,22 +96,26 @@ def build_kit(kind: str, version: str, token: str, center_url: str, out: Path) -
         cfg.write_text(text, encoding="utf-8")
         token_file = "ops/packaging/edge.yaml"
 
+    # 编译脚本必须是纯 ASCII：Windows cmd.exe 默认 GBK 码页，UTF-8 中文会让整行解析失败
     sh = f"""#!/usr/bin/env bash
-# 在本机编译 {kind}（需要 Python 3.12 + uv）。
+# Build CogLink {kind} on this machine (requires Python 3.12 + uv).
 set -eu
 cd "$(dirname "$0")"
-command -v uv >/dev/null 2>&1 || {{ echo "需要 uv（https://docs.astral.sh/uv/）" >&2; exit 1; }}
-uv sync --frozen 2>/dev/null || uv sync
+if ! command -v uv >/dev/null 2>&1; then
+  echo "[ERROR] uv not found: https://docs.astral.sh/uv/" >&2
+  exit 1
+fi
 export PYINSTALLER_CONFIG_DIR="${{PYINSTALLER_CONFIG_DIR:-$PWD/.pyinstaller-cache}}"
+uv sync --frozen 2>/dev/null || uv sync
 exec uv run python tools/build.py --only {kind} "$@"
 """
     _write(stage / f"build-{kind}.sh", sh, mode=0o755)
 
     cmd = f"""@echo off
-REM 在 Windows 上编译 {kind}（需要 Python 3.12 + uv）。
+REM Build CogLink {kind} on this machine (requires Python 3.12 + uv).
 setlocal
 cd /d "%~dp0"
-where uv >nul 2>nul || (echo 需要 uv: https://docs.astral.sh/uv/ & exit /b 1)
+where uv >nul 2>nul || (echo [ERROR] uv not found: https://docs.astral.sh/uv/ ^& exit /b 1)
 if "%PYINSTALLER_CONFIG_DIR%"=="" set PYINSTALLER_CONFIG_DIR=%CD%\\.pyinstaller-cache
 uv sync
 uv run python tools\\build.py --only {kind} %*
