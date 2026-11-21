@@ -39,6 +39,7 @@ from coglink.client.mcp_install import (
 from coglink.client.mcp_server import LjbTools, build_server
 from coglink.client.runtime import connect
 from coglink.client.sync_tools import SyncTools
+from coglink.common.certs import install_bundled_ca
 from coglink.common.config import (
     CONFIG_PATH_ENV,
     ClientConfig,
@@ -343,6 +344,7 @@ def _install_mcp(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    install_bundled_ca()  # 随包 CA 并入信任链（自签 center 免手工导入）
     arguments = list(sys.argv[1:] if argv is None else argv)
     # 不接受命令行明文 token；错误信息里也不回显它。
     if any(item == "--token" or item.startswith("--token=") for item in arguments):

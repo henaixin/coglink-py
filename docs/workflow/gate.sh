@@ -4,6 +4,7 @@
 # 用法:
 #   bash docs/workflow/gate.sh 1 specs/R1-P0P1.md
 #   bash docs/workflow/gate.sh 2 specs/R2-P2.md
+#   bash docs/workflow/gate.sh 10 specs/R10-P10.md fd86e29   # 第 3 参数=本轮基线
 #
 # 退出码: 0 = 八条全过；1 = 有未通过项。
 
@@ -11,7 +12,9 @@ set -uo pipefail
 
 n="${1:-}"
 spec="${2:-}"
-base="f7862a7"
+# 基线：默认沿用历史值 f7862a7；若本轮的规格演进过 docs/refactor/（如前置的规格变更），
+# 用第 3 个参数或 GATE_BASE 指定本轮真正的基线，否则「主规格未被改动」永远为红。
+base="${3:-${GATE_BASE:-f7862a7}}"
 
 if [[ -z "$n" || -z "$spec" ]]; then
   echo "用法: bash docs/workflow/gate.sh <轮次号> <spec 路径>" >&2

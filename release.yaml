@@ -18,6 +18,8 @@ packs:
         to: "AGENT-INSTALL.md"
       - from: "ops/packaging/client.yaml"
         to: "config/client.yaml"
+      - from: "ops/packaging/certs"
+        to: "certs"
       - from: "ops/packaging/mcp"
         to: "mcp"
       - from: "ops/packaging/skills"
@@ -34,6 +36,7 @@ packs:
       - "manifest.json"
       - "checksums.txt"
       - "config/**"
+      - "certs/**"
       - "mcp/**"
       - "skills/**"
       - "LICENSE"
@@ -76,6 +79,8 @@ packs:
         to: "start.sh"
       - from: "ops/packaging/start.cmd"
         to: "start.cmd"
+      - from: "ops/packaging/certs"
+        to: "certs"
       - from: "LICENSE"
         to: "LICENSE"
       - from: "build/THIRD-PARTY-NOTICES.md"
@@ -83,6 +88,7 @@ packs:
         generated: notices
     include:
       - "bin/coglink-edge"
+      - "certs/**"
       - "start.sh"
       - "start.cmd"
       - "install.sh"

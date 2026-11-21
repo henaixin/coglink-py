@@ -10,6 +10,7 @@ coglink-client-<版本>-<平台>/
 ├── bin/coglink-client(.exe)   可执行文件（单文件，无需 Python）
 ├── config/client.yaml         唯一配置文件（中心地址 + client_token）
 ├── skills/                    六个 Skill + _shared 共享文档
+├── certs/coglink-center-ca.crt  center 自签 CA（启动时自动并入信任链，无需手工导入）
 ├── mcp/                       MCP 条目样板与各客户端落点
 ├── LICENSE / THIRD-PARTY-NOTICES.md
 └── AGENT-INSTALL.md           本文件
@@ -90,5 +91,5 @@ sync_status sync_submit sync_download sync_list_submissions sync_get_submission
 | 现象 | 处理 |
 |---|---|
 | `凭据无效` | `client.id` / `knowledge.node_id` 与 center 的 `entity_id` 不一致，或 token 不对 |
-| `CERTIFICATE_VERIFY_FAILED` | center 自签证书未受信：装 CA，或临时 `tls_verify: false` |
+| `CERTIFICATE_VERIFY_FAILED` | 包内 `certs/coglink-center-ca.crt` 未被加载：确认文件随包存在且 `tls_verify: true`；仍失败时临时 `tls_verify: false` |
 | `配置里没有 client_token` | 第 3 步的 `credentials.token` 没填 |

@@ -550,7 +550,7 @@ snapshot_version() {
         README.md INSTALL.md AGENT-INSTALL.md THIRD-PARTY-NOTICES.md LICENSE; do
         copy_versioned_file "$SCRIPT_DIR" "$_dest" "$_rel"
     done
-    for _tree in bin config mcp service skills connect prompts openapi vendor; do
+    for _tree in bin certs config mcp service skills connect prompts openapi vendor; do
         copy_versioned_tree "$SCRIPT_DIR" "$_dest" "$_tree"
     done
     if [ -f "$_dest/$BIN_REL" ]; then
@@ -566,7 +566,7 @@ restore_version() {
         README.md INSTALL.md AGENT-INSTALL.md THIRD-PARTY-NOTICES.md LICENSE; do
         copy_versioned_file "$_source" "$PREFIX" "$_rel"
     done
-    for _tree in bin config mcp service skills connect prompts openapi vendor; do
+    for _tree in bin certs config mcp service skills connect prompts openapi vendor; do
         copy_versioned_tree "$_source" "$PREFIX" "$_tree"
     done
     if [ -f "$PREFIX/$BIN_REL" ]; then
@@ -713,6 +713,10 @@ do_install() {
                 copy_file "$SCRIPT_DIR/$_starter" "$PREFIX/$_starter" 0755
             fi
         done
+        if [ -d "$SCRIPT_DIR/certs" ]; then
+            mkdir -p "$PREFIX/certs"
+            cp -R "$SCRIPT_DIR/certs/." "$PREFIX/certs/"
+        fi
         if [ -n "$CONFIG_REL" ]; then
             copy_file "$SCRIPT_DIR/$CONFIG_REL" "$PREFIX/$CONFIG_REL" 0644
         fi

@@ -33,6 +33,7 @@ from coglink.actions.crip_scan import crip_scan_action
 from coglink.actions.serial_exec import serial_exec_action
 from coglink.actions.tcp_probe import tcp_probe
 from coglink.client.runtime import ssl_context_for
+from coglink.common.certs import install_bundled_ca
 from coglink.common.config import (
     CONFIG_PATH_ENV,
     ConfigError,
@@ -523,6 +524,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    install_bundled_ca()  # 随包 CA 并入信任链（自签 center 免手工导入）
     args = build_parser().parse_args(argv)
     if args.command == "licenses":
         return print_licenses("edge", as_json=args.as_json)

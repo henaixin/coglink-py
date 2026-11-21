@@ -50,12 +50,14 @@ KIT_OPS: dict[str, tuple[str, ...]] = {
         "ops/packaging/client.yaml",
         "ops/packaging/mcp",
         "ops/packaging/skills",
+        "ops/packaging/certs",
     ),
     "edge": (
         "ops/packaging/install.sh",
         "ops/packaging/start.sh",
         "ops/packaging/start.cmd",
         "ops/packaging/edge.yaml",
+        "ops/packaging/certs",
     ),
 }
 COPY_FILES = (

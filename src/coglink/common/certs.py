@@ -1,0 +1,70 @@
+"""随包分发的 center 自签 CA：运行时自动并入信任链。
+
+包内位置固定：`<包根>/certs/coglink-center-ca.crt`（与 `bin/` 同级）。
+启动时把它追加到默认信任库，写成一份合并 bundle，再通过 `SSL_CERT_FILE` 交给
+`ssl` / `httpx` / `websockets` —— 不需要用户改系统设置，也不要求管理员权限。
+"""
+
+from __future__ import annotations
+
+import os
+import ssl
+import sys
+import tempfile
+from pathlib import Path
+
+CA_FILENAME = "coglink-center-ca.crt"
+_ENV = "SSL_CERT_FILE"
+
+
+def bundled_ca() -> Path | None:
+    """找随包的 CA 文件；找不到返回 `None`。"""
+    exe = Path(sys.argv[0]).resolve()
+    roots = (exe.parent.parent, exe.parent, Path(__file__).resolve().parents[3])
+    for root in roots:
+        for candidate in (
+            root / "certs" / CA_FILENAME,
+            root / "ops" / "packaging" / "certs" / CA_FILENAME,
+        ):
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _default_bundle() -> str:
+    """默认信任库的路径（任一可用即可）。"""
+    for candidate in ssl.get_default_verify_paths():
+        if candidate and Path(candidate).is_file():
+            return candidate
+    try:
+        import certifi
+
+        return certifi.where()
+    except ModuleNotFoundError:
+        return ""
+
+
+def install_bundled_ca() -> Path | None:
+    """把随包 CA 并入信任链，返回合并后的 bundle 路径。
+
+    幂等：`SSL_CERT_FILE` 已被外部设置时不覆盖（尊重用户显式配置）。
+    """
+    configured = os.environ.get(_ENV)
+    if configured:
+        return Path(configured)
+    ca = bundled_ca()
+    if ca is None:
+        return None
+    base = _default_bundle()
+    parts = []
+    if base:
+        parts.append(Path(base).read_bytes())
+    parts.append(ca.read_bytes())
+    handle, name = tempfile.mkstemp(prefix="coglink-ca-", suffix=".pem")
+    with os.fdopen(handle, "wb") as stream:
+        stream.write(b"\n".join(parts))
+    os.environ[_ENV] = name
+    return Path(name)
+
+
+__all__ = ["CA_FILENAME", "bundled_ca", "install_bundled_ca"]

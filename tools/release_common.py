@@ -77,6 +77,7 @@ REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
     "client": (
         f"bin/coglink-client{EXE_SUFFIX}",
         "AGENT-INSTALL.md",
+        "certs/coglink-center-ca.crt",
         "mcp/coglink.mcp.json",
         "mcp/coglink.mcp.toml",
         "mcp/targets.json",
@@ -85,6 +86,7 @@ REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
     ),
     "edge": (
         f"bin/coglink-edge{EXE_SUFFIX}",
+        "certs/coglink-center-ca.crt",
         # 安装/启动脚本按平台二选一：装配时会裁掉对方那套（见 assemble._drop_foreign_platform_files）
         "install.sh" if sys.platform != "win32" else "start.cmd",
         "start.sh" if sys.platform != "win32" else "start.cmd",
