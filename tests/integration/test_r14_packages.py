@@ -29,7 +29,8 @@ def test_client_config_shipped_verbatim(fake_binary: Path, tmp_path: Path) -> No
     assert shipped.is_file(), "client 包缺 config/client.yaml"
     assert shipped.read_bytes() == source.read_bytes(), "包内配置与构建源不是逐字节一致"
     # 样例仍需保留，供旧部署对照/迁移
-    assert (package / "config" / "client.example.yaml").is_file()
+    assert (package / "config" / "client.yaml").is_file()
+    assert not (package / "config" / "client.example.yaml").exists()
 
 
 def test_no_config_in_package(tmp_path: Path) -> None:

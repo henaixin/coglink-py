@@ -31,7 +31,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 #: 两种包共用的源码树
-COMMON_DIRS = ("src", "migrations", "tools")
+COMMON_DIRS = ("src", "migrations")
+#: 编译/装配/打包/校验这四个环节用到的脚本；其余（发布、检查、迁移工具）不进包
+KIT_TOOLS = (
+    "__init__.py",
+    "build.py",
+    "assemble.py",
+    "package.py",
+    "release_common.py",
+    "verify_pack.py",
+)
 COMMON_FILES = ("pyproject.toml", "uv.lock", "release.yaml", "README.md", "LICENSE")
 
 #: 每种包**只带自己需要的** `ops/` 内容（`release.yaml` 里该包 sources 引用到的）
@@ -41,7 +50,6 @@ KIT_OPS: dict[str, tuple[str, ...]] = {
         "ops/packaging/client.yaml",
         "ops/packaging/mcp",
         "ops/packaging/skills",
-        "ops/examples/client.yaml",
     ),
     "edge": (
         "ops/packaging/install.sh",
@@ -76,6 +84,13 @@ def build_kit(kind: str, version: str, token: str, center_url: str, out: Path) -
         if not src.is_dir():
             raise SystemExit(f"缺少源码目录：{rel}")
         shutil.copytree(src, stage / rel, ignore=IGNORE)
+    tools_dir = stage / "tools"
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    for tool_name in KIT_TOOLS:
+        src = ROOT / "tools" / tool_name
+        if not src.is_file():
+            raise SystemExit(f"缺少构建脚本：tools/{tool_name}")
+        shutil.copy2(src, tools_dir / tool_name)
     for rel in COMMON_FILES:
         src = ROOT / rel
         if src.is_file():

@@ -75,7 +75,6 @@ _SKILL_FILES: Final[tuple[str, ...]] = (
 REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
     "client": (
         f"bin/coglink-client{EXE_SUFFIX}",
-        "config/client.example.yaml",
         "mcp/coglink.mcp.json",
         "mcp/coglink.mcp.toml",
         "mcp/targets.json",

@@ -186,7 +186,7 @@ def test_assemble_pack_has_required_metadata(
 @pytest.mark.parametrize(
     ("kind", "required"),
     [
-        ("client", ("bin/coglink-client", "mcp/coglink.mcp.json", "config/client.example.yaml")),
+        ("client", ("bin/coglink-client", "mcp/coglink.mcp.json", "config/client.yaml")),
         ("edge", ("bin/coglink-edge",)),
         ("center", ("Dockerfile", "compose.yaml", "center.yaml", "README.md")),
         ("admin", ("skills/coglink-admin/SKILL.md", "connect/coglink-admin.json")),

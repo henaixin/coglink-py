@@ -18,8 +18,6 @@ packs:
         to: "install.sh"
       - from: "ops/packaging/client.yaml"
         to: "config/client.yaml"
-      - from: "ops/examples/client.yaml"
-        to: "config/client.example.yaml"
       - from: "ops/packaging/mcp"
         to: "mcp"
       - from: "ops/packaging/skills"

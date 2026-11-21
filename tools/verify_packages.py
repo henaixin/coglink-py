@@ -626,7 +626,7 @@ def _verify_ok(prefix: Path, env: dict[str, str]) -> subprocess.CompletedProcess
 def _pick_tamper_file(prefix: Path, kind: str) -> Path | None:
     preferred = {
         "edge": prefix / "config" / "edge.example.yaml",
-        "client": prefix / "config" / "client.example.yaml",
+        "client": prefix / "config" / "client.yaml",
         "admin": prefix / "connect" / "coglink-admin.json",
     }[kind]
     if preferred.is_file():

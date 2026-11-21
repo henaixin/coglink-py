@@ -17,8 +17,16 @@
     # 只验过期行为（TTL 5 秒，约 10 秒跑完）
     python3 tools/verify_vision_grant.py --expiry-only
 
+    # 业务空间专属域名（生产推荐，吞吐与隔离更好）
+    python3 tools/verify_vision_grant.py \
+        --base https://ws-xxx.cn-beijing.maas.aliyuncs.com --image ./snap.jpg
+
     # 新加坡地域
     python3 tools/verify_vision_grant.py --region intl
+
+地域与账号是绑死的：中国大陆用华北2（北京）`dashscope.aliyuncs.com`，
+国际站（新加坡/美国/香港）是另一套账号与 key，两边不能混用。
+`coding.` / `token-plan.` 开头的域名只给 Claude Code 之类交互式工具用，**不要拿来做后端服务**。
 
 输出是逐项 PASS/FAIL 表加一句结论。退出码：0 全过 / 1 有 FAIL / 2 参数或环境错误。
 
@@ -354,7 +362,19 @@ def build_parser() -> argparse.ArgumentParser:
         prog="verify-vision-grant",
         description="验证百炼临时 API Key（st-）能否用于 compatible-mode（R8-P8 VIS-018）。",
     )
-    parser.add_argument("--region", choices=sorted(BASE_HOST), default="cn", help="地域，默认 cn")
+    parser.add_argument(
+        "--region",
+        choices=sorted(BASE_HOST),
+        default="cn",
+        help="地域，默认 cn（中国大陆=北京）。用了 --base 时忽略",
+    )
+    parser.add_argument(
+        "--base",
+        help=(
+            "自定义 Base URL，覆盖 --region。生产建议用业务空间专属域名，"
+            "如 https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com"
+        ),
+    )
     parser.add_argument(
         "--key-env",
         default="DASHSCOPE_API_KEY",
@@ -395,8 +415,15 @@ def main(argv: list[str] | None = None) -> int:
         print("要么给 --image/--image-url，要么显式加 --text-only", file=sys.stderr)
         return 2
 
-    base = BASE_HOST[args.region]
-    print(f"地域：{args.region}（{base}）", flush=True)
+    if args.base:
+        base = args.base.rstrip("/")
+        if not base.startswith("https://"):
+            print(f"--base 必须是 https，实际 {base}", file=sys.stderr)
+            return 2
+        print(f"Base URL：{base}（自定义）", flush=True)
+    else:
+        base = BASE_HOST[args.region]
+        print(f"地域：{args.region}（{base}）", flush=True)
     checks: list[Check] = []
 
     if not args.expiry_only:
