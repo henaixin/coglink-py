@@ -256,6 +256,24 @@ def _write_global_manifest(binaries: dict[str, Path], release: rc.Release) -> Pa
     return manifest_path
 
 
+def _token_from_packaging_config() -> str | None:
+    """从 `ops/packaging/edge.yaml` 读注册令牌。
+
+    编译包里没有环境变量这一层（用户只解压后双击脚本），所以令牌必须能从包里自带的
+    配置读到，否则 `verify_pack` 的 `edge_token` 检查永远「未验证」（Windows 实测）。
+    """
+    config_path = ROOT / "ops" / "packaging" / "edge.yaml"
+    try:
+        import yaml
+
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        tokens = data.get("tokens") or {}
+        value = tokens.get("edge_token")
+        return str(value) if value else None
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     release = rc.load_release()
     parser = argparse.ArgumentParser(description="构建 CogLink onefile 产物并编排四包流水线")
@@ -278,7 +296,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     targets = tuple(args.only) if args.only else release.kinds
-    edge_token = args.edge_token or os.environ.get("COGLINK_EDGE_TOKEN") or None
+    edge_token = (
+        args.edge_token or os.environ.get("COGLINK_EDGE_TOKEN") or _token_from_packaging_config()
+    )
     binaries: dict[str, Path] = {}
 
     # 编 edge 前先确认 Qt 在环境里：缺了会静默编出「没有页面」的二进制，

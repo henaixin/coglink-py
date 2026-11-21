@@ -45,6 +45,15 @@ def _default_bundle() -> str:
 
 
 def install_bundled_ca() -> Path | None:
+    """永不抛异常：CA 只是锦上添花，不能因为信任库处理失败就让程序起不来
+    （2026-11-21 Windows 构建实测到 `--version` 因此 exit=1）。"""
+    try:
+        return _install_bundled_ca()
+    except Exception:  # noqa: BLE001 — 启动路径上的兜底，任何失败都退回系统默认信任库
+        return None
+
+
+def _install_bundled_ca() -> Path | None:
     """把随包 CA 并入信任链，返回合并后的 bundle 路径。
 
     幂等：`SSL_CERT_FILE` 已被外部设置时不覆盖（尊重用户显式配置）。
