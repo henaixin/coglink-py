@@ -34,7 +34,21 @@ if [[ ! -f "$TARGET/center.yaml" ]]; then
   cp "$TARGET/center.yaml.example" "$TARGET/center.yaml"
   echo "   已从模板生成 center.yaml（首次部署）"
 fi
-[[ -d "$TARGET/data" ]] || mkdir -p "$TARGET/data"
+if [[ ! -d "$TARGET/data" ]]; then
+  mkdir -p "$TARGET/data"
+  # 新版本目录首次部署：从最近一个旧版本目录**迁移运行态**，不要留空库。
+  # 否则容器会以「签名密钥不可用」反复重启（2026-11-22 实际踩到）。
+  latest=""
+  for dir in "$TARGET_ROOT"/*/; do
+    [[ "$dir" -ef "$TARGET/" ]] && continue
+    [[ -f "$dir/data/secret_key" ]] && latest="$dir"
+  done
+  if [[ -n "$latest" ]]; then
+    echo "   从 $(basename "$latest") 迁移 center.yaml 与 data/"
+    [[ -f "$TARGET/center.yaml" ]] || cp -a "$latest/center.yaml" "$TARGET/center.yaml" 2>/dev/null || true
+    cp -a "$latest/data/." "$TARGET/data/"
+  fi
+fi
 
 echo "== [2/5] 校验部署内容与交付包一致"
 ( cd "$TARGET" && sha256sum -c SHA256SUMS ) || { echo "校验失败：部署内容与交付包不一致" >&2; exit 1; }
