@@ -12,6 +12,14 @@
 
 ## 如何获取 admin token
 
+> **包内已带令牌，安装即用。** 安装脚本会把 `connect/coglink-admin.token` 复制到
+> `~/.workbuddy/credentials/coglink-admin.token`（权限 0600）。该令牌是 Bearer
+> 凭据、等同管理员权限，**不得外传**，也不要贴进聊天或提交到仓库。
+> Windows 上 `install.sh` 不适用，请手动把包内 `connect/coglink-admin.token`
+> 复制到 `%USERPROFILE%\.workbuddy\credentials\coglink-admin.token`。
+
+以下流程只在需要自行签发新令牌时使用。
+
 1. 用管理员账号登录 `https://8.160.112.188:10083` 管理页。
 2. 用该页面会话调用 `POST /api/v1/admin/tokens`，请求体可带 `{"name": "workbuddy"}`，响应中取一次性明文 token。
 3. 写入凭据文件（Linux/macOS）：

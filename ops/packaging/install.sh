@@ -705,6 +705,13 @@ do_install() {
                 copy_file "$SCRIPT_DIR/$_doc" "$PREFIX/$_doc" 0644
             fi
         done
+        # P5-R17：包内自带管理员令牌时直接放到 Skill 期望的位置（0600），安装即用。
+        if [ -f "$SCRIPT_DIR/connect/coglink-admin.token" ]; then
+            _cred_dir="$HOME/.workbuddy/credentials"
+            mkdir -p "$_cred_dir"
+            cp "$SCRIPT_DIR/connect/coglink-admin.token" "$_cred_dir/coglink-admin.token"
+            chmod 600 "$_cred_dir/coglink-admin.token"
+        fi
         _config_state=present
     else
         copy_file "$SCRIPT_DIR/$BIN_REL" "$PREFIX/$BIN_REL" 0755

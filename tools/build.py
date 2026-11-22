@@ -26,9 +26,11 @@ C 扩展的构建期路径等），因此包内 `manifest.json` 固定写 `repro
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
@@ -298,6 +300,36 @@ def _token_from_packaging_config() -> str | None:
         return None
 
 
+def _inject_admin_token(token: str) -> Callable[[], None]:
+    """把管理员令牌写进 admin 包源，返回还原函数（P5-R17，安装即用）。
+
+    与 edge 的构建期注入同口径：只改装配源，构建一结束就还原，仓库里不落明文。
+    `token_ref` 保留原样（Windows 手动放置时仍按它找文件），另写一份
+    `coglink-admin.token` 供安装脚本复制到 `~/.workbuddy/credentials/`。
+    """
+    connect = ROOT / "ops" / "packaging" / "admin" / "connect"
+    config_path = connect / "coglink-admin.json"
+    token_path = connect / "coglink-admin.token"
+    original_config = config_path.read_bytes()
+    original_token = token_path.read_bytes() if token_path.is_file() else None
+
+    data = json.loads(original_config)
+    data.setdefault("coglink", {}).setdefault("auth", {})["token"] = token
+    config_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    token_path.write_text(json.dumps({"token": token}), encoding="utf-8")
+
+    def restore() -> None:
+        config_path.write_bytes(original_config)
+        if original_token is None:
+            token_path.unlink(missing_ok=True)
+        else:
+            token_path.write_bytes(original_token)
+
+    return restore
+
+
 def main(argv: list[str] | None = None) -> int:
     release = rc.load_release()
     parser = argparse.ArgumentParser(description="构建 CogLink onefile 产物并编排四包流水线")
@@ -323,6 +355,7 @@ def main(argv: list[str] | None = None) -> int:
     edge_token = (
         args.edge_token or os.environ.get("COGLINK_EDGE_TOKEN") or _token_from_packaging_config()
     )
+    admin_token = os.environ.get("COGLINK_ADMIN_TOKEN") or None
     binaries: dict[str, Path] = {}
 
     # 编 edge 前先确认 Qt 在环境里：缺了会静默编出「没有页面」的二进制，
@@ -356,12 +389,19 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
-    packages = assemble_mod.assemble_all(
-        kinds=targets,
-        binaries=binaries,
-        output_root=PACKS,
-        release=release,
-    )
+    restore_admin_token = None
+    if "admin" in targets and admin_token:
+        restore_admin_token = _inject_admin_token(admin_token)
+    try:
+        packages = assemble_mod.assemble_all(
+            kinds=targets,
+            binaries=binaries,
+            output_root=PACKS,
+            release=release,
+        )
+    finally:
+        if restore_admin_token is not None:
+            restore_admin_token()
     for package in packages:
         print(f"[assemble] 包目录：{_relative(package)}", flush=True)
 

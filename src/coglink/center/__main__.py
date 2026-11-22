@@ -64,6 +64,8 @@ BACKUP_COMMANDS: Final = frozenset({"backup", "restore"})
 ENROLL_TOKEN_COMMANDS: Final = frozenset({"create-enroll-token"})
 #: P5-R15：签发控制端 client_token（`08` §四）。
 CLIENT_TOKEN_COMMANDS: Final = frozenset({"create-client-token"})
+#: P5-R17：签发管理端 Bearer token，供 admin 安装包内置（安装即用）。
+ADMIN_TOKEN_COMMANDS: Final = frozenset({"create-admin-token"})
 #: 内置 `edge_token` 与 `device_secret` 同口径：32 字节随机数（`05` §3.1）。
 ENROLL_TOKEN_BYTES: Final = 32
 #: P14 C-1：生成一份看得全的 `center.yaml`。
@@ -213,6 +215,8 @@ def main(argv: list[str] | None = None) -> int:
         return _restore_command(args_list[1:])
     if args_list and args_list[0] in CLIENT_TOKEN_COMMANDS:
         return _create_client_token(args_list[1:])
+    if args_list and args_list[0] in ADMIN_TOKEN_COMMANDS:
+        return _create_admin_token(args_list[1:])
     if args_list and args_list[0] in ENROLL_TOKEN_COMMANDS:
         return _create_enroll_token(args_list[1:])
     if args_list and args_list[0] in INIT_CONFIG_COMMANDS:
@@ -581,6 +585,81 @@ def _create_client_token(argv: list[str]) -> int:
     print(f"node_id: {node_id}")
     print(f"client_token: {token}")
     print("注意：明文只显示这一次，库里只保存哈希。", file=sys.stderr)
+    return 0
+
+
+def _create_admin_token(argv: list[str]) -> int:
+    """`coglink-center create-admin-token`：签发管理端 Bearer token（P5-R17）。
+
+    包里内置的管理员令牌就由它生成：32 字节随机明文只打印一次，库里只存 argon2id
+    哈希与前 8 位前缀（与 `admin/auth.py` 的 Bearer 校验口径一致）。
+    """
+    parser = argparse.ArgumentParser(
+        prog="coglink-center create-admin-token",
+        description="签发管理端 Bearer token：明文只显示一次，库里只存哈希。",
+    )
+    parser.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
+    parser.add_argument(
+        "--role",
+        default="admin",
+        choices=("viewer", "operator", "admin"),
+        help="令牌角色（默认 admin）",
+    )
+    parser.add_argument(
+        "--expires-days", type=int, default=90, help="有效期天数（默认 90）"
+    )
+    parser.add_argument("--json", action="store_true", help="只输出 JSON")
+    args = parser.parse_args(argv)
+
+    if args.expires_days <= 0:
+        print("--expires-days 必须为正整数", file=sys.stderr)
+        return 2
+
+    config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
+    if config is None:
+        return 2
+    admin_path = Path(config.storage.admin_db)
+    if not _require_db(admin_path):
+        return 2
+
+    token_id = new_ulid()
+    token = secrets.token_urlsafe(32)
+    created_at = utc_now_rfc3339()
+    expires_at = to_rfc3339(utc_now() + timedelta(days=args.expires_days))
+
+    database = Database(path=admin_path, migrations_dir=default_migrations_dir("center_admin"))
+    conn = database.connect()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO admin_token"
+                " (token_id, name, token_hash, role, enabled, created_at,"
+                "  prefix, expires_at)"
+                " VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
+                (
+                    token_id,
+                    f"admin-cli-{token_id}",
+                    hash_secret(token),
+                    args.role,
+                    created_at,
+                    token[:8],
+                    expires_at,
+                ),
+            )
+    except sqlite3.Error as exc:
+        print(f"签发失败：{exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+    if args.json:
+        print(json.dumps({"token": token, "token_id": token_id}, ensure_ascii=False))
+        return 0
+    print(f"token_id: {token_id}")
+    print(f"role: {args.role}")
+    print(f"expires_at: {expires_at}")
+    print(f"token: {token}")
+    print("注意：明文只显示这一次，库里只保存哈希；令牌等同管理员权限，不得外传。", file=sys.stderr)
     return 0
 
 
