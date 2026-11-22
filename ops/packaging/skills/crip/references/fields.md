@@ -51,7 +51,7 @@
 
 ```json
 {
-  "job_name": "<name>",
+  "name": "<name>",            // 实测字段是 name；写 job_name 会 400/500（2026-11-22 B 实测）
   "type": "video_analysis",
   "work_time_type": "everyday",
   "video_file_group_type": "auto",
@@ -115,7 +115,7 @@
 ### 3.2 结果回调（`/urp/...`）
 
 1. 建回调 `POST /urp/callback/config`
-   body：`name`、`url`、`pic_push_type`、`video_push_type`、`pic_oss_id`、`video_oss_id`、`version`
+   body：`name`、`url`、`pic_push_type`、`video_push_type`、`pic_oss_id`、`video_oss_id`、`version`（**只接受 3**；传 1 被拒，2026-11-22 实测）
    → 拿 `callback_id`（B 2026-11-22：`093a4f…`）。
 2. 绑任务 `POST /urp/callback/map_job`
    `{ job_type: "video", analysis_job_id, callback_id, interval, push_alarm_video_clip }`
@@ -155,3 +155,18 @@
 | 算法包与引擎的兼容性 | 未定性 | 只能证明"不推理"，不能证明原因 |
 
 写任何第五章里的路径 = 未授权行为；先只读验证，或明确告诉用户"此项无接口/不可用"。
+
+---
+
+## 七、执行陷阱（2026-11-22 实测补充）
+
+| 陷阱 | 说明 |
+|---|---|
+| 相机列表默认分页 | `GET /usm/camera/list` 不带参数只回 **10 条**；必须 `current=1&page_size=200`，否则会误判"点位不存在" |
+| 建任务字段名 | 是 **`name`**，不是 `job_name`（写错返回 400 `field "name" is not set` 或 500） |
+| 轮巡参数被覆盖 | 送 `turn_camera_quantity:2 / turn_interval:1 / auto`，回读变 `8 / 20 / manual`；要指定需另调 `PUT /vam/stream/jobs` |
+| `confirm_token` 位置 | 在返回体的 **`data.confirm_token`**，不是顶层；只用于 R2，首次带 `confirmed=true` 只回 plan |
+| `stop/{job_id}` 的 body | 必须是 dict，传 `""` 报错；用 `{}` |
+| 回调 `version` | 只接受 **3** |
+| 推送返回码 | `{"code":1,"msg":"not send request"}` 不可信；以接收端日志为唯一判据 |
+| 建任务风险级 | `POST /vam/stream/jobs` 是**写**（R1），不要当只读 POST；已在 1.3.0 修正 |
