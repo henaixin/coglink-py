@@ -86,6 +86,7 @@ description: /crip CRIP 平台操作：登录客户平台、摸清全站路由�
 - 装算法包 `op=upload` 是**两次调用**：T1 分片+合并返回 `plan`；T2 带 `confirm_token` **且原样回传 `merge_result`** 才执行 `save`。
 - 建流任务四步里 `run` 必须带 `demo_allocations: []`，`video_allocations` 只能取自 `check` 返回。
 - 若 action 已提供 `op=flow`，可将建任务整链（建→绑→check→run）一次取 plan、念一次影响面、一个 token 顺序执行；链路内 fail-fast、不回滚，执行前仍须念 `impact`。
+- 自定义多步链路先看 `references/flows.md`：flow 是数据不是引擎（≤8 步、无循环/分支、失败即停不回滚）；模板放 `flows/`，用 `python tools/validate_flows.py` 自检后再发给用户确认。
 
 ## 五条必须记住的坑
 

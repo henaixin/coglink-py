@@ -1,0 +1,63 @@
+{
+  "schema": "coglink.crip.flow/v1",
+  "name": "_template",
+  "title": "模板骨架：读 → 写 → 回读",
+  "description": "复制本文件改成 <name>.json；把 ${params.x} 换成本次数据后再内联给 op=flow。",
+  "risk": "R2",
+  "preconditions": [
+    "已按 references/fields.md 核对 method/path/字段",
+    "已确认目标 job_id 与 algorithm_id"
+  ],
+  "params": {
+    "job_id": {
+      "type": "string",
+      "required": true,
+      "description": "目标流任务 id"
+    },
+    "algorithm_id": {
+      "type": "integer",
+      "required": true,
+      "description": "目标算法 id"
+    },
+    "value": {
+      "type": "string",
+      "required": true,
+      "description": "已确认的新值（原样，不在这里做编码）"
+    }
+  },
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/vam/stream/job/combination/configs",
+      "query": {
+        "job_id": "${params.job_id}",
+        "page_size": "200"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/vam/stream/job/combination/caisa_v4/configs",
+      "body": {
+        "job_id": "${params.job_id}",
+        "algorithm_id": "${params.algorithm_id}",
+        "fields": [
+          "threshold_v4"
+        ],
+        "threshold_v4": "${params.value}"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/vam/stream/job/combination/configs",
+      "query": {
+        "job_id": "${params.job_id}",
+        "page_size": "200"
+      }
+    }
+  ],
+  "verify": [
+    "回读 threshold_v4 已变为本次值",
+    "引擎侧计数/输出 fps 有变化；否则明确标“待重启生效”"
+  ],
+  "rollback": "写回原 threshold_v4；flow 失败即停，已写步骤人工复核"
+}

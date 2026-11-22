@@ -66,6 +66,10 @@
 
 ## 场景四：调引擎阈值（R1，有"假成功"陷阱）
 
+> 多组合/多算法批量调阈值时，先把每个组合的参数与规则固化成 flow 模板
+> （`flows/_template.json`，说明见 `references/flows.md`），再按组合取 plan 执行；
+> 不要用一个 flow 循环改 N 个组合（flow 不支持循环，最多 8 步）。
+
 1. 读 `GET /vam/stream/job/combination/configs?job_id=&page_size=200`
    → 定位目标 `algorithm_id`，解析 `threshold_v4`（二次编码 JSON 字符串）。
 2. 写 `POST /vam/stream/job/combination/**caisa_v4**/configs`

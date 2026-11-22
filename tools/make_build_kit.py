@@ -40,6 +40,7 @@ KIT_TOOLS = (
     "package.py",
     "release_common.py",
     "verify_pack.py",
+    "validate_flows.py",
 )
 COMMON_FILES = ("pyproject.toml", "uv.lock", "release.yaml", "README.md", "LICENSE")
 
