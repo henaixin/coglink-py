@@ -1,0 +1,51 @@
+{
+  "schema": "coglink.crip.flow/v1",
+  "name": "camera-job-configure",
+  "title": "建任务 + 绑算法（配置段，点位已存在）",
+  "description": "用已确认的 camera_id 建流任务 → 绑算法组合 → 回读任务列表。新增点位先跑 camera-add；启用接着跑 job-enable。",
+  "risk": "R2",
+  "preconditions": [
+    "camera_id 已从 GET /usm/camera/list 取到（UUID，不是整数 id）",
+    "已 GET /vam/node/nodes_with_engines 确认有空闲槽位",
+    "已 GET /vam/stream/jobs?current=1&page_size=50 做任务名查重"
+  ],
+  "params": {
+    "job_name": {"type": "string", "required": true, "description": "任务名，建议 AI-<点位>-<日期>"},
+    "add_combinations": {
+      "type": "array",
+      "required": true,
+      "description": "组合数组，元素 {camera_id, algorithm_id}；算法 id 见确认表表头数字"
+    }
+  },
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/vam/stream/jobs",
+      "body": {
+        "name": "${params.job_name}",
+        "type": "video_analysis",
+        "work_time_type": "everyday",
+        "video_file_group_type": "auto",
+        "callback": false
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/vam/stream/job/combinations",
+      "body": {
+        "job_id": "${step1.data.job_id}",
+        "add_combinations": "${params.add_combinations}"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/vam/stream/jobs",
+      "query": {"current": "1", "page_size": "50"}
+    }
+  ],
+  "verify": [
+    "GET /vam/stream/jobs 能看到新任务，名字与 job_name 一致",
+    "组合落在该 job 上：GET /vam/stream/job/check/{job_id} 能看到对应 camera_id/algorithm_id"
+  ],
+  "rollback": "任务按 R2 删除；已绑组合随任务删除。失败即停，已建对象人工复核。"
+}

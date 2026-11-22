@@ -22,6 +22,7 @@ import httpx
 
 from coglink.actions import confirmation
 from coglink.common import sm2
+from coglink.common.redact import redact_text
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ResultMessage, TaskMessage, TaskOutcome
 
@@ -1181,7 +1182,9 @@ def _scrub_details(details: dict[str, object], secrets: tuple[str, ...]) -> dict
         if isinstance(value, list):
             return [strip(item) for item in value]
         if isinstance(value, str):
-            return _SECRET_TEXT.sub(r'"\1":"***"', value)
+            # 保留 JSON 键内联掩码（含 authorization/user_token），再复用统一
+            # redact_text 掩掉 URL userinfo / Bearer / token=...。
+            return redact_text(_SECRET_TEXT.sub(r'"\1":"***"', value))
         return value
 
     cleaned = strip(details)

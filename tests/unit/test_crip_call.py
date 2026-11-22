@@ -1359,3 +1359,17 @@ def test_invalid_params_log_is_not_info(monkeypatch, caplog) -> None:
     records = [record for record in caplog.records if "参数非法" in record.getMessage()]
     assert records, "必须留下参数非法日志"
     assert records[0].levelno >= logging.WARNING
+
+
+def test_scrub_details_masks_url_userinfo() -> None:
+    """R18：flow 的 executed_steps 会记录 stream_url，URL 里的摄像头密码必须脱敏。"""
+    from coglink.actions import crip_call
+
+    cleaned = crip_call._scrub_details(
+        {"path": "/usm/camera/add", "body": {"stream_url": "rtsp://admin:s3cret@10.0.0.1/live"}},
+        (),
+    )
+
+    text = str(cleaned)
+    assert "s3cret" not in text
+    assert "admin:******@" in text

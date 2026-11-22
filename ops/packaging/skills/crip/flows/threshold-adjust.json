@@ -1,0 +1,50 @@
+{
+  "schema": "coglink.crip.flow/v1",
+  "name": "threshold-adjust",
+  "title": "按正报/误报调整阈值（写入段）",
+  "description": "读当前 threshold_v4 → 写 caisa_v4 → 回读。日志读取与聚合在 Agent 侧只读完成，本 flow 只执行确定的写入链。",
+  "risk": "R2",
+  "preconditions": [
+    "已按 /cb/log/search 读取并聚合正报（degree=1）与误报（degree=2），样本量达标",
+    "已按确定性规则算出新 threshold_v4，并保留 JSON 里其他字段",
+    "已确认 algorithm_id；一次写回作用于该算法下全部摄像头组合",
+    "已读当前值，准备好回滚值"
+  ],
+  "params": {
+    "job_id": {"type": "string", "required": true, "description": "目标流任务 id"},
+    "algorithm_id": {"type": "integer", "required": true, "description": "目标算法 id（确认表表头数字）"},
+    "threshold_v4": {
+      "type": "string",
+      "required": true,
+      "description": "二次编码后的 threshold_v4 JSON 字符串（原样写回，不裁剪其他键）"
+    }
+  },
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/vam/stream/job/combination/configs",
+      "query": {"job_id": "${params.job_id}", "page_size": "200"}
+    },
+    {
+      "method": "POST",
+      "path": "/vam/stream/job/combination/caisa_v4/configs",
+      "body": {
+        "job_id": "${params.job_id}",
+        "algorithm_id": "${params.algorithm_id}",
+        "fields": ["threshold_v4"],
+        "threshold_v4": "${params.threshold_v4}"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/vam/stream/job/combination/configs",
+      "query": {"job_id": "${params.job_id}", "page_size": "200"}
+    }
+  ],
+  "verify": [
+    "回读 threshold_v4 已变为新值，且其他键未被删",
+    "引擎侧计数/输出 fps 有变化；不动则报“写入成功但引擎未生效”，必要时 stop+run",
+    "不要只凭 /configs 回读一致就报成功（同一端点，假成功）"
+  ],
+  "rollback": "用原 threshold_v4 再跑一次本 flow；失败即停，已写步骤人工复核。"
+}

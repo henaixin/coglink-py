@@ -1,0 +1,43 @@
+{
+  "schema": "coglink.crip.flow/v1",
+  "name": "job-enable",
+  "title": "启用流任务（启动段）",
+  "description": "对已检查就绪的 job 执行 run，并回读任务状态。video_allocations 必须来自 check 返回，不得自行拼装。",
+  "risk": "R2",
+  "preconditions": [
+    "已 GET /vam/stream/job/check/{job_id} 且 is_ready=true",
+    "已从 check 返回原样抄出 combination_id / camera_id / engine_name / machine_id / node_name / algorithm_id",
+    "已确认任务当前 state=stop（或允许重启）"
+  ],
+  "params": {
+    "job_id": {"type": "string", "required": true, "description": "目标流任务 id"},
+    "video_allocations": {
+      "type": "array",
+      "required": true,
+      "description": "check 返回的分配对象数组；每个元素含 combination_id/camera_id/engine_name/machine_id/node_name/algorithm_id"
+    }
+  },
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/vam/stream/job/run",
+      "body": {
+        "job_id": "${params.job_id}",
+        "demo_allocations": [],
+        "linkage_allocations": [],
+        "video_allocations": "${params.video_allocations}"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/vam/stream/jobs",
+      "query": {"current": "1", "page_size": "50"}
+    }
+  ],
+  "verify": [
+    "GET /vam/stream/jobs 该 job 的 state=run",
+    "GET /vam/workflows/nodes/analysis_service_metrics 或宿主机 getStatus，确认引擎计数/输出 fps 有变化",
+    "引擎不动时只报“已启动但引擎未生效”，不许报成功"
+  ],
+  "rollback": "POST /vam/stream/job/stop/{job_id} 停止任务；已启动的推理无法自动回滚。失败即停，人工复核。"
+}

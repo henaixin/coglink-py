@@ -82,6 +82,8 @@ description: /crip CRIP 平台操作：登录客户平台、摸清全站路由�
 | 装算法包（R2，`op=upload` 两次调用） | 场景三 |
 | 调引擎阈值（R1 + 引擎二次验证） | 场景四 |
 | 配告警回调推送（两套配置 + 绑定 + 验证） | 场景五 |
+| 按《AI视频分析算法配置确认表》批量配置并启用 | 场景六 |
+| 按算法日志正报/误报调整阈值 | 场景七 |
 
 - 装算法包 `op=upload` 是**两次调用**：T1 分片+合并返回 `plan`；T2 带 `confirm_token` **且原样回传 `merge_result`** 才执行 `save`。
 - 建流任务四步里 `run` 必须带 `demo_allocations: []`，`video_allocations` 只能取自 `check` 返回。

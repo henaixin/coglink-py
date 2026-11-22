@@ -27,7 +27,7 @@ DEFAULT_FLOWS: Final = ROOT / "ops" / "packaging" / "skills" / "crip" / "flows"
 SCHEMA: Final = "coglink.crip.flow/v1"
 METHODS: Final = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 RISKS: Final = frozenset({"R0", "R1", "R2"})
-PARAM_TYPES: Final = frozenset({"string", "integer", "number", "boolean"})
+PARAM_TYPES: Final = frozenset({"string", "integer", "number", "boolean", "array", "object"})
 MAX_STEPS: Final = 8
 
 _PARAM_RE: Final = re.compile(r"\$\{params\.([A-Za-z0-9_.-]+)\}")

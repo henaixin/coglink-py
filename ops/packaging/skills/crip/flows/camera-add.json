@@ -1,0 +1,44 @@
+{
+  "schema": "coglink.crip.flow/v1",
+  "name": "camera-add",
+  "title": "新增点位（配置前置段）",
+  "description": "新增一个摄像头点位，并回读列表确认落位。点位已存在时不要跑本 flow（会 409/210032010）。",
+  "risk": "R2",
+  "preconditions": [
+    "已 GET /usm/camera/group 取到整数分组 id",
+    "已 GET /usm/camera/list?current=1&page_size=200 按 stream_url 查重，确认不存在",
+    "stream_url 已按现场规则确认，且不把摄像头密码回显/写日志"
+  ],
+  "params": {
+    "camera_name": {"type": "string", "required": true, "description": "点位名称（确认表 B 列）"},
+    "stream_url": {"type": "string", "required": true, "description": "取流地址；优先用代理流，避免明文密码"},
+    "group_ids": {"type": "array", "required": true, "description": "整数分组 id 数组，如 [6]"},
+    "camera_types": {"type": "array", "required": false, "description": "1-实时视频 2-SDK抓图，通常 [1]"},
+    "source_id": {"type": "integer", "required": false, "description": "系统摄像头填 0"}
+  },
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/usm/camera/add",
+      "body": {
+        "camera_name": "${params.camera_name}",
+        "name": "${params.camera_name}",
+        "stream_url": "${params.stream_url}",
+        "group_ids": "${params.group_ids}",
+        "camera_types": "${params.camera_types}",
+        "source_id": "${params.source_id}"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/usm/camera/list",
+      "query": {"current": "1", "page_size": "200"}
+    }
+  ],
+  "verify": [
+    "GET /usm/camera/list 能看到新点位，camera_id 为 UUID",
+    "online_status 在 60 秒内变为 1；有快照",
+    "409/210032010 → stream_url 已被占用，停，不要删旧点位"
+  ],
+  "rollback": "确认加错：按 R2 DELETE /usm/camera/deletes 删除该 camera_id（UUID）。失败即停，人工复核。"
+}
