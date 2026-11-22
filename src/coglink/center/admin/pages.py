@@ -608,10 +608,10 @@ def _render_releases(payload: object, *, role: str, csrf: str) -> str:
         )
     body = (
         '<p><a href="/admin/kb/releases">刷新列表</a></p>'
+        f"{publish}"
         "<table><thead><tr><th>version</th><th>base_version</th><th>summary</th>"
         "<th>file_count</th><th>size</th><th>created_by</th><th>created_at</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
-        f"{publish}"
     )
     return _page("知识库版本", body, role=role)
 
@@ -713,6 +713,11 @@ def _render_submissions(payload: object, *, role: str) -> str:
         "<th>status</th><th>file_count</th><th>summary</th><th>created_at</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
     )
+    if role == _ROLE_ADMIN:
+        body += (
+            '<p class="muted">接受提交后内容进入「草稿」；'
+            f'<a href="{PAGE_DRAFT_PATH}">去草稿页发布</a>。</p>'
+        )
     return _page("提交审核", body, role=role)
 
 
@@ -810,6 +815,17 @@ def _render_draft(payload: object, *, role: str, csrf: str) -> str:
     if not rows:
         rows.append('<tr><td colspan="4" class="muted">草稿为空</td></tr>')
 
+    publish = ""
+    if role == _ROLE_ADMIN:
+        publish = (
+            "<h2>发布草稿</h2>"
+            f'<form method="post" action="{PAGE_KB_PUBLISH_ACTION_PATH}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            '<p><input name="summary" placeholder="版本说明" size="60"></p>'
+            '<p><button type="submit">发布该草稿为正式版本</button></p>'
+            "</form>"
+        )
+
     create = (
         "<h2>新建文件</h2>"
         f'<form method="post" action="{PAGE_DRAFT_CREATE_PATH}">'
@@ -823,6 +839,7 @@ def _render_draft(payload: object, *, role: str, csrf: str) -> str:
     body = (
         '<p><a href="/admin/kb/draft">刷新草稿</a></p>'
         f"{overview}"
+        f"{publish}"
         f"{create}"
         "<table><thead><tr><th>path</th><th>action</th><th>size</th><th>updated_at</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
