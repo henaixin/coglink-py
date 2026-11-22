@@ -1,9 +1,9 @@
 {
   "coglink": {
-    "api_base": "https://center.example.com",
+    "api_base": "https://8.160.112.188:10083",
     "api_version": "v1",
     "auth": {
-      "token_ref": "keyring:coglink/admin-token"
+      "token_ref": "file:%USERPROFILE%\\.workbuddy\\credentials\\coglink-admin.token"
     },
     "openapi": "openapi/coglink-admin.openapi.json"
   }

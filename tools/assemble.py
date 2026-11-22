@@ -181,7 +181,7 @@ def _install_payload(
             "config": "~/.local/share/coglink/admin/connect/coglink-admin.json",
             "service": None,
         }
-        requires = {"python": False, "root": False, "outbound": ["tcp/443"]}
+        requires = {"python": False, "root": False, "outbound": ["tcp/10083"]}
         platform_block = {"os": "any", "arch": "any"}
         steps = [
             {"id": "check", "cmd": "./install.sh --check", "expect": {"ready": True}},

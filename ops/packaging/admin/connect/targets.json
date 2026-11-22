@@ -3,19 +3,19 @@
   "clients": [
     {
       "client": "workbuddy",
-      "credentials": "~/.workbuddy/credentials/coglink-admin.token",
+      "credentials": "%USERPROFILE%\\.workbuddy\\credentials\\coglink-admin.token",
       "format": "json"
     },
     {
       "client": "cursor",
-      "credentials": "~/.cursor/credentials/coglink-admin.token",
+      "credentials": "%USERPROFILE%\\.cursor\\credentials\\coglink-admin.token",
       "format": "json"
     },
     {
       "client": "claude-code",
-      "credentials": "~/.claude/credentials/coglink-admin.token",
+      "credentials": "%USERPROFILE%\\.claude\\credentials\\coglink-admin.token",
       "format": "json"
     }
   ],
-  "note": "管理包只声明 HTTP 连接与凭据落点，不注册任何本地服务。"
+  "note": "Windows 不会展开 ~，凭据路径必须写成 %USERPROFILE%\\... 形式；Linux/macOS 可换成 $HOME/...。三类凭据（admin token、客户端 client_token、edge enroll token）互相不可替代，详见 connect/README.md。"
 }
