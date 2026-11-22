@@ -51,6 +51,22 @@ _BATCH_INHERIT: Final[tuple[str, ...]] = (
 )
 _METHODS: Final[frozenset[str]] = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _TARGETS: Final[frozenset[str]] = frozenset({"edge", "client"})
+# C-06：只读 POST 白名单，逐条列举实测属查询的路径；后缀通配会误放行写入。
+# `/urp/callback/test`（以及任何 /test）会真实发包，绝不收录。
+_READONLY_POST_PATHS: Final[frozenset[str]] = frozenset(
+    {
+        "/cb/log/search",
+        "/cb/log/list",
+        "/usm/camera/list",
+        "/usm/v1/camera/list",
+        "/usm/camera/check_cameras_exists",
+        "/vam/stream/jobs",
+        "/vam/stream/job/allocations/list",
+        "/am/algorithm/library/list",
+        "/am/algorithm/installed/list",
+        "/am/app/installed/list",
+    }
+)
 
 # §1.3 判定表第 2/3 行：命中即 R2 的路径片段。
 _R2_MARKERS: Final[tuple[str, ...]] = (
@@ -85,7 +101,10 @@ def _is_action_write(path: str) -> bool:
     return any(marker in path for marker in _ACTION_WRITE_MARKERS)
 
 # fields.md 里标注「待现场确认」的字段名（P11-031）。
-UNVERIFIED_FIELDS: Final[frozenset[str]] = frozenset({"camera_type", "confidence"})
+# C-05：写接口实测字段是复数 `camera_types`；同时保留单数避免漏保护。
+UNVERIFIED_FIELDS: Final[frozenset[str]] = frozenset(
+    {"camera_type", "camera_types", "confidence"}
+)
 # 写失败 details 中按关键字过滤的敏感键（不区分大小写），P11-004。
 _SECRET_KEYS: Final[frozenset[str]] = frozenset({"password", "token", "authorization"})
 # 平台 body errorCode → 协议码（§1.3「5xx 语义」）；未收录一律 E_INTERNAL。
@@ -97,6 +116,19 @@ _BODY_CODE_MAP: Final[dict[int, ErrorCode]] = {
     40901: ErrorCode.E_CONFLICT,
     42901: ErrorCode.E_RATE_LIMITED,
     50001: ErrorCode.E_INTERNAL,
+    # C-04：现场实测平台业务码。
+    210032010: ErrorCode.E_CONFLICT,  # 重复的流地址
+    210014008: ErrorCode.E_NOT_FOUND,  # 接口路由不存在
+    210014001: ErrorCode.E_INTERNAL,  # 服务器错误
+    210050021: ErrorCode.E_INTERNAL,  # 手动分组为空
+}
+
+# C-04：已知码的中文说明；未知码在 _write_failure 里原样保留码值 + errorMsg。
+_BODY_CODE_MESSAGES: Final[dict[int, str]] = {
+    210032010: "重复的流地址",
+    210014008: "接口路由不存在",
+    210014001: "服务器错误",
+    210050021: "手动分组为空",
 }
 
 
@@ -104,6 +136,8 @@ def classify_risk(method: str, path: str) -> str:
     """§1.3 档位判定：自上而下命中即止，无法判定一律 R2。"""
     normalized = method.strip().upper() if isinstance(method, str) else ""
     if normalized == "GET":
+        return "R0"
+    if normalized == "POST" and path in _READONLY_POST_PATHS:
         return "R0"
     if normalized == "DELETE" or any(marker in path for marker in _R2_MARKERS):
         return "R2"
@@ -640,7 +674,8 @@ async def _read_value(
         "GET",
         path,
         headers={"Authorization": f"Bearer {token}"},
-        query=params.query or None,
+        # C-08：读路径只带读取需要的分页键，不复用写请求的 query。
+        query={"page_size": "200"},
     )
     if response.status_code >= 400:
         return None, "unavailable", {"path": path, "reason": f"http_{response.status_code}"}
@@ -891,6 +926,20 @@ def _body_error_code(payload: object) -> int | None:
     return None
 
 
+def _body_error_msg(payload: object) -> str | None:
+    """Read ``errorMsg``/``message`` from the body top level or ``data``."""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("errorMsg") or payload.get("message")
+    if raw is None:
+        data = payload.get("data")
+        if isinstance(data, dict):
+            raw = data.get("errorMsg") or data.get("message")
+    if isinstance(raw, str) and raw:
+        return raw
+    return None
+
+
 _SECRET_TEXT = re.compile(
     r'"(password|token|authorization|user_token)"\s*:\s*"[^"]*"',
     re.IGNORECASE,
@@ -926,22 +975,36 @@ def _write_failure(
     """Map a failed write by body ``errorCode``; never E_TASK_FAILED on 5xx alone."""
     status_raw = outcome["status"]
     status = status_raw if isinstance(status_raw, int) else 0
-    raw_code = _body_error_code(_json_payload(outcome.get("body")))
-    code = (
-        ErrorCode.E_INTERNAL
-        if raw_code is None
-        else _BODY_CODE_MAP.get(raw_code, ErrorCode.E_INTERNAL)
-    )
+    payload = _json_payload(outcome.get("body"))
+    raw_code = _body_error_code(payload)
+    error_msg = _body_error_msg(payload)
+    if raw_code is None:
+        code = ErrorCode.E_INTERNAL
+        message = f"crip_call 写请求失败（HTTP {status}）"
+    elif raw_code in _BODY_CODE_MAP:
+        code = _BODY_CODE_MAP[raw_code]
+        label = _BODY_CODE_MESSAGES.get(raw_code, "平台返回业务错误")
+        message = f"crip_call 写请求失败（HTTP {status}）：{label}"
+        if error_msg and error_msg not in message:
+            message += f"（{error_msg}）"
+    else:
+        # C-04：未知码保留原始 errorCode 并附 errorMsg，不吞成通用错误。
+        code = ErrorCode.E_INTERNAL
+        message = f"crip_call 写请求失败（HTTP {status}）：平台错误码 {raw_code}"
+        if error_msg:
+            message += f"（{error_msg}）"
     details: dict[str, object] = {"status": status, "body": outcome.get("body", "")}
     if raw_code is not None:
         details["error_code"] = raw_code
+    if error_msg:
+        details["error_msg"] = error_msg
     details = _scrub_details(details, (params.password, token, f"Bearer {token}"))
     return _result(
         task,
         TaskOutcome.FAILED,
         error=ErrorObject(
             code=code,
-            message=f"crip_call 写请求失败（HTTP {status}）",
+            message=message,
             retryable=False,
             source=ErrorSource.EDGE_AGENT,
             request_id=task.request_id,
@@ -998,21 +1061,27 @@ async def _write_r2_plan(
         before, before_source, before_detail = await _read_value(
             client, params, token, list_path, key
         )
-    before, _before_source, _before_detail = _before_value(
+    before, before_source, before_detail = _before_value(
         params, (before, before_source, before_detail)
     )
     confirm_token = confirmation.issue(_params_core(params))
+    # C-07：plan 带来源与取数时间，避免盲签。
+    plan: dict[str, object] = {
+        "method": params.method,
+        "path": params.path,
+        "body": params.body,
+        "before": before,
+        "before_source": before_source,
+        "before_read_at": _rfc3339(_now_ms()),
+        "impact": _impact(params),
+        "unverified_fields": _unverified_fields(params),
+    }
+    if before_source == "unavailable":
+        plan["before_source_detail"] = before_detail
     data = _base_data(params.op)
     data.update(
         {
-            "plan": {
-                "method": params.method,
-                "path": params.path,
-                "body": params.body,
-                "before": before,
-                "impact": _impact(params),
-                "unverified_fields": _unverified_fields(params),
-            },
+            "plan": plan,
             "confirm_token": confirm_token,
             "risk_level": params.risk,
         }

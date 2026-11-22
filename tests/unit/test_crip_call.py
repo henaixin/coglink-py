@@ -1148,3 +1148,59 @@ def test_before_unavailable_marks_source(monkeypatch) -> None:
     assert detail["path"] == "/usm/camera/list"
     assert detail["reason"] == "http_500"
     assert data["verified"] is None
+
+
+from coglink.actions import crip_call  # noqa: E402  (新增 R15 用例使用模块级引用)
+
+
+def test_r15_c05_unverified_plural_field_is_flagged() -> None:
+    """C-05：写接口实际字段是复数 camera_types，也必须命中保护。"""
+    params = crip_call.parse_params(
+        {
+            "op": "call",
+            "base_url": "http://example.invalid",
+            "username": "u",
+            "password": "p",
+            "method": "POST",
+            "path": "/usm/camera/add",
+            "target": "edge",
+            "confirmed": True,
+            "body": {"camera_types": [1]},
+        }
+    )
+    assert crip_call._unverified_fields(params) == ["camera_types"]
+
+
+def test_r15_c05_unverified_write_is_rejected() -> None:
+    """C-05：含未验证字段且未 acknowledge 的写请求被拒绝，且不发起网络请求。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    payload = {
+        "op": "call",
+        "base_url": "http://example.invalid",
+        "username": "u",
+        "password": "p",
+        "method": "POST",
+        "path": "/usm/camera/add",
+        "target": "edge",
+        "confirmed": True,
+        "body": {"camera_types": [1]},
+    }
+    task = SimpleNamespace(request_id="r", task_id="t", params=payload)
+
+    class _Sink:
+        async def report(self, *_args: object, **_kwargs: object) -> None:
+            raise AssertionError("未验证字段检查不应走到网络阶段")
+
+    result = asyncio.run(crip_call.crip_call_action(task, _Sink()))
+    assert result.outcome.value == "failed"
+    assert result.error is not None
+    assert result.error.code.value == "E_INVALID_PARAMS"
+    assert "未验证字段" in result.error.message
+
+
+def test_r15_c06_readonly_post_whitelist() -> None:
+    """C-06：只读 POST 查询判 R0；/callback/test 会真实发包，仍判 R1。"""
+    assert crip_call.classify_risk("POST", "/cb/log/search") == "R0"
+    assert crip_call.classify_risk("POST", "/urp/callback/test") == "R1"
