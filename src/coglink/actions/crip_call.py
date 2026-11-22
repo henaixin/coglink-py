@@ -60,7 +60,9 @@ _READONLY_POST_PATHS: Final[frozenset[str]] = frozenset(
         "/usm/camera/list",
         "/usm/v1/camera/list",
         "/usm/camera/check_cameras_exists",
-        "/vam/stream/jobs",
+        # 注意：`/vam/stream/jobs` **不能**放进只读白名单——同一个路径
+        # `POST` 是"建任务"（真实写操作），会因此被判 R0 而跳过确认（2026-11-22 实测到）。
+        # 它的"列表"语义只体现在 `GET`，不需要白名单。
         "/vam/stream/job/allocations/list",
         "/am/algorithm/library/list",
         "/am/algorithm/installed/list",
