@@ -45,7 +45,12 @@ if [[ ! -d "$TARGET/data" ]]; then
   done
   if [[ -n "$latest" ]]; then
     echo "   从 $(basename "$latest") 迁移 center.yaml 与 data/"
-    [[ -f "$TARGET/center.yaml" ]] || cp -a "$latest/center.yaml" "$TARGET/center.yaml" 2>/dev/null || true
+    # 不能只在缺失时复制：脚本第 1 步已经用模板生成了 center.yaml，
+    # 而模板里的 secret_key_file 指向 /etc/coglink/secret_key，会启动失败。
+    # 旧版本有真配置就覆盖模板（2026-11-22 实际踩到）。
+    if [[ -f "$latest/center.yaml" ]] && { [[ ! -f "$TARGET/center.yaml" ]] || cmp -s "$TARGET/center.yaml" "$TARGET/center.yaml.example"; }; then
+      cp -a "$latest/center.yaml" "$TARGET/center.yaml"
+    fi
     cp -a "$latest/data/." "$TARGET/data/"
   fi
 fi
