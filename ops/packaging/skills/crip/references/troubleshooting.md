@@ -16,6 +16,10 @@
 | `executed_on=client` 还带 hint | 会话没建，请求在本机发出 | `ljb_connect` 后重试；这次结果不能当客户内网结论 |
 | 任务 `state=run` 但一帧不推 | 多半只配了事件回调，没配结果回调 | 查 `/urp/callback/map_job`，按 playbook 场景五补绑 |
 | 同机位换算法就有 push、换回就没有 | 算法包与引擎不兼容 | 与阈值/解码/流/回调无关；让现场重装或升级该算法包 |
+| `ssh_exec` 返回 exit 255、无输出，命令看着没错 | `pkill -f <模式>` 把承载命令的 `bash -c` 自己也匹配上了，进程自杀 | 别用 `pkill -f` 带宽模式；先 `ls -l /proc/<pid>/cwd` 核实目标再按 **PID** kill，或改用 `kill $(pgrep -f 'python3 server.py')` 这类精确模式 |
+| `POST /vam/stream/jobs` 没要确认就执行了 | 该路径曾被误列进"只读 POST 白名单"，判成 R0（1.3.0 已修） | 建任务是 **写**（R1）；升级到 1.3.0+ 确认档位为 R1 |
+| 建任务返回 400 `field "name" is not set` | 用了 `job_name`，平台字段是 `name` | 改 `name`；见 `fields.md` 第二章 |
+| 相机列表少了大半 | `GET /usm/camera/list` 默认只回 10 条 | 永远带 `current=1&page_size=200` |
 
 ## 排障顺序（不要跳步）
 
