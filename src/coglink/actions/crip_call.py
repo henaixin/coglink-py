@@ -15,7 +15,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -935,11 +935,52 @@ def _unauthorized_error(request_id: str, message: str) -> ErrorObject:
 
 
 def _business_error(payload: object) -> bool:
-    """True when the login body carries a non-zero platform ``errorCode``."""
-    if not isinstance(payload, dict):
-        return False
-    code = payload.get("errorCode")
-    return isinstance(code, int) and not isinstance(code, bool) and code != 0
+    """True when the login body carries a non-zero platform ``errorCode``.
+
+    R18-B1：平台真实失败回包把码放在 ``data.errorCode``（实测 400 +
+    ``{"data":{"errorCode":210020030,...}}``），只看顶层会漏判成登录成功。
+    """
+    code = _body_error_code(payload)
+    return code is not None and code != 0
+
+
+def _login_rejected(
+    task: TaskMessage,
+    op: str,
+    *,
+    status: int,
+    raw_code: int | None,
+    error_msg: str | None,
+    missing_token: bool = False,
+) -> ResultMessage:
+    """R18-B1：登录失败统一收口（HTTP 非 200 / 业务码非 0 / 无 token）。"""
+    details: dict[str, object] = {"status": status}
+    if raw_code is not None:
+        details["error_code"] = raw_code
+    if error_msg:
+        details["error_msg"] = error_msg
+    if missing_token:
+        message = "crip_call 登录响应缺少 user_token"
+    elif raw_code is not None:
+        message = f"crip_call 登录被拒绝（平台错误码 {raw_code}"
+        if error_msg:
+            message += f"：{error_msg}"
+        message += "）"
+    else:
+        message = f"crip_call 登录被拒绝（HTTP {status}）"
+    return _result(
+        task,
+        TaskOutcome.FAILED,
+        data=_unauthenticated_data(op),
+        error=ErrorObject(
+            code=ErrorCode.E_AUTH_UNAUTHORIZED,
+            message=message,
+            retryable=False,
+            source=ErrorSource.EDGE_AGENT,
+            request_id=task.request_id,
+            details=details,
+        ),
+    )
 
 
 def _user_token(payload: object) -> str | None:
@@ -1912,7 +1953,7 @@ async def _flow_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
     try:
         fp = _parse_flow(raw)
     except ParamError as exc:
-        _log.info("crip_call flow 参数非法 task_id=%s detail=%s", task.task_id, exc)
+        _log.warning("crip_call flow 参数非法 task_id=%s detail=%s", task.task_id, exc)
         return _result(
             task,
             TaskOutcome.FAILED,
@@ -1952,28 +1993,26 @@ async def _flow_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
     try:
         async with build_client(fp.timeout_ms) as client:
             response = await _login_cached(client, base, _USER_AGENT)
-            if response.status_code == 401:
-                return _result(
+            payload = _json_payload(response.text)
+            raw_code = _body_error_code(payload)
+            error_msg = _body_error_msg(payload)
+            if response.status_code != 200 or (raw_code is not None and raw_code != 0):
+                return _login_rejected(
                     task,
-                    TaskOutcome.FAILED,
-                    error=_unauthorized_error(task.request_id, "crip_call 登录被拒绝（HTTP 401）"),
-                )
-            payload = response.json()
-            if response.status_code == 200 and _business_error(payload):
-                return _result(
-                    task,
-                    TaskOutcome.FAILED,
-                    data=_unauthenticated_data("flow"),
-                    error=_unauthorized_error(
-                        task.request_id, "crip_call 登录被拒绝（errorCode 非 0）"
-                    ),
+                    "flow",
+                    status=response.status_code,
+                    raw_code=raw_code,
+                    error_msg=error_msg,
                 )
             token = _user_token(payload)
             if token is None:
-                return _result(
+                return _login_rejected(
                     task,
-                    TaskOutcome.FAILED,
-                    error=_unauthorized_error(task.request_id, "crip_call 登录响应缺少 user_token"),
+                    "flow",
+                    status=response.status_code,
+                    raw_code=raw_code,
+                    error_msg=error_msg,
+                    missing_token=True,
                 )
             return await _flow_execute(client, fp, token, task, sink, risk)
     except asyncio.CancelledError:
@@ -2010,7 +2049,7 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
     try:
         params = parse_params(task.params)
     except ParamError as exc:
-        _log.info("crip_call 参数非法 task_id=%s detail=%s", task.task_id, exc)
+        _log.warning("crip_call 参数非法 task_id=%s detail=%s", task.task_id, exc)
         return _result(
             task,
             TaskOutcome.FAILED,
@@ -2051,36 +2090,39 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
     try:
         async with build_client(params.timeout_ms) as client:
             response = await _login_cached(client, params, _USER_AGENT, force=params.op == "login")
-            if response.status_code == 401:
-                return _result(
+            payload = _json_payload(response.text)
+            raw_code = _body_error_code(payload)
+            error_msg = _body_error_msg(payload)
+            # R18-B1：登录回包任一异常都判失败，不能让 op=login 在无 token 时成功。
+            if response.status_code != 200 or (raw_code is not None and raw_code != 0):
+                return _login_rejected(
                     task,
-                    TaskOutcome.FAILED,
-                    error=_unauthorized_error(task.request_id, "crip_call 登录被拒绝（HTTP 401）"),
-                )
-
-            payload = response.json()
-            if response.status_code == 200 and _business_error(payload):
-                return _result(
-                    task,
-                    TaskOutcome.FAILED,
-                    data=_unauthenticated_data(params.op),
-                    error=_unauthorized_error(
-                        task.request_id, "crip_call 登录被拒绝（errorCode 非 0）"
-                    ),
+                    params.op,
+                    status=response.status_code,
+                    raw_code=raw_code,
+                    error_msg=error_msg,
                 )
 
             token = _user_token(payload)
+            if token is None:
+                return _login_rejected(
+                    task,
+                    params.op,
+                    status=response.status_code,
+                    raw_code=raw_code,
+                    error_msg=error_msg,
+                    missing_token=True,
+                )
+
             if params.op == "login":
                 data = _base_data(params.op)
-                data.update(_login_data(payload, expose_token=params.expose_token, token=token))
-                return _result(task, TaskOutcome.SUCCEEDED, data=data)
-
-            if token is None:
-                return _result(
-                    task,
-                    TaskOutcome.FAILED,
-                    error=_unauthorized_error(task.request_id, "crip_call 登录响应缺少 user_token"),
+                login_data = _login_data(
+                    cast("dict[str, object]", payload),
+                    expose_token=params.expose_token,
+                    token=token,
                 )
+                data.update(login_data)
+                return _result(task, TaskOutcome.SUCCEEDED, data=data)
 
             if params.op == "batch":
                 return await _batch(client, params, token, task, sink)
@@ -2111,7 +2153,12 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
         raise
     except CripHttpError as exc:
         if exc.kind == "timeout":
-            _log.info("crip_call 超时 task_id=%s", task.task_id)
+            _log.warning(
+                "crip_call 超时 task_id=%s base_url=%s error=%r",
+                task.task_id,
+                params.base_url,
+                exc.__cause__,
+            )
             return _result(
                 task,
                 TaskOutcome.FAILED,
@@ -2127,7 +2174,12 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
                     ),
                 ),
             )
-        _log.info("crip_call 不可达 task_id=%s", task.task_id)
+        _log.warning(
+            "crip_call 不可达 task_id=%s base_url=%s error=%r",
+            task.task_id,
+            params.base_url,
+            exc.__cause__,
+        )
         return _result(
             task,
             TaskOutcome.FAILED,

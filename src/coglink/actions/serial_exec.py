@@ -195,7 +195,7 @@ def parse_serial_params(raw: dict[str, object]) -> SerialParams:
     if not isinstance(target, str) or target not in _TARGETS:
         raise SerialParamError("target 必填，必须显式指定 edge 或 client（串口只存在于某一台机器）")
 
-    port = _validate_port(raw["port"]) if op == "exec" else None
+    port = _validate_port(raw.get("port")) if op == "exec" else None
 
     baudrate = _as_int(raw.get("baudrate", _DEFAULT_BAUDRATE), "baudrate")
     if baudrate < 1 or baudrate > 4_000_000:

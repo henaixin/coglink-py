@@ -760,3 +760,100 @@ def test_serial_allow_from_executor(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert "succeeded" in str(allowed) or "SUCCEEDED" in str(allowed)
     # 三次调用都没有真正打开端口
     assert opened == []
+
+
+# --- R18-B2: 本机 source 与参数校验先于门禁 ---------------------------------
+
+
+def test_local_error_source_is_local_client() -> None:
+    """R18-B2 ①②：本机执行的错误 source 必须是 local-client，data 执行位也改写。"""
+    from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
+
+    async def handler(task: TaskMessage, sink: object) -> ResultMessage:
+        return ResultMessage(
+            request_id=task.request_id,
+            task_id=task.task_id,
+            outcome=TaskOutcome.FAILED,
+            data={"executed_on": "edge", "authenticated": False},
+            error=ErrorObject(
+                code=ErrorCode.E_INVALID_PARAMS,
+                message="crip_call 参数非法：op 必填",
+                retryable=False,
+                source=ErrorSource.EDGE_AGENT,
+                request_id=task.request_id,
+            ),
+        )
+
+    tools = LjbTools(local_registry={"crip_call": handler})
+    result = asyncio.run(tools.ljb_call(action="crip_call", args={}))
+
+    assert result["error"]["source"] == "local-client"
+    assert result["data"]["executed_on"] == "client"
+    assert result["data"]["target_reason"] == "no_session"
+
+
+def test_edge_error_source_is_not_rewritten() -> None:
+    """R18-B2 ③：edge 转发回来的错误保持 edge-agent。"""
+
+    async def fake_call(
+        conn_id: str, action: str, args: dict[str, object], options: dict[str, object]
+    ) -> dict[str, object]:
+        return {
+            "request_id": "req-1",
+            "task_id": "task-1",
+            "outcome": "failed",
+            "data": None,
+            "error": {
+                "code": "E_INVALID_PARAMS",
+                "message": "edge 侧拒绝",
+                "retryable": False,
+                "source": "edge-agent",
+                "request_id": "req-1",
+            },
+        }
+
+    table = SessionTable()
+    table.open(conn_id="c-edge", device_id="dev-a", device_name="edge-01")
+    table.mark_ready("c-edge")
+    tools = LjbTools(sessions=table, executor=fake_call)
+
+    result = asyncio.run(tools.ljb_call(action="http_request", args={"method": "GET"}))
+
+    assert result["error"]["source"] == "edge-agent"
+
+
+def test_deadline_bounds_validated_before_session_gate() -> None:
+    """R18-B2 ④⑤⑥：无会话也先看到参数错误；合法上界仍走门禁。"""
+    tools = LjbTools()
+
+    negative = asyncio.run(
+        tools.ljb_call(action="exec", args={"command": "echo hi"}, deadline_ms=-1)
+    )
+    assert negative["error"]["code"] == "E_INVALID_PARAMS"
+    assert "deadline_ms" in negative["error"]["message"]
+
+    too_big = asyncio.run(
+        tools.ljb_call(action="exec", args={"command": "echo hi"}, deadline_ms=1_800_001)
+    )
+    assert too_big["error"]["code"] == "E_TTL_EXCEED"
+    assert "1800000" in too_big["error"]["message"]
+
+    upper = asyncio.run(
+        tools.ljb_call(action="exec", args={"command": "echo hi"}, deadline_ms=1_800_000)
+    )
+    assert upper["error"]["code"] == "E_TASK_NOT_STARTED"
+
+
+def test_serial_params_validated_before_session_gate() -> None:
+    """R18-B2 ⑦⑧：serial_exec 的空参数/缺 port 先回 E_INVALID_PARAMS，不抛 KeyError。"""
+    tools = LjbTools()
+
+    empty = asyncio.run(tools.ljb_call(action="serial_exec", args={}))
+    assert empty["error"]["code"] == "E_INVALID_PARAMS"
+    assert "serial_exec" in empty["error"]["message"]
+
+    missing_port = asyncio.run(
+        tools.ljb_call(action="serial_exec", args={"op": "exec", "target": "client"})
+    )
+    assert missing_port["error"]["code"] == "E_INVALID_PARAMS"
+    assert "port" in missing_port["error"]["message"]

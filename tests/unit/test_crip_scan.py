@@ -1020,3 +1020,26 @@ def test_menu_routes_deep_walk() -> None:
     paths = _detail_paths(result["routes_detail"])
     assert "/menu/l1" in paths
     assert "/menu/l2" in paths
+
+
+# --- R18-B3: 文案中文 + 登录取码兼容 data.errorCode ---------------------------
+
+
+def test_param_error_messages_are_chinese() -> None:
+    """R18-B3 ⑤：缺 base_url 的 message 必须是中文，不再回英文框架句。"""
+    with pytest.raises(ScanParamError) as excinfo:
+        parse_scan_params({})
+    message = str(excinfo.value)
+    assert "必填" in message
+    assert "must be a non-empty string" not in message
+    assert any("\u4e00" <= char <= "\u9fff" for char in message)
+
+
+def test_business_error_reads_nested_data_code() -> None:
+    """R18-B3 ⑥：登录失败码在 data.errorCode 时也必须识别。"""
+    from coglink.actions.crip_scan import _business_error
+
+    assert _business_error({"data": {"errorCode": 210020030}}) is True
+    assert _business_error({"data": {"errorCode": 0}}) is False
+    assert _business_error({"errorCode": 210014001}) is True
+    assert _business_error({"user_token": "userToken=TK"}) is False

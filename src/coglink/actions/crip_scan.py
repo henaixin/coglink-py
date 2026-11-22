@@ -119,16 +119,16 @@ def _maybe_json(data: bytes) -> object:
 def _require_text(params: dict[str, object], key: str) -> str:
     value = params.get(key)
     if not isinstance(value, str) or not value.strip():
-        raise ScanParamError(f"{key} is required and must be a non-empty string")
+        raise ScanParamError(f"{key} 必填且必须为非空字符串")
     return value
 
 
 def _require_credential(params: dict[str, object], key: str) -> str:
     value = params.get(key)
     if not isinstance(value, str) or not value.strip():
-        raise ScanParamError(f"{key} is required and must be a non-empty string")
+        raise ScanParamError(f"{key} 必填且必须为非空字符串")
     if "\x00" in value:
-        raise ScanParamError(f"{key} must not contain NUL bytes")
+        raise ScanParamError(f"{key} 不能包含 NUL 字符")
     return value
 
 
@@ -137,9 +137,9 @@ def _optional_positive_int(params: dict[str, object], key: str, default: int) ->
     if value is None:
         return default
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ScanParamError(f"{key} must be a positive integer")
+        raise ScanParamError(f"{key} 必须为正整数")
     if value <= 0:
-        raise ScanParamError(f"{key} must be a positive integer")
+        raise ScanParamError(f"{key} 必须为正整数")
     return value
 
 
@@ -148,11 +148,11 @@ def _parse_include(params: dict[str, object]) -> frozenset[str]:
     if value is None:
         return frozenset(_ALLOWED_INCLUDE)
     if isinstance(value, str) or not isinstance(value, Iterable):
-        raise ScanParamError("include must be an iterable of menu/routes/apis")
+        raise ScanParamError("include 必须是 menu/routes/apis 组成的可迭代对象")
     items = list(value)
     for item in items:
         if not isinstance(item, str) or item not in _ALLOWED_INCLUDE:
-            raise ScanParamError("include entries must be one of menu, routes, apis")
+            raise ScanParamError("include 的每一项只能是 menu、routes 或 apis")
     return frozenset(items)
 
 
@@ -161,7 +161,7 @@ def _parse_target(params: dict[str, object]) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or value not in _ALLOWED_TARGET:
-        raise ScanParamError("target must be either edge or client")
+        raise ScanParamError("target 只能是 edge 或 client")
     return value
 
 
@@ -170,16 +170,16 @@ def parse_scan_params(params: dict[str, object]) -> ScanParams:
     base_url = _require_text(params, "base_url")
     split = urlsplit(base_url)
     if split.scheme.lower() not in _ALLOWED_SCHEMES:
-        raise ScanParamError("base_url must use the http or https scheme")
+        raise ScanParamError("base_url 只允许 http/https")
     if not split.hostname:
-        raise ScanParamError("base_url must include a hostname")
+        raise ScanParamError("base_url 必须包含主机名")
 
     username = _require_credential(params, "username")
     password = _require_credential(params, "password")
 
     max_files = _optional_positive_int(params, "max_files", DEFAULT_MAX_FILES)
     if max_files > MAX_MAX_FILES:
-        raise ScanParamError(f"max_files must not exceed {MAX_MAX_FILES}")
+        raise ScanParamError(f"max_files 不能超过 {MAX_MAX_FILES}")
 
     timeout_ms = min(
         _optional_positive_int(params, "timeout_ms", _DEFAULT_TIMEOUT_MS),
@@ -610,11 +610,13 @@ def _user_token(payload: object) -> str | None:
 
 
 def _business_error(payload: object) -> bool:
-    """True when the login body carries a non-zero platform ``errorCode``."""
-    if not isinstance(payload, dict):
-        return False
-    code = payload.get("errorCode")
-    return isinstance(code, int) and not isinstance(code, bool) and code != 0
+    """True when the login body carries a non-zero platform ``errorCode``.
+
+    R18-B3：平台把码放在 ``data.errorCode``（实测 400 + 嵌套），只看顶层会让
+    X-02 退化成「缺少 user_token」，掩盖真实原因。
+    """
+    code = _body_error_code(payload)
+    return code not in (None, 0, "")
 
 
 def _result(

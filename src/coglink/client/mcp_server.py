@@ -37,7 +37,10 @@ from datetime import datetime
 from typing import Final
 
 from mcp.server import MCPServer
-from mcp.types import CallToolResult, TextContent
+from mcp.server.mcpserver.context import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult, InputRequiredResult, TextContent
+from pydantic import ValidationError
 
 from coglink.client.kb_tools import KbTools
 from coglink.client.local_exec import is_local, run_local
@@ -62,7 +65,7 @@ from coglink.common.ids import new_conn_id
 from coglink.common.log import get_logger
 from coglink.common.time import utc_now
 from coglink.edge.runner import ActionHandler, ActionRegistry
-from coglink.protocol.errors import ErrorCode
+from coglink.protocol.errors import ErrorCode, ErrorSource
 from coglink.protocol.tools import ToolName
 
 logger = get_logger(__name__)
@@ -85,12 +88,47 @@ MAX_DEVICE_LIMIT: Final = 100
 #: `ljb_devices` 的 `query` 长度上限（`11` §7.1）。
 MAX_QUERY_LENGTH: Final = 100
 
+#: R18-B2：`deadline_ms` 上限与 center 同契约（默认值即上限，`specs/R2-P2.md` 注 6）。
+MAX_DEADLINE_MS: Final = 1_800_000
+
 
 # --------------------------------------------------------------------- 错误对象
 
 
 def _invalid(message: str, hint: str | None = None) -> dict[str, object]:
     return tool_error(ErrorCode.E_INVALID_PARAMS, message, hint=hint)
+
+
+def _dispatch_param_error(
+    action: str, params: dict[str, object], deadline_ms: int | None
+) -> dict[str, object] | None:
+    """R18-B2：会话门禁之前先挡通用超时参数与 `serial_exec` 结构错误。
+
+    只做结构校验，不查串口白名单：白名单必须在目标机器判，否则「参数合法但
+    没有会话」会被误报成参数错。`deadline_ms` 超过上限沿用 center 的
+    `E_TTL_EXCEED`（`specs/R2-P2.md` 注 6），不改成 `E_INVALID_PARAMS`。
+    """
+    if deadline_ms is not None:
+        if isinstance(deadline_ms, bool) or not isinstance(deadline_ms, int):
+            return _invalid("deadline_ms 必须是整数")
+        if deadline_ms <= 0:
+            return _invalid(
+                f"deadline_ms 必须在 1..{MAX_DEADLINE_MS} 之间，收到 {deadline_ms}"
+            )
+        if deadline_ms > MAX_DEADLINE_MS:
+            return tool_error(
+                ErrorCode.E_TTL_EXCEED,
+                f"deadline_ms 超过上限 {MAX_DEADLINE_MS}，任务不下发",
+            )
+    if action == "serial_exec":
+        # 延迟导入：保持 client 导入期不拖进 actions 包。
+        from coglink.actions.serial_exec import SerialParamError, parse_serial_params
+
+        try:
+            parse_serial_params(params)
+        except SerialParamError as exc:
+            return _invalid(f"serial_exec 参数非法：{exc}")
+    return None
 
 
 _ENROLL_HINT = "设备已被中心移除，请重新 enroll"
@@ -545,6 +583,12 @@ class LjbTools:
                 hint="客户端不会自动切换到其他设备，请重新 ljb_connect",
             )
 
+        # R18-B2：参数校验前置于「缺会话」门禁（但保留上面 LOST/DEGRADED 的护栏语义）。
+        # 未连设备时先看到参数错误，而不是来回两趟（连上再被打回）。
+        bad_params = _dispatch_param_error(action, params, deadline_ms)
+        if bad_params is not None:
+            return bad_params
+
         if target == "edge":
             if session is None:
                 # T-02：会话缺失按会话类错误返回，避免被误读为「任务还没启动」。
@@ -659,13 +703,18 @@ class LjbTools:
         registry = self.local_registry if self.local_registry is not None else {}
         result = await run_local(action, params, registry=registry)
         if result.error is not None:
-            # 本机内核没执行（如未接线 / 未注册动作）：原样返回错误，不补执行位。
+            # R18-B2：本机执行就是 local-client，handler 里写死的 edge-agent 必须改写。
+            error = result.error.model_copy(update={"source": ErrorSource.LOCAL_CLIENT})
+            data = dict(result.data) if isinstance(result.data, dict) else result.data
+            if isinstance(data, dict):
+                data["executed_on"] = "client"
+                data["target_reason"] = target_reason
             return {
                 "request_id": request_id or result.request_id,
                 "task_id": result.task_id,
                 "outcome": result.outcome.value,
-                "data": result.data,
-                "error": result.error.to_wire(),
+                "data": data,
+                "error": error.to_wire(),
             }
         if session is not None:
             self.sessions.touch(session.conn_id)
@@ -777,13 +826,48 @@ def kb_result(name: str, payload: dict[str, object]) -> CallToolResult:
     return success_result(payload)
 
 
+def _ljb_call_validation_result(exc: ValidationError) -> CallToolResult:
+    """R18-B3：MCP schema 层校验失败也回统一错误对象，message 用中文。"""
+    errors = exc.errors()
+    fields = sorted(
+        {".".join(str(part) for part in error.get("loc", ())) for error in errors}
+    )
+    if fields == ["args"]:
+        received = errors[0].get("input")
+        message = f"ljb_call 参数非法：args 必须是对象，收到 {type(received).__name__}"
+    else:
+        message = f"ljb_call 参数非法：{'、'.join(fields) or '参数'} 类型不合法"
+    return failure_result(tool_error(ErrorCode.E_INVALID_PARAMS, message))
+
+
+class _MappedToolErrorServer(MCPServer[None]):
+    """R18-B3：在 dispatch 层拦截 `ljb_call` 的 schema 校验错误。
+
+    参数校验发生在工具 handler 之前，逐工具 try/catch 修不到；这里只映射
+    `ljb_call`，不改 17 个工具的 schema，也不改其他工具的错误路径。
+    """
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, object],
+        context: Context[None, object] | None = None,
+    ) -> CallToolResult | InputRequiredResult:
+        try:
+            return await super().call_tool(name, arguments, context)
+        except ToolError as exc:
+            if name == ToolName.LJB_CALL.value and isinstance(exc.__cause__, ValidationError):
+                return _ljb_call_validation_result(exc.__cause__)
+            raise
+
+
 def build_server(tools: LjbTools, kb_tools: KbTools, sync_tools: SyncTools) -> MCPServer[None]:
     """把 5 + 7 + 5 = 17 个工具挂到同一个 MCP server 上。
 
     三组共用 server，但**不共用连接**：`kb_*` 只读本地，`sync_*` 走 HTTP，
     `ljb_*` 走 WS。不注册任何占位工具。
     """
-    server: MCPServer[None] = MCPServer(
+    server: MCPServer[None] = _MappedToolErrorServer(
         name="coglink",
         instructions=(
             "CogLink 本地控制端。用 ljb_devices 看设备，ljb_connect 建会话，"

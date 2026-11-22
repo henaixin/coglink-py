@@ -1181,3 +1181,33 @@ async def test_ljb_connect_without_a_transport_fails_explicitly(
 
     assert result["error"]["code"] == ErrorCode.E_INTERNAL.value  # type: ignore[index]
     assert tools.sessions.all() == []
+
+
+# --- R18-B3: ljb_call 的 schema 校验错误也要统一对象 --------------------------
+
+
+@pytest.mark.parametrize("bad_args", [["echo", "hi"], "echo hi", 3])
+async def test_ljb_call_schema_error_returns_unified_object(
+    two_devices: list[dict[str, object]], kb_tools: KbTools, sync_tools: object, bad_args: object
+) -> None:
+    """R18-B3 ①②：args 类型错误不得回框架英文，必须是五字段统一错误对象。"""
+    from coglink.client.mcp_server import build_server
+
+    server = build_server(_tools(two_devices), kb_tools, sync_tools)  # type: ignore[arg-type]
+
+    result = await server.call_tool("ljb_call", {"action": "exec", "args": bad_args})
+
+    assert result.is_error is True
+    assert result.content and result.content[0].type == "text"
+    text = result.content[0].text
+    body = json.loads(text)
+    assert list(body) == ["error"]
+    error = body["error"]
+    assert not (REQUIRED_ERROR_FIELDS - set(error))
+    assert error["code"] == "E_INVALID_PARAMS"
+    assert error["retryable"] is False
+    assert error["source"] == "local-client"
+    assert error["request_id"].startswith("req-")
+    assert "validation error" not in text
+    assert "dict_type" not in text
+    assert any("\u4e00" <= char <= "\u9fff" for char in error["message"])

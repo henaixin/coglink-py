@@ -776,3 +776,13 @@ def test_real_pyserial_exposes_tools_list_ports() -> None:
     assert hasattr(module, "tools")
     assert hasattr(module.tools, "list_ports")
     assert callable(module.tools.list_ports.comports)
+
+
+async def test_exec_without_port_is_invalid_params_not_keyerror() -> None:
+    """R18-B2：`op=exec` 缺 port 必须回 E_INVALID_PARAMS，不能抛 KeyError 穿透 handler。"""
+    result = await _run({"op": "exec", "target": "client"}, FakeSerialModule())
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code is ErrorCode.E_INVALID_PARAMS
+    assert "port" in result.error.message

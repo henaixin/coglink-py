@@ -1,0 +1,418 @@
+{
+  "version": "1.3.3",
+  "summary": {
+    "total": 58,
+    "PASS": 53,
+    "FAIL": 0,
+    "BLOCKED": 4,
+    "SKIP": 1
+  },
+  "items": [
+    {
+      "id": "L-01",
+      "group": "L",
+      "name": "未知 action → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"未知 action：rm_rf\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A4119NF1ESCYGGHJMYT\", \"hint\": \"可用：crip_call、crip_scan、exec、http_request、serial_exec、ssh_exec、tcp_probe\"}}"
+    },
+    {
+      "id": "L-02",
+      "group": "L",
+      "name": "args 类型错误 → 统一错误对象（#4）",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"ljb_call 参数非法：args 必须是对象，收到 list\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A41MBD86ZTTT9EM2NA0\"}}"
+    },
+    {
+      "id": "L-03",
+      "group": "L",
+      "name": "未知 target → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"未知 target：bad\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A41DRWE02QC97G2CSV7\", \"hint\": \"可用：edge、client\"}}"
+    },
+    {
+      "id": "L-04",
+      "group": "L",
+      "name": "缺省 target 非 GET → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"缺省 target 时只允许 GET 请求，请显式指定 target\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A412GYXE9E2HYCYBJDX\"}}"
+    },
+    {
+      "id": "L-05",
+      "group": "L",
+      "name": "参数非法日志 ≥ warning（#6）",
+      "status": "PASS",
+      "actual": "level=30 {\"request_id\": \"req-01M81Y9A425VQK1YH85D8JMJ0K\", \"task_id\": \"task-01M81Y9A4270638QS1FXZHQH7D\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：base_url 必填，不能为空\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A425VQK1YH85D8JMJ0K\"}}"
+    },
+    {
+      "id": "L-06",
+      "group": "L",
+      "name": "不可达日志含 base_url/底层异常（#5）",
+      "status": "PASS",
+      "actual": "crip_call 不可达 task_id=task-01M81Y9A42JRQHJ5GF7QDVF4W1 base_url=http://127.0.0.1:1 error=ConnectError('connection refused')"
+    },
+    {
+      "id": "C-01",
+      "group": "C",
+      "name": "op 缺失 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A43VW1VAJM1PZWPPHFA\", \"task_id\": \"task-01M81Y9A430TP6F0Y2YNDGSAT0\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：op 必填\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A43VW1VAJM1PZWPPHFA\"}}"
+    },
+    {
+      "id": "C-02",
+      "group": "C",
+      "name": "op 非法 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A43VDXVSREQJNB2ARME\", \"task_id\": \"task-01M81Y9A434VRYPAF7B8PYA5FY\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：op 只允许 'login'/'call'/'threshold'/'batch'，收到 'nope'\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A43VDXVSREQJNB2ARME\"}}"
+    },
+    {
+      "id": "C-03",
+      "group": "C",
+      "name": "base_url 缺失 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A438A4AACS06Y23FE3S\", \"task_id\": \"task-01M81Y9A43A6X03Y8F32XXSQAG\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：base_url 必填\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A438A4AACS06Y23FE3S\"}}"
+    },
+    {
+      "id": "C-04",
+      "group": "C",
+      "name": "base_url scheme 非法 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A43H4E5V2NG7RTRDEVT\", \"task_id\": \"task-01M81Y9A43TPK7H35QTJQWB1WN\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：base_url 只允许 http/https，收到 scheme='ftp'\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A43H4E5V2NG7RTRDEVT\"}}"
+    },
+    {
+      "id": "C-05",
+      "group": "C",
+      "name": "username 缺失 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A43H0EHG7Z0KKPM0R6J\", \"task_id\": \"task-01M81Y9A43QWCEFT7GYDE3VERS\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：username 必填\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A43H0EHG7Z0KKPM0R6J\"}}"
+    },
+    {
+      "id": "C-06",
+      "group": "C",
+      "name": "password 缺失 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A43DXEERR78DNV1X8FY\", \"task_id\": \"task-01M81Y9A43SGVSWRFQYB396WMQ\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：password 必填\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A43DXEERR78DNV1X8FY\"}}"
+    },
+    {
+      "id": "C-07",
+      "group": "C",
+      "name": "op=call method 缺失 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A44ZCV5KD12NAPHAZVK\", \"task_id\": \"task-01M81Y9A44NYG1FXP73A7ZC7BP\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：method 必填\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A44ZCV5KD12NAPHAZVK\"}}"
+    },
+    {
+      "id": "C-08",
+      "group": "C",
+      "name": "method 非法 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"缺省 target 时只允许 GET 请求，请显式指定 target\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A44SM12VCP3QBQWCM4J\"}}"
+    },
+    {
+      "id": "C-09",
+      "group": "C",
+      "name": "path 缺失 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A44ZWZNX9SZSH9JX2F9\", \"task_id\": \"task-01M81Y9A44Y3ZMCHATW4KRV7QC\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：path 必填\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A44ZWZNX9SZSH9JX2F9\"}}"
+    },
+    {
+      "id": "C-10",
+      "group": "C",
+      "name": "body 非 dict → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A44HKP461W8A8F5M581\", \"task_id\": \"task-01M81Y9A447QH53N8Y54Y7PMFA\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：body 必须是 dict，收到 list\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A44HKP461W8A8F5M581\"}}"
+    },
+    {
+      "id": "C-11",
+      "group": "C",
+      "name": "写操作缺 target → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"缺省 target 时只允许 GET 请求，请显式指定 target\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A44HA50M8ERBZV1GBAQ\"}}"
+    },
+    {
+      "id": "C-12",
+      "group": "C",
+      "name": "R1 缺 confirmed → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A44K86ZXK6EWKKE43QA\", \"task_id\": \"task-01M81Y9A440F5FXZDHZD5TVXAE\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：R1 需要确认：写操作必须显式带 confirmed=true\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A44K86ZXK6EWKKE43QA\"}}"
+    },
+    {
+      "id": "C-13",
+      "group": "C",
+      "name": "confirm_token 用于 R1 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A44A5B13FFT98Q3GCTJ\", \"task_id\": \"task-01M81Y9A44V2KJS388P8RAXSNN\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：confirm_token 只允许用于 R2 二次确认；未验证字段需要 acknowledge_unverified=true\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A44A5B13FFT98Q3GCTJ\"}}"
+    },
+    {
+      "id": "C-17",
+      "group": "C",
+      "name": "threshold 缺 job_id → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A44QM4FMKCM426RD26E\", \"task_id\": \"task-01M81Y9A454DYTGXXJAS7629PY\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：op=threshold 的 job_id 必填且必须是非空字符串\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A44QM4FMKCM426RD26E\"}}"
+    },
+    {
+      "id": "C-18",
+      "group": "C",
+      "name": "threshold 缺 target → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A458E949AKXZD52PV7W\", \"task_id\": \"task-01M81Y9A45W5K8CDP0VPH0W2CQ\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：op=threshold 写操作必须显式 target（'edge' 或 'client'）\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A458E949AKXZD52PV7W\"}}"
+    },
+    {
+      "id": "C-19",
+      "group": "C",
+      "name": "threshold 缺 confirmed → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A45R198ARCT9TV1V277\", \"task_id\": \"task-01M81Y9A45EZT27SJDRSNAR594\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：R1 需要确认：写操作必须显式带 confirmed=true\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A45R198ARCT9TV1V277\"}}"
+    },
+    {
+      "id": "C-20",
+      "group": "C",
+      "name": "batch 缺 confirmed → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A45XM4C70CG4MTFTC3C\", \"task_id\": \"task-01M81Y9A45YWPCN9P984AC3BTV\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：op=batch 需要确认：必须显式带 confirmed=true\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A45XM4C70CG4MTFTC3C\"}}"
+    },
+    {
+      "id": "C-21",
+      "group": "C",
+      "name": "batch items 非数组 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A457BVZC891MK27258F\", \"task_id\": \"task-01M81Y9A450KJX5SHN2Y2MYKK5\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：op=batch 的 items 必须是数组\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A457BVZC891MK27258F\"}}"
+    },
+    {
+      "id": "C-22",
+      "group": "C",
+      "name": "batch item 含 target → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A45Y3W6R7MT2AS6H4FK\", \"task_id\": \"task-01M81Y9A453G9PVBCR5K5A9G6Y\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：批量第 1 条 item 不允许 target（整批同端执行）\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A45Y3W6R7MT2AS6H4FK\"}}"
+    },
+    {
+      "id": "C-14",
+      "group": "C",
+      "name": "错凭据 op=call → E_AUTH_UNAUTHORIZED（判据更新）",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A4MTAZ73JDCWSN71FFM\", \"task_id\": \"task-01M81Y9A4M3HC7FFHVEKZCEDS4\", \"outcome\": \"failed\", \"data\": {\"op\": \"call\", \"authenticated\": false, \"executed_on\": \"client\", \"target_reason\": \"no_session\"}, \"error\": {\"code\": \"E_AUTH_UNAUTHORIZED\", \"message\": \"crip_call 登录被拒绝（平台错误码 210020030：1,用户名或密码不正确。）\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A4MTAZ73JDCWSN71FFM\", \"details\": {\"status\": 400, \"error_code\": 210020030, \"error_msg\": \"1,用户名或密码不正确。\"}}}"
+    },
+    {
+      "id": "C-15",
+      "group": "C",
+      "name": "错凭据 op=login → failed/authenticated=false（#1）",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A5G9RMM067VPKY3V8VS\", \"task_id\": \"task-01M81Y9A5GWS2HJ8X2KAVKP0R6\", \"outcome\": \"failed\", \"data\": {\"op\": \"login\", \"authenticated\": false, \"executed_on\": \"client\", \"target_reason\": \"no_session\"}, \"error\": {\"code\": \"E_AUTH_UNAUTHORIZED\", \"message\": \"crip_call 登录被拒绝（平台错误码 210020030：1,用户名或密码不正确。）\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A5G9RMM067VPKY3V8VS\", \"details\": {\"status\": 400, \"error_code\": 210020030, \"error_msg\": \"1,用户名或密码不正确。\"}}}"
+    },
+    {
+      "id": "C-16",
+      "group": "C",
+      "name": "本机执行 source=local-client（#2）",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A60DEWK2ZVFA7BAJG22\", \"task_id\": \"task-01M81Y9A60DMF68QA32SQJGY4E\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_call 参数非法：op 必填\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A60DEWK2ZVFA7BAJG22\"}}"
+    },
+    {
+      "id": "A-01",
+      "group": "A",
+      "name": "deadline_ms=-1 先回 E_INVALID_PARAMS（#3）",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"deadline_ms 必须在 1..1800000 之间，收到 -1\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A60R1W0557WSCAN9MAV\"}}"
+    },
+    {
+      "id": "A-02",
+      "group": "A",
+      "name": "deadline_ms=1800001 先回 E_TTL_EXCEED（#3）",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_TTL_EXCEED\", \"message\": \"deadline_ms 超过上限 1800000，任务不下发\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A61934G0AH8VMVD45ZF\"}}"
+    },
+    {
+      "id": "A-03",
+      "group": "A",
+      "name": "deadline_ms=1800000 无会话仍 E_TASK_NOT_STARTED",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_TASK_NOT_STARTED\", \"message\": \"当前没有活跃会话，请先 ljb_connect\", \"retryable\": true, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A61NKNEBASP7TBCSHSB\"}}"
+    },
+    {
+      "id": "A-04",
+      "group": "A",
+      "name": "serial_exec 空参数先回 E_INVALID_PARAMS（#3）",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"serial_exec 参数非法：op 只允许 list 或 exec\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A61WE8E6XNXSFEB1KCN\"}}"
+    },
+    {
+      "id": "A-05",
+      "group": "A",
+      "name": "serial_exec 缺 port 不抛 KeyError（#3 边界）",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"serial_exec 参数非法：op=exec 时 port 必填\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A61PJWHRFCWKV7YZ6YK\"}}"
+    },
+    {
+      "id": "A-06",
+      "group": "A",
+      "name": "tcp_probe 无会话 → E_TASK_NOT_STARTED",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_TASK_NOT_STARTED\", \"message\": \"当前没有活跃会话，请先 ljb_connect\", \"retryable\": true, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A61BYWAQXVHCTXSA5CT\"}}"
+    },
+    {
+      "id": "A-07",
+      "group": "A",
+      "name": "exec 无会话 → E_TASK_NOT_STARTED",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_TASK_NOT_STARTED\", \"message\": \"当前没有活跃会话，请先 ljb_connect\", \"retryable\": true, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A611W4EQZ7NKVNW3Q7V\"}}"
+    },
+    {
+      "id": "A-08",
+      "group": "A",
+      "name": "http_request 无会话 → E_TASK_NOT_STARTED",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_TASK_NOT_STARTED\", \"message\": \"当前没有活跃会话，请先 ljb_connect\", \"retryable\": true, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A610B994YJX9J7VGPCP\"}}"
+    },
+    {
+      "id": "S-01",
+      "group": "S",
+      "name": "本机会话建立",
+      "status": "PASS",
+      "actual": "{\"ok\": true, \"conn_id\": \"conn-01M81Y9A61DA1929YVDR5EFSK5\", \"device_id\": \"local\", \"purpose\": \"local\", \"credential\": {\"source\": \"local\", \"persistent\": true}, \"env\": {\"os\": \"linux\", \"arch\": \"x86_64\", \"shell\": \"sh\", \"encoding\": \"utf-8\"}, \"warnings\": []}"
+    },
+    {
+      "id": "S-02",
+      "group": "S",
+      "name": "按 conn_id 查会话返回单条",
+      "status": "PASS",
+      "actual": "{\"active_conn_id\": \"conn-01M81Y9A61DA1929YVDR5EFSK5\", \"sessions\": [{\"conn_id\": \"conn-01M81Y9A61DA1929YVDR5EFSK5\", \"device_id\": \"local\", \"device_name\": \"本机\", \"purpose\": \"local\", \"state\": \"ready\", \"connected_at\": \"2026-11-22T15:34:06.785Z\", \"last_activity_at\": \"2026-11-22T15:34:06.785Z\"}], \"credential\": {\"source\": \"memory\", \"persistent\": false}, \"warnings\": [\"当前无系统安全存储，凭据仅保存在内存；客户端重启后需重新 ljb_connect\"]}"
+    },
+    {
+      "id": "S-03",
+      "group": "S",
+      "name": "session 暴露 active_conn_id",
+      "status": "PASS",
+      "actual": "{\"active_conn_id\": \"conn-01M81Y9A61DA1929YVDR5EFSK5\", \"sessions\": [{\"conn_id\": \"conn-01M81Y9A61DA1929YVDR5EFSK5\", \"device_id\": \"local\", \"device_name\": \"本机\", \"purpose\": \"local\", \"state\": \"ready\", \"connected_at\": \"2026-11-22T15:34:06.785Z\", \"last_activity_at\": \"2026-11-22T15:34:06.785Z\"}], \"credential\": {\"source\": \"memory\", \"persistent\": false}, \"warnings\": [\"当前无系统安全存储，凭据仅保存在内存；客户端重启后需重新 ljb_connect\"]}"
+    },
+    {
+      "id": "S-04",
+      "group": "S",
+      "name": "断开本机会话 closed=true",
+      "status": "PASS",
+      "actual": "{\"conn_id\": \"conn-01M81Y9A61DA1929YVDR5EFSK5\", \"closed\": true}"
+    },
+    {
+      "id": "S-05",
+      "group": "S",
+      "name": "断开后 sessions 为空",
+      "status": "PASS",
+      "actual": "{\"active_conn_id\": null, \"sessions\": [], \"credential\": {\"source\": \"memory\", \"persistent\": false}, \"warnings\": []}"
+    },
+    {
+      "id": "S-06",
+      "group": "S",
+      "name": "无会话断开幂等 closed=false",
+      "status": "PASS",
+      "actual": "{\"conn_id\": null, \"closed\": false}"
+    },
+    {
+      "id": "S-07",
+      "group": "S",
+      "name": "非本客户端 conn_id → E_SESSION_FOREIGN",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_SESSION_FOREIGN\", \"message\": \"会话 conn-unknown 不属于当前客户端\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A61HB0R4093C64EQCTY\"}}"
+    },
+    {
+      "id": "D-01",
+      "group": "D",
+      "name": "limit=0 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"limit 必须是正整数\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A61AH8DBHEZF84AKFCD\"}}"
+    },
+    {
+      "id": "D-02",
+      "group": "D",
+      "name": "limit=101 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"limit 最大 100，实际 101\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A61F8SD05SXRK73GZSC\"}}"
+    },
+    {
+      "id": "D-03",
+      "group": "D",
+      "name": "query 空串 → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"query 长度必须为 1~100\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A61QFAEJB8XG3PP83AN\"}}"
+    },
+    {
+      "id": "D-04",
+      "group": "D",
+      "name": "device_id 与 query 互斥",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"device_id 与 query 互斥，请只传一个\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A629KPREZMEEY3E1492\"}}"
+    },
+    {
+      "id": "D-05",
+      "group": "D",
+      "name": "limit=1 时 total=2/truncated=true",
+      "status": "PASS",
+      "actual": "{\"devices\": [{\"device_id\": \"dev-a\", \"name\": \"Alpha\", \"online\": true, \"os\": \"linux\", \"arch\": \"x86_64\", \"agent_version\": \"1.3.3\", \"last_seen\": null}], \"total\": 2, \"truncated\": true, \"fetched_at\": \"2026-11-22T15:34:06.699Z\", \"stale\": false}"
+    },
+    {
+      "id": "D-06",
+      "group": "D",
+      "name": "query 过滤命中 dev-a",
+      "status": "PASS",
+      "actual": "{\"devices\": [{\"device_id\": \"dev-a\", \"name\": \"Alpha\", \"online\": true, \"os\": \"linux\", \"arch\": \"x86_64\", \"agent_version\": \"1.3.3\", \"last_seen\": null}], \"total\": 1, \"truncated\": false, \"fetched_at\": \"2026-11-22T15:34:06.699Z\", \"stale\": false}"
+    },
+    {
+      "id": "D-07",
+      "group": "D",
+      "name": "单设备不存在 → E_DEVICE_NOT_FOUND",
+      "status": "PASS",
+      "actual": "{\"error\": {\"code\": \"E_DEVICE_NOT_FOUND\", \"message\": \"设备 nope 不存在\", \"retryable\": true, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A62KCCZ7QFC3CAJRPJ4\", \"hint\": \"用 ljb_devices 查看可用设备\"}}"
+    },
+    {
+      "id": "X-01",
+      "group": "X",
+      "name": "crip_scan 缺 base_url → E_INVALID_PARAMS",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A62RQNEKWVBD1XJEE08\", \"task_id\": \"task-01M81Y9A62DGP8NK3W3CTPN999\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_scan 参数非法：base_url 必填且必须为非空字符串\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A62RQNEKWVBD1XJEE08\"}}"
+    },
+    {
+      "id": "X-02",
+      "group": "X",
+      "name": "crip_scan 错凭据 → E_AUTH_UNAUTHORIZED（判据更新）",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A69RY0N35DJFGRFA6SX\", \"task_id\": \"task-01M81Y9A695RYWFRC0YFNQ03M5\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_AUTH_UNAUTHORIZED\", \"message\": \"crip_scan 登录被拒绝：登录被拒绝（errorCode 非 0）\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A69RY0N35DJFGRFA6SX\"}}"
+    },
+    {
+      "id": "X-03",
+      "group": "X",
+      "name": "crip_scan 文案中文（#7）",
+      "status": "PASS",
+      "actual": "{\"request_id\": \"req-01M81Y9A6W2MN1ZXY7GBYV92NJ\", \"task_id\": \"task-01M81Y9A6WQCPBBSQ9622HFHBG\", \"outcome\": \"failed\", \"data\": null, \"error\": {\"code\": \"E_INVALID_PARAMS\", \"message\": \"crip_scan 参数非法：base_url 必填且必须为非空字符串\", \"retryable\": false, \"source\": \"local-client\", \"request_id\": \"req-01M81Y9A6W2MN1ZXY7GBYV92NJ\"}}"
+    },
+    {
+      "id": "P-01",
+      "group": "P",
+      "name": "正常登录（缺设备密码+平台凭据）",
+      "status": "BLOCKED",
+      "actual": "缺设备密码 + 平台有效凭据"
+    },
+    {
+      "id": "P-02",
+      "group": "P",
+      "name": "带登录态转发（缺设备密码+平台凭据）",
+      "status": "BLOCKED",
+      "actual": "缺设备密码 + 平台有效凭据"
+    },
+    {
+      "id": "P-03",
+      "group": "P",
+      "name": "阈值写入真实生效（缺设备密码+平台凭据）",
+      "status": "BLOCKED",
+      "actual": "缺设备密码 + 平台有效凭据"
+    },
+    {
+      "id": "P-04",
+      "group": "P",
+      "name": "exec 等动作真实执行（缺设备密码+平台凭据）",
+      "status": "BLOCKED",
+      "actual": "缺设备密码 + 平台有效凭据"
+    },
+    {
+      "id": "Q-01",
+      "group": "Q",
+      "name": "真实账号试错（默认跳过）",
+      "status": "SKIP",
+      "actual": "真实账号试错需 --login-probe，默认关闭"
+    }
+  ]
+}

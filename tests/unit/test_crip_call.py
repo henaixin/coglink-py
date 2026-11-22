@@ -1204,3 +1204,158 @@ def test_r15_c06_readonly_post_whitelist() -> None:
     """C-06：只读 POST 查询判 R0；/callback/test 会真实发包，仍判 R1。"""
     assert crip_call.classify_risk("POST", "/cb/log/search") == "R0"
     assert crip_call.classify_risk("POST", "/urp/callback/test") == "R1"
+
+
+# --- R18-B1: 真实平台登录失败形状（400 + data.errorCode） -------------------
+
+
+def _nested_login_failure() -> object:
+    import httpx
+
+    return httpx.Response(
+        400,
+        json={"data": {"errorCode": 210020030, "errorMsg": "1,用户名或密码不正确。"}},
+    )
+
+
+def test_login_rejects_nested_business_error_400(monkeypatch) -> None:
+    """R18-B1 ①：真实平台是 400 + data.errorCode，必须判 failed/authenticated=false。"""
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    handler = _login_handler(public_key, _nested_login_failure())
+
+    result = _run_action(monkeypatch, _call_params(op="login"), handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.data is not None
+    assert result.data["authenticated"] is False
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+    assert result.error.details is not None
+    assert result.error.details["error_code"] == 210020030
+    assert result.error.details["status"] == 400
+    assert "210020030" in result.error.message
+    assert "用户名或密码不正确" in result.error.message
+
+
+def test_login_rejects_non_json_error_response(monkeypatch) -> None:
+    """R18-B1 ②：400 + 非 JSON（网关页）也要折成统一错误，不抛异常。"""
+    import httpx
+
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    handler = _login_handler(public_key, httpx.Response(400, text="<html>bad gateway</html>"))
+
+    result = _run_action(monkeypatch, _call_params(op="login"), handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+
+
+def test_login_rejects_nested_business_error_with_200(monkeypatch) -> None:
+    """R18-B1 ③：200 + data.errorCode 同样不是成功。"""
+    import httpx
+
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    handler = _login_handler(
+        public_key, httpx.Response(200, json={"data": {"errorCode": 210014001}})
+    )
+
+    result = _run_action(monkeypatch, _call_params(op="login"), handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+
+
+def test_login_rejects_missing_token_with_200(monkeypatch) -> None:
+    """R18-B1 ④：200 但无 user_token，op=login 不得返回成功。"""
+    import httpx
+
+    from coglink.protocol.errors import ErrorCode
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    handler = _login_handler(public_key, httpx.Response(200, json={"user_id": "u1"}))
+
+    result = _run_action(monkeypatch, _call_params(op="login"), handler)
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+
+
+def test_login_success_still_reports_authenticated(monkeypatch) -> None:
+    """R18-B1 ⑤（反向防回归）：有效凭据必须仍成功。"""
+    import httpx
+
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    handler = _login_handler(
+        public_key, httpx.Response(200, json={"user_token": "userToken=TK", "user_id": "u1"})
+    )
+
+    result = _run_action(monkeypatch, _call_params(op="login"), handler)
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data is not None
+    assert result.data["authenticated"] is True
+    assert result.error is None
+    assert "token" not in result.data
+    assert "user_token" not in result.data
+
+
+# --- R18-B3: 日志口径（不可达带 base_url/底层异常；错误路径不留 info） --------
+
+
+def test_unreachable_log_has_base_url_and_cause(monkeypatch, caplog) -> None:
+    """R18-B3 ③：不可达日志 warning，且含 base_url、主机端口、底层异常。"""
+    import logging
+
+    import httpx
+
+    caplog.set_level(logging.INFO, logger="coglink.actions.crip_call")
+    _, public_key = _new_keypair()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    result = _run_action(
+        monkeypatch, _call_params(op="login", base_url="http://127.0.0.1:1"), handler
+    )
+
+    assert result.error is not None
+    assert result.error.details == {"reachable": False}
+    records = [record for record in caplog.records if "不可达" in record.getMessage()]
+    assert records, "必须留下不可达日志"
+    assert records[0].levelno >= logging.WARNING
+    text = records[0].getMessage()
+    assert "base_url=http://127.0.0.1:1" in text
+    assert "127.0.0.1:1" in text
+    assert "ConnectError" in text
+
+
+def test_invalid_params_log_is_not_info(monkeypatch, caplog) -> None:
+    """R18-B3 ④：参数非法的日志级别不得是 info。"""
+    import logging
+
+    caplog.set_level(logging.INFO, logger="coglink.actions.crip_call")
+
+    def handler(request: object) -> object:
+        raise AssertionError("参数非法时不应发请求")
+
+    result = _run_action(monkeypatch, _call_params(op="login", base_url=""), handler)
+
+    assert result.error is not None
+    records = [record for record in caplog.records if "参数非法" in record.getMessage()]
+    assert records, "必须留下参数非法日志"
+    assert records[0].levelno >= logging.WARNING
