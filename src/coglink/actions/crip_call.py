@@ -1012,7 +1012,9 @@ async def _write_r2(
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
 
 
-_THRESHOLD_CONFIGS: Final[str] = "/vam/stream/job/combination/configs"
+#: 阈值**写入**端点。CAISA 4.0 起 `/configs` 只写库、引擎不读（实测返回 200 但参数不生效，
+#: 属"假成功"）；必须走 `caisa_v4` 版本。`fields` 仍要显式列出，否则字段被静默忽略。
+_THRESHOLD_CONFIGS: Final[str] = "/vam/stream/job/combination/caisa_v4/configs"
 
 
 def _find_combination(payload: object, algorithm_id: object) -> dict[str, object] | None:

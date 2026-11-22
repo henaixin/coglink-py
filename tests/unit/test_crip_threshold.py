@@ -14,7 +14,7 @@ from coglink.edge.runner import ProgressSink
 from coglink.protocol.errors import ErrorCode
 from coglink.protocol.ws import ProgressMessage, TaskMessage
 
-_CONFIGS = "/vam/stream/job/combination/configs"
+_CONFIGS = "/vam/stream/job/combination/caisa_v4/configs"
 
 _THRESHOLD: dict[str, Any] = {
     "type": "param",
