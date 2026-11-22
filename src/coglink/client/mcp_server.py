@@ -550,7 +550,9 @@ class LjbTools:
                 target_reason="explicit",
             )
         if target == "client":
-            return await self._local_call(session, action, params, target_reason="explicit")
+            return await self._local_call(
+                session, action, params, target_reason="explicit", request_id=request_id
+            )
         if (
             session is not None
             and not is_local(session.device_id)
@@ -572,7 +574,9 @@ class LjbTools:
         # E_TASK_NOT_STARTED，语义一致且不会假装执行成功。
         if session is None and action not in ("crip_call", "crip_scan"):
             return _session_error(missing)
-        return await self._local_call(session, action, params, target_reason="no_session")
+        return await self._local_call(
+            session, action, params, target_reason="no_session", request_id=request_id
+        )
 
     async def _edge_call(
         self,
@@ -624,6 +628,7 @@ class LjbTools:
         params: dict[str, object],
         *,
         target_reason: str,
+        request_id: str | None = None,
     ) -> dict[str, object]:
         """本机执行：结果帧转成与远端同形的字典，并改写执行位为 `client`。"""
         # 未接线（local_registry=None）时给空注册表而不是 None：run_local 会回
@@ -633,11 +638,11 @@ class LjbTools:
         if result.error is not None:
             # 本机内核没执行（如未接线 / 未注册动作）：原样返回错误，不补执行位。
             return {
-                "request_id": result.request_id,
+                "request_id": request_id or result.request_id,
                 "task_id": result.task_id,
                 "outcome": result.outcome.value,
                 "data": result.data,
-                "error": result.error,
+                "error": result.error.to_wire(),
             }
         if session is not None:
             self.sessions.touch(session.conn_id)
@@ -650,11 +655,10 @@ class LjbTools:
             if hint is not None:
                 data["hint"] = hint
         return {
-            "request_id": result.request_id,
+            "request_id": request_id or result.request_id,
             "task_id": result.task_id,
             "outcome": result.outcome.value,
             "data": data,
-            "error": result.error,
         }
 
     def with_executor(self, executor: CallExecutor) -> LjbTools:

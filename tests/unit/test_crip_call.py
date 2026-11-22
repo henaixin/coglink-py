@@ -1082,7 +1082,7 @@ def test_action_write_reports_no_readback(monkeypatch) -> None:
     assert result.outcome is TaskOutcome.SUCCEEDED
     data = result.data or {}
     assert data["verified"] is None
-    assert data["verify_reason"] == "no_readback"
+    assert data["verify_reason"] == "no_readback_semantics"
     assert data["before_source"] == "unavailable"
 
 

@@ -102,6 +102,10 @@ _ACTION_WRITE_MARKERS: Final[tuple[str, ...]] = ("/run", "/stop", "/start", "/te
 def _is_action_write(path: str) -> bool:
     return any(marker in path for marker in _ACTION_WRITE_MARKERS)
 
+
+# E-05：服务端会改写的字段，命中时不参与回读比对，避免产出假 False。
+_SERVER_OVERRIDE_FIELDS: Final[frozenset[str]] = frozenset({"push_alarm_video_clip"})
+
 # fields.md 里标注「待现场确认」的字段名（P11-031）。
 # C-05：写接口实测字段是复数 `camera_types`；同时保留单数避免漏保护。
 UNVERIFIED_FIELDS: Final[frozenset[str]] = frozenset(
@@ -123,6 +127,9 @@ _BODY_CODE_MAP: Final[dict[int, ErrorCode]] = {
     210014008: ErrorCode.E_NOT_FOUND,  # 接口路由不存在
     210014001: ErrorCode.E_INTERNAL,  # 服务器错误
     210050021: ErrorCode.E_INTERNAL,  # 手动分组为空
+    # R15：交叉验证报告补录。
+    210050004: ErrorCode.E_NOT_FOUND,  # 节点不存在
+    210014004: ErrorCode.E_INVALID_PARAMS,  # 参数错误
 }
 
 # C-04：已知码的中文说明；未知码在 _write_failure 里原样保留码值 + errorMsg。
@@ -131,6 +138,8 @@ _BODY_CODE_MESSAGES: Final[dict[int, str]] = {
     210014008: "接口路由不存在",
     210014001: "服务器错误",
     210050021: "手动分组为空",
+    210050004: "节点不存在",
+    210014004: "参数错误",
 }
 
 
@@ -668,6 +677,7 @@ async def _read_value(
     token: str,
     path: str,
     key: str | None = None,
+    wanted: object | None = None,
 ) -> tuple[object, str, dict[str, object]]:
     """GET before/after；成功时来源记为路径，取不到时记为 ``unavailable``。"""
     response, _ = await _request(
@@ -687,7 +697,8 @@ async def _read_value(
         return response.text, path, {"path": path}
     if key is None:
         return payload, path, {"path": path}
-    wanted = params.body.get(key)
+    if wanted is None:
+        wanted = params.body.get(key)
     if wanted is None:
         return None, "unavailable", {"path": path, "reason": "missing_key"}
     for row in _list_entries(payload):
@@ -696,13 +707,25 @@ async def _read_value(
     return None, "unavailable", {"path": path, "reason": "not_found"}
 
 
+def _server_overridden(body: dict[str, object], after: object) -> list[str]:
+    """E-05：列出被服务端改写、因而不参与比对的字段。"""
+    if not isinstance(after, dict):
+        return sorted(key for key in body if key in _SERVER_OVERRIDE_FIELDS)
+    return sorted(
+        key
+        for key in body
+        if key in _SERVER_OVERRIDE_FIELDS and after.get(key) != body[key]
+    )
+
+
 def _verify(after: object, body: dict[str, object], *, readable: bool = True) -> bool | None:
     """三态：True 回读一致 / False 回读不一致 / None 无回读语义。"""
     if not readable:
         return None
     if not body or not isinstance(after, dict):
         return False
-    return all(after.get(key) == value for key, value in body.items())
+    compared = {k: v for k, v in body.items() if k not in _SERVER_OVERRIDE_FIELDS}
+    return all(after.get(key) == value for key, value in compared.items())
 
 
 def _before_fields(
@@ -714,14 +737,95 @@ def _before_fields(
     return fields
 
 
-def _verify_fields(
-    after: object, body: dict[str, object], *, readable: bool
+def _primary_key(body: dict[str, object], payload: object, key: str | None) -> object | None:
+    """E-02：回读主键优先请求体，缺失回落响应体（顶层 / data / data.data）。"""
+    if key is None:
+        return None
+    wanted = body.get(key)
+    if wanted is not None:
+        return wanted
+    node: object = payload
+    for _ in range(3):
+        if not isinstance(node, dict):
+            return None
+        if key in node:
+            value: object = node[key]
+            return value
+        node = node.get("data")
+    return None
+
+
+async def _read_after(
+    client: httpx.AsyncClient,
+    params: CallParams,
+    token: str,
+    list_path: str,
+    key: str | None,
+    outcome: dict[str, object],
+) -> tuple[object, str, dict[str, object], object | None]:
+    """写后回读：动作型不读；未收录路径仍回读写路径供人工核对。"""
+    if _is_action_write(params.path or ""):
+        return None, "unavailable", {}, None
+    read_path = list_path or (params.path or "")
+    if not read_path:
+        return None, "unavailable", {}, None
+    if not list_path:
+        after, source, detail = await _read_value(client, params, token, read_path)
+        return after, source, detail, None
+    primary = _primary_key(params.body, _json_payload(outcome.get("body")), key)
+    if primary is None:
+        return None, "unavailable", {"path": list_path, "reason": "no_primary_key"}, None
+    after, source, detail = await _read_value(
+        client, params, token, list_path, key, wanted=primary
+    )
+    return after, source, detail, primary
+
+
+def _verify_verdict(
+    path: str | None,
+    list_path: str,
+    key: str | None,
+    primary: object | None,
+    after: object,
+    after_source: str,
+    after_detail: dict[str, object],
+    body: dict[str, object],
 ) -> dict[str, object]:
-    verified = _verify(after, body, readable=readable)
-    fields: dict[str, object] = {"verified": verified}
-    if verified is None:
-        fields["verify_reason"] = "no_readback"
-    return fields
+    """E-03：verified 保持三态，但 null 必须带可操作 reason。"""
+    if _is_action_write(path or ""):
+        return {"verified": None, "verify_reason": "no_readback_semantics"}
+    if not list_path:
+        fields: dict[str, object] = {
+            "verified": None,
+            "verify_reason": "no_readback_path",
+            "verify_hint": "该写路径未收录回读接口，必须人工核对写入结果",
+        }
+        overridden = _server_overridden(body, after)
+        if overridden:
+            fields["server_overridden"] = overridden
+        return fields
+    if key is not None and primary is None:
+        return {
+            "verified": None,
+            "verify_reason": "no_primary_key",
+            "verify_hint": "请求体与响应体都没有主键，请按名称/流地址二次确认",
+        }
+    if after_source == "unavailable":
+        reason = str(after_detail.get("reason", ""))
+        if reason == "not_found":
+            return {"verified": False}
+        if reason == "missing_key":
+            return {"verified": None, "verify_reason": "missing_key"}
+        return {
+            "verified": None,
+            "verify_reason": "unreachable",
+            "verify_detail": after_detail,
+        }
+    result: dict[str, object] = {"verified": _verify(after, body)}
+    overridden = _server_overridden(body, after)
+    if overridden:
+        result["server_overridden"] = overridden
+    return result
 
 
 # --- P10-03: action handler ------------------------------------------------
@@ -803,6 +907,16 @@ def _base_data(op: str) -> dict[str, object]:
     }
 
 
+def _unauthenticated_data(op: str) -> dict[str, object]:
+    """D-02：登录业务失败必须让调用方看到 authenticated=false。"""
+    return {
+        "op": op,
+        "authenticated": False,
+        "executed_on": "edge",
+        "target_reason": "explicit",
+    }
+
+
 def _result(
     task: TaskMessage,
     outcome: TaskOutcome,
@@ -859,8 +973,8 @@ async def _write_r1(
     if isinstance(status_value, int) and status_value >= 400:
         return _write_failure(task, params, token, outcome)
     await sink.report("reading-after", None)
-    after, after_source, _ = await _read_value(
-        client, params, token, list_path or (params.path or ""), key
+    after, after_source, after_detail, primary = await _read_after(
+        client, params, token, list_path, key, outcome
     )
 
     data = _call_data(params, outcome)
@@ -872,14 +986,15 @@ async def _write_r1(
         }
     )
     data.update(
-        _verify_fields(
+        _verify_verdict(
+            params.path,
+            list_path,
+            key,
+            primary,
             after,
+            after_source,
+            after_detail,
             params.body,
-            readable=(
-                bool(list_path)
-                and after_source != "unavailable"
-                and not _is_action_write(params.path or "")
-            ),
         )
     )
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
@@ -1117,8 +1232,8 @@ async def _write_r2(
     if isinstance(status_value, int) and status_value >= 400:
         return _write_failure(task, params, token, outcome)
     await sink.report("reading-after", None)
-    after, after_source, _ = await _read_value(
-        client, params, token, list_path or (params.path or ""), key
+    after, after_source, after_detail, primary = await _read_after(
+        client, params, token, list_path, key, outcome
     )
 
     confirm_token = params.confirm_token or ""
@@ -1137,14 +1252,15 @@ async def _write_r2(
         }
     )
     data.update(
-        _verify_fields(
+        _verify_verdict(
+            params.path,
+            list_path,
+            key,
+            primary,
             after,
+            after_source,
+            after_detail,
             params.body,
-            readable=(
-                bool(list_path)
-                and after_source != "unavailable"
-                and not _is_action_write(params.path or "")
-            ),
         )
     )
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
@@ -1316,12 +1432,16 @@ def _write_verdict(data: dict[str, object]) -> dict[str, object]:
     """R11 §1.3 + P13-007：摘要化透传 before/after/verified/unverified_fields。"""
     if "verified" not in data:
         return {}
-    return {
+    verdict: dict[str, object] = {
         "before": _summarize_value(data.get("before")),
         "after": _summarize_value(data.get("after")),
         "verified": data.get("verified"),
         "unverified_fields": data.get("unverified_fields", []),
     }
+    for key in ("verify_reason", "verify_hint", "server_overridden"):
+        if key in data:
+            verdict[key] = data[key]
+    return verdict
 
 
 def _batch_entry(
@@ -1779,6 +1899,7 @@ async def _flow_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
                 return _result(
                     task,
                     TaskOutcome.FAILED,
+                    data=_unauthenticated_data("flow"),
                     error=_unauthorized_error(
                         task.request_id, "crip_call 登录被拒绝（errorCode 非 0）"
                     ),
@@ -1878,6 +1999,7 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
                 return _result(
                     task,
                     TaskOutcome.FAILED,
+                    data=_unauthenticated_data(params.op),
                     error=_unauthorized_error(
                         task.request_id, "crip_call 登录被拒绝（errorCode 非 0）"
                     ),
