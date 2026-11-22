@@ -575,7 +575,7 @@ def test_r1_reads_before_and_after(monkeypatch) -> None:
     assert data["before"] == {"camera_id": "cam-1", "name": "old-name"}
     assert data["after"] == {"camera_id": "cam-1", "name": "cam-01"}
     assert data["verified"] is True
-    assert data["before_source"] == "api"
+    assert data["before_source"].startswith("/")  # C-03：成功读原值时记录路径
 
 
 def test_center_validation_allows_write_methods() -> None:
@@ -1032,3 +1032,119 @@ def test_r1_cannot_bypass_unverified_with_token(monkeypatch) -> None:
     assert result.error is not None
     assert result.error.code == ErrorCode.E_INVALID_PARAMS
     assert "未验证字段" in str(getattr(result.error, "message", "")) + repr(result.error.details)
+
+
+# --- P15 R15 C-02 / C-03 ---------------------------------------------------
+
+
+def _crip_login_handler(public_key: str, extra):
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/um/get_public_key"):
+            return httpx.Response(200, json={"public_key": public_key})
+        if path.endswith("/um/user/login"):
+            return httpx.Response(200, json={"user_token": "userToken=TK"})
+        return extra(request)
+
+    return handler
+
+
+def test_verify_three_states() -> None:
+    """C-02：_verify 三态；动作型路径判定为无回读语义。"""
+    from coglink.actions import crip_call
+
+    assert crip_call._verify(None, {"a": 1}, readable=False) is None
+    assert crip_call._verify({"a": 1}, {"a": 1}) is True
+    assert crip_call._verify({"a": 2}, {"a": 1}) is False
+    assert crip_call._is_action_write("/vam/stream/job/run")
+    assert crip_call._is_action_write("/vam/stream/job/stop")
+    assert not crip_call._is_action_write("/usm/camera/change")
+
+
+def test_action_write_reports_no_readback(monkeypatch) -> None:
+    """C-02：纯动作型写接口 -> verified=None + verify_reason=no_readback。"""
+    import httpx
+
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+
+    def extra(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    params = _write_params(
+        method="POST", path="/vam/stream/job/test", body={"job_id": "j1"}, confirmed=True
+    )
+    result = _run_action(monkeypatch, params, _crip_login_handler(public_key, extra))
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    data = result.data or {}
+    assert data["verified"] is None
+    assert data["verify_reason"] == "no_readback"
+    assert data["before_source"] == "unavailable"
+
+
+def test_readable_write_mismatch_is_false(monkeypatch) -> None:
+    """C-03/C-02：可回读接口回读不一致 -> verified=False，before_source 记路径。"""
+    import httpx
+
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+    reads = iter(
+        [
+            [{"camera_id": "cam-1", "name": "old"}],
+            [{"camera_id": "cam-1", "name": "different"}],
+        ]
+    )
+
+    def extra(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/usm/camera/list":
+            return httpx.Response(200, json=next(reads))
+        return httpx.Response(200, json={"ok": True})
+
+    params = _write_params(
+        method="PUT",
+        path="/usm/camera/change",
+        body={"camera_id": "cam-1", "name": "new"},
+        confirmed=True,
+    )
+    result = _run_action(monkeypatch, params, _crip_login_handler(public_key, extra))
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    data = result.data or {}
+    assert data["before_source"] == "/usm/camera/list"
+    assert data["verified"] is False
+    assert "verify_reason" not in data
+
+
+def test_before_unavailable_marks_source(monkeypatch) -> None:
+    """C-03：原值读不到 -> before_source=unavailable 且带路径与原因。"""
+    import httpx
+
+    from coglink.protocol.ws import TaskOutcome
+
+    _, public_key = _new_keypair()
+
+    def extra(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/usm/camera/list":
+            return httpx.Response(500, json={"errorCode": 500})
+        return httpx.Response(200, json={"ok": True})
+
+    params = _write_params(
+        method="PUT",
+        path="/usm/camera/change",
+        body={"camera_id": "cam-1", "name": "new"},
+        confirmed=True,
+    )
+    result = _run_action(monkeypatch, params, _crip_login_handler(public_key, extra))
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    data = result.data or {}
+    assert data["before_source"] == "unavailable"
+    detail = data["before_source_detail"]
+    assert detail["path"] == "/usm/camera/list"
+    assert detail["reason"] == "http_500"
+    assert data["verified"] is None

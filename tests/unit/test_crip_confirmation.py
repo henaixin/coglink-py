@@ -165,7 +165,7 @@ def test_r2_executes_with_valid_token(monkeypatch) -> None:
     assert data["before"] == {"algorithm_uuid": "alg-1", "version": "1.0"}
     assert data["after"] == {"algorithm_uuid": "alg-1", "version": "2.0"}
     assert data["verified"] is True
-    assert data["before_source"] == "api"
+    assert data["before_source"] == "/am/algorithm/installed/list"
     assert [method for method, _ in seen] == ["GET", "PUT", "GET"]
     conf = data["confirmation"]
     assert set(conf) == {"token_sha256_prefix", "issued_at", "used_at"}
@@ -276,7 +276,7 @@ def test_token_binds_params_only(monkeypatch) -> None:
 
     assert result.outcome is TaskOutcome.SUCCEEDED
     assert result.data is not None
-    assert result.data["before_source"] == "api"
+    assert result.data["before_source"] == "/am/algorithm/installed/list"
     assert [method for method, _ in seen].count("PUT") == 1
 
 
@@ -416,10 +416,10 @@ def test_before_from_api(monkeypatch) -> None:
 
     assert result.outcome is TaskOutcome.SUCCEEDED
     assert result.data is not None
-    assert result.data["before_source"] == "api"
+    assert result.data["before_source"] == "/usm/camera/list"
     assert result.data["before"] == {"camera_id": "cam-1", "name": "old-name"}
     assert [method for method, _ in seen] == ["GET", "PUT", "GET"]
-    assert seen[0][1] == "/usm/camera"
+    assert seen[0][1] == "/usm/camera/list"
     assert seen[0][0] == "GET"
 
 

@@ -68,13 +68,21 @@ _R2_MARKERS: Final[tuple[str, ...]] = (
 _RISK_ORDER: Final[dict[str, int]] = {"R0": 0, "R1": 1, "R2": 2}
 # fields.md 第一节：写入接口 → (列表接口, 主键字段)；未收录的写路径不读原值。
 _WRITE_LIST_PATHS: Final[dict[str, tuple[str, str]]] = {
-    "/usm/camera/add": ("/usm/camera", "camera_id"),
-    "/usm/camera/change": ("/usm/camera", "camera_id"),
-    "/usm/camera/deletes": ("/usm/camera", "camera_id"),
-    "/vam/stream/job/run": ("/vam/stream/job/allocations/list", "job_id"),
-    "/vam/stream/jobs": ("/vam/stream/job/allocations/list", "job_id"),
+    # C-03：改用实测可用列表接口（旧路径多数返回 500）。
+    "/usm/camera/add": ("/usm/camera/list", "camera_id"),
+    "/usm/camera/change": ("/usm/camera/list", "camera_id"),
+    "/usm/camera/deletes": ("/usm/camera/list", "camera_id"),
+    "/vam/stream/job/run": ("/vam/stream/jobs", "job_id"),
+    "/vam/stream/jobs": ("/vam/stream/jobs", "job_id"),
     "/am/algorithm/publish/action": ("/am/algorithm/installed/list", "algorithm_uuid"),
 }
+
+# C-02：纯动作型写接口没有回读语义（run/stop/start/test 等），不判定验证结果。
+_ACTION_WRITE_MARKERS: Final[tuple[str, ...]] = ("/run", "/stop", "/start", "/test")
+
+
+def _is_action_write(path: str) -> bool:
+    return any(marker in path for marker in _ACTION_WRITE_MARKERS)
 
 # fields.md 里标注「待现场确认」的字段名（P11-031）。
 UNVERIFIED_FIELDS: Final[frozenset[str]] = frozenset({"camera_type", "confidence"})
@@ -624,8 +632,8 @@ async def _read_value(
     token: str,
     path: str,
     key: str | None = None,
-) -> tuple[object, str]:
-    """GET before/after; for list paths, return the row matching the body key."""
+) -> tuple[object, str, dict[str, object]]:
+    """GET before/after；成功时来源记为路径，取不到时记为 ``unavailable``。"""
     response, _ = await _request(
         client,
         params.base_url,
@@ -635,27 +643,48 @@ async def _read_value(
         query=params.query or None,
     )
     if response.status_code >= 400:
-        return None, ""
+        return None, "unavailable", {"path": path, "reason": f"http_{response.status_code}"}
     try:
         payload: object = response.json()
     except ValueError:
-        return response.text, "api"
+        return response.text, path, {"path": path}
     if key is None:
-        return payload, "api"
+        return payload, path, {"path": path}
     wanted = params.body.get(key)
     if wanted is None:
-        return None, "api"
+        return None, "unavailable", {"path": path, "reason": "missing_key"}
     for row in _list_entries(payload):
         if row.get(key) == wanted:
-            return row, "api"
-    return None, "api"
+            return row, path, {"path": path}
+    return None, "unavailable", {"path": path, "reason": "not_found"}
 
 
-def _verify(after: object, body: dict[str, object]) -> bool:
-    """True when every written field shows up with the same value on read-back."""
+def _verify(after: object, body: dict[str, object], *, readable: bool = True) -> bool | None:
+    """三态：True 回读一致 / False 回读不一致 / None 无回读语义。"""
+    if not readable:
+        return None
     if not body or not isinstance(after, dict):
         return False
     return all(after.get(key) == value for key, value in body.items())
+
+
+def _before_fields(
+    before: object, source: str, detail: dict[str, object] | None
+) -> dict[str, object]:
+    fields: dict[str, object] = {"before": before, "before_source": source}
+    if source == "unavailable" and detail is not None:
+        fields["before_source_detail"] = detail
+    return fields
+
+
+def _verify_fields(
+    after: object, body: dict[str, object], *, readable: bool
+) -> dict[str, object]:
+    verified = _verify(after, body, readable=readable)
+    fields: dict[str, object] = {"verified": verified}
+    if verified is None:
+        fields["verify_reason"] = "no_readback"
+    return fields
 
 
 # --- P10-03: action handler ------------------------------------------------
@@ -779,27 +808,42 @@ async def _write_r1(
     list_path, key = _read_target(params.path or "")
     if list_path:
         await sink.report("reading-before", None)
-        before, before_source = await _read_value(client, params, token, list_path, key)
+        before, before_source, before_detail = await _read_value(
+            client, params, token, list_path, key
+        )
     else:
         # 无列表接口：不读原值，采用调用方提供的 before（P11-034）。
-        before, before_source = _before_value(params, (None, ""))
+        before, before_source, before_detail = _before_value(
+            params, (None, "unavailable", {"path": params.path, "reason": "no_reader"})
+        )
     await sink.report("writing", None)
     outcome = await call_api(client, params, token)
     status_value = outcome["status"]
     if isinstance(status_value, int) and status_value >= 400:
         return _write_failure(task, params, token, outcome)
     await sink.report("reading-after", None)
-    after, _ = await _read_value(client, params, token, list_path or (params.path or ""), key)
+    after, after_source, _ = await _read_value(
+        client, params, token, list_path or (params.path or ""), key
+    )
 
     data = _call_data(params, outcome)
+    data.update(_before_fields(before, before_source, before_detail))
     data.update(
         {
-            "before": before,
             "after": after,
-            "verified": _verify(after, params.body),
-            "before_source": before_source,
             "unverified_fields": _unverified_fields(params),
         }
+    )
+    data.update(
+        _verify_fields(
+            after,
+            params.body,
+            readable=(
+                bool(list_path)
+                and after_source != "unavailable"
+                and not _is_action_write(params.path or "")
+            ),
+        )
     )
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
 
@@ -928,11 +972,13 @@ def _impact(params: CallParams) -> list[str]:
     return items
 
 
-def _before_value(params: CallParams, read: tuple[object, str]) -> tuple[object, str]:
-    before, source = read
-    if source == "" and params.before is not None:
-        return params.before, "user"
-    return before, source
+def _before_value(
+    params: CallParams, read: tuple[object, str, dict[str, object]]
+) -> tuple[object, str, dict[str, object]]:
+    before, source, detail = read
+    if source == "unavailable" and params.before is not None:
+        return params.before, "user", {"path": detail.get("path")}
+    return before, source, detail
 
 
 async def _write_r2_plan(
@@ -945,11 +991,16 @@ async def _write_r2_plan(
     """T1：读 before 后返回 plan + 自包含 token，绝不发出写请求。"""
     list_path, key = _read_target(params.path or "")
     before: object = None
-    before_source = ""
+    before_source = "unavailable"
+    before_detail: dict[str, object] = {"path": params.path, "reason": "no_reader"}
     if list_path:
         await sink.report("reading-before", None)
-        before, before_source = await _read_value(client, params, token, list_path, key)
-    before, _ = _before_value(params, (before, before_source))
+        before, before_source, before_detail = await _read_value(
+            client, params, token, list_path, key
+        )
+    before, _before_source, _before_detail = _before_value(
+        params, (before, before_source, before_detail)
+    )
     confirm_token = confirmation.issue(_params_core(params))
     data = _base_data(params.op)
     data.update(
@@ -979,28 +1030,33 @@ async def _write_r2(
     """T2：重读 before → 写 → 回读，并回传 confirmation。"""
     list_path, key = _read_target(params.path or "")
     before: object = None
-    before_source = ""
+    before_source = "unavailable"
+    before_detail: dict[str, object] = {"path": params.path, "reason": "no_reader"}
     if list_path:
         await sink.report("reading-before", None)
-        before, before_source = await _read_value(client, params, token, list_path, key)
-    before, before_source = _before_value(params, (before, before_source))
+        before, before_source, before_detail = await _read_value(
+            client, params, token, list_path, key
+        )
+    before, before_source, before_detail = _before_value(
+        params, (before, before_source, before_detail)
+    )
     await sink.report("writing", None)
     outcome = await call_api(client, params, token)
     status_value = outcome["status"]
     if isinstance(status_value, int) and status_value >= 400:
         return _write_failure(task, params, token, outcome)
     await sink.report("reading-after", None)
-    after, _ = await _read_value(client, params, token, list_path or (params.path or ""), key)
+    after, after_source, _ = await _read_value(
+        client, params, token, list_path or (params.path or ""), key
+    )
 
     confirm_token = params.confirm_token or ""
     issued_at = confirmation.issued_at_ms(confirm_token) or _now_ms()
     data = _call_data(params, outcome)
+    data.update(_before_fields(before, before_source, before_detail))
     data.update(
         {
-            "before": before,
             "after": after,
-            "verified": _verify(after, params.body),
-            "before_source": before_source,
             "confirmation": {
                 "token_sha256_prefix": hashlib.sha256(confirm_token.encode()).hexdigest()[:8],
                 "issued_at": _rfc3339(issued_at),
@@ -1008,6 +1064,17 @@ async def _write_r2(
             },
             "unverified_fields": _unverified_fields(params),
         }
+    )
+    data.update(
+        _verify_fields(
+            after,
+            params.body,
+            readable=(
+                bool(list_path)
+                and after_source != "unavailable"
+                and not _is_action_write(params.path or "")
+            ),
+        )
     )
     return _result(task, TaskOutcome.SUCCEEDED, data=data)
 

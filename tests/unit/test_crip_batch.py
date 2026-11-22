@@ -306,9 +306,9 @@ def test_acknowledge_is_per_item(monkeypatch) -> None:
     assert result.outcome.value == "succeeded", result
     assert result.data["items"][0]["unverified_fields"] == ["confidence"]
     assert seen == [
-        ("GET", "/usm/camera"),
+        ("GET", "/usm/camera/list"),
         ("PUT", "/usm/camera/change"),
-        ("GET", "/usm/camera"),
+        ("GET", "/usm/camera/list"),
     ]
 
 
