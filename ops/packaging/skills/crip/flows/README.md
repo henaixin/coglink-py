@@ -12,7 +12,7 @@
 | `camera-add` | 新增点位 + 回读列表（配置前置段） | R2 | 分组 id、stream_url 已查重 | 仅新点位；接着跑 `camera-job-configure` |
 | `camera-job-configure` | 建任务 → 绑算法 → 回读（配置段，点位已存在） | R2 | 已拿到 camera_id、引擎有空槽 | 接着跑 `job-enable` |
 | `job-enable` | 启动任务 + 回读（启用段） | R2 | 已 check 且 `is_ready=true`，allocations 已抄出 | 跑在 `camera-job-configure` 之后 |
-| `threshold-adjust` | 读阈值 → 写 `caisa_v4` → 回读 | R2 | 已按日志聚合算出新 `threshold_v4`，已留回滚值 | 日志读取在 Agent 侧只读完成 |
+| `threshold-adjust` | 读阈值 → 写 `caisa_v4` → 回读 | R2 | 已拿到 combination_id、已按日志聚合算出新 `threshold_v4`、已留回滚值 | 日志读取在 Agent 侧只读完成 |
 | `_template` | 骨架，不进索引 | — | — | 复制后改名 |
 
 > `camera-job-configure` 的 `${step1.data.job_id}` 以 `{data:{job_id}}` 回包为准；

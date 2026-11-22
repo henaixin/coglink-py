@@ -73,7 +73,9 @@
 1. 读 `GET /vam/stream/job/combination/configs?job_id=&page_size=200`
    → 定位目标 `algorithm_id`，解析 `threshold_v4`（二次编码 JSON 字符串）。
 2. 写 `POST /vam/stream/job/combination/**caisa_v4**/configs`
-   body 必带 `fields: ["threshold_v4"]`，不列就静默忽略。
+   body 必带 `fields: ["threshold_v4"]`，不列就静默忽略；**定位用复数**
+   `algorithm_ids: [id]` + `combination_ids: [uuid]`。传单数 `algorithm_id` 实测被忽略：
+   200 但把该 job 下所有组合写成同一份阈值（2026-11-23 B 实测，已恢复）。
 3. 平台回读：同①，确认值已变。
 4. **引擎回读（必做）**：`exec` 宿主机 `curl -s http://127.0.0.1:8123/api/getStatus`，
    看 `g_pushToInferenceTotal` / `g_InferenceFinishTotal` 是否随之变化；
@@ -214,7 +216,7 @@
 ### 7.3 写入与验证
 
 1. `GET /vam/stream/job/combination/configs?job_id=&page_size=200` 读当前值并留回滚值。
-2. `flows/threshold-adjust.json`：`algorithm_id` + 新 `threshold_v4` 字符串。
+2. `flows/threshold-adjust.json`：`algorithm_id` + `combination_id` + 新 `threshold_v4` 字符串（写回按组合精确定位）。
 3. 回读同一接口，确认值变且其他键未丢。
 4. **引擎二次验证**：`GET /vam/workflows/nodes/analysis_service_metrics` 看输出 fps，或
    `exec` 宿主机 `curl -s http://127.0.0.1:8123/api/getStatus` 看 `g_pushToInferenceTotal` /

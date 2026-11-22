@@ -134,11 +134,14 @@
 | 用途 | 方法与路径 | 关键参数 | 实测 |
 |---|---|---|---|
 | 读 | `GET /vam/stream/job/combination/configs` | `job_id`、`page_size=200` | B 2026-11-22 ✅ |
-| 写（CAISA 4.0 唯一生效） | `POST /vam/stream/job/combination/caisa_v4/configs` | **`fields: ["threshold_v4"]` 必须显式** | B 2026-11-22 ✅ |
+| 写（CAISA 4.0 唯一生效） | `POST /vam/stream/job/combination/caisa_v4/configs` | **`fields: ["threshold_v4"]` 必须显式**；用 `algorithm_ids:[…]` + `combination_ids:[…]` 定位 | B 2026-11-22 ✅；**`algorithm_id` 单数会被静默忽略（200 但写全部组合）** |
 | 写（只写库） | `POST /vam/stream/job/combination/configs` | — | B 2026-11-22 ⚠️ 200 但引擎不认 |
 
 - `threshold_v4` 在读取结果里是**二次编码的 JSON 字符串**，改前先解析、改后按原编码写回。
 - 不列 `fields` → 字段被**静默忽略**（200、无报错、值不变）。
+- **写的定位键是复数**：`algorithm_ids: [id]` / `combination_ids: [uuid]`。传单数 `algorithm_id`
+  在 3.15.5 实测被忽略：接口 200，但把该 job 下**所有**组合写成同一份 threshold_v4
+  （2026-11-23 B 实测，已恢复）。
 - `/configs` 的 200 + 回读一致是**假成功**：读和写打同一端点，回读只是刚写进库的值。
 - 一次写回作用于该算法下**全部摄像头组合**，写前确认 `algorithm_id`。
 - `try_only_decode_idr: true` 会让 inFps 掉到 0.4；改 `false` 时必须把它列进 `fields`。

@@ -157,17 +157,20 @@ Agent 读取模板 → 用本次数据替换 `${params.x}` → 把 `steps` 内�
   "title": "按报警标注调整阈值",
   "description": "读当前阈值 → 写 v4 阈值 → 回读；不改任务结构。",
   "risk": "R2",
-  "preconditions": ["已确认目标 job_id 与 algorithm_id", "已确认误报/正报字段"],
+  "preconditions": ["已确认目标 job_id / algorithm_id / combination_id", "已确认误报/正报字段"],
   "params": {
     "job_id": {"type": "string", "required": true, "description": "目标流任务 id"},
     "algorithm_id": {"type": "integer", "required": true},
+    "combination_id": {"type": "string", "required": true},
     "threshold_v4": {"type": "string", "required": true, "description": "已确认的新阈值 JSON"}
   },
   "steps": [
     {"method": "GET", "path": "/vam/stream/job/combination/configs",
      "query": {"job_id": "${params.job_id}", "page_size": "200"}},
     {"method": "POST", "path": "/vam/stream/job/combination/caisa_v4/configs",
-     "body": {"job_id": "${params.job_id}", "algorithm_id": "${params.algorithm_id}",
+     "body": {"job_id": "${params.job_id}",
+              "algorithm_ids": ["${params.algorithm_id}"],
+              "combination_ids": ["${params.combination_id}"],
               "fields": ["threshold_v4"], "threshold_v4": "${params.threshold_v4}"}},
     {"method": "GET", "path": "/vam/stream/job/combination/configs",
      "query": {"job_id": "${params.job_id}", "page_size": "200"}}

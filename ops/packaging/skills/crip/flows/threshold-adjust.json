@@ -2,17 +2,19 @@
   "schema": "coglink.crip.flow/v1",
   "name": "threshold-adjust",
   "title": "按正报/误报调整阈值（写入段）",
-  "description": "读当前 threshold_v4 → 写 caisa_v4 → 回读。日志读取与聚合在 Agent 侧只读完成，本 flow 只执行确定的写入链。",
+  "description": "读当前 threshold_v4 → 写 caisa_v4 → 回读。按 combination_id + algorithm_ids 精确写一个组合；日志读取与聚合在 Agent 侧只读完成。",
   "risk": "R2",
   "preconditions": [
     "已按 /cb/log/search 读取并聚合正报（degree=1）与误报（degree=2），样本量达标",
     "已按确定性规则算出新 threshold_v4，并保留 JSON 里其他字段",
-    "已确认 algorithm_id；一次写回作用于该算法下全部摄像头组合",
-    "已读当前值，准备好回滚值"
+    "已读配置并拿到目标 combination_id 与 algorithm_id",
+    "已读当前值，准备好回滚值",
+    "写回只作用于本组合；不要用 algorithm_id 单数（会被忽略并写全部组合）"
   ],
   "params": {
     "job_id": {"type": "string", "required": true, "description": "目标流任务 id"},
     "algorithm_id": {"type": "integer", "required": true, "description": "目标算法 id（确认表表头数字）"},
+    "combination_id": {"type": "string", "required": true, "description": "目标组合 uuid（从 configs 读）"},
     "threshold_v4": {
       "type": "string",
       "required": true,
@@ -30,7 +32,8 @@
       "path": "/vam/stream/job/combination/caisa_v4/configs",
       "body": {
         "job_id": "${params.job_id}",
-        "algorithm_id": "${params.algorithm_id}",
+        "algorithm_ids": ["${params.algorithm_id}"],
+        "combination_ids": ["${params.combination_id}"],
         "fields": ["threshold_v4"],
         "threshold_v4": "${params.threshold_v4}"
       }
