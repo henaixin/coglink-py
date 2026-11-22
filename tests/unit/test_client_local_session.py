@@ -489,7 +489,7 @@ def test_default_local_fallback_works_without_registry() -> None:
     )
 
     assert result["outcome"] == "failed"
-    assert "E_TASK_NOT_STARTED" in str(result["error"].code)
+    assert "E_TASK_NOT_STARTED" in str(result["error"]["code"])
     assert result["data"] is None
     assert edge_calls == []
 

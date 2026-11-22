@@ -24,6 +24,8 @@
 | 删除 | `DELETE /usm/camera/deletes` | `camera_ids`：**UUID 字符串数组** | A 2026-11-22 ✅（R2） |
 | 修改 | `PUT /usm/camera/change` | — | A 2026-11-22 ❌ **500，本版本不可用** |
 
+> 前缀说明：`/usm/camera/list` 与 `/usm/v1/camera/list` 两种前缀实测均可用，以现场为准；本文示例用无 `/v1` 形式。
+
 要点：
 
 - `group_ids` 必须是**整数分组 id**（来自 `GET /usm/camera/group` 的 `id`）。

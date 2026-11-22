@@ -93,6 +93,19 @@ def _invalid(message: str, hint: str | None = None) -> dict[str, object]:
     return tool_error(ErrorCode.E_INVALID_PARAMS, message, hint=hint)
 
 
+_ENROLL_HINT = "设备已被中心移除，请重新 enroll"
+
+
+def _advise_enroll(payload: dict[str, object]) -> dict[str, object]:
+    """center purge 后边缘仍自述已注册：只给可执行提示，不删本地 device.json。"""
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return payload
+    if str(error.get("code")) != ErrorCode.E_DEVICE_NOT_FOUND.value:
+        return payload
+    return {**payload, "error": {**error, "next_action": "run_enroll", "hint": _ENROLL_HINT}}
+
+
 def _session_error(exc: SessionError | None) -> dict[str, object]:
     """把 `SessionError` 的码名映射回 `ErrorCode`。码名对不上就是内部 bug，直接暴露。
 
@@ -534,7 +547,15 @@ class LjbTools:
 
         if target == "edge":
             if session is None:
-                return _session_error(missing)
+                # T-02：会话缺失按会话类错误返回，避免被误读为「任务还没启动」。
+                # 其它会话类错误（如 E_SESSION_SERVER_GONE）仍原样透传。
+                if missing is not None and missing.code_name != "E_TASK_NOT_STARTED":
+                    return _session_error(missing)
+                return tool_error(
+                    ErrorCode.E_SESSION_EXPIRED,
+                    "当前没有活跃会话，请先 ljb_connect",
+                    hint="请先 ljb_connect 建立会话",
+                )
             if is_local(session.device_id) or session.state is not SessionState.READY:
                 return _session_error(
                     SessionError("E_SESSION_EXPIRED", "当前没有可用的远端会话，请先 ljb_connect")
@@ -619,6 +640,8 @@ class LjbTools:
             else:
                 data["target_reason"] = target_reason
             payload = {**payload, "data": data}
+        else:
+            payload = _advise_enroll(payload)
         return payload
 
     async def _local_call(

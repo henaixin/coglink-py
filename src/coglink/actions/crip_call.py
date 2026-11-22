@@ -539,6 +539,70 @@ class CripHttpError(RuntimeError):
 _PUBLIC_KEY_PATH: Final[str] = "/um/get_public_key"
 _LOGIN_PATH: Final[str] = "/um/user/login"
 
+_LOGIN_TTL_DEFAULT: Final[float] = 600.0
+
+# (base_url, username) → (login payload, monotonic 到期时刻)。仅进程内共享，不落盘。
+_login_cache: dict[tuple[str, str], tuple[dict[str, object], float]] = {}
+
+
+def _login_cache_key(params: CallParams) -> tuple[str, str]:
+    return (params.base_url.rstrip("/"), params.username)
+
+
+def _login_ttl(payload: dict[str, object]) -> float:
+    """平台返回的过期信息优先，缺失时用 10 分钟兜底。"""
+    for key in ("expires_in", "expire_in", "expiresIn", "token_expire"):
+        value = payload.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            if value > 1_000_000_000:  # 绝对时间戳（秒）而非秒数
+                return max(0.0, float(value) - time.time())
+            return float(value)
+    return _LOGIN_TTL_DEFAULT
+
+
+def _login_cache_get(params: CallParams) -> dict[str, object] | None:
+    key = _login_cache_key(params)
+    entry = _login_cache.get(key)
+    if entry is None:
+        return None
+    payload, expires_at = entry
+    if time.monotonic() >= expires_at:
+        _login_cache.pop(key, None)
+        return None
+    return payload
+
+
+def _login_cache_put(params: CallParams, payload: dict[str, object]) -> None:
+    _login_cache[_login_cache_key(params)] = (payload, time.monotonic() + _login_ttl(payload))
+
+
+def _login_cache_drop(params: CallParams) -> None:
+    _login_cache.pop(_login_cache_key(params), None)
+
+
+def _store_login_response(params: CallParams, response: httpx.Response) -> None:
+    if response.status_code != 200:
+        return
+    try:
+        payload = response.json()
+    except ValueError:
+        return
+    if isinstance(payload, dict) and not _business_error(payload) and _user_token(payload):
+        _login_cache_put(params, payload)
+
+
+async def _login_cached(
+    client: httpx.AsyncClient, params: CallParams, user_agent: str, *, force: bool = False
+) -> httpx.Response:
+    """登录响应：进程内命中则复用过，缺失/过期时只重新登录一次。"""
+    if not force:
+        cached = _login_cache_get(params)
+        if cached is not None:
+            return httpx.Response(200, json=cached)
+    response = await _login_exchange(client, params, user_agent)
+    _store_login_response(params, response)
+    return response
+
 _log = logging.getLogger(__name__)
 
 
@@ -1887,7 +1951,7 @@ async def _flow_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
     )
     try:
         async with build_client(fp.timeout_ms) as client:
-            response = await _login_exchange(client, base, _USER_AGENT)
+            response = await _login_cached(client, base, _USER_AGENT)
             if response.status_code == 401:
                 return _result(
                     task,
@@ -1986,7 +2050,7 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
 
     try:
         async with build_client(params.timeout_ms) as client:
-            response = await _login_exchange(client, params, _USER_AGENT)
+            response = await _login_cached(client, params, _USER_AGENT, force=params.op == "login")
             if response.status_code == 401:
                 return _result(
                     task,
@@ -2034,6 +2098,14 @@ async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessa
 
             # 平台 5xx 带业务 errorCode 也算正常回包（P10-012 ①）：原样回报状态码。
             outcome = await call_api(client, params, token)
+            if outcome["status"] == 401:
+                # 缓存的令牌被平台提前判过期：丢弃后只重新登录一次。
+                _login_cache_drop(params)
+                retried = await _login_exchange(client, params, _USER_AGENT)
+                _store_login_response(params, retried)
+                retry_token = _user_token(retried.json()) if retried.status_code == 200 else None
+                if retry_token is not None:
+                    outcome = await call_api(client, params, retry_token)
             return _result(task, TaskOutcome.SUCCEEDED, data=_call_data(params, outcome))
     except asyncio.CancelledError:
         raise
