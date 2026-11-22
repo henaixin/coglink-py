@@ -1361,12 +1361,396 @@ async def _batch(
     )
 
 
+# --- R15 C-09: op="flow" 多步确认执行 --------------------------------------
+
+_FLOW_MAX_STEPS: Final[int] = 8
+_FLOW_ROLLBACK_HINT: Final[str] = (
+    "flow 失败即停、不自动回滚：已完成的步骤需人工复核，必要时手动清理"
+    "（例如删除已创建的任务）"
+)
+# 步骤 body 里的动态字段：``${stepN.data.some.key}``，N 从 1 开始（与 human 可读一致）。
+_FLOW_PLACEHOLDER: Final[re.Pattern[str]] = re.compile(
+    r"\$\{step(\d+)((?:\.[A-Za-z0-9_-]+)*)\}"
+)
+_FLOW_CONFIRM_REQUIRED: Final[str] = "flow 需要确认：确认 plan 后携带 confirm_token 重试"
+
+
+class _PlaceholderError(ValueError):
+    """步骤 body 里的占位符无法用前序步骤的响应解析。"""
+
+
+@dataclass(frozen=True, slots=True)
+class FlowStep:
+    """一条已校验的链式步骤；``index`` 从 0 开始，仅供结果定位。"""
+
+    index: int
+    method: str
+    path: str
+    body: dict[str, object]
+    query: dict[str, str]
+    risk: str
+
+
+@dataclass(frozen=True, slots=True)
+class FlowParams:
+    """已校验的 ``op="flow"`` 参数。"""
+
+    base_url: str
+    username: str
+    password: str
+    steps: tuple[FlowStep, ...]
+    timeout_ms: int
+    confirmed: bool
+    confirm_token: str | None
+
+
+def _flow_steps(raw: object) -> tuple[FlowStep, ...]:
+    if not isinstance(raw, list) or not raw:
+        raise ParamError("op=flow 的 steps 必须是非空数组")
+    if len(raw) > _FLOW_MAX_STEPS:
+        raise ParamError(f"op=flow 的 steps 最多 {_FLOW_MAX_STEPS} 步，收到 {len(raw)} 步")
+    steps: list[FlowStep] = []
+    for index, entry in enumerate(raw):
+        number = index + 1
+        if not isinstance(entry, dict):
+            raise ParamError(f"op=flow 的第 {number} 步必须是对象")
+        # 复用单条 call 的校验，错误信息补上步骤号。
+        try:
+            method = _method(entry)
+            path = _path(entry)
+            body = _body(entry)
+            query = _query(entry)
+            risk = _risk(entry, method, path)
+        except ParamError as exc:
+            raise ParamError(f"op=flow 的第 {number} 步：{exc}") from exc
+        steps.append(
+            FlowStep(
+                index=index,
+                method=method,
+                path=path,
+                body=body,
+                query=query,
+                risk=risk,
+            )
+        )
+    return tuple(steps)
+
+
+def _parse_flow(params: dict[str, object]) -> FlowParams:
+    return FlowParams(
+        base_url=_base_url(params),
+        username=_credential(params, "username"),
+        password=_credential(params, "password"),
+        steps=_flow_steps(params.get("steps")),
+        timeout_ms=_timeout_ms(params),
+        confirmed=_confirmed(params),
+        confirm_token=_confirm_token(params),
+    )
+
+
+def _flow_core(fp: FlowParams) -> dict[str, object]:
+    """整链结构哈希：顺序或任一步的 method/path/body/query 变化都会换掉 token。"""
+    return {
+        "op": "flow",
+        "base_url": fp.base_url,
+        "steps": [
+            {"method": s.method, "path": s.path, "body": s.body, "query": s.query}
+            for s in fp.steps
+        ],
+    }
+
+
+def _flow_risk(fp: FlowParams) -> str:
+    """链中任何一步是 R1/R2，整链按 R2 处理。"""
+    return "R0" if all(step.risk == "R0" for step in fp.steps) else "R2"
+
+
+def _placeholder_value(
+    placeholder: str, source: int, keys: list[str], responses: dict[int, object]
+) -> str:
+    if source not in responses:
+        raise _PlaceholderError(
+            f"占位符 {placeholder} 无法解析：第 {source} 步没有响应数据"
+        )
+    node: object = responses[source]
+    for key in keys:
+        if not isinstance(node, dict) or key not in node:
+            missing = ".".join(keys) or "根节点"
+            raise _PlaceholderError(
+                f"占位符 {placeholder} 无法解析：第 {source} 步响应中缺少 {missing}"
+            )
+        node = node[key]
+    if isinstance(node, (dict, list)):
+        return json.dumps(node, ensure_ascii=False)
+    return str(node)
+
+
+def _resolve_body(value: object, responses: dict[int, object]) -> object:
+    """把 body 中的 ``${stepN.path}`` 用第 N 步的响应 data 展开。"""
+    if isinstance(value, str):
+
+        def _replace(match: re.Match[str]) -> str:
+            keys = [part for part in match.group(2).split(".") if part]
+            return _placeholder_value(match.group(0), int(match.group(1)), keys, responses)
+
+        return _FLOW_PLACEHOLDER.sub(_replace, value)
+    if isinstance(value, dict):
+        return {str(key): _resolve_body(item, responses) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_resolve_body(item, responses) for item in value]
+    return value
+
+
+def _flow_failure(
+    task: TaskMessage,
+    step: FlowStep,
+    completed: list[dict[str, object]],
+    executed: list[dict[str, object]],
+    code: ErrorCode,
+    reason: str,
+) -> ResultMessage:
+    """fail-fast：只回报已完成的步骤、失败步骤与人工回滚提示，不回滚。"""
+    return _result(
+        task,
+        TaskOutcome.FAILED,
+        error=_task_failed_error(
+            task.request_id,
+            f"flow 第 {step.index + 1} 步失败（{reason}），后续步骤未执行",
+            details={
+                "succeeded": False,
+                "completed_steps": completed,
+                "failed_step": {
+                    "index": step.index,
+                    "method": step.method,
+                    "path": step.path,
+                    "code": code.value,
+                    "message": reason,
+                },
+                "executed_steps": executed,
+                "rollback_hint": _FLOW_ROLLBACK_HINT,
+            },
+            code=code,
+        ),
+    )
+
+
+def _flow_plan(fp: FlowParams, task: TaskMessage) -> ResultMessage:
+    """第一阶段：不发业务请求，只回 plan（逐 step 影响面）与整链 token。
+
+    形状与 R2 单条 T1 一致（``data.plan`` + ``data.confirm_token``）：token 不能放进
+    ``error.details``，出口脱敏会按 ``_token`` 后缀把它整体掩码掉。
+    """
+    steps: list[dict[str, object]] = []
+    for step in fp.steps:
+        impact = [f"将执行 {step.method} {step.path}"]
+        if step.body:
+            impact.append(f"将写入 {len(step.body)} 个字段：{', '.join(sorted(step.body))}")
+        steps.append(
+            {
+                "index": step.index,
+                "method": step.method,
+                "path": step.path,
+                "risk": step.risk,
+                "impact": impact,
+            }
+        )
+    # 与 R2 单条 T1 同形：plan 与 token 只在成功结果的 data 里。
+    data: dict[str, object] = {
+        "op": "flow",
+        "confirmation_required": True,
+        "risk_level": "R2",
+        "hint": _FLOW_CONFIRM_REQUIRED,
+        "plan": {
+            "step_count": len(steps),
+            "impact": [f"共 {len(steps)} 步，按顺序执行，任一步失败即停"],
+            "steps": steps,
+        },
+        "confirm_token": confirmation.issue(_flow_core(fp)),
+        "rollback_hint": _FLOW_ROLLBACK_HINT,
+    }
+    return _result(task, TaskOutcome.SUCCEEDED, data=data)
+
+
+async def _flow_execute(
+    client: httpx.AsyncClient,
+    fp: FlowParams,
+    token: str,
+    task: TaskMessage,
+    sink: ProgressSink,
+    risk: str,
+) -> ResultMessage:
+    """严格顺序执行；占位符解析失败或任一步失败即停。"""
+    responses: dict[int, object] = {}
+    completed: list[dict[str, object]] = []
+    executed: list[dict[str, object]] = []
+    secrets = (fp.password, token, f"Bearer {token}")
+    for step in fp.steps:
+        try:
+            body = _resolve_body(step.body, responses)
+        except _PlaceholderError as exc:
+            return _flow_failure(
+                task, step, completed, executed, ErrorCode.E_INVALID_PARAMS, str(exc)
+            )
+        assert isinstance(body, dict)
+        # 审计用：实际下发的参数，去掉 token/password 等敏感键。
+        executed.append(
+            _scrub_details(
+                {
+                    "index": step.index,
+                    "method": step.method,
+                    "path": step.path,
+                    "query": step.query,
+                    "body": body,
+                },
+                secrets,
+            )
+        )
+        await sink.report("flow-reading" if step.method == "GET" else "flow-writing", None)
+        call_params = CallParams(
+            op="flow",
+            base_url=fp.base_url,
+            username=fp.username,
+            password=fp.password,
+            method=step.method,
+            path=step.path,
+            query=step.query,
+            body=body,
+            risk=step.risk,
+        )
+        outcome = await call_api(client, call_params, token)
+        payload = _json_payload(outcome.get("body"))
+        # 占位符按 1 基步骤号索引，与 ``${stepN...}`` 对齐。
+        responses[step.index + 1] = payload
+        status = outcome["status"]
+        if isinstance(status, int) and status >= 400:
+            raw_code = _body_error_code(payload)
+            code = (
+                ErrorCode.E_INTERNAL
+                if raw_code is None
+                else _BODY_CODE_MAP.get(raw_code, ErrorCode.E_INTERNAL)
+            )
+            return _flow_failure(task, step, completed, executed, code, f"HTTP {status}")
+        completed.append(
+            {
+                "index": step.index,
+                "method": step.method,
+                "path": step.path,
+                "status_code": status,
+            }
+        )
+
+    data = _base_data("flow")
+    data.update(
+        {
+            "risk_level": risk,
+            "succeeded": True,
+            "completed_steps": completed,
+            "executed_steps": executed,
+        }
+    )
+    return _result(task, TaskOutcome.SUCCEEDED, data=data)
+
+
+async def _flow_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
+    """`op="flow"`：两阶段确认 + 顺序执行（不新增错误码，复用现有码表）。"""
+    raw = task.params if isinstance(task.params, dict) else {}
+    try:
+        fp = _parse_flow(raw)
+    except ParamError as exc:
+        _log.info("crip_call flow 参数非法 task_id=%s detail=%s", task.task_id, exc)
+        return _result(
+            task,
+            TaskOutcome.FAILED,
+            error=_invalid_params_error(task.request_id, str(exc)),
+        )
+
+    risk = _flow_risk(fp)
+    if risk == "R2":
+        if fp.confirm_token is None:
+            return _flow_plan(fp, task)
+        if not fp.confirmed:
+            return _result(
+                task,
+                TaskOutcome.FAILED,
+                error=_invalid_params_error(
+                    task.request_id, "flow 需要确认：必须显式带 confirmed=true"
+                ),
+            )
+        reason = confirmation.verify(fp.confirm_token, _flow_core(fp))
+        if reason is not None:
+            return _result(
+                task,
+                TaskOutcome.FAILED,
+                error=_invalid_params_error(
+                    task.request_id, _CONFIRM_FAILURE.get(reason, "确认无效")
+                ),
+            )
+
+    await sink.report("logging-in", None)
+    base = CallParams(
+        op="flow",
+        base_url=fp.base_url,
+        username=fp.username,
+        password=fp.password,
+        timeout_ms=fp.timeout_ms,
+    )
+    try:
+        async with build_client(fp.timeout_ms) as client:
+            response = await _login_exchange(client, base, _USER_AGENT)
+            if response.status_code == 401:
+                return _result(
+                    task,
+                    TaskOutcome.FAILED,
+                    error=_unauthorized_error(task.request_id, "crip_call 登录被拒绝（HTTP 401）"),
+                )
+            payload = response.json()
+            if response.status_code == 200 and _business_error(payload):
+                return _result(
+                    task,
+                    TaskOutcome.FAILED,
+                    error=_unauthorized_error(
+                        task.request_id, "crip_call 登录被拒绝（errorCode 非 0）"
+                    ),
+                )
+            token = _user_token(payload)
+            if token is None:
+                return _result(
+                    task,
+                    TaskOutcome.FAILED,
+                    error=_unauthorized_error(task.request_id, "crip_call 登录响应缺少 user_token"),
+                )
+            return await _flow_execute(client, fp, token, task, sink, risk)
+    except asyncio.CancelledError:
+        raise
+    except CripHttpError as exc:
+        if exc.kind == "timeout":
+            return _result(
+                task,
+                TaskOutcome.FAILED,
+                error=_task_failed_error(
+                    task.request_id,
+                    "crip_call flow 请求超时",
+                    details={"timed_out": True},
+                    code=ErrorCode.E_TASK_UNKNOWN if risk == "R2" else ErrorCode.E_TASK_FAILED,
+                ),
+            )
+        return _result(
+            task,
+            TaskOutcome.FAILED,
+            error=_task_failed_error(
+                task.request_id, "crip_call 无法连接平台", details={"reachable": False}
+            ),
+        )
+
+
 async def crip_call_action(task: TaskMessage, sink: ProgressSink) -> ResultMessage:
     """`crip_call` 的 handler：登录后按 op 取 token 或转发一次业务请求。"""
     if isinstance(task.params, dict) and task.params.get("op") == "upload":
         from coglink.actions import crip_upload
 
         return await crip_upload.upload_action(task, sink)
+    if isinstance(task.params, dict) and task.params.get("op") == "flow":
+        return await _flow_action(task, sink)
     try:
         params = parse_params(task.params)
     except ParamError as exc:
