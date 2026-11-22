@@ -1,120 +1,112 @@
-# CRIP 平台操作 playbook（v1.1.0 · M2）
+# CRIP 操作 playbook
 
-> 配套：`references/fields.md`（接口与字段）、`SKILL.md`（三档确认清单）。
-> **本文件不放"一键完成"的写法**：每个场景都写清"先读什么 → 写什么 → 怎么回读"，由 Agent 分步执行。
+> 路径与字段一律查 `fields.md`，本文只写**顺序与判读**。
+> 档位：R1 带 `confirmed=true`；R2 先 `plan` → 念 `impact` → 用户确认 → `confirm_token`。
 
----
+## 场景一：配摄像头
 
-## 通用约定
+### 新增（R1）
 
-| 档位 | 判定 | 你必须做的事 |
-|---|---|---|
-| R0 | GET | 直接读 |
-| R1 | 可逆写 | 一次调用里带 `confirmed=true`；结果里的 `before`/`verified` **要念给用户** |
-| R2 | 不可逆 | 先调一次拿 `plan`（含 `impact`）→ **把影响面念给用户** → 用户确认后带 `confirm_token` 再调一次 |
+1. 读分组 `GET /usm/camera/group` → 取**整数** `id`。
+2. 读列表 `GET /usm/camera/list?current=1&page_size=200` → 按 `stream_url` 查重。
+   已存在就停，别硬加（409 `210032010` 只能先删再建）。
+3. 写 `POST /usm/camera/add`，`group_ids` 用整数 id；`camera_types` 别写成 `camera_type`。
+4. 回读列表确认 `camera_id`（UUID）与分组落位。落"未分组"通常是 `group_ids` 传错了键名。
 
-三条铁律：
+### 删除（R2）
 
-1. **R2 不允许替用户确认**：必须把 `plan.impact` 与 `before` 呈现出来，等用户明确说"确认"。
-2. **`verified=false` 必须如实转述**：写成功但回读不符时，action 不回滚，你要告诉用户"写请求已发出，但回读值与预期不一致"。
-3. **`待现场确认` 的字段不允许盲写**：要么先读一次看清结构，要么显式带 `acknowledge_unverified=true` 并告知用户这是未验证字段。
+取 plan → 确认 `camera_ids` 是 **UUID 字符串** → 执行 → 回读列表确认消失。
 
----
+### 修改
 
-## 场景一：配置摄像头（R1，可逆）
-
-```
-① 读现状        GET  /usm/camera            （列表，看清字段名）
-                GET  /usm/camera/group      （分组 ID）
-② 写            POST /usm/camera/add         (R1)
-                或 PUT /usm/camera/change    (R1)
-                带 confirmed=true
-③ 回读          GET  /usm/camera            （核对新条目）
-```
-
-- 字段名以 ① 的返回体为准；`fields.md` 里标"待现场确认"的字段不要编。
-- 删除摄像头走 `DELETE /usm/camera/deletes`，是 **R2**，必须两阶段。
+**本版本没有可用的修改接口**（`PUT /usm/camera/change` 500）。
+要改只能 R2 删除 + 重新新增；执行前必须告诉用户"这是删了重建，`camera_id` 会变"。
 
 ---
 
-## 场景二：建任务 / 启停任务（R2）
+## 场景二：建流任务并启用（R2，四步，每步回读）
 
-```
-建（图片任务）
-① 读            GET  /vam/image/analyze/jobs
-② plan          POST /vam/image/analyze/jobs/addAndRun   （不带 token → 返回 plan）
-③ 念影响面      把 plan.impact + plan.body 给用户看，等确认
-④ 执行          POST 同上 + confirm_token
-⑤ 回读          GET  /vam/image/analyze/jobs
-```
+整链是 **建 → 绑 → check → run**，不是图片任务接口。
 
-```
-启停（流任务）
-启动：POST /vam/stream/job/run      → R2（命中 `/job/run`）
-停止/删除：DELETE /vam/stream/jobs  → R2（DELETE）
-```
+| 步 | 动作 | 档 | 回读什么 |
+|---|---|---|---|
+| ① | `GET /vam/stream/jobs?current=1&page_size=50` | R0 | 现有任务命名与字段，避免重名 |
+| ② | `POST /vam/stream/jobs` | R2 | 新 `job_id`；枚举必须是字符串 |
+| ③ | `POST /vam/stream/job/combinations` | R1 | `add_combinations` 是否落在该 job 上 |
+| ④ | `GET /vam/stream/job/check/{job_id}` | R0 | `is_ready=true`，并记下 `combination_id` / `engine_name` / `machine_id` / `node_name` |
+| ⑤ | `POST /vam/stream/job/run` | R2 | 必须带 `demo_allocations: []`；`video_allocations` 抄第④步返回 |
+| ⑥ | `GET /vam/stream/jobs` | R0 | `state=run` |
 
-- 任务与摄像头、算法的关联字段见 `fields.md` 第四节（当前为"待现场确认"）。
-- **不要**在一条调用里既建任务又启动；两步分开，各自回读。
+停止：`POST /vam/stream/job/stop/{job_id}`，job_id 走 path，body 留空。
 
----
+失败判读（**先分环境、再分参数**）：
 
-## 场景三：安装算法包（R2，见 `op=upload`）
+- 500 且 `/vam/node/engines` 为空 / `nodes_with_engines.engines=[]` → **环境无引擎**，
+  不是参数问题。换机器或让现场起引擎，别反复改 body。
+- 400 提示 `demo_allocations` 类型不符 → 补 `[]`。
+- 500 且枚举传了整数/空串 → 改字符串枚举。
+- 405 → 路由不存在（如 `/{id}` 的 PUT），换集合级接口。
+- `is_ready=false` → 不要强行 run，先看 check 里的缺失项。
 
-```
-① 分片+合并     op=upload 的 T1（自动执行 ①②）
-② 拿 plan       T1 返回 {plan, confirm_token}
-                  plan 含：method/path/body（save 的请求形状）、
-                          merge_result（name/version/arch/publish_uuid/bytes/chunks/md5/skipped/merge_status）、
-                          before（当前已装版本）、impact
-③ 念给用户      "将把 <name> <version> 装到 <arch>；当前已装 <before.version>"
-④ 执行          T2：带 confirm_token + 原样回传 merge_result
-⑤ 回读          T2 内部执行 ④ 回读已装清单；verified=false 时如实报告
-```
-
-- **T2 必须原样回传 `merge_result`**（token 绑了它的 hash），改动任一字段会被判「确认无效」。
-- 上传前确认磁盘余量 ≥ 2 GB；包必须在**执行端**可达（`local_path` 指执行那台机器）。
+> `op=flow` 可用时，②③④⑤ 可一次取 plan、念一次 `impact`、一个 token 顺序执行；
+> 链路 fail-fast、不回滚，执行前仍须把每一步的影响讲清楚。不可用时人工逐步串，每步单独取 token。
 
 ---
 
-## 场景四：调整算法阈值（R1，一次调用内读改写）
+## 场景三：装算法包（R2，两次调用）
 
-阈值**不是固定字段**——先看平台当前这个任务、这个算法有哪些参数，再改。`op=threshold` 已经内置了"读改写"：
+1. T1：`op=upload` 分片 + 合并，返回 `plan`（含 `impact`）。
+2. 念 `impact`（覆盖哪些算法、是否需要停任务），等用户确认。
+3. T2：带 `confirm_token`，**原样回传 `merge_result`**，执行 `save`。
+4. 回读算法列表确认版本号变化；需要时 stop + run 任务让引擎重新加载。
 
-```
-① 读现状（可选，为了给用户看）
-   GET /vam/stream/job/combination/configs?job_id=<id>&page_size=200
-   → 找到目标 algorithm_id 那条，解析 threshold_v4
+`merge_result` 不原样回传会被拒；不要自己重算或裁剪。
 
-② 改（一次调用 = 读 → 改 → 写 → 回读）
-   op=threshold,
-   job_id=<id>, algorithm_id=<算法>,
-   patches=[{"name":"det_th","vals":[0.5]}],
-   target="edge", confirmed=true
+---
 
-③ 把结果念给用户
-   before / after / changed / verified
-```
+## 场景四：调引擎阈值（R1，有"假成功"陷阱）
 
-**三条注意：**
+1. 读 `GET /vam/stream/job/combination/configs?job_id=&page_size=200`
+   → 定位目标 `algorithm_id`，解析 `threshold_v4`（二次编码 JSON 字符串）。
+2. 写 `POST /vam/stream/job/combination/**caisa_v4**/configs`
+   body 必带 `fields: ["threshold_v4"]`，不列就静默忽略。
+3. 平台回读：同①，确认值已变。
+4. **引擎回读（必做）**：`exec` 宿主机 `curl -s http://127.0.0.1:8123/api/getStatus`，
+   看 `g_pushToInferenceTotal` / `g_InferenceFinishTotal` 是否随之变化；
+   或 `GET /vam/workflows/nodes/analysis_service_metrics` 看输出 fps。
+5. 回读对、引擎不动 → 报"写入成功但引擎未生效"，**不许报成功**。
 
-1. **参数名必须先读**：`det_th`、`iou_th`、`fall_cls_th`…每个算法都不一样。写一个不存在的名字会被直接拒。
-2. **一次写回影响该算法下所有摄像头**（平台原生语义），不是只改一台。
-3. **`verified=false` 要如实说**：写了但回读不符，action 不回滚。
+注意：
 
-被拒时：
-- `E_INVALID_PARAMS` + 「阈值中不存在参数 XXX」→ 参数名不对，先读一次当前配置
-- `E_INVALID_PARAMS` + 「找不到算法 X 的阈值配置」→ 该任务没有这个算法
+- 用非 `caisa_v4` 的 `/configs` 是 100% 假成功。
+- 阈值为 0 也不出告警时，先看 `push` 是否为 0；**push=0 是算法没跑，与阈值无关**。
+- 同机位换个已知能跑的算法对照（如安全帽 28）：A 有 push、B 为 0 → B 的算法包与引擎不兼容，
+  与阈值/解码/流/回调全都无关，让现场重装或升级该算法包。
 
-## 失败怎么处理
+---
 
-| 现象 | 含义 | 你该做什么 |
-|---|---|---|
-| `E_INVALID_PARAMS` + 「R1 需要确认」 | 少了 `confirmed=true` | 加上再调；不要当参数错误乱改 |
-| `E_INVALID_PARAMS` + 「R2 需要确认」 | 没带 `confirm_token` | 先取 plan，念影响面，等用户确认 |
-| `E_INVALID_PARAMS` + 「确认无效」 | token 与参数不匹配 / 签名不符 | 重新取 plan（参数可能被改过） |
-| `E_INVALID_PARAMS` + 「确认已过期」 | 超过 5 分钟 | 重新取 plan |
-| `E_INVALID_PARAMS` + 「确认已使用」 | 同一 token 用了第二次 | 重新取 plan |
-| `E_INVALID_PARAMS` + 含「未验证字段」 | 缺 `acknowledge_unverified` | 先向用户说明哪些字段未验证，再带该参数重试 |
-| `E_TASK_FAILED` + `details.scope="chunk"` | 分片重试 3 次仍超时 | 检查网络/磁盘；不要盲目整体重传（支持续传，重跑会跳过已传片） |
-| 结果 `verified=false` | 写了但回读不一致 | **如实告知用户**，不要当成功 |
+## 场景五：配告警回调推送（R1 配置 + R1 绑定）
+
+**先分清两套**（详见 `fields.md` 第三章）：
+
+| 套 | 端点 | 推什么 | 绑任务 |
+|---|---|---|---|
+| 事件日志 | `/cb/alarm/event/callback/config` | 事件流水 | 不绑，全局 |
+| **结果推送** | `/urp/callback/config` + `/urp/callback/map_job` | 告警结果/图片/视频 | **必须绑** |
+
+客户说"任务跑了但收不到告警" → 先查第二套有没有配、有没有绑。
+
+1. 建结果回调 `POST /urp/callback/config`
+   （`name`/`url`/`pic_push_type`/`video_push_type`/`pic_oss_id`/`video_oss_id`/`version`）→ 拿 `callback_id`。
+2. 绑任务 `POST /urp/callback/map_job`
+   （`job_type:"video"`、`analysis_job_id`、`callback_id`、`interval`、`push_alarm_video_clip`）。
+3. 回读 `GET /urp/callback/map_job?analysis_job_id=&job_type=video`
+   —— 两个参数都必填；确认 `config.jobs` 含该 job。
+4. 顺序：**先建点位 → 再配回调并绑定 → 最后 stop + run 重启任务**。
+   先启后绑可能不生效。
+5. 验证推送：
+   - 接收端用 `exec` / `ssh_exec` 起临时 HTTP 服务（如 8099）落 `push.log`；
+   - `POST /cb/alarm/event/callback/config/test` 返回 `{"code":1,"msg":"not send request"}`
+     **不代表没推**，A 2026-11-22 实测同刻接收端已收到包；
+   - 结论只看**接收端日志**，不看返回码；
+   - 跨段可达先用 `tcp_probe` 验一次（如 12.82 → 11.152:8099）。

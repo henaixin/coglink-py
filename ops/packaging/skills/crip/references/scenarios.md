@@ -1,119 +1,63 @@
-# CRIP 全场景 playbook（v1.1.0）
+# CRIP 典型场景（怎么问、怎么走）
 
-> 五个端到端场景，每个都写「前置 → 步骤 → 验证 → 失败回退」。
-> 步骤后的 `(R1)` / `(R2)` 是档位：R2 必须两阶段确认。
+> 路径与字段查 `fields.md`；详细步骤查 `playbooks.md`。本文只做场景索引与判读要点。
 
----
+## 场景 1：先摸清平台
 
-## 场景 1：新装一台设备，先看清它
+1. `ljb_devices` 找设备 → `ljb_connect` 建会话。
+2. `crip_scan` 扫全站（10–20 秒，`max_files: 300`）。
+3. 看 `executed_on`：必须是 `edge`，`client` 的结论无效。
+4. `truncated=true` 是预算到顶的**正常现象**，结论里要标注"本次扫描已截断"。
 
-**前置**：拿到设备码 + 本地密码；平台 IP:端口。
+平台规模因实例而异（A 178 route / 360 api，B 186 route / 305 api，2026-11-22），
+汇报必须写实例 + "本次实时扫描"，不能引用别的实例的旧数字。
 
-| 步 | 做什么 | 命令要点 |
-|---|---|---|
-| 1 | 确认设备在线 | `ljb_devices(device_id="<设备码>")` 看 `online` |
-| 2 | 建会话 | `ljb_connect(device_id="<设备码>", password="<本地密码>")` |
-| 3 | 确认通路 | `ljb_call(action="tcp_probe", args={"host":"<平台IP>","port":8081})` |
-| 4 | 扫全站 | `ljb_call(action="crip_scan", args={base_url,username,password,"max_files":300})` |
+## 场景 2：加一个摄像头
 
-**验证**：scan 返回 `routes ≥ 150`、`apis ≥ 300`、`truncated` 为 true 属正常（预算到顶）、`login_page_error=false`。
+`GET /usm/camera/group` → `GET /usm/camera/list` 查重 → `POST /usm/camera/add`（`group_ids` 整数）→ 回读。
+判读：409 `210032010` = 流地址重复；落"未分组" = 分组键名传错。
+**本版本 `PUT /usm/camera/change` 500**，改错只能删（R2）后重加——所以新增前必须先查重。
 
-**失败回退**：
-- 设备不在列表 → 用 `device_id` 直查（列表只显示内部 ID）
-- `tcp_probe` 不通 → 客户内网不通，让现场确认网络策略
-- scan `E_AUTH_UNAUTHORIZED` → 账号密码错或账号无权
+## 场景 3：建一个流任务
 
----
+**旧版本这里写的图片任务接口是错的**（`POST /vam/image/analyze/jobs/addAndRun` 是图片分析，不是流任务）。
 
-## 场景 2：接入一路摄像头
+正确链路见 `playbooks.md` 场景二：
 
-**前置**：场景 1 已完成；已知摄像头 RTSP/GB28181 地址。
+```
+建 POST /vam/stream/jobs → 绑 POST /vam/stream/job/combinations
+→ check GET /vam/stream/job/check/{job_id} → run POST /vam/stream/job/run
+```
 
-| 步 | 做什么 | 档位 |
-|---|---|---|
-| 1 | 读现有列表（看字段名与必填） | R0 `GET /usm/camera` |
-| 2 | 读分组 | R0 `GET /usm/camera/group` |
-| 3 | 新增 | R1 `POST /usm/camera/add`，带 `confirmed=true` |
-| 4 | 回读确认 | R0 `GET /usm/camera` |
+四个硬点：枚举必须字符串、`run` 必带 `demo_allocations: []`、
+`video_allocations` 取自 check、停止时 job_id 走 path。
 
-**验证**：结果 `verified=true`，新条目出现在列表里，`camera_online_status` 最终变为在线（可能需要几十秒）。
+## 场景 4：调阈值
 
-**失败回退**：
-- 字段名不对 → 以第 1 步返回体为准（`fields.md` 里 `camera_type` 等标"待现场确认"）
-- 已存在 → `GET /usm/camera/check_cameras_exists` 先查
-- 改错 → 用 `PUT /usm/camera/change`（R1）改回，记得带 `before`
-
----
-
-## 场景 3：建一个分析任务并启动
-
-**前置**：场景 2 完成（有摄像头）；已装算法（场景 5）。
-
-| 步 | 做什么 | 档位 |
-|---|---|---|
-| 1 | 读可用算法 | R0 `GET /vam/stream/job/combination/config/algorithm?job_id=` |
-| 2 | 建任务 | **R2** `POST /vam/image/analyze/jobs/addAndRun`（两阶段） |
-| 3 | 启动/绑定 | **R2** `POST /vam/stream/job/run` |
-| 4 | 回读状态 | R0 `GET /vam/stream/job/allocations/list` |
-
-**验证**：任务 `state` 为运行；`get jobs` 里能看到 `job_id`；一段时间后有告警产生。
-
-**注意**：第 2、3 步都是 R2——**分别**取 plan、分别确认。不要用 `op=batch` 做这两步（批量只允许 R0/R1）。
-
-**失败回退**：
-- 启动失败 → 看该任务是否缺录像/取流地址
-- 抢不到资源 → 检查摄像头是否已被别的任务占用
-
----
-
-## 场景 4：调阈值，压住误报
-
-**前置**：任务在跑，有误报。
-
-| 步 | 做什么 | 档位 |
-|---|---|---|
-| 1 | 读当前阈值 | R0 `GET /vam/stream/job/combination/configs?job_id=` |
-| 2 | 确认要改哪个参数 | 看第 1 步返回的 `threshold_v4` 里的 `name` |
-| 3 | 改 | R1 `op=threshold`（一次调用内读改写） |
-| 4 | 回读 | 结果里的 `after` + 独立 GET 确认 |
-
-**验证**：`verified=true`、`changed` 只含点名的参数；观察误报是否下降。
-
-**失败回退**：
-- 「阈值中不存在参数 X」→ 参数名错，先读第 1 步
-- 改完更差 → 用原值再调一次（`patches` 填 `before` 里的值）
-
----
+见 `playbooks.md` 场景四。要点：写 `caisa_v4/configs`、显式 `fields`、**必须做引擎二次验证**。
+`verified=true` 只代表库回读一致。
 
 ## 场景 5：装算法包
 
-**前置**：拿到包文件；已确认架构（`arch`/`chip_platform`）。
+见 `playbooks.md` 场景三（`op=upload` 两次调用，T2 原样回传 `merge_result`）。
 
-| 步 | 做什么 | 档位 |
-|---|---|---|
-| 1 | T1：分片+合并 | `op=upload`（自动执行 ①②），返回 plan + token |
-| 2 | 看影响面 | `plan.impact` + `plan.before`（当前已装版本） |
-| 3 | T2：确认安装 | **R2** 带 `confirm_token` + **原样回传 `merge_result`** |
-| 4 | 回读 | 已装清单里出现新版本 |
+## 场景 6：配告警推送
 
-**验证**：`verified=true`、已装版本号正确、`merge_status` 正常。
+见 `playbooks.md` 场景五。要点：两套回调别配混，结果推送必须 `map_job` 绑定，
+测试接口返回码不可信，只看接收端日志。
 
-**失败回退**：
-- 「确认无效」→ `merge_result` 被改过，重取 plan
-- 分片超时 → 支持续传，重跑会跳过已传片
-- 装错版本 → 重新装旧版本（又是一次 R2）
+## 场景 7：任务在跑但不出告警（排障顺序，别跳步）
 
----
+按顺序排除，每步都有明确的"是/否"出口：
 
-## 通用：什么时候用 `op=batch`
+| # | 检查 | 命令 / 接口 | 否 → 怎么办 |
+|---|---|---|---|
+| 1 | 任务在线？ | `GET /vam/stream/jobs` → `state=run` | 先解决任务状态，别往下查 |
+| 2 | 引擎有分配？ | `GET /vam/stream/job/check/{job_id}`、`nodes_with_engines` | 环境无引擎，换机器（A 实例就是这样） |
+| 3 | 帧进推理了吗？ | `exec` 宿主机 `curl 127.0.0.1:8123/api/getStatus` 看 `g_pushToInferenceTotal` | **=0 → 算法没跑，跳到第 5 步，别再调阈值** |
+| 4 | 推理有输出吗？ | 同上看 `g_InferenceFinishTotal` / 输出 fps | =0 → 解码问题，查 `try_only_decode_idr` 是否 true |
+| 5 | 算法与引擎匹配？ | 同机位换已知能跑的算法（安全帽 28）对照 | A 有 push、B 为 0 → B 算法包不兼容，与阈值/解码/流/回调无关 |
+| 6 | 回调配了吗？ | `GET /urp/callback/map_job?analysis_job_id=&job_type=video` | 空 → 回场景 6 配 |
+| 7 | 回调通吗？ | 接收端日志有没有 POST 进来；`tcp_probe` 验可达 | 不通 → 查网络/端口，不是平台问题 |
 
-只适合**一串 R0/R1**，例如「改 5 个摄像头的同名参数」。
-
-```
-{"op":"batch","target":"edge","confirmed":true,
- "items":[{"op":"call",...}, {"op":"call",...}]}
-```
-
-- **R2 一律拒绝**（会明确报"批量不允许 R2"）
-- **顺序执行**，任一条失败即停（fail-fast），结果里 `items[].index` 告诉你停在哪
-- 最多 20 条
+排障时具体症状对照查 `troubleshooting.md`。

@@ -1,93 +1,34 @@
-# CRIP 平台端点快照
+# CRIP 路由索引（瘦身版）
 
-- 抓取日期：2026-11-17
-- 来源：平台 `/mc/install_app_config` + 前端分片
-- 规模：23 个子应用、178 条前端路由、360 个后端接口
+> **接口明细与字段统一在 `fields.md`**，本文只保留网关前缀与扫描口径。
+> 两份文件都写接口明细迟早互相矛盾，所以这里不再重复 method + path。
 
-## 子应用（23）
+## 扫描规模（仅作量级参考）
 
-所有子应用挂在 `/app/<name>/` 下：
+| 实例 | 时间 | app | route | api |
+|---|---|---:|---:|---:|
+| A 172.19.11.152:8081 | 2026-11-22 | 23 | 178 | 360 |
+| B 172.19.12.82:8081 | 2026-11-22 | 24 | 186 | 305 |
 
-```
-/app/ai_warehouse_management/
-/app/algo_base_library/
-/app/algo_info/
-/app/algo_log/
-/app/algo_log_sls_v2/
-/app/algo_params_tool/
-/app/algo_store/
-/app/blueprint_center/
-/app/cascade_v2/
-/app/cockpit/
-/app/executive_service/
-/app/face/
-/app/image_analysis/
-/app/license_plate_database/
-/app/menu_setting/
-/app/modal_voice/
-/app/open_center/
-/app/pil/
-/app/push_callback/
-/app/system_setting/
-/app/universal_video_input/
-/app/user_permission/
-/app/video_analysis/
-```
+这是**单实例单次快照**：不同实例的 app / route / api 数量差异明显，
+抓取时平台 3.14.0、实测已升到 3.15.5，路由集合有增无删。
+**汇报必须用本次 `crip_scan` 的结果并写明实例**，不要引用上表数字当结论。
 
-## 主要网关前缀（12，共 360 条接口）
+## 网关前缀（按业务域）
 
-| 前缀 | 接口数 |
-| --- | ---: |
-| `/vam` | 59 |
-| `/cb` | 49 |
-| `/am` | 39 |
-| `/usm` | 33 |
-| `/cpm` | 24 |
-| `/um` | 24 |
-| `/slsv2` | 16 |
-| `/gq` | 12 |
-| `/urp` | 11 |
-| `/apa` | 10 |
-| `/fl` | 10 |
-| `/fo` | 10 |
+| 前缀 | 域 | 本 skill 是否涉及 |
+|---|---|---|
+| `/usm` | 设备 / 摄像头 / 分组 | 是（`fields.md` 第一章） |
+| `/vam` | 视频分析：流任务、组合、阈值、工作流 | 是（第二、四章） |
+| `/am` | 算法 / 应用包 | 装包走 `op=upload`，明细见 `fields.md` 第五章 |
+| `/cb` | 事件日志与事件回调 | 是（第三章） |
+| `/urp` | 结果推送回调 | 是（第三章） |
 
-## 示例路由（5）
+其它前缀（前端静态、系统管理、认证等）与写操作无关，需要时现扫。
 
-| 路由 | 说明 |
-| --- | --- |
-| `/app/ai_warehouse_management` | 应用入口 |
-| `/ai-warehouse-management/algo-detail#/algo_manage_detail/:id` | 算法管理 |
-| `/ai-warehouse-management/algo-group#/algo_manage_group` | 算法管理 |
-| `/data/inference-output/algo#/alarm-center/output-result/algorithm-log` | 算法日志 |
-| `/dispatch/pre-processing/algo-info#/algorithm-dispatch/pre-scheduling/algorithm-list` | 算法列表 |
+## 判接口与判路由
 
-## 示例接口（5）
-
-| 方法 | 路径 |
-| --- | --- |
-| GET | `/acm/algorithm/config` |
-| PUT | `/acm/algorithm/degree` |
-| POST | `/am/algorithm/batch` |
-| GET | `/am/algorithm/library/list` |
-| GET | `/usm/camera/list` |
-
-## 声明
-
-这是**快照**，平台升级后会过期。需要最新清单时用 `crip_scan` 重新生成，不要拿本文件的数字当实时结论。
-
-本文件的数字来自 2026-11-17 的实抓；与 `crip_scan` 现跑结果不一致时，以现跑为准。
-
----
-
-## 实机校正（2026-11-21）
-
-| 页面/能力 | 实测接口 |
-|---|---|
-| 摄像头列表 | `GET /usm/camera/list`（`current`/`page_size`） |
-| 摄像头分组 | `GET /usm/camera/group` |
-| 摄像头新增 | `POST /usm/camera/add`（`group_ids` 用整数 id） |
-| 摄像头删除 | `DELETE /usm/camera/deletes`（`camera_ids` 用 UUID 数组） |
-| 流任务列表 | `GET /vam/stream/jobs`（**不是** `/vam/stream/job/allocations/list`） |
-| 图片任务列表 | `GET /vam/image/analyze/jobs` |
-
-`/vam/stream/job/allocations/list`、`/vam/stream/job/list` 在本版本不可用于列表（前者 500，后者 404）。
+- **判接口是否存在**：看后端前缀 + 实测记录（`fields.md`），或只读探一次。
+- **判路由是否存在**：只信 `crip_scan` 清单。`GET /app/main-app/<任意>` 恒 200 是 SPA 兜底，
+  不能作为路由存在的证据；404 / 405 也不要先怀疑权限，先查清单。
+- 旧清单会直接导致 404：不要缓存 scan 结果跨会话复用。
