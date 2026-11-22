@@ -77,7 +77,14 @@ def _write(path: Path, text: str, *, mode: int = 0o644) -> None:
     path.chmod(mode)
 
 
-def build_kit(kind: str, version: str, token: str, center_url: str, out: Path) -> Path:
+def build_kit(
+    kind: str,
+    version: str,
+    token: str,
+    center_url: str,
+    out: Path,
+    node_id: str | None = None,
+) -> Path:
     name = f"CogLink-{kind.capitalize()}-Build-{version}"
     stage = out / name
     if stage.exists():
@@ -116,6 +123,11 @@ def build_kit(kind: str, version: str, token: str, center_url: str, out: Path) -
         cfg = stage / "ops" / "packaging" / "client.yaml"
         text = cfg.read_text(encoding="utf-8")
         text = re.sub(r'(?m)^(\s+)token:\s*".*"', rf'\g<1>token: "{token}"', text)
+        if node_id:
+            text = re.sub(r'(?m)^(\s+)id:\s*"client-home"', rf'\g<1>id: "{node_id}"', text)
+            text = re.sub(
+                r'(?m)^(\s+)node_id:\s*"client-home"', rf'\g<1>node_id: "{node_id}"', text
+            )
         if center_url:
             text = text.replace(
                 "wss://coglink.example.com/ws/v1/client",
@@ -261,12 +273,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", required=True)
     parser.add_argument("--token", required=True, help="client_token 或 edge_enroll token")
     parser.add_argument("--center-url", default="", help="如 https://8.160.112.188:10083")
+    parser.add_argument(
+        "--node-id",
+        default=None,
+        help="client 节点 id（写进 client.id / knowledge.node_id）",
+    )
     parser.add_argument("--out", type=Path, default=None, help="输出目录（默认 dist/<版本>）")
     args = parser.parse_args(argv)
 
     out = args.out or (ROOT / "dist" / args.version)
     out.mkdir(parents=True, exist_ok=True)
-    archive = build_kit(args.kind, args.version, args.token, args.center_url, out)
+    archive = build_kit(
+        args.kind, args.version, args.token, args.center_url, out, node_id=args.node_id
+    )
     print(f"已生成：{archive}（{archive.stat().st_size / 1_048_576:.1f} MiB）")
     return 0
 
