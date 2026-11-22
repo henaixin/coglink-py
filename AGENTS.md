@@ -1,0 +1,62 @@
+# AGENTS.md · CogLink 项目入口
+
+> 任何 Agent（DSH / WorkBuddy / pi / 其它）进入本仓库，**先读这一页**。
+> 这里只写"必须知道的最小集"，细节都在链接里。
+
+## 一、这是什么
+
+CogLink 三层架构：Agent → `coglink-client`（MCP，17 工具冻结）→ center（WS）→ `edge-agent`（动作执行）。
+Python 3.12 + uv；测试 `pytest`；打包 PyInstaller onefile。
+
+## 二、接手顺序（脱离会话也能继续）
+
+1. **本页**
+2. `docs/workflow/项目状态.md` —— 现在在哪、下一步做什么
+3. `docs/workflow/host-agent-工作流.md` —— 开发/修复的标准流程（含提示词模板）
+4. 当前轮规格 `specs/R<n>-*.md`
+5. 需要背景时再读 `docs/refactor/`（只读主规格，**不要改**）
+
+## 三、硬约束（违反即返工）
+
+| 约束 | 说明 |
+|---|---|
+| **17 个 MCP 工具冻结** | 不新增/删除工具；能力扩展走 action 参数 |
+| **错误码冻结在 46 个** | 不新增码，用 message/hint 区分 |
+| **不做新 WS 消息** | 复用现有信封 |
+| **配置 `extra=forbid`** | 改配置模型要同步 `center.yaml.example` 与手册 |
+| **不改 `docs/refactor/`** | 主规格只读；变更写 `specs/` 与 delivery 文档 |
+| **不 `git add -A`** | 仓库有大量未跟踪文档/日志，只 add 你改的文件 |
+| **未通过验收不发版** | 验收流程见 `docs/delivery/测试流程.md` |
+
+## 四、常用命令
+
+```bash
+.venv/bin/ruff check .                 # 风格
+.venv/bin/mypy src                     # 类型
+.venv/bin/python -m pytest tests/unit -q --ignore=tests/unit/test_edge_gui_style.py
+.venv/bin/python tools/build.py --only edge --only client   # 编译产物
+.venv/bin/python tools/make_build_kit.py --kind edge --version <v> --token <t> --center-url <url>
+.venv/bin/python tools/verify_pack.py  # 包校验
+bash tools/deploy_center.sh <版本>      # 部署 center
+```
+
+GUI 测试需宿主机（容器缺 libGL）：`QT_QPA_PLATFORM=offscreen`。
+
+## 五、目录速查
+
+| 路径 | 内容 |
+|---|---|
+| `src/coglink/{client,edge,center,common,actions}` | 三端与动作实现 |
+| `specs/R<n>-*.md` | 每轮规格与验收判据 |
+| `docs/refactor/` | 只读主规格（09/12/08 最常查） |
+| `docs/delivery/` | 交付手册、测试流程、改造清单 |
+| `docs/workflow/` | 本工作流与项目状态 |
+| `dist/<版本>/` | 交付包（center-deploy / center-source / 编译包） |
+| `packs/` | 装配中间产物（不入库） |
+
+## 六、开工前自检
+
+1. 读 `项目状态.md` 的"下一步"，确认与你手上的任务一致
+2. 确认要改的文件清单与测试名（**不要边改边找**）
+3. 先跑一次基线测试，记录红/绿
+4. 完成后回写 `项目状态.md`
