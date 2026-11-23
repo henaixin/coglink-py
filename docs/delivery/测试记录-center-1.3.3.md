@@ -82,6 +82,7 @@ docker compose -f ~/software/coglink-py-server/1.3.2.bak-20261123/compose.yaml u
 | 管理员 | `admin` 创建成功 |
 | 重复执行 | `center.yaml` / `secret_key` md5 与 mtime 不变；`RestartCount=0`、`StartedAt` 不变 |
 | 容器 | healthy |
+| compose 兼容 | 用假的 `docker`（compose 子命令失败）+ 可用的 `docker-compose` 包装器测试：`uninstall.sh` 与 `install.sh --check` 均走 standalone 路径成功 |
 
 ## 四、注意
 
