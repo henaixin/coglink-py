@@ -29,3 +29,12 @@ ops/packaging/edge.yaml
 
 # 交付产物测试工作目录（解压与运行产物，不提交）
 dist/*/test/
+
+# 本地/临时产物（不提交）
+/~/
+logs/
+state/
+.r20t/
+.r20v2/
+*.bak
+specs/.review-*.md

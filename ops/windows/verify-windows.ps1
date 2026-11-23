@@ -805,11 +805,6 @@ function Get-EnrollToken {
             if ($value) { return $value }
         }
     }
-    $releasePy = Join-Path $script:ProjectRoot "tools\release.py"
-    if (Test-Path $releasePy) {
-        $match = [regex]::Match((Get-Content -Raw -Path $releasePy), 'ENROLL_TOKEN\s*=\s*"([^"]+)"')
-        if ($match.Success) { return $match.Groups[1].Value }
-    }
     return ""
 }
 
@@ -965,7 +960,7 @@ try {
         if (-not $scriptPath) { throw "missing build-edge-windows.ps1 in the build kit" }
         $token = Get-EnrollToken
         if (-not $token) {
-            return New-CheckOutcome "FAIL" "enroll token not found (enroll-token.txt or tools/release.py)" `
+            return New-CheckOutcome "FAIL" "enroll token not found (enroll-token.txt)" `
                 $null "cannot run build-edge-windows.ps1 without an enroll token"
         }
         $started = Get-Date
