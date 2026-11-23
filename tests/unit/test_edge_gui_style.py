@@ -8,11 +8,16 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest  # noqa: E402
 
-pytest.importorskip("PySide6")
+try:
+    pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QPushButton, QWidget  # noqa: E402
+    from PySide6.QtWidgets import QApplication, QPushButton, QWidget  # noqa: E402
 
-from coglink.edge.gui import GuiState, build_window, mask_center_url  # noqa: E402
+    from coglink.edge.gui import GuiState, build_window, mask_center_url  # noqa: E402
+except ImportError as exc:
+    pytest.skip(f"PySide6/libGL unavailable: {exc}", allow_module_level=True)
+
+pytestmark = pytest.mark.gui
 
 STATE = GuiState(
     device_code="7K2M-ABCD-EFGH",
