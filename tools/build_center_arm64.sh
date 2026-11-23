@@ -62,6 +62,12 @@ ZIP="$PKG/CogLink-Center-${VERSION}-arm64.zip"
 command -v docker >/dev/null 2>&1 || { echo "docker not found" >&2; exit 1; }
 docker buildx version >/dev/null 2>&1 || { echo "docker buildx not found" >&2; exit 1; }
 
+echo "== [0/6] 校验安装模板"
+bash "$ROOT/ops/docker/center/verify.sh" >/dev/null || {
+  echo "ops/docker/center 模板自检失败，请直接运行 ops/docker/center/verify.sh 查看" >&2
+  exit 1
+}
+
 echo "== [1/6] 检查 arm64 模拟"
 if ! docker run --rm --platform linux/arm64 --entrypoint uname "$BASE_IMAGE" -m >/dev/null 2>&1; then
   if [ "$INSTALL_BINFMT" -eq 1 ]; then
@@ -96,13 +102,13 @@ echo "== [4/6] 打包 $PKG"
 rm -rf "$PKG"
 mkdir -p "$PKG/images"
 docker save "$IMAGE" -o "$PKG/images/coglink-center-${VERSION}-arm64.tar"
-cp "$ROOT/ops/docker/arm64/compose.yaml" "$PKG/compose.yaml"
-cp "$ROOT/ops/docker/arm64/install.sh" "$PKG/install.sh"
-cp "$ROOT/ops/docker/arm64/uninstall.sh" "$PKG/uninstall.sh"
-cp "$ROOT/ops/docker/arm64/RELEASE.md" "$PKG/RELEASE.md"
-cp "$ROOT/ops/docker/center.yaml" "$PKG/center.yaml.example"
+cp "$ROOT/ops/docker/center/compose-arm64.yaml" "$PKG/compose.yaml"
+cp "$ROOT/ops/docker/center/install.sh" "$PKG/install.sh"
+cp "$ROOT/ops/docker/center/uninstall.sh" "$PKG/uninstall.sh"
+cp "$ROOT/ops/docker/center/RELEASE.md" "$PKG/RELEASE.md"
+cp "$ROOT/ops/docker/center/center.yaml.example" "$PKG/center.yaml.example"
 chmod +x "$PKG/install.sh" "$PKG/uninstall.sh"
-sed -i "s/@VERSION@/$VERSION/g" "$PKG/compose.yaml" "$PKG/install.sh" "$PKG/uninstall.sh" "$PKG/RELEASE.md"
+sed -i "s/@VERSION@/$VERSION/g; s/@ARCH@/linux\/arm64/g" "$PKG/compose.yaml" "$PKG/install.sh" "$PKG/uninstall.sh" "$PKG/RELEASE.md"
 cat > "$PKG/manifest.json" <<JSON
 {
   "product": "CogLink",
@@ -134,8 +140,8 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(path, path.relative_to(root).as_posix())
 print(f"   {out.name} {out.stat().st_size/1048576:.1f} MiB")
 PY
-cp "$ROOT/ops/docker/arm64/RELEASE.md" "$OUT/RELEASE.md"
-sed -i "s/@VERSION@/$VERSION/g" "$OUT/RELEASE.md"
+cp "$ROOT/ops/docker/center/RELEASE.md" "$OUT/RELEASE.md"
+sed -i "s/@VERSION@/$VERSION/g; s/@ARCH@/linux\/arm64/g" "$OUT/RELEASE.md"
 ( cd "$OUT" && sha256sum "center-deploy/CogLink-Center-${VERSION}-arm64.zip" > SHA256SUMS )
 
 if [ "$SKIP_SMOKE" -eq 0 ]; then

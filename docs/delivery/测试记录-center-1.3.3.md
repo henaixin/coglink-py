@@ -60,6 +60,29 @@ docker compose -f ~/software/coglink-py-server/1.3.2.bak-20261123/compose.yaml u
 备份目录包含升级前的 `center.yaml`、`data/`、镜像 tar 与 compose；
 升级后未删除 1.3.2 部署目录（`deploy_center.sh` 只停不删）。
 
+## 三之五、Docker 安装修复（2026-11-23 应用）
+
+按 `coglink-center-1.3.3-dockerfix` 补丁更新安装脚本与配置模板，amd64/arm64 共用：
+
+- `ops/docker/center/install.sh`：
+  - 模板路径统一 `/data/*`（`/etc/coglink/secret_key`、`/var/lib/coglink`、`/var/log/coglink` 不再出现）；
+  - 首次安装自动生成 `tokens.client`（`client-<32 hex>`），重复执行保留；
+  - 同时支持 `docker compose` 与 `docker-compose`，拒绝 v1；
+  - 按 `uname -m` 选择 `<...>-amd64.tar` / `<...>-arm64.tar`；
+  - 端口从 compose 解析并用 `docker inspect` 校正；等待超时打印日志并 `exit 1`；
+  - `center.yaml` 生成/改写后 `chmod 600`。
+- `ops/docker/center/center.yaml.example`：路径全 `/data/*`，`tokens.client` 仅注释占位（空串会导致启动校验失败）。
+- 模板自检：`bash ops/docker/center/verify.sh`（全部通过）。
+
+**实测（amd64，临时目录/端口 28090）**：
+
+| 检查 | 结果 |
+|---|---|
+| 首次安装 | 自动生成 `center.yaml`、`data/secret_key`、`tokens.client`；`/admin/login=200` |
+| 管理员 | `admin` 创建成功 |
+| 重复执行 | `center.yaml` / `secret_key` md5 与 mtime 不变；`RestartCount=0`、`StartedAt` 不变 |
+| 容器 | healthy |
+
 ## 四、注意
 
 - 本次升级保留原 `center.yaml` 与 `data/`，管理员账号、知识库、设备身份均未重置。

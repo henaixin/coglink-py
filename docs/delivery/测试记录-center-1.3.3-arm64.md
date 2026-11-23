@@ -66,6 +66,15 @@ docker run -d --name coglink-center-arm-test --platform linux/arm64 \
 - `center.yaml.example`（`server.host: 0.0.0.0`，`public_url` 需按现场改）
 - `manifest.json`（`platforms: ["linux/arm64"]`）+ `SHA256SUMS`
 
+## 安装脚本（与 amd64 共用）
+
+ARM 包内的 `install.sh` 与 `center.yaml.example` 来自 `ops/docker/center/`，与 amd64 完全同源：
+
+- 路径统一 `/data/*`；自动补 `tokens.client`；兼容 compose v2；按 `uname -m` 选择 arm64 镜像；
+- 端口解析、超时失败、`chmod 600` 均已包含；
+- amd64 上已用同一脚本完成首次安装/幂等/健康验证（见 `测试记录-center-1.3.3.md` §三之五）；
+- ARM 侧本次验证到镜像启动与 `/admin/login=200`；`install.sh` 的 arch 选择逻辑在 ARM 宿主上走 `aarch64 → arm64`。
+
 ## 现场部署
 
 ```bash

@@ -1,0 +1,12 @@
+# CogLink center @VERSION@ (linux/amd64) —— 自包含部署。
+# 镜像由 install.sh 从 images/coglink-center-@VERSION@.tar 载入。
+services:
+  center:
+    image: coglink-center:@VERSION@
+    platform: linux/amd64
+    container_name: coglink-center
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    volumes:
+      - ./center.yaml:/etc/coglink/center.yaml:ro
+      - ./data:/data
