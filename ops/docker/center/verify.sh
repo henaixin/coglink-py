@@ -25,6 +25,7 @@ chk "含 chmod 600"                                     "grep -q 'chmod 600' ins
 chk "超时会 exit 1（非假成功）"                        "grep -qE 'exit 1' install.sh"
 chk "拒绝 compose v1"                                  "grep -q 'version v1' install.sh"
 chk "compose 以数组+函数封装（不受 alias 影响）"      "grep -q 'COMPOSE=(' install.sh && grep -q 'dc()' install.sh"
+chk "uninstall 兼容 docker compose / docker-compose" "grep -q 'docker compose' uninstall.sh && grep -q 'docker-compose' uninstall.sh"
 
 echo "== center.yaml.example 路径 =="
 nochk "无 /var/lib/coglink 裸机路径"  "grep -q '/var/lib/coglink' center.yaml.example"

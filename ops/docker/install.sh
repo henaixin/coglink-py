@@ -54,9 +54,24 @@ done
 have_docker=0
 command -v docker >/dev/null 2>&1 && have_docker=1
 have_compose=0
+COMPOSE_KIND=""
 if [ "$have_docker" -eq 1 ] && docker compose version >/dev/null 2>&1; then
     have_compose=1
+    COMPOSE_KIND="plugin"
+elif [ "$have_docker" -eq 1 ] && command -v docker-compose >/dev/null 2>&1 \
+     && docker-compose version >/dev/null 2>&1; then
+    case "$(docker-compose version 2>/dev/null | head -1)" in
+        *"version v1."*) : ;;   # v1 不支持 compose.yaml，按不可用处理
+        *) have_compose=1; COMPOSE_KIND="standalone" ;;
+    esac
 fi
+compose() {
+    if [ "$COMPOSE_KIND" = "plugin" ]; then
+        docker compose "$@"
+    else
+        docker-compose "$@"
+    fi
+}
 
 if [ "$MODE" = check ]; then
     ready=true
@@ -82,7 +97,7 @@ if [ "$have_docker" -eq 0 ]; then
     exit 2
 fi
 if [ "$have_compose" -eq 0 ]; then
-    echo '{"error": {"code": "E_CENTER_COMPOSE", "next_action": "retry_later", "message": "docker compose 不可用"}}' >&2
+    echo '{"error": {"code": "E_CENTER_COMPOSE", "next_action": "retry_later", "message": "docker compose / docker-compose v2 不可用"}}' >&2
     exit 2
 fi
 
@@ -98,7 +113,7 @@ if [ "$MODE" = verify ]; then
 fi
 
 if [ "$BUILD" -eq 1 ]; then
-    docker compose -f compose.yaml build
+    compose -f compose.yaml build
 fi
-docker compose -f compose.yaml up -d
+compose -f compose.yaml up -d
 printf '{"pack": "coglink-center", "result": "installed", "container": "coglink-center"}\n'

@@ -26,6 +26,22 @@ TARGET="$TARGET_ROOT/$VERSION"
 command -v docker >/dev/null || { echo "docker not found" >&2; exit 1; }
 command -v unzip >/dev/null || { echo "unzip not found" >&2; exit 1; }
 
+# compose v2：优先插件 docker compose，其次独立二进制 docker-compose；脚本不受 alias 影响。
+COMPOSE=()
+if docker compose version >/dev/null 2>&1; then
+  COMPOSE=(docker compose)
+elif command -v docker-compose >/dev/null 2>&1 \
+     && docker-compose version >/dev/null 2>&1; then
+  case "$(docker-compose version 2>/dev/null | head -1)" in
+    *"version v1."*) echo "docker-compose 是 v1，需要 v2" >&2; exit 1 ;;
+  esac
+  COMPOSE=(docker-compose)
+else
+  echo "未找到 compose v2（docker compose 或 docker-compose）" >&2
+  exit 1
+fi
+dc() { local file="$1"; shift; "${COMPOSE[@]}" -f "$file" "$@"; }
+
 echo "== [1/5] 解压交付包到 $TARGET"
 mkdir -p "$TARGET"
 unzip -oq "$PKG" -d "$TARGET"
@@ -62,15 +78,15 @@ echo "== [3/5] 停止旧版本"
 for dir in "$TARGET_ROOT"/*/; do
   [[ -f "$dir/compose.yaml" ]] || continue
   [[ "$dir" -ef "$TARGET/" ]] && continue
-  if docker compose -f "$dir/compose.yaml" ps -q 2>/dev/null | grep -q .; then
+  if dc "$dir/compose.yaml" ps -q 2>/dev/null | grep -q .; then
     echo "   停止 $(basename "$dir")"
-    docker compose -f "$dir/compose.yaml" down
+    dc "$dir/compose.yaml" down
   fi
 done
 
 echo "== [4/5] 载入镜像并启动 $VERSION"
 docker load -i "$TARGET/images/coglink-center-$VERSION.tar" >/dev/null
-docker compose -f "$TARGET/compose.yaml" up -d
+dc "$TARGET/compose.yaml" up -d
 
 echo "== [5/6] 健康检查"
 ok=0
@@ -87,7 +103,7 @@ fi
 
 echo "== [6/6] 初始化管理员（仅当还没有 admin）"
 DEFAULT_ADMIN_PASSWORD="${COGLINK_DEFAULT_ADMIN_PASSWORD:-Corerain@coglink2026}"
-if echo "$DEFAULT_ADMIN_PASSWORD" | docker compose -f "$TARGET/compose.yaml" exec -T center \
+if echo "$DEFAULT_ADMIN_PASSWORD" | dc "$TARGET/compose.yaml" exec -T center \
      coglink-center create-admin --config /etc/coglink/center.yaml --username admin >/tmp/coglink-admin-init.log 2>&1; then
   echo "   管理员已创建：admin / $DEFAULT_ADMIN_PASSWORD（登录后请立即修改）"
 elif grep -q "已存在管理员" /tmp/coglink-admin-init.log 2>/dev/null; then
