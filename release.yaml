@@ -124,6 +124,11 @@ packs:
       - "test_*.py"
       - "**/test_*.py"
 
+  # 注意：center 的 ARM64（linux/arm64）部署包是独立产物，由发布人按
+  # `docs/delivery/交付与部署手册.md` 3b/4b 构建；本清单只声明 amd64，
+  # 避免 assemble/package 产出「没有镜像 tar」的伪 ARM 包。
+  # 发布门禁：每次发布必须同时有 dist/<版本>/center-deploy 与
+  # dist/<版本>-arm64/center-deploy。
   coglink-center:
     platforms: [linux-x86_64]
     sources:
