@@ -129,6 +129,10 @@ def test_release_yaml_sources_exist_or_are_generated(release_common: ModuleType)
         for source in spec.sources:
             if source.generated:
                 continue
+            if source.source.startswith("dist/"):
+                # 单元测试不构建产物；dist/ 下的二进制由 tools/build.py 生成，
+                # 由构建/装配/verify_pack 门禁负责，不在这个静态检查里要求存在。
+                continue
             assert (ROOT / source.source).exists(), f"{name} 的源不存在：{source.source}"
 
 
