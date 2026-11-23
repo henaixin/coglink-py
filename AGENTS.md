@@ -11,10 +11,12 @@ Python 3.12 + uv；测试 `pytest`；打包 PyInstaller onefile。
 ## 二、接手顺序（脱离会话也能继续）
 
 1. **本页**
-2. `docs/workflow/项目状态.md` —— 现在在哪、下一步做什么
-3. `docs/workflow/host-agent-工作流.md` —— 开发/修复的标准流程（含提示词模板）
-4. 当前轮规格 `specs/R<n>-*.md`
-5. 需要背景时再读 `docs/refactor/`（只读主规格，**不要改**）
+2. `docs/workflow/项目接管-新Agent.md` —— 新 Agent 的接管/发布/已知坑总入口
+3. `docs/workflow/项目状态.md` —— 现在在哪、下一步做什么
+4. `docs/workflow/未收口登记.md` —— 已确认暂不做的事项，避免误判“已修”
+5. `docs/workflow/host-agent-工作流.md` —— 开发/修复的标准流程（含提示词模板）
+6. 当前轮规格 `specs/R<n>-*.md`
+7. 需要背景时再读 `docs/refactor/`（只读主规格，**不要改**）
 
 ## 三、硬约束（违反即返工）
 
