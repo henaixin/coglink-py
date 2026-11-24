@@ -326,7 +326,7 @@ def seed_devices(forward_db: Path) -> Callable[..., list[SeededDevice]]:
         try:
             for _ in range(count):
                 device_id = f"dev-{uuid.uuid4().hex}"
-                device_code = f"{prefix}-{new_ulid()[:12]}"
+                device_code = f"{prefix}-{new_ulid()}"
                 install_id = str(uuid.uuid4()) if with_install_id else None
                 conn.execute(
                     "INSERT INTO principal (principal_id, role, entity_id, device_code, install_id,"
