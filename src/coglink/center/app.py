@@ -22,6 +22,7 @@ from coglink.center.admin.audit_api import AuditQueryService, build_audit_router
 from coglink.center.admin.auth import AdminAuthenticator
 from coglink.center.admin.auth_api import build_auth_router
 from coglink.center.admin.csrf import install_csrf_middleware
+from coglink.center.admin.enroll_tokens import EnrollTokenService, build_enroll_token_router
 from coglink.center.admin.gate import AdminGate
 from coglink.center.admin.identity import DeviceAdminService, build_identity_router
 from coglink.center.admin.kb import AdminKbService, build_admin_kb_router
@@ -108,6 +109,8 @@ def create_app(config: CenterConfig) -> FastAPI:
         registry=runtime.registry,
         purge_batch_limit=config.edge.purge_batch_limit,
     )
+    # R20：登记令牌批次（`04` §7.3/§7.5 的冻结路由，本轮补齐实现）。
+    enroll_tokens = EnrollTokenService(runtime.forward_writer, audit=audit)
     admin_gate = AdminGate(
         authenticator=AdminAuthenticator(runtime.admin_writer, signer=signer),
         sessions=sessions,
@@ -218,6 +221,8 @@ def create_app(config: CenterConfig) -> FastAPI:
         )
     )
     app.include_router(build_identity_router(admin_gate, device_admin, idempotency))
+    # R20：登记令牌批次 CRUD（冻结路由表里既有条目，本轮挂上）。现场换货不必登 center 主机。
+    app.include_router(build_enroll_token_router(admin_gate, enroll_tokens))
     # P4-02：任务列表/详情/取消 + overview/devices/connections 与注 4 的 close。
     app.include_router(build_tasks_router(admin_gate, task_audit, admin_api, idempotency))
     app.include_router(build_admin_router(admin_gate, admin_api, idempotency))

@@ -1,7 +1,12 @@
-"""启动时把 `center.yaml` 里的 tokens 同步进库（R15）。
+"""启动时把 `center.yaml` 里的 tokens 同步进库（R15 / R20）。
 
 改 yaml → 重启即可换 token：配置是唯一入口，库里只保留派生结果。
-固定 id 让重复同步天然幂等；token 未变时整行不写，`created_at` 保持不变。
+`principal_id` 固定，重复同步天然幂等；token 未变时整行不写，`created_at` 保持不变。
+
+R20：控制端身份可以随部署生成（`tokens.client_id`）。`principal` 行固定（`principal_id`
+不变），改动时**就地更新** `entity_id`，不会让设备配额统计把同一个人算成两台；
+`kb_node` 按新 id 新建一行，旧节点保留（与 `create-client-token` 同口径，不删以免
+连带丢已发布内容）。
 """
 
 from __future__ import annotations
@@ -11,7 +16,7 @@ from coglink.common.credentials import hash_secret
 from coglink.common.db import SingleWriter
 from coglink.common.time import utc_now_rfc3339
 
-#: 配置驱动的固定身份，避免每次启动换 id 产生孤儿行。
+#: 配置驱动的固定 principal 行；`entity_id` 可由 `tokens.client_id` 覆盖。
 CLIENT_ID = "config-client"
 ENROLL_ID = "config-edge-enroll"
 
@@ -27,12 +32,18 @@ async def sync_tokens(
     if tokens is None:
         return
     if tokens.client:
-        await _sync_client(forward_db, knowledge_db, tokens.client)
+        await _sync_client(forward_db, knowledge_db, tokens.client, tokens.client_id)
     if tokens.edge_enroll:
         await _sync_edge_enroll(forward_db, tokens.edge_enroll)
 
 
-async def _sync_client(forward_db: SingleWriter, knowledge_db: SingleWriter, token: str) -> None:
+async def _sync_client(
+    forward_db: SingleWriter,
+    knowledge_db: SingleWriter,
+    token: str,
+    client_id: str | None,
+) -> None:
+    entity_id = client_id or CLIENT_ID
     digest = hash_secret(token)
     row = await forward_db.fetch_one(
         "SELECT role, entity_id, name, secret_hash, enabled FROM principal WHERE principal_id = ?",
@@ -43,33 +54,33 @@ async def _sync_client(forward_db: SingleWriter, knowledge_db: SingleWriter, tok
             "INSERT INTO principal"
             " (principal_id, role, entity_id, name, secret_hash, enabled, created_at)"
             " VALUES (?, 'client', ?, ?, ?, 1, ?)",
-            (CLIENT_ID, CLIENT_ID, CLIENT_ID, digest, utc_now_rfc3339()),
+            (CLIENT_ID, entity_id, entity_id, digest, utc_now_rfc3339()),
         )
     elif (
         row["role"] != "client"
-        or row["entity_id"] != CLIENT_ID
-        or row["name"] != CLIENT_ID
+        or row["entity_id"] != entity_id
+        or row["name"] != entity_id
         or row["secret_hash"] != digest
         or row["enabled"] != 1
     ):
         await forward_db.execute(
             "UPDATE principal SET role = 'client', entity_id = ?, name = ?,"
             " secret_hash = ?, enabled = 1 WHERE principal_id = ?",
-            (CLIENT_ID, CLIENT_ID, digest, CLIENT_ID),
+            (entity_id, entity_id, digest, CLIENT_ID),
         )
 
     node = await knowledge_db.fetch_one(
-        "SELECT name, enabled FROM kb_node WHERE node_id = ?", (CLIENT_ID,)
+        "SELECT name, enabled FROM kb_node WHERE node_id = ?", (entity_id,)
     )
     if node is None:
         await knowledge_db.execute(
             "INSERT INTO kb_node (node_id, name, enabled, created_at) VALUES (?, ?, 1, ?)",
-            (CLIENT_ID, CLIENT_ID, utc_now_rfc3339()),
+            (entity_id, entity_id, utc_now_rfc3339()),
         )
-    elif node["name"] != CLIENT_ID or node["enabled"] != 1:
+    elif node["name"] != entity_id or node["enabled"] != 1:
         await knowledge_db.execute(
             "UPDATE kb_node SET name = ?, enabled = 1 WHERE node_id = ?",
-            (CLIENT_ID, CLIENT_ID),
+            (entity_id, entity_id),
         )
 
 

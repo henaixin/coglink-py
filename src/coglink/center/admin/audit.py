@@ -32,6 +32,8 @@ logger = get_logger(__name__)
 __all__ = [
     "ACTION_AUDIT_QUERY",
     "ACTION_CONNECTION_CLOSE",
+    "ACTION_ENROLL_TOKEN_CREATE",
+    "ACTION_ENROLL_TOKEN_REVOKE",
     "ACTION_KB_APPLY",
     "ACTION_KB_DRAFT_DELETE",
     "ACTION_KB_DRAFT_PUT",
@@ -57,6 +59,7 @@ __all__ = [
     "RESOURCE_ADMIN_TASK",
     "RESOURCE_ADMIN_TOKEN",
     "RESOURCE_EDGE_DEVICE",
+    "RESOURCE_ENROLL_TOKEN",
     "RESOURCE_KB_DRAFT",
     "RESOURCE_KB_NODE",
     "RESOURCE_KB_RELEASE",
@@ -91,7 +94,12 @@ ACTION_KB_APPLY = "admin.kb.submission.apply"
 ACTION_KB_NODE_CREATE = "admin.kb.node.create"
 ACTION_KB_NODE_DISABLE = "admin.kb.node.disable"
 
+#: R20：登记令牌批次的签发与吊销（`04` §7.3/§7.5）。两者都只允许 admin。
+ACTION_ENROLL_TOKEN_CREATE = "edge.enroll_token.create"
+ACTION_ENROLL_TOKEN_REVOKE = "edge.enroll_token.revoke"
+
 RESOURCE_EDGE_DEVICE = "edge_device"
+RESOURCE_ENROLL_TOKEN = "edge_enroll_token"
 RESOURCE_ADMIN_SESSION = "admin_session"
 RESOURCE_ADMIN_TOKEN = "admin_token"
 RESOURCE_ADMIN_TASK = "admin_task"

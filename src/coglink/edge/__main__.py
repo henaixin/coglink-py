@@ -457,6 +457,7 @@ def _gui_state(config: EdgeConfig) -> GuiState:
         center_url=device.center_url or config.center.enroll_url,
         online=runtime is not None and runtime.connection == "connected",
         enrolled_at=device.enrolled_at or "",
+        last_error="" if runtime is None else (runtime.last_error or ""),
     )
 
 
@@ -490,13 +491,15 @@ def _run_gui(config: EdgeConfig) -> int:
         # R15：窗口版没有终端，不能要求用户去命令行 enroll —— 在这里用内嵌令牌自动完成。
         print("[edge] 尚未注册，正在自动注册…", flush=True)
         code = enroll_fn(config, token=None, center=None, as_json=False)
+        last_error = ""
         if code != 0:
             print("[edge] 自动注册失败，请检查中心地址/证书配置", file=sys.stderr)
+            last_error = "自动注册失败（控制中心地址不可达或证书不受信）"
         try:
             device = read_device(state_dir)
         except StateError:
             return run_gui(
-                GuiState("", "", config.center.enroll_url, False, ""),
+                GuiState("", "", config.center.enroll_url, False, "", last_error),
                 provider=lambda: _gui_state(config),
             )
     try:
@@ -510,6 +513,7 @@ def _run_gui(config: EdgeConfig) -> int:
         center_url=device.center_url or config.center.enroll_url,
         online=runtime is not None and runtime.connection == "connected",
         enrolled_at=device.enrolled_at or "",
+        last_error="" if runtime is None else (runtime.last_error or ""),
     )
     worker = threading.Thread(
         target=_serve_blocking, args=(config,), daemon=True, name="edge-service"

@@ -58,6 +58,9 @@ class GuiState:
     center_url: str
     online: bool
     enrolled_at: str
+    #: 最近一次连接/注册失败的原因（来自 `runtime.json`）。窗口直接显示，
+    #: 否则用户只能看到“正在重连”，没有任何可排查的信息。
+    last_error: str = ""
 
 
 def has_display() -> bool:
@@ -275,8 +278,9 @@ def build_window(state: GuiState) -> QMainWindow:
         progress.setRange(0, 0)
         device_layout.addWidget(progress)
         hint = QLabel(
-            "尚未注册。请在终端运行 coglink-agent enroll --token <token>，"
-            "完成后回到这里查看设备码与连接密码。"
+            "正在自动注册；完成后这里会显示设备码与连接密码。"
+            if not state.last_error
+            else f"注册未完成：{state.last_error}\n请检查控制中心地址与证书，日志见 edge.log。"
         )
         hint.setObjectName("hintText")
         hint.setWordWrap(True)
@@ -289,7 +293,13 @@ def build_window(state: GuiState) -> QMainWindow:
         detail = "设备在线；关闭本窗口将断开连接。"
     elif state.device_code:
         status_text = "当前离线：正在自动重连"
-        detail = "请检查网络连接与控制中心地址；恢复后会自动回到在线。"
+        if state.last_error:
+            detail = (
+                f"最近一次连接失败：{state.last_error}\n"
+                "请检查控制中心地址与证书；恢复后会自动回到在线。"
+            )
+        else:
+            detail = "请检查网络连接与控制中心地址；恢复后会自动回到在线。"
     else:
         status_text = "等待首次注册"
         detail = "完成注册后，这里会显示在线状态与设备信息。"

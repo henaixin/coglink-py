@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -351,11 +352,17 @@ class CenterTokens(_Section):
 
     `edge_enroll` 的格式固定为 `<purpose>-<32 hex>`，purpose 恒为 `edge_enroll`；
     管理页不走这里，登录用会话，因此没有 `admin_ui` 之类的子键。
+
+    R20：`client_id` 让部署脚本能签发**随机身份**的控制端——它同时是
+    `principal.role='client'.entity_id` 与 `kb_node.node_id`。不写则沿用旧行为
+    （固定 `config-client`），存量配置无需改动。
     """
 
     edge_enroll: str
     #: 客户端令牌；center 启动时同步进库。不限前缀，兼容存量 43 字符 base64url。
     client: str | None = None
+    #: 该令牌对应的控制端身份；为空时用 `config-client`。
+    client_id: str | None = None
 
     @field_validator("edge_enroll")
     @classmethod
@@ -369,6 +376,17 @@ class CenterTokens(_Section):
     def _check_client(cls, value: str | None) -> str | None:
         if value is not None and len(value) < 20:
             raise ValueError("tokens.client 长度至少 20 个字符")
+        return value
+
+    @field_validator("client_id")
+    @classmethod
+    def _check_client_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not 1 <= len(value) <= 64:
+            raise ValueError("tokens.client_id 长度必须在 1~64 之间")
+        if re.search(r"\s", value):
+            raise ValueError("tokens.client_id 不能含空白字符")
         return value
 
 
@@ -836,11 +854,43 @@ def _resolve_client_paths(config: ClientConfig, path: Path) -> ClientConfig:
     return config.model_copy(update={"knowledge": knowledge, "logging": logging})
 
 
+def _posix_system_path(value: str) -> bool:
+    """`/var/lib/...` / `/var/log/...` 这类 Linux 绝对路径。
+
+    Windows 上 `Path("/var/lib").is_absolute()` 是 **False**：它会被当成“当前盘根目录”，
+    再经 `_expand_against` 接到 onefile 的 `_MEIPASS` 临时目录下——device.json 与日志
+    随进程退出一起消失，于是每次启动都重新注册，窗口永远停在“等待注册/重连”。
+    """
+    return value.startswith("/") and not value.startswith("//")
+
+
+def _platform_edge_paths(
+    state_dir: str,
+    log_dir: str,
+    *,
+    platform: str,
+    local_app_data: str | None,
+) -> tuple[str, str]:
+    """Windows 兜底：把 Linux 路径改到用户可写目录（`%LOCALAPPDATA%\\CogLink\\edge`）。"""
+    if platform != "win32":
+        return state_dir, log_dir
+    root = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+    if _posix_system_path(state_dir):
+        state_dir = str(root / "CogLink" / "edge" / "state")
+    if _posix_system_path(log_dir):
+        log_dir = str(root / "CogLink" / "edge" / "logs")
+    return state_dir, log_dir
+
+
 def _resolve_edge_paths(config: EdgeConfig, path: Path) -> EdgeConfig:
     """`agent.state_dir` 与 `logging.dir` 按 edge.yaml 所在目录展开。"""
     base = _config_base_dir(path)
-    agent = config.agent.model_copy(
-        update={"state_dir": _expand_against(base, config.agent.state_dir)}
+    state_dir, log_dir = _platform_edge_paths(
+        config.agent.state_dir,
+        config.logging.dir,
+        platform=sys.platform,
+        local_app_data=os.environ.get("LOCALAPPDATA"),
     )
-    logging = config.logging.model_copy(update={"dir": _expand_against(base, config.logging.dir)})
+    agent = config.agent.model_copy(update={"state_dir": _expand_against(base, state_dir)})
+    logging = config.logging.model_copy(update={"dir": _expand_against(base, log_dir)})
     return config.model_copy(update={"agent": agent, "logging": logging})

@@ -126,16 +126,22 @@ _ADMIN_KB_ROUTES: tuple[Route, ...] = (
 ADMIN_DEVICE_RESET_PATH = "/api/v1/admin/edge/devices/{device_id}/reset"
 ADMIN_DEVICE_RESTORE_PATH = "/api/v1/admin/edge/devices/{device_id}/restore"
 ADMIN_DEVICE_PURGE_PATH = "/api/v1/admin/edge/devices/purge"
+ADMIN_EDGE_DEVICES_PATH = "/api/v1/admin/edge/devices"
+ADMIN_EDGE_DEVICE_DETAIL_PATH = "/api/v1/admin/edge/devices/{device_id}"
+#: R20：登记令牌批次。签发端点让现场不必登到 center 主机上跑 CLI 就能重新签发。
+ADMIN_EDGE_ENROLL_TOKENS_PATH = "/api/v1/admin/edge/enroll-tokens"
+ADMIN_EDGE_ENROLL_TOKEN_DETAIL_PATH = "/api/v1/admin/edge/enroll-tokens/{enroll_id}"
+ADMIN_EDGE_ENROLL_EVENTS_PATH = "/api/v1/admin/edge/enroll-events"
 _ADMIN_EDGE_ROUTES: tuple[Route, ...] = (
-    Route(HttpMethod.GET, "/api/v1/admin/edge/devices"),
+    Route(HttpMethod.GET, ADMIN_EDGE_DEVICES_PATH),
     Route(HttpMethod.POST, ADMIN_DEVICE_RESET_PATH),
     Route(HttpMethod.POST, ADMIN_DEVICE_RESTORE_PATH),
     Route(HttpMethod.POST, ADMIN_DEVICE_PURGE_PATH),
-    Route(HttpMethod.GET, "/api/v1/admin/edge/enroll-tokens"),
-    Route(HttpMethod.POST, "/api/v1/admin/edge/enroll-tokens"),
-    Route(HttpMethod.DELETE, "/api/v1/admin/edge/enroll-tokens/{enroll_id}"),
-    Route(HttpMethod.GET, "/api/v1/admin/edge/enroll-events"),
-    Route(HttpMethod.DELETE, "/api/v1/admin/edge/devices/{device_id}"),
+    Route(HttpMethod.GET, ADMIN_EDGE_ENROLL_TOKENS_PATH),
+    Route(HttpMethod.POST, ADMIN_EDGE_ENROLL_TOKENS_PATH),
+    Route(HttpMethod.DELETE, ADMIN_EDGE_ENROLL_TOKEN_DETAIL_PATH),
+    Route(HttpMethod.GET, ADMIN_EDGE_ENROLL_EVENTS_PATH),
+    Route(HttpMethod.DELETE, ADMIN_EDGE_DEVICE_DETAIL_PATH),
 )
 
 #: `04` §7.3 管理操作审计

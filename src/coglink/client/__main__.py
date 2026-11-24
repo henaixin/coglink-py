@@ -79,6 +79,22 @@ def _default_config_path() -> Path:
     return bundled if bundled is not None else Path(DEFAULT_CONFIG_PATH).expanduser()
 
 
+def _config_origin(explicit: Path | None, path: Path) -> str:
+    """`doctor` 用：说明这份配置是**按哪一级优先级**选出来的。
+
+    现场最常见的困惑是“改了包里的 yaml 却不生效”，根因往往是 `COGLINK_CONFIG`
+    或用户目录里的旧配置优先。把来源打出来，一次就能看清。
+    """
+    if explicit is not None:
+        return "--config"
+    if os.environ.get(CONFIG_PATH_ENV, "").strip():
+        return f"${CONFIG_PATH_ENV}"
+    bundled = _bundled_config()
+    if bundled is not None and bundled.resolve() == path.expanduser().resolve():
+        return "包内 config/client.yaml"
+    return "默认用户配置"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coglink-client",
@@ -178,12 +194,13 @@ async def _enumerate_tools(config: ClientConfig) -> list[str]:
         await sync_tools.aclose()
 
 
-async def _doctor(config: ClientConfig) -> int:
+async def _doctor(config: ClientConfig, *, config_path: Path, origin: str) -> int:
     """按 `08` §5 的清单做能做的部分，逐项打印结论。"""
     from coglink.client.tasks import LocalTaskStore
 
     failures = 0
-    print(f"配置：{config.client.id}")  # noqa: T201 - doctor 的输出就是给人看的
+    print(f"配置文件：{config_path}（来源：{origin}）")  # noqa: T201 - doctor 的输出就是给人看的
+    print(f"配置：{config.client.id}")  # noqa: T201
     state_dir = Path(config.knowledge.state_dir).expanduser()
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -364,6 +381,7 @@ def main(argv: list[str] | None = None) -> int:
     install_bundled_ca()  # 随包 CA 并入信任链（自签 center 免手工导入）
 
     config_path = resolve_config_path(args.config, _default_config_path)
+    config_origin = _config_origin(args.config, config_path)
     try:
         loaded = load_client_layers(config_path)
     except ConfigError as exc:
@@ -379,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
         log_dir=str(Path(config.logging.file).parent),
     )
     if args.command == "doctor":
-        return asyncio.run(_doctor(config))
+        return asyncio.run(_doctor(config, config_path=config_path, origin=config_origin))
     try:
         return asyncio.run(_serve(config, with_mcp=args.command == "mcp"))
     except KeyboardInterrupt:
