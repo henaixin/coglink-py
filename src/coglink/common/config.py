@@ -132,6 +132,13 @@ def _validate_url(value: str, schemes: frozenset[str], *, field: str) -> str:
     return value
 
 
+def _optional_ca_pem(value: str | None) -> str | None:
+    """`center.ca_pem` 的共享校验：缺省保持系统信任，出现则必须是合法 PEM。"""
+    if value is None:
+        return None
+    return validate_ca_pem(value)
+
+
 class _Section(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -166,9 +173,7 @@ class ClientCenter(_Section):
     @field_validator("ca_pem")
     @classmethod
     def _check_ca_pem(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return validate_ca_pem(value)
+        return _optional_ca_pem(value)
 
     @model_validator(mode="after")
     def _check_reconnect_window(self) -> Self:
@@ -423,6 +428,7 @@ class EdgeCenter(_Section):
     ws_url: str
     enroll_url: str
     tls_verify: bool = True
+    ca_pem: str | None = None
     reconnect_min_ms: int = Field(default=1000, gt=0)
     reconnect_max_ms: int = Field(default=60000, gt=0)
     register_timeout_seconds: int = Field(default=60, gt=0)
@@ -436,6 +442,11 @@ class EdgeCenter(_Section):
     @classmethod
     def _check_enroll_url(cls, value: str) -> str:
         return _validate_url(value, _HTTP_SCHEMES, field="center.enroll_url")
+
+    @field_validator("ca_pem")
+    @classmethod
+    def _check_ca_pem(cls, value: str | None) -> str | None:
+        return _optional_ca_pem(value)
 
     @model_validator(mode="after")
     def _check_reconnect_window(self) -> Self:

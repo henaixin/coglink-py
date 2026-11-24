@@ -20,12 +20,14 @@ import platform
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 import websockets
 from websockets.exceptions import WebSocketException
 
 from coglink import __version__
+from coglink.common.certs import https_verify_for, ssl_context_for
 from coglink.common.config import EdgeConfig
 from coglink.common.credentials import Secret
 from coglink.common.ids import new_request_id
@@ -107,7 +109,10 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
         "rotate_identity": False,
     }
     try:
-        with httpx.Client(verify=config.center.tls_verify, timeout=PROBE_TIMEOUT_S) as client:
+        with httpx.Client(
+            verify=https_verify_for(config.center.tls_verify, config.center.ca_pem),
+            timeout=PROBE_TIMEOUT_S,
+        ) as client:
             response = client.post(enroll_url, json=request)
     except httpx.HTTPError as exc:
         return _fail(
@@ -318,7 +323,10 @@ def _device_check(state_dir: Path) -> tuple[DeviceIdentity | None, dict[str, obj
 def _check_outbound(base: str, config: EdgeConfig) -> dict[str, object]:
     started = time.monotonic()
     try:
-        with httpx.Client(verify=config.center.tls_verify, timeout=PROBE_TIMEOUT_S) as client:
+        with httpx.Client(
+            verify=https_verify_for(config.center.tls_verify, config.center.ca_pem),
+            timeout=PROBE_TIMEOUT_S,
+        ) as client:
             client.get(base)
     except httpx.HTTPError as exc:
         return {"id": "outbound_center", "ok": False, "reason": str(exc)}
@@ -333,7 +341,14 @@ def _check_registered(
         return {"id": "registered", "ok": False, "reason": "缺少可用身份（device.json）"}
     if not outbound_ok:
         return {"id": "registered", "ok": False, "reason": "center 不可达，未尝试注册"}
-    ok, code = asyncio.run(_probe_register(config.center.ws_url, device))
+    ok, code = asyncio.run(
+        _probe_register(
+            config.center.ws_url,
+            device,
+            tls_verify=config.center.tls_verify,
+            ca_pem=config.center.ca_pem,
+        )
+    )
     payload: dict[str, object] = {
         "id": "registered",
         "ok": ok,
@@ -358,7 +373,13 @@ def _doctor_next_action(checks: list[dict[str, object]]) -> str | None:
 # ------------------------------------------------------------------ WS 探测
 
 
-async def _probe_register(ws_url: str, device: DeviceIdentity) -> tuple[bool, str | None]:
+async def _probe_register(
+    ws_url: str,
+    device: DeviceIdentity,
+    *,
+    tls_verify: bool = True,
+    ca_pem: str | None = None,
+) -> tuple[bool, str | None]:
     """用 `device.json` 的凭据真发一次 `register`，然后立即断开。
 
     这不是 `enroll`：不换身份、不写文件；center 会刷新 `last_seen_at`，属于自检的正常副作用。
@@ -378,10 +399,15 @@ async def _probe_register(ws_url: str, device: DeviceIdentity) -> tuple[bool, st
         ],
         "client_version": __version__,
     }
+    connect_kwargs: dict[str, Any] = {
+        "open_timeout": PROBE_TIMEOUT_S,
+        "ping_interval": None,
+    }
+    context = ssl_context_for(ws_url, tls_verify, ca_pem)
+    if context is not None:
+        connect_kwargs["ssl"] = context
     try:
-        async with websockets.connect(
-            ws_url, open_timeout=PROBE_TIMEOUT_S, ping_interval=None
-        ) as socket:
+        async with websockets.connect(ws_url, **connect_kwargs) as socket:
             await socket.send(json.dumps(frame, ensure_ascii=False))
             raw = await asyncio.wait_for(socket.recv(), timeout=PROBE_TIMEOUT_S)
     except (OSError, TimeoutError, WebSocketException) as exc:
