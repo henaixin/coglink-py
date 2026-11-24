@@ -296,9 +296,10 @@ async def serve_once(config: EdgeConfig, *, stop: asyncio.Event | None = None) -
         open_timeout=config.center.register_timeout_seconds,
         # 协议层自己的 ping/pong 归 `05` §3.5 管，别让 websockets 库再发一套心跳。
         ping_interval=None,
-        # 自签/内网 CA 部署：与控制端 WS 共用同一个 `center.tls_verify` 键。
-        # 不传的话 wss 永远走系统默认校验，`tls_verify: false` 只对 HTTP 生效。
-        ssl=ssl_context_for(config.center.ws_url, config.center.tls_verify),
+        # 自签/内网 CA 部署：`tls_verify` 与内联 `ca_pem` 同时作用于 WS。
+        ssl=ssl_context_for(
+            config.center.ws_url, config.center.tls_verify, config.center.ca_pem
+        ),
     ) as socket:
         # Runner 与 EdgeWs 互相需要：runner 的进度出口是 ws.send_progress，
         # ws 的执行入口是 runner.handle。用一个可替换的转发器破环，而不是

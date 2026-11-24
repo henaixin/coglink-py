@@ -129,10 +129,26 @@ def _openssl_dlls() -> list[Path]:
     return sorted(set(found))
 
 
-def build_one(target: str) -> Path:
+def _resolve_edge_config(path: Path) -> Path:
+    """校验 `--edge-config`：必须存在且可读，返回绝对路径。"""
+    candidate = path.expanduser().resolve()
+    if not candidate.is_file():
+        raise SystemExit(f"edge 配置不存在：{candidate}")
+    try:
+        with candidate.open("rb") as handle:
+            handle.read(1)
+    except OSError as exc:
+        raise SystemExit(
+            f"edge 配置不可读：{candidate}（{exc.strerror or exc}）"
+        ) from None
+    return candidate
+
+
+def build_one(target: str, *, edge_config: Path | None = None) -> Path:
     """跑一次 PyInstaller，返回产物路径。构建日志留在 `build/<name>.log`。
 
-    `edge` 的配置来自 `ops/packaging/edge.yaml`：用 `--add-data` 内嵌进 onefile，
+    `edge` 的配置来自 `--edge-config`（默认 `ops/packaging/edge.yaml`）：
+    用 `--add-data` 内嵌进 onefile，
     源码目录那份不进入装配包，包内也没有可编辑的 `config/edge.yaml`。
     token 就在这份 yaml 里，本函数不读也不改它——改 yaml 后重新编译即可。
     """
@@ -149,11 +165,7 @@ def build_one(target: str) -> Path:
 
     embedded_config: Path | None = None
     if target == "edge":
-        embedded_config = EDGE_CONFIG
-        if not embedded_config.is_file():
-            raise SystemExit(
-                f"缺少构建期配置：{embedded_config}（部署脚本生成后放进 ops/packaging/）"
-            )
+        embedded_config = _resolve_edge_config(edge_config or EDGE_CONFIG)
 
     command = [
         sys.executable,
@@ -313,12 +325,11 @@ def _inject_admin_token(token: str) -> Callable[[], None]:
     return restore
 
 
-def main(argv: list[str] | None = None) -> int:
-    release = rc.load_release()
+def build_parser(kinds: list[str]) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="构建 CogLink onefile 产物并编排四包流水线")
     parser.add_argument(
         "--only",
-        choices=list(release.kinds),
+        choices=list(kinds),
         action="append",
         help="只处理指定包（可重复给），默认四包",
     )
@@ -327,6 +338,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="跳过 PyInstaller，用 dist/ 里已有的二进制装配",
     )
+    parser.add_argument(
+        "--edge-config",
+        type=Path,
+        default=EDGE_CONFIG,
+        help="edge 构建期内嵌配置（默认 ops/packaging/edge.yaml）",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    release = rc.load_release()
+    parser = build_parser(list(release.kinds))
     args = parser.parse_args(argv)
 
     targets = tuple(args.only) if args.only else release.kinds
@@ -354,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
         path = (
             DIST / BINARY_NAMES[target]
             if args.assemble_only
-            else build_one(target)
+            else build_one(target, edge_config=args.edge_config)
         )
         if not path.is_file():
             raise SystemExit(f"找不到已有产物：{path}（先跑一次完整构建）")
