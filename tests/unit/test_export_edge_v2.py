@@ -1,0 +1,560 @@
+"""v2 Edge single-file zip exporter."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import stat
+import sys
+import zipfile
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+VERSION = "9.9.9"
+CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+CLIENT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+CLIENT_TOKEN = "client-" + "a" * 32
+EDGE_TOKEN = "edge_enroll-" + "b" * 32
+ADMIN_TOKEN = "admin-" + "c" * 32
+PUBLIC_URL = "https://center.example:10083"
+EDGE_WS_URL = "wss://center.example:10083/ws/v1/edge"
+EDGE_ENROLL_URL = "https://center.example:10083/api/v1/edge/enroll"
+CA_PEM = """-----BEGIN CERTIFICATE-----
+MIIDNTCCAh2gAwIBAgIUMCUejeiiBZkLmRwOIuQlECILgJ0wDQYJKoZIhvcNAQEL
+BQAwITEfMB0GA1UEAwwWQ29nTGluayBJbmxpbmUgVGVzdCBDQTAgFw0yNjExMjQx
+NDMzMzBaGA8yMTI2MTAzMTE0MzMzMFowITEfMB0GA1UEAwwWQ29nTGluayBJbmxp
+bmUgVGVzdCBDQTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKWGqk/Y
+4lSJN7s5h+aCHBCSYvcTxzUcgUzrjQsPSLeIg9mFn8aiNxMLTFlqWiahuKyDZ3mm
+KVHcVYmlrziYgMP7cQXmOroDIEsvxPH1/4fbyPMU1Dt47H1c23JSZHtdvpjjgp50
+BiWMEjSeY9BUanl81niHfr97JXBwu2ollSb6/2m8pDcQBKjSgT/B6yTTzjtOYVRx
+YLKJGq6coqloc1Rqytqwlah7+C7XR+QjGN/grT4oM/cDRczfp0SEFluX8pA2YTpN
++vPv3G8ohrcHh9AKrLtB6/YMhHHx1PmxJk1JeZ4bfAJssTcghVEpWLZc4e7pB+hz
+i1GZ6u21ncoUks0CAwEAAaNjMGEwHQYDVR0OBBYEFAxWtYC7u0bZlvUx2AX9Cjdy
+TWHSMB8GA1UdIwQYMBaAFAxWtYC7u0bZlvUx2AX9CjdyTWHSMA8GA1UdEwEB/wQF
+MAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEBCwUAA4IBAQBBXUqnUuVF
+TxVh4z1CX2hkXjiqroooLarwkt7uMH3l3qTb1jvMOKF+/KLfoW1/slkpvL6GHWWu
+CyK0OcP4e8bEiQKRY5InShoG45XAKzmuaj4SlDJghSOAibAJS2kTwngNK+2bmUy6
+4F6i0xFBB5JVVGasSjHpvHtaYwmi8lVWWZ7olhCaUeXZ71Rzmsm1hIleCNHFmsLL
+630CLmKQOjyiAotW/2X8B6N4Sdos6nXsIfw/Ll0ucH9AIeo802Kex6N+5JQ6U60I
+adS+YV5AjwoQMwwaOWF2fievIhFADC7bhRFRJr/BU2jQxQr5dR17AYrHMEvk8x2k
+6Da+vlIjurhW
+-----END CERTIFICATE-----
+"""
+
+PLATFORM = {
+    "linux-x86_64": {
+        "binary": "coglink-edge",
+        "state_dir": "/var/lib/coglink-edge",
+        "releases_dir": "/opt/coglink-edge/releases",
+        "current_link": "/opt/coglink-edge/current",
+        "previous_link": "/opt/coglink-edge/previous",
+        "logs_dir": "/var/log/coglink-edge",
+        "serial_allow": ["/dev/ttyUSB*", "/dev/ttyACM*"],
+        "magic": b"\x7fELF" + b"\x00" * 64,
+    },
+    "windows-x86_64": {
+        "binary": "coglink-edge.exe",
+        "state_dir": r"C:\ProgramData\CogLink\Edge\state",
+        "releases_dir": r"C:\ProgramData\CogLink\Edge\releases",
+        "current_link": r"C:\ProgramData\CogLink\Edge\current",
+        "previous_link": r"C:\ProgramData\CogLink\Edge\previous",
+        "logs_dir": r"C:\ProgramData\CogLink\Edge\logs",
+        "serial_allow": [],
+        "magic": b"MZ" + b"\x00" * 66,
+    },
+}
+
+
+def _load_exporter() -> ModuleType:
+    path = ROOT / "tools" / "export_edge_v2.py"
+    spec = importlib.util.spec_from_file_location("coglink_tools_export_edge_v2", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def exporter() -> ModuleType:
+    return _load_exporter()
+
+
+def _center_info_payload() -> dict[str, object]:
+    return {
+        "schema": "coglink.center-info/v1",
+        "center_id": CENTER_ID,
+        "version": VERSION,
+        "api_version": "v1",
+        "generated_at": "2026-11-24T00:00:00.000Z",
+        "server": {
+            "public_url": PUBLIC_URL,
+            "client_ws_url": "wss://center.example:10083/ws/v1/client",
+            "edge_ws_url": EDGE_WS_URL,
+            "api_url": "https://center.example:10083/api/v1",
+            "edge_enroll_url": EDGE_ENROLL_URL,
+        },
+        "tls": {"verify": True, "ca_pem": CA_PEM},
+        "tokens": {
+            "client_id": CLIENT_ID,
+            "client_token": CLIENT_TOKEN,
+            "edge_enroll_token": EDGE_TOKEN,
+            "admin_token": ADMIN_TOKEN,
+        },
+    }
+
+
+def _write_center_info(path: Path, payload: dict[str, object] | None = None) -> Path:
+    path.write_text(
+        yaml.safe_dump(payload if payload is not None else _center_info_payload(), sort_keys=False),
+        encoding="utf-8",
+    )
+    path.chmod(0o600)
+    return path
+
+
+@pytest.fixture()
+def center_info(tmp_path: Path) -> Path:
+    return _write_center_info(tmp_path / "center-info.yaml")
+
+
+def _binary(tmp_path: Path, platform: str) -> Path:
+    path = tmp_path / PLATFORM[platform]["binary"]
+    path.write_bytes(PLATFORM[platform]["magic"])
+    return path
+
+
+def _export(
+    exporter: ModuleType,
+    center_info: Path,
+    out: Path,
+    *,
+    platform: str,
+    binary: Path,
+    **overrides: object,
+) -> Path:
+    kwargs: dict[str, object] = {
+        "center_info": center_info,
+        "version": VERSION,
+        "platform": platform,
+        "binary": binary,
+        "out": out,
+    }
+    kwargs.update(overrides)
+    return exporter.export_edge(**kwargs)
+
+
+def _zip_entries(archive: Path) -> set[str]:
+    with zipfile.ZipFile(archive) as bundle:
+        return {name for name in bundle.namelist() if not name.endswith("/")}
+
+
+def _zip_modes(archive: Path) -> dict[str, int]:
+    with zipfile.ZipFile(archive) as bundle:
+        return {
+            entry.filename: (entry.external_attr >> 16) & 0o777
+            for entry in bundle.infolist()
+            if not entry.is_dir()
+        }
+
+
+def _zip_read(archive: Path, name: str) -> bytes:
+    with zipfile.ZipFile(archive) as bundle:
+        return bundle.read(name)
+
+
+def _assert_zip_shape(archive: Path) -> None:
+    stem = archive.stem
+    with zipfile.ZipFile(archive) as bundle:
+        infos = bundle.infolist()
+    names = [entry.filename for entry in infos]
+    assert names
+    assert all(name.startswith(f"{stem}/") for name in names)
+    assert names == sorted(names)
+    assert len(names) == len(set(names))
+    assert names.count(f"{stem}/manifest.json") == 1
+    assert names.count(f"{stem}/SHA256SUMS") == 1
+    assert all(entry.date_time == (1980, 1, 1, 0, 0, 0) for entry in infos)
+
+
+def _assert_text_absent(text: str, values: tuple[str, ...]) -> None:
+    for value in values:
+        assert text.count(value) == 0, "secret value leaked"
+
+
+@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+def test_zip_name_and_exact_tree(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+    platform: str,
+) -> None:
+    binary = _binary(tmp_path, platform)
+    archive = _export(
+        exporter, center_info, tmp_path / "out", platform=platform, binary=binary
+    )
+
+    assert archive.name == f"CogLink-Edge-{VERSION}-{platform}.zip"
+    assert archive.is_file()
+    assert stat.S_IMODE(archive.stat().st_mode) == 0o644
+    _assert_zip_shape(archive)
+
+    prefix = f"{archive.stem}/"
+    binary_name = PLATFORM[platform]["binary"]
+    expected = {
+        f"{prefix}{binary_name}",
+        f"{prefix}manifest.json",
+        f"{prefix}SHA256SUMS",
+    }
+    assert _zip_entries(archive) == expected
+    assert _zip_read(archive, f"{prefix}{binary_name}") == binary.read_bytes()
+
+    modes = _zip_modes(archive)
+    assert modes[f"{prefix}{binary_name}"] == 0o755
+    assert modes[f"{prefix}manifest.json"] == 0o644
+    assert modes[f"{prefix}SHA256SUMS"] == 0o644
+
+
+@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+def test_manifest_fields_and_checksums(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+    platform: str,
+) -> None:
+    binary = _binary(tmp_path, platform)
+    archive = _export(
+        exporter, center_info, tmp_path / "out", platform=platform, binary=binary
+    )
+    prefix = f"{archive.stem}/"
+    manifest = json.loads(_zip_read(archive, f"{prefix}manifest.json").decode("utf-8"))
+
+    assert manifest["schema"] == "coglink.package/v2"
+    assert manifest["component"] == "edge"
+    assert manifest["version"] == VERSION
+    assert manifest["center_id"] == CENTER_ID
+    assert manifest["api_version"] == "v1"
+    assert manifest["platform"] == platform
+    assert isinstance(manifest["built_at"], str) and manifest["built_at"]
+    assert manifest["commit"]
+    assert manifest["reproducible"] is False
+    assert manifest["secrets"] == {"embedded": True, "rotation": "rebuild"}
+
+    binary_name = PLATFORM[platform]["binary"]
+    listed = {entry["path"]: entry for entry in manifest["files"]}
+    assert set(listed) == {binary_name}
+    data = _zip_read(archive, f"{prefix}{binary_name}")
+    assert listed[binary_name]["size"] == len(data)
+    assert listed[binary_name]["sha256"] == hashlib.sha256(data).hexdigest()
+    assert listed[binary_name]["mode"] == "0755"
+
+    lines = _zip_read(archive, f"{prefix}SHA256SUMS").decode("utf-8").splitlines()
+    assert lines
+    checksums: dict[str, str] = {}
+    for line in lines:
+        digest, relative = line.split("  ", 1)
+        assert len(digest) == 64 and digest == digest.lower()
+        assert not Path(relative).is_absolute()
+        assert hashlib.sha256(_zip_read(archive, f"{prefix}{relative}")).hexdigest() == digest
+        checksums[relative] = digest
+    assert set(checksums) == {binary_name, "manifest.json"}
+
+
+@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+def test_no_forbidden_files(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+    platform: str,
+) -> None:
+    binary = _binary(tmp_path, platform)
+    archive = _export(
+        exporter, center_info, tmp_path / "out", platform=platform, binary=binary
+    )
+    prefix = f"{archive.stem}/"
+    relative_names = {name.removeprefix(prefix) for name in _zip_entries(archive)}
+
+    forbidden_names = {
+        "edge.yaml",
+        "edge.yml",
+        "center-info.yaml",
+        "client.yaml",
+        "admin.yaml",
+        "install.sh",
+        "start.sh",
+        "client.json",
+        "client.toml",
+    }
+    forbidden_dirs = {"certs", "skills", "mcp", "openapi", "connect", "prompts"}
+    assert not (relative_names & forbidden_names)
+    assert not any(set(Path(name).parts[:-1]) & forbidden_dirs for name in relative_names)
+    forbidden_suffixes = (".yaml", ".yml", ".crt", ".pem", ".toml")
+    assert not any(name.endswith(forbidden_suffixes) for name in relative_names)
+    assert relative_names - {"manifest.json"} == {PLATFORM[platform]["binary"], "SHA256SUMS"}
+
+    executable_entries = [
+        name for name, mode in _zip_modes(archive).items() if mode & 0o111
+    ]
+    assert executable_entries == [f"{prefix}{PLATFORM[platform]['binary']}"]
+
+
+@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+def test_edge_config_out_renders_platform_paths(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+    platform: str,
+) -> None:
+    binary = _binary(tmp_path, platform)
+    out = tmp_path / "out"
+    config_path = out / "rendered-edge.yaml"
+    archive = _export(
+        exporter,
+        center_info,
+        out,
+        platform=platform,
+        binary=binary,
+        edge_name="edge-lab",
+        edge_config_out=config_path,
+    )
+    settings = PLATFORM[platform]
+
+    assert config_path.is_file()
+    assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert config == {
+        "version": 1,
+        "agent": {"name": "edge-lab", "state_dir": settings["state_dir"]},
+        "center": {
+            "ws_url": EDGE_WS_URL,
+            "enroll_url": EDGE_ENROLL_URL,
+            "tls_verify": True,
+            "ca_pem": CA_PEM,
+            "reconnect_min_ms": 1000,
+            "reconnect_max_ms": 60000,
+            "register_timeout_seconds": 60,
+        },
+        "tokens": {"edge_token": EDGE_TOKEN},
+        "runtime": {
+            "fast_lane": 8,
+            "slow_lane": 2,
+            "queue_size": 32,
+            "max_output_bytes": 1048576,
+            "heartbeat_interval_ms": 30000,
+            "default_deadline_ms": 1800000,
+        },
+        "serial": {
+            "allow": settings["serial_allow"],
+            "max_read_bytes": 65536,
+        },
+        "upgrade": {
+            "enabled": True,
+            "releases_dir": settings["releases_dir"],
+            "current_link": settings["current_link"],
+            "previous_link": settings["previous_link"],
+            "self_check_seconds": 60,
+        },
+        "logging": {"level": "info", "dir": settings["logs_dir"]},
+    }
+    assert config_path.name not in _zip_entries(archive)
+    assert f"{archive.stem}/edge.yaml" not in _zip_entries(archive)
+
+
+def test_config_out_is_not_written_on_invalid_binary(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+) -> None:
+    binary = tmp_path / "wrong.bin"
+    binary.write_bytes(b"MZ" + b"\x00" * 16)
+    config_path = tmp_path / "edge-config.yaml"
+
+    with pytest.raises(exporter.ExportError):
+        _export(
+            exporter,
+            center_info,
+            tmp_path / "out",
+            platform="linux-x86_64",
+            binary=binary,
+            edge_config_out=config_path,
+        )
+
+    assert not config_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("platform", "magic"),
+    [("linux-x86_64", b"MZ" + b"\x00" * 16), ("windows-x86_64", b"\x7fELF" + b"\x00" * 16)],
+)
+def test_wrong_binary_magic_fails(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+    platform: str,
+    magic: bytes,
+) -> None:
+    binary = tmp_path / "wrong-binary"
+    binary.write_bytes(magic)
+
+    with pytest.raises(exporter.ExportError):
+        _export(exporter, center_info, tmp_path / "out", platform=platform, binary=binary)
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty"])
+def test_missing_or_empty_binary_fails(
+    exporter: ModuleType, center_info: Path, tmp_path: Path, kind: str
+) -> None:
+    binary = tmp_path / "binary"
+    if kind == "empty":
+        binary.write_bytes(b"")
+
+    with pytest.raises(exporter.ExportError):
+        _export(
+            exporter, center_info, tmp_path / "out", platform="linux-x86_64", binary=binary
+        )
+
+
+def test_version_mismatch_fails(
+    exporter: ModuleType, center_info: Path, tmp_path: Path
+) -> None:
+    binary = _binary(tmp_path, "linux-x86_64")
+    with pytest.raises(exporter.ExportError):
+        _export(
+            exporter,
+            center_info,
+            tmp_path / "out",
+            platform="linux-x86_64",
+            binary=binary,
+            version="1.2.3",
+        )
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        "schema",
+        "center_id",
+        "version",
+        "public_url",
+        "edge_ws_url",
+        "edge_enroll_url",
+        "tls_verify",
+        "ca_pem",
+        "edge_token",
+    ],
+)
+def test_bad_center_info_fails(
+    exporter: ModuleType,
+    tmp_path: Path,
+    mutate: str,
+) -> None:
+    payload = _center_info_payload()
+    if mutate == "schema":
+        payload["schema"] = "wrong"
+    elif mutate == "center_id":
+        payload["center_id"] = "not-a-ulid"
+    elif mutate == "version":
+        payload["version"] = "1.0.0"
+    elif mutate == "public_url":
+        payload["server"]["public_url"] = "/relative"
+    elif mutate == "edge_ws_url":
+        payload["server"]["edge_ws_url"] = "https://center.example/ws"
+    elif mutate == "edge_enroll_url":
+        payload["server"]["edge_enroll_url"] = "wss://center.example/api"
+    elif mutate == "tls_verify":
+        payload["tls"]["verify"] = False
+    elif mutate == "ca_pem":
+        payload["tls"]["ca_pem"] = "not a certificate"
+    elif mutate == "edge_token":
+        payload["tokens"].pop("edge_enroll_token")
+
+    info = _write_center_info(tmp_path / f"bad-{mutate}.yaml", payload)
+    binary = _binary(tmp_path, "linux-x86_64")
+    with pytest.raises(exporter.ExportError):
+        _export(
+            exporter,
+            info,
+            tmp_path / "out",
+            platform="linux-x86_64",
+            binary=binary,
+        )
+
+
+def test_missing_center_info_fails(
+    exporter: ModuleType, tmp_path: Path
+) -> None:
+    binary = _binary(tmp_path, "linux-x86_64")
+    with pytest.raises(exporter.ExportError):
+        _export(
+            exporter,
+            tmp_path / "missing.yaml",
+            tmp_path / "out",
+            platform="linux-x86_64",
+            binary=binary,
+        )
+
+
+def test_existing_output_requires_force(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+) -> None:
+    binary = _binary(tmp_path, "linux-x86_64")
+    out = tmp_path / "out"
+    archive = _export(
+        exporter, center_info, out, platform="linux-x86_64", binary=binary
+    )
+    with pytest.raises(exporter.ExportError):
+        _export(exporter, center_info, out, platform="linux-x86_64", binary=binary)
+
+    replaced = _export(
+        exporter,
+        center_info,
+        out,
+        platform="linux-x86_64",
+        binary=binary,
+        force=True,
+    )
+    assert replaced == archive
+    assert replaced.is_file()
+    _assert_zip_shape(replaced)
+
+
+def test_cli_prints_zip_path_only_and_does_not_leak_secrets(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    binary = _binary(tmp_path, "linux-x86_64")
+    out = tmp_path / "cli-out"
+    code = exporter.main(
+        [
+            "--center-info",
+            str(center_info),
+            "--version",
+            VERSION,
+            "--platform",
+            "linux-x86_64",
+            "--binary",
+            str(binary),
+            "--out",
+            str(out),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    expected = out / f"CogLink-Edge-{VERSION}-linux-x86_64.zip"
+    assert code == 0
+    assert captured.err == ""
+    assert captured.out.strip() == f"edge: {expected}"
+    assert expected.is_file()
+    _assert_text_absent(
+        captured.out + captured.err,
+        (EDGE_TOKEN, CLIENT_TOKEN, ADMIN_TOKEN, CA_PEM.strip()),
+    )

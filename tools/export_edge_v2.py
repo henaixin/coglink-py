@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Export a v2 Edge single-file package for one center and one platform.
+
+Contract: `docs/delivery/package-contract-v2.md` §2, §3.2, §5.3, §6, §7, §10.
+
+The tool takes a prebuilt edge binary; it never builds, cross-compiles, or patches
+the binary. The returned package contains exactly:
+
+    CogLink-Edge-<version>-<platform>.zip
+    └── CogLink-Edge-<version>-<platform>/
+        ├── coglink-edge[.exe]
+        ├── manifest.json
+        └── SHA256SUMS
+
+The rendered embedded config may be written via `--edge-config-out` for debug /
+inspection. It is never added to the zip.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final
+from urllib.parse import urlsplit
+
+import yaml
+
+from coglink.common.time import utc_now_rfc3339
+
+ROOT: Final = Path(__file__).resolve().parents[1]
+PACKAGE_SCHEMA: Final = "coglink.package/v2"
+CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
+PLATFORM_LINUX: Final = "linux-x86_64"
+PLATFORM_WINDOWS: Final = "windows-x86_64"
+PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_WINDOWS)
+
+_ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
+_VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_PEM_CERT_RE: Final = re.compile(
+    r"-----BEGIN CERTIFICATE-----\s*(?P<body>.+?)\s*-----END CERTIFICATE-----",
+    re.DOTALL,
+)
+_PRIVATE_KEY_MARKERS: Final = (
+    "-----BEGIN PRIVATE KEY-----",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "-----BEGIN EC PRIVATE KEY-----",
+)
+
+_PLATFORM_SETTINGS: Final = {
+    PLATFORM_LINUX: {
+        "binary": "coglink-edge",
+        "state_dir": "/var/lib/coglink-edge",
+        "releases_dir": "/opt/coglink-edge/releases",
+        "current_link": "/opt/coglink-edge/current",
+        "previous_link": "/opt/coglink-edge/previous",
+        "logs_dir": "/var/log/coglink-edge",
+        "serial_allow": ["/dev/ttyUSB*", "/dev/ttyACM*"],
+    },
+    PLATFORM_WINDOWS: {
+        "binary": "coglink-edge.exe",
+        "state_dir": r"C:\ProgramData\CogLink\Edge\state",
+        "releases_dir": r"C:\ProgramData\CogLink\Edge\releases",
+        "current_link": r"C:\ProgramData\CogLink\Edge\current",
+        "previous_link": r"C:\ProgramData\CogLink\Edge\previous",
+        "logs_dir": r"C:\ProgramData\CogLink\Edge\logs",
+        "serial_allow": [],
+    },
+}
+
+
+class ExportError(RuntimeError):
+    """An input or resulting package violates the v2 edge contract."""
+
+
+@dataclass(frozen=True)
+class CenterInfo:
+    center_id: str
+    version: str
+    api_version: str
+    public_url: str
+    edge_ws_url: str
+    edge_enroll_url: str
+    ca_pem: str
+    edge_enroll_token: str
+
+
+class _BlockDumper(yaml.SafeDumper):
+    """Render multiline strings (the CA PEM) as literal blocks."""
+
+
+def _represent_text(dumper: yaml.SafeDumper, value: str) -> yaml.ScalarNode:
+    style = "|" if "\n" in value else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", value, style=style)
+
+
+_BlockDumper.add_representer(str, _represent_text)
+
+
+def _read_text(path: Path, label: str) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ExportError(f"缺少{label}：{path}") from None
+    except UnicodeDecodeError:
+        raise ExportError(f"{label}不是 UTF-8 文本：{path}") from None
+    except OSError as exc:
+        raise ExportError(f"无法读取{label}：{path}（{exc.strerror or exc}）") from None
+
+
+def _require_mapping(value: object, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ExportError(f"{label}必须是映射")
+    return value
+
+
+def _require_text(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ExportError(f"{label}必须是非空字符串")
+    return value.strip()
+
+
+def _validate_version(value: str) -> str:
+    version = value.strip()
+    if not version or _VERSION_RE.fullmatch(version) is None or ".." in version:
+        raise ExportError(f"版本号不合法：{value!r}")
+    return version
+
+
+def _validate_https_url(value: str, label: str) -> str:
+    url = value.strip()
+    if not url or any(char.isspace() for char in url):
+        raise ExportError(f"{label} 必须是非空绝对 https URL")
+    try:
+        split = urlsplit(url)
+        _ = split.port
+    except ValueError:
+        raise ExportError(f"{label} 端口无效") from None
+    if split.scheme != "https" or not split.netloc:
+        raise ExportError(f"{label} 必须是绝对 https URL")
+    if split.username is not None or split.password is not None:
+        raise ExportError(f"{label} 不得包含用户名或密码")
+    if split.query or split.fragment:
+        raise ExportError(f"{label} 不得包含 query 或 fragment")
+    return url
+
+
+def _validate_ws_url(value: str, label: str) -> str:
+    url = value.strip()
+    if not url or any(char.isspace() for char in url):
+        raise ExportError(f"{label} 必须是非空绝对 wss URL")
+    try:
+        split = urlsplit(url)
+        _ = split.port
+    except ValueError:
+        raise ExportError(f"{label} 端口无效") from None
+    if split.scheme != "wss" or not split.netloc:
+        raise ExportError(f"{label} 必须是绝对 wss URL")
+    return url
+
+
+def _validate_ca_pem(value: str) -> str:
+    """校验内联 PEM CA；返回原值以保持与 center-info 逐字节一致。"""
+    if _PEM_CERT_RE.search(value) is None:
+        raise ExportError("center-info.tls.ca_pem 缺少 PEM CERTIFICATE 块")
+    if any(marker in value for marker in _PRIVATE_KEY_MARKERS):
+        raise ExportError("center-info.tls.ca_pem 不得包含私钥")
+    return value
+
+
+def _load_center_info(path: Path, version: str) -> CenterInfo:
+    text = _read_text(path.expanduser(), "center-info.yaml")
+    try:
+        loaded = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise ExportError(f"center-info.yaml 解析失败：{path}") from None
+    data = _require_mapping(loaded, "center-info.yaml")
+
+    if data.get("schema") != CENTER_INFO_SCHEMA:
+        raise ExportError(f"center-info.schema 必须是 {CENTER_INFO_SCHEMA}")
+    center_id = _require_text(data.get("center_id"), "center-info.center_id")
+    if _ULID_RE.fullmatch(center_id.upper()) is None:
+        raise ExportError("center-info.center_id 必须是 26 字符 ULID")
+    info_version = _require_text(data.get("version"), "center-info.version")
+    if info_version != version:
+        raise ExportError("center-info.version 与 --version 不一致")
+    api_version = _require_text(data.get("api_version"), "center-info.api_version")
+
+    server = _require_mapping(data.get("server"), "center-info.server")
+    public_url = _validate_https_url(
+        _require_text(server.get("public_url"), "server.public_url"), "server.public_url"
+    )
+    edge_ws_url = _validate_ws_url(
+        _require_text(server.get("edge_ws_url"), "server.edge_ws_url"), "server.edge_ws_url"
+    )
+    edge_enroll_url = _validate_https_url(
+        _require_text(server.get("edge_enroll_url"), "server.edge_enroll_url"),
+        "server.edge_enroll_url",
+    )
+
+    tls = _require_mapping(data.get("tls"), "center-info.tls")
+    if tls.get("verify") is not True:
+        raise ExportError("center-info.tls.verify 必须为 true")
+    raw_ca_pem = tls.get("ca_pem")
+    if not isinstance(raw_ca_pem, str) or not raw_ca_pem.strip():
+        raise ExportError("center-info.tls.ca_pem 必须是非空字符串")
+    ca_pem = _validate_ca_pem(raw_ca_pem)
+
+    tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
+    edge_enroll_token = _require_text(
+        tokens.get("edge_enroll_token"), "center-info.tokens.edge_enroll_token"
+    )
+    return CenterInfo(
+        center_id=center_id,
+        version=info_version,
+        api_version=api_version,
+        public_url=public_url,
+        edge_ws_url=edge_ws_url,
+        edge_enroll_url=edge_enroll_url,
+        ca_pem=ca_pem,
+        edge_enroll_token=edge_enroll_token,
+    )
+
+
+def _validate_binary(binary: Path, platform: str) -> None:
+    path = binary.expanduser()
+    if not path.is_file():
+        raise ExportError(f"Edge 二进制不存在：{path}")
+    if path.stat().st_size == 0:
+        raise ExportError(f"Edge 二进制为空：{path}")
+    try:
+        with path.open("rb") as handle:
+            magic = handle.read(4)
+    except OSError as exc:
+        raise ExportError(f"无法读取 Edge 二进制：{path}（{exc.strerror or exc}）") from None
+    if platform == PLATFORM_LINUX and magic[:4] != b"\x7fELF":
+        raise ExportError("linux-x86_64 包需要 ELF 二进制")
+    if platform == PLATFORM_WINDOWS and magic[:2] != b"MZ":
+        raise ExportError("windows-x86_64 包需要 PE/MZ 二进制")
+
+
+def _render_edge_config(info: CenterInfo, *, edge_name: str, platform: str) -> str:
+    settings = _PLATFORM_SETTINGS[platform]
+    payload: dict[str, object] = {
+        "version": 1,
+        "agent": {"name": edge_name, "state_dir": settings["state_dir"]},
+        "center": {
+            "ws_url": info.edge_ws_url,
+            "enroll_url": info.edge_enroll_url,
+            "tls_verify": True,
+            "ca_pem": info.ca_pem,
+            "reconnect_min_ms": 1000,
+            "reconnect_max_ms": 60000,
+            "register_timeout_seconds": 60,
+        },
+        "tokens": {"edge_token": info.edge_enroll_token},
+        "runtime": {
+            "fast_lane": 8,
+            "slow_lane": 2,
+            "queue_size": 32,
+            "max_output_bytes": 1048576,
+            "heartbeat_interval_ms": 30000,
+            "default_deadline_ms": 1800000,
+        },
+        "serial": {
+            "allow": list(settings["serial_allow"]),
+            "max_read_bytes": 65536,
+        },
+        "upgrade": {
+            "enabled": True,
+            "releases_dir": settings["releases_dir"],
+            "current_link": settings["current_link"],
+            "previous_link": settings["previous_link"],
+            "self_check_seconds": 60,
+        },
+        "logging": {"level": "info", "dir": settings["logs_dir"]},
+    }
+    return yaml.dump(
+        payload,
+        Dumper=_BlockDumper,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    )
+
+
+def _write_private(path: Path, text: str) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        os.chmod(temporary, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _write_export_config(path: Path, text: str) -> None:
+    target = path.expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write_private(target, text)
+
+
+def _write_text(path: Path, text: str, mode: int) -> None:
+    path.write_text(text, encoding="utf-8", newline="\n")
+    path.chmod(mode)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _commit() -> str:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return result.stdout.strip() or "unknown"
+
+
+def _files_under(root: Path) -> list[Path]:
+    return [path for path in sorted(root.rglob("*")) if path.is_file()]
+
+
+def _package_mode(relative: str, platform: str) -> int:
+    """Contract modes independent of host filesystem chmod semantics."""
+    if relative == _PLATFORM_SETTINGS[platform]["binary"]:
+        return 0o755
+    return 0o644
+
+
+def _manifest_files(package: Path, platform: str) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    for path in _files_under(package):
+        if path.name in {"manifest.json", "SHA256SUMS"}:
+            continue
+        relative = path.relative_to(package).as_posix()
+        entries.append(
+            {
+                "path": relative,
+                "size": path.stat().st_size,
+                "sha256": _sha256(path),
+                "mode": f"{_package_mode(relative, platform):04o}",
+            }
+        )
+    return entries
+
+
+def _write_manifest(package: Path, *, info: CenterInfo, platform: str) -> None:
+    payload = {
+        "schema": PACKAGE_SCHEMA,
+        "component": "edge",
+        "version": info.version,
+        "center_id": info.center_id,
+        "api_version": info.api_version,
+        "platform": platform,
+        "built_at": utc_now_rfc3339(),
+        "commit": _commit(),
+        "reproducible": False,
+        "secrets": {"embedded": True, "rotation": "rebuild"},
+        "files": _manifest_files(package, platform),
+    }
+    _write_text(
+        package / "manifest.json",
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        0o644,
+    )
+
+
+def _write_checksums(package: Path) -> None:
+    lines = [
+        f"{_sha256(path)}  {path.relative_to(package).as_posix()}"
+        for path in _files_under(package)
+        if path.name != "SHA256SUMS"
+    ]
+    _write_text(package / "SHA256SUMS", "\n".join(lines) + "\n", 0o644)
+
+
+def _assert_exact_tree(package: Path, expected: set[str]) -> None:
+    actual = {path.relative_to(package).as_posix() for path in _files_under(package)}
+    if actual != expected:
+        raise ExportError(
+            f"包文件集不符合 v2 契约：多 {sorted(actual - expected)}，"
+            f"缺 {sorted(expected - actual)}"
+        )
+
+
+def _assert_no_forbidden_contents(package: Path) -> None:
+    for path in _files_under(package):
+        relative = path.relative_to(package)
+        if path.suffix.lower() in {".yaml", ".yml", ".json", ".txt", ".crt", ".pem", ".sh"}:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if any(marker in text for marker in _PRIVATE_KEY_MARKERS):
+                raise ExportError(f"包内不得包含私钥：{relative.as_posix()}")
+
+
+def _build_package(
+    package: Path,
+    *,
+    info: CenterInfo,
+    platform: str,
+    binary: Path,
+) -> None:
+    binary_name = _PLATFORM_SETTINGS[platform]["binary"]
+    binary_target = package / binary_name
+    binary_target.parent.mkdir(parents=True)
+    shutil.copyfile(binary.expanduser(), binary_target)
+    binary_target.chmod(0o755)
+
+    _assert_no_forbidden_contents(package)
+    _write_manifest(package, info=info, platform=platform)
+    _write_checksums(package)
+    _assert_exact_tree(package, {binary_name, "manifest.json", "SHA256SUMS"})
+
+
+def _remove_existing(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _zip_package(package: Path, archive: Path, platform: str) -> Path:
+    """Write a deterministic zip whose single top-level dir is the zip stem."""
+    temporary = archive.with_name(archive.name + ".tmp")
+    prefix = f"{package.name}/"
+    try:
+        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for path in _files_under(package):
+                relative = path.relative_to(package).as_posix()
+                entry = zipfile.ZipInfo(f"{prefix}{relative}", date_time=(1980, 1, 1, 0, 0, 0))
+                entry.compress_type = zipfile.ZIP_DEFLATED
+                entry.create_system = 3
+                entry.external_attr = (
+                    stat.S_IFREG | _package_mode(relative, platform)
+                ) << 16
+                with path.open("rb") as source, bundle.open(entry, "w") as destination:
+                    shutil.copyfileobj(source, destination, 1024 * 1024)
+        with zipfile.ZipFile(temporary) as bundle:
+            names = bundle.namelist()
+        if any(not name.startswith(prefix) for name in names):
+            raise ExportError(f"zip 顶层目录不符合包名：{archive}")
+        if len(names) != len(set(names)):
+            raise ExportError(f"zip 含重复条目：{archive}")
+        if names.count(f"{prefix}manifest.json") != 1:
+            raise ExportError(f"zip 必须恰好包含一次 manifest.json：{archive}")
+        if names.count(f"{prefix}SHA256SUMS") != 1:
+            raise ExportError(f"zip 必须恰好包含一次 SHA256SUMS：{archive}")
+        os.replace(temporary, archive)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    archive.chmod(0o644)
+    return archive
+
+
+def export_edge(
+    *,
+    center_info: Path,
+    version: str,
+    platform: str,
+    binary: Path,
+    out: Path,
+    edge_name: str = "edge",
+    edge_config_out: Path | None = None,
+    force: bool = False,
+) -> Path:
+    """Build one edge zip archive and return its path."""
+    version = _validate_version(version)
+    if platform not in PLATFORMS:
+        raise ExportError(f"不支持的平台：{platform}")
+    name = edge_name.strip()
+    if not name:
+        raise ExportError("--edge-name 必须是非空字符串")
+    info = _load_center_info(center_info, version)
+    _validate_binary(binary, platform)
+
+    destination_root = out.expanduser()
+    destination_root.mkdir(parents=True, exist_ok=True)
+    stem = f"CogLink-Edge-{version}-{platform}"
+    final = destination_root / f"{stem}.zip"
+    if edge_config_out is not None:
+        config_target = edge_config_out.expanduser()
+        if config_target.resolve() == final.resolve():
+            raise ExportError("--edge-config-out 不能与输出 zip 相同")
+    if (final.exists() or final.is_symlink()) and not force:
+        raise ExportError(f"输出文件已存在；如需覆盖请加 --force：{final}")
+
+    with tempfile.TemporaryDirectory(prefix=".coglink-edge-", dir=destination_root) as temp:
+        staging = Path(temp)
+        package = staging / stem
+        _build_package(package, info=info, platform=platform, binary=binary)
+        archive = _zip_package(package, staging / final.name, platform)
+        if edge_config_out is not None:
+            _write_export_config(
+                edge_config_out,
+                _render_edge_config(info, edge_name=name, platform=platform),
+            )
+        if final.exists() or final.is_symlink():
+            _remove_existing(final)
+        shutil.move(str(archive), str(final))
+    return final
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="导出 v2 Edge 单文件包")
+    parser.add_argument("--center-info", type=Path, required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--platform", choices=PLATFORMS, required=True)
+    parser.add_argument("--binary", type=Path, required=True, help="预编译的 edge 可执行文件")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--edge-name", default="edge")
+    parser.add_argument(
+        "--edge-config-out",
+        type=Path,
+        default=None,
+        help="可选：把渲染后的内嵌配置另存为 0600 文件（不会进入 zip）",
+    )
+    parser.add_argument("--force", action="store_true", help="允许覆盖已有输出文件")
+    args = parser.parse_args(argv)
+
+    try:
+        archive = export_edge(
+            center_info=args.center_info,
+            version=args.version,
+            platform=args.platform,
+            binary=args.binary,
+            out=args.out,
+            edge_name=args.edge_name,
+            edge_config_out=args.edge_config_out,
+            force=args.force,
+        )
+    except ExportError as exc:
+        print(f"xx {exc}", file=sys.stderr)
+        return 1
+    print(f"edge: {archive}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
