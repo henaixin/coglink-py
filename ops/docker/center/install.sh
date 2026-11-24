@@ -6,7 +6,7 @@
 #   - 容器正在运行  → center.yaml、data/、管理员与全部凭据一律不动；
 #   - 容器没运行且已初始化 → 保留现有凭据（要轮换见 ROTATE_CREDENTIALS）；
 #   - 首次安装      → 生成 admin 默认账号、client_id / client_token / edge_enroll，
-#                     写进 center.yaml 以及同目录的 client.yaml / edge.yaml。
+#                     写入 center.yaml；v2 导出输入由 data/center-info.yaml 维护。
 #
 # 可选环境变量：
 #   ADMIN_USER           初始管理员账号（默认 admin）
@@ -176,13 +176,11 @@ else
     PUBLIC_URL="$(yaml_value "$CONFIG" server public_url)"
     bash "$HERE/gen-secrets.sh" \
       --center-yaml "$CONFIG" \
-      --client-yaml "$HERE/client.yaml" \
-      --edge-yaml "$HERE/edge.yaml" \
       --data-dir "$DATA_DIR" \
       --admin-user "$ADMIN_USER" \
       --admin-password "$ADMIN_PASSWORD" \
       --center-url "$PUBLIC_URL"
-    log "   已写入 center.yaml / client.yaml / edge.yaml"
+    log "   已写入 center.yaml（client_id / client_token / edge_enroll）"
   fi
 fi
 chmod 600 "$CONFIG"
@@ -450,11 +448,13 @@ if [ -n "$CLIENT_ID_SHOWN" ]; then
 fi
 if [ -f "$DATA_DIR/center-info.yaml" ]; then
   log "   导出输入    : $DATA_DIR/center-info.yaml（0600，含令牌，勿外传）"
+  log "   v2 导出    : tools/export_client_mcp_v2.py / tools/export_skills_v2.py / tools/export_edge_v2.py"
+else
+  log "   v2 导出    : 先生成 data/center-info.yaml，再用 tools/export_client_mcp_v2.py / tools/export_skills_v2.py / tools/export_edge_v2.py 导出"
 fi
 if [ -f "$DATA_DIR/credentials.txt" ]; then
   log "   凭据汇总    : $DATA_DIR/credentials.txt（0600）"
 fi
-log "   构建用配置  : $HERE/client.yaml、$HERE/edge.yaml（放进 ops/packaging/ 后编译）"
 log ""
 log "   常用命令（在 $HERE 下执行）："
 log "     ${COMPOSE[*]} -f compose.yaml ps"

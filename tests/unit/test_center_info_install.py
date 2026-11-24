@@ -414,3 +414,14 @@ def test_install_script_wires_generator_without_printing_tokens() -> None:
     assert "client_token:" not in text
     assert "edge_token:" not in text
     assert "ADMIN_TOKEN_FILE" in text
+
+
+def test_install_script_points_v2_exports_at_center_info() -> None:
+    text = INSTALL.read_text(encoding="utf-8")
+
+    assert "client.yaml" not in text
+    assert "edge.yaml" not in text
+    assert "data/center-info.yaml" in text
+    assert "tools/export_client_mcp_v2.py" in text
+    assert "tools/export_skills_v2.py" in text
+    assert "tools/export_edge_v2.py" in text
