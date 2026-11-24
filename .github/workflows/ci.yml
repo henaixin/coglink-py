@@ -82,10 +82,10 @@ jobs:
             edge_enroll: "edge_enroll-0123456789abcdef0123456789abcdef"
           YAML
 
-          uv run --frozen python -c "import secrets; print(secrets.token_hex(32))" > "$tmp/admin.token"
+          uv run --frozen --all-extras python -c "import secrets; print(secrets.token_hex(32))" > "$tmp/admin.token"
           chmod 600 "$tmp/center.yaml" "$tmp/admin.token"
 
-          uv run --frozen python tools/build_center_info.py \
+          uv run --frozen --all-extras python tools/build_center_info.py \
             --center-yaml "$tmp/center.yaml" \
             --public-url https://center.example.com \
             --ca-file ops/packaging/certs/coglink-center-ca.crt \
@@ -94,10 +94,10 @@ jobs:
             --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
             --out "$tmp/center-info.yaml"
 
-          uv run --frozen python tools/build.py --only client
+          uv run --frozen --all-extras python tools/build.py --only client
 
           mkdir -p "$tmp/edge-config-only"
-          uv run --frozen python tools/export_edge_v2.py \
+          uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
             --version 1.4.0 \
             --platform windows-x86_64 \
@@ -105,21 +105,21 @@ jobs:
             --edge-config-out "$tmp/edge.yaml" \
             --out "$tmp/edge-config-only"
 
-          uv run --frozen python tools/build.py --only edge --edge-config "$tmp/edge.yaml"
+          uv run --frozen --all-extras python tools/build.py --only edge --edge-config "$tmp/edge.yaml"
 
           mkdir -p "$tmp/packages"
-          uv run --frozen python tools/export_client_mcp_v2.py \
+          uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
             --center-info "$tmp/center-info.yaml" \
             --version 1.4.0 \
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
             --out "$tmp/packages" \
             --client-name ci-windows-client
-          uv run --frozen python tools/export_skills_v2.py \
+          uv run --frozen --all-extras python tools/export_skills_v2.py \
             --center-info "$tmp/center-info.yaml" \
             --version 1.4.0 \
             --out "$tmp/packages"
-          uv run --frozen python tools/export_edge_v2.py \
+          uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
             --version 1.4.0 \
             --platform windows-x86_64 \
@@ -127,7 +127,7 @@ jobs:
             --out "$tmp/packages" \
             --edge-name ci-windows-edge
 
-          uv run --frozen python - "$tmp/release-v2-subset.yaml" <<'PY'
+          uv run --frozen --all-extras python - "$tmp/release-v2-subset.yaml" <<'PY'
           from pathlib import Path
           import sys
 
@@ -143,7 +143,7 @@ jobs:
           )
           PY
 
-          uv run --frozen python tools/verify_v2_packages.py \
+          uv run --frozen --all-extras python tools/verify_v2_packages.py \
             --release "$tmp/release-v2-subset.yaml" \
             --packages "$tmp/packages" \
             --expect-center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV
