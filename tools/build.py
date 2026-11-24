@@ -1,12 +1,12 @@
 """构建 `coglink-client` / `coglink-edge` 的 PyInstaller onefile 产物，并编排四包流水线。
 
-`release.yaml` 是包内容的单一事实源（`12` §9.3）：本脚本只从它取「有哪些包」，
-PyInstaller 的入口模块仍是构建层的信息（`ENTRYPOINTS`），不在 `release.yaml` 里。
+`release-v1.yaml` 是包内容的单一事实源（`12` §9.3）：本脚本只从它取「有哪些包」，
+PyInstaller 的入口模块仍是构建层的信息（`ENTRYPOINTS`），不在 `release-v1.yaml` 里。
 
 编排顺序与 `12` §9.2 对齐：
 
 1. PyInstaller 构建 client/edge 的 onefile（`dist/coglink-<kind>`）；
-2. `tools/assemble.py` 读 `release.yaml` 装配四包到 `packs/`；
+2. `tools/assemble.py` 读 `release-v1.yaml` 装配四包到 `packs/`；
 3. `tools/verify_pack.py` 跑静态门禁；
 4. `tools/package.py` 生成 zip/tar.gz + `.md5` + `coglink-index.json`。
 
@@ -84,7 +84,7 @@ EDGE_QT_EXCLUDES: Final[tuple[str, ...]] = (
     "PySide6.QtSvgWidgets",
 )
 
-#: 需要 PyInstaller 的包 → 入口模块。包清单来自 release.yaml，入口是构建层信息。
+#: 需要 PyInstaller 的包 → 入口模块。包清单来自 release-v1.yaml，入口是构建层信息。
 ENTRYPOINTS: Final[dict[str, str]] = {
     "edge": "src/coglink/edge/__main__.py",
     "client": "src/coglink/client/__main__.py",

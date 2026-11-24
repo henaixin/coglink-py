@@ -82,7 +82,7 @@ def remove_from_zip(archive: Path, member: str) -> None:
 def verifier_archive(package: Path) -> Path:
     """按 `verify_packages` 的发现规则给产物补一个同内容的别名。
 
-    R14 包版本跟随 `release.yaml`（1.2.0），验证脚本仍以 `EXPECTED_VERSION`
+    R14 包版本跟随 `release-v1.yaml`（1.2.0），验证脚本仍以 `EXPECTED_VERSION`
     发现 `coglink-<kind>-<version>*.zip`；用例不改实现，只把本次产物登记到
     验证器期望的文件名下。
     """

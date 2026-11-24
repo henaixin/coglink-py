@@ -158,7 +158,7 @@ def _write_release(
     payload = _release_payload(keys)
     payload["version"] = version
     payload["api_version"] = api_version
-    path = tmp_path / "release-v2.yaml"
+    path = tmp_path / "release.yaml"
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
     return path
 
@@ -300,7 +300,8 @@ def _one_component(
 
 
 def test_repo_release_v2_manifest_is_valid(verifier: ModuleType) -> None:
-    release = verifier.load_release(ROOT / "release-v2.yaml")
+    assert verifier.DEFAULT_RELEASE == ROOT / "release.yaml"
+    release = verifier.load_release(verifier.DEFAULT_RELEASE)
 
     assert release.version == VERSION
     assert release.api_version == "v1"

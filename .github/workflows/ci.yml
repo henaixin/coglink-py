@@ -129,13 +129,13 @@ jobs:
             --out "$tmp/packages" \
             --edge-name ci-windows-edge
 
-          uv run --frozen --all-extras python - "$tmp/release-v2-subset.yaml" <<'PY'
+          uv run --frozen --all-extras python - "$tmp/release-subset.yaml" <<'PY'
           from pathlib import Path
           import sys
 
           import yaml
 
-          source = Path("release-v2.yaml")
+          source = Path("release.yaml")
           payload = yaml.safe_load(source.read_text(encoding="utf-8"))
           keep = ("client-mcp-windows", "client-skill", "admin", "edge-windows")
           payload["components"] = {key: payload["components"][key] for key in keep}
@@ -146,6 +146,6 @@ jobs:
           PY
 
           uv run --frozen --all-extras python tools/verify_v2_packages.py \
-            --release "$tmp/release-v2-subset.yaml" \
+            --release "$tmp/release-subset.yaml" \
             --packages "$tmp/packages" \
             --expect-center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV

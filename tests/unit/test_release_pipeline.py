@@ -1,7 +1,7 @@
-"""P6-05：`release.yaml` 驱动的四包装配 / 静态门禁 / 打包索引。
+"""P6-05：`release-v1.yaml` 驱动的四包装配 / 静态门禁 / 打包索引。
 
 这些用例只碰 `tools/` 里的流水线脚本，不跑 PyInstaller：
-用可执行的假二进制代替 onefile 产物，验证「包内容清单只来自 release.yaml」
+用可执行的假二进制代替 onefile 产物，验证「包内容清单只来自 release-v1.yaml」
 这一条主链路。真产物由 `tools/build.py` 的验收跑覆盖。
 """
 
@@ -36,7 +36,7 @@ def _release_version() -> str:
     import yaml
 
     root = Path(__file__).resolve().parents[2]
-    loaded = yaml.safe_load((root / "release.yaml").read_text(encoding="utf-8"))
+    loaded = yaml.safe_load((root / "release-v1.yaml").read_text(encoding="utf-8"))
     return str(loaded["version"])
 
 
@@ -111,7 +111,15 @@ def _assemble_all(
     return packs
 
 
-def test_release_yaml_is_the_single_source_of_four_packs(release_common: ModuleType) -> None:
+def test_default_manifest_is_release_v1(release_common: ModuleType) -> None:
+    """v1 流水线默认只读 release-v1.yaml；release.yaml 已是 v2 清单。"""
+    assert release_common.RELEASE_PATH == ROOT / "release-v1.yaml"
+    release = release_common.load_release()
+    assert tuple(release.packs) == PACK_NAMES
+    assert release.version == __version__
+
+
+def test_release_v1_yaml_is_the_single_source_of_four_packs(release_common: ModuleType) -> None:
     release = release_common.load_release()
     assert release.version == __version__
     assert tuple(release.packs) == PACK_NAMES
@@ -139,7 +147,7 @@ def test_release_yaml_sources_exist_or_are_generated(release_common: ModuleType)
 def test_verify_pack_reports_declared_but_absent_include(
     assemble_module: ModuleType, verify_module: ModuleType, fake_binary: Path, tmp_path: Path
 ) -> None:
-    """R6-01：release.yaml 声明了 `service/**` 但包里没有 → 门禁点名失败。"""
+    """R6-01：release-v1.yaml 声明了 `service/**` 但包里没有 → 门禁点名失败。"""
     _assemble_all(assemble_module, fake_binary, tmp_path)
     release = verify_module.rc.load_release()
     edge = release.spec("edge")

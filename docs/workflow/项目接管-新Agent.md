@@ -148,7 +148,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/unit/test_edge_gui_st
 
 ### 4.5 交付 / 发版
 
-版本号三处一致：`pyproject.toml`、`release.yaml`、`src/coglink/__init__.py`。
+版本号四处一致：`pyproject.toml`、`release.yaml`（v2 主清单）、`release-v1.yaml`（v1 流水线）、`src/coglink/__init__.py`。
 
 ```bash
 V=1.3.4   # 示例

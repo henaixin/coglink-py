@@ -6,7 +6,7 @@
     python3 tools/make_build_kit.py --kind edge --version 1.2.0 [--out dist/1.2.0]
 
 包内容（不含 .venv / dist / packs）：
-    src/ migrations/ tools/ ops/packaging/ pyproject.toml uv.lock release.yaml
+    src/ migrations/ tools/ ops/packaging/ pyproject.toml uv.lock release-v1.yaml
     build-<kind>.sh  build-<kind>.cmd
     README.md  LICENSE  THIRD-PARTY-NOTICES.md
     SHA256SUMS
@@ -40,9 +40,9 @@ KIT_TOOLS = (
     "verify_pack.py",
     "validate_flows.py",
 )
-COMMON_FILES = ("pyproject.toml", "uv.lock", "release.yaml", "README.md", "LICENSE")
+COMMON_FILES = ("pyproject.toml", "uv.lock", "release-v1.yaml", "README.md", "LICENSE")
 
-#: 每种包**只带自己需要的** `ops/` 内容（`release.yaml` 里该包 sources 引用到的）
+#: 每种包**只带自己需要的** `ops/` 内容（`release-v1.yaml` 里该包 sources 引用到的）
 KIT_OPS: dict[str, tuple[str, ...]] = {
     "client": (
         "ops/packaging/AGENT-INSTALL.md",
@@ -62,7 +62,7 @@ KIT_OPS: dict[str, tuple[str, ...]] = {
 COPY_FILES = (
     "pyproject.toml",
     "uv.lock",
-    "release.yaml",
+    "release-v1.yaml",
     "README.md",
     "LICENSE",
     "THIRD-PARTY-NOTICES.md",

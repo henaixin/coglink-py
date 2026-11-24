@@ -1,7 +1,7 @@
-"""P6-05：按 `release.yaml` 把四包装配到 `packs/<包名>/`。
+"""P6-05：按 `release-v1.yaml` 把四包装配到 `packs/<包名>/`。
 
 职责边界：
-- **包内容清单与来源只来自 `release.yaml`**（`sources` 定义 from/to，`include` / `exclude`
+- **包内容清单与来源只来自 `release-v1.yaml`**（`sources` 定义 from/to，`include` / `exclude`
   负责白名单与排除）；
 - 本脚本只负责展开 `sources`、复制文件以及生成三件套
   （`install.json` / `checksums.txt` / `manifest.json`）；
@@ -62,7 +62,7 @@ def _notices_source() -> Path:
 
 
 def _resolve_source(entry: rc.SourceSpec) -> Path:
-    """把 `release.yaml` 的 `from` 解析成真实路径；越出仓库根直接拒绝。"""
+    """把 `release-v1.yaml` 的 `from` 解析成真实路径；越出仓库根直接拒绝。"""
     candidate = (ROOT / entry.source).resolve()
     if candidate != ROOT and ROOT not in candidate.parents:
         raise SystemExit(f"包内容来源越出仓库根：{entry.source}")
@@ -70,11 +70,11 @@ def _resolve_source(entry: rc.SourceSpec) -> Path:
 
 
 def _sources(spec: rc.PackSpec, binary: Path | None) -> dict[str, Path]:
-    """完全按 `release.yaml` 的 `sources` 展开包内容，不再在代码里列清单。"""
+    """完全按 `release-v1.yaml` 的 `sources` 展开包内容，不再在代码里列清单。"""
     files: dict[str, Path] = {}
     binary_dest = f"bin/coglink-{spec.kind}{rc.EXE_SUFFIX}"
     for entry in spec.sources:
-        # Windows: `release.yaml` 写 `bin/coglink-client`，包内必须是 `.exe` 才可执行。
+        # Windows: `release-v1.yaml` 写 `bin/coglink-client`，包内必须是 `.exe` 才可执行。
         dest = entry.dest
         if rc.EXE_SUFFIX and dest.startswith("bin/coglink-") and not dest.endswith(rc.EXE_SUFFIX):
             dest = dest + rc.EXE_SUFFIX
@@ -89,7 +89,7 @@ def _sources(spec: rc.PackSpec, binary: Path | None) -> dict[str, Path]:
             _add_tree(files, source, _dest_prefix(dest))
             continue
         if not source.is_file() and rc.EXE_SUFFIX:
-            # Windows: `release.yaml` 写的是 `dist/coglink-client`，实际产物带 `.exe`。
+            # Windows: `release-v1.yaml` 写的是 `dist/coglink-client`，实际产物带 `.exe`。
             suffixed = source.with_name(source.name + rc.EXE_SUFFIX)
             if suffixed.is_file():
                 source = suffixed
@@ -419,7 +419,7 @@ def assemble_all(
 
 def main(argv: list[str] | None = None) -> int:
     release = rc.load_release()
-    parser = argparse.ArgumentParser(description="按 release.yaml 装配 CogLink 四包")
+    parser = argparse.ArgumentParser(description="按 release-v1.yaml 装配 CogLink 四包")
     parser.add_argument(
         "--only",
         choices=list(release.kinds),

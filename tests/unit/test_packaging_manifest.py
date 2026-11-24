@@ -49,7 +49,7 @@ def _release_version() -> str:
     import yaml
 
     root = Path(__file__).resolve().parents[2]
-    loaded = yaml.safe_load((root / "release.yaml").read_text(encoding="utf-8"))
+    loaded = yaml.safe_load((root / "release-v1.yaml").read_text(encoding="utf-8"))
     return str(loaded["version"])
 
 
