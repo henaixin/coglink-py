@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "ops" / "docker" / "center" / "gen-secrets.sh"
 CENTER_EXAMPLE = ROOT / "ops" / "docker" / "center" / "center.yaml.example"
 CLIENT_YAML = ROOT / "ops" / "packaging" / "client.yaml"
+ADMIN_USER = "admin"
+ADMIN_PASSWORD = "unit-test" + "-admin-password"
 
 #: 构建期 `ops/packaging/edge.yaml` 被 gitignore，clean clone 里不存在；
 #: 这里给出同形的自包含夹具，脚本的写回行为不依赖本机构建配置。
@@ -59,13 +61,39 @@ def _stage(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 
 def _run(center: Path, client: Path | None, edge: Path | None) -> dict[str, str]:
-    argv = ["bash", str(SCRIPT), "--center-yaml", str(center), "--json"]
+    out = _execute(center, client, edge, "--json")
+    return dict(json.loads(out.stdout))
+
+
+def _execute(
+    center: Path, client: Path | None, edge: Path | None, *extra: str
+) -> subprocess.CompletedProcess[str]:
+    argv = ["bash", str(SCRIPT), "--center-yaml", str(center)]
     if client is not None:
         argv += ["--client-yaml", str(client)]
     if edge is not None:
         argv += ["--edge-yaml", str(edge)]
-    out = subprocess.run(argv, check=True, capture_output=True, text=True, env=os.environ)
-    return dict(json.loads(out.stdout))
+    argv.extend(extra)
+    return subprocess.run(argv, check=True, capture_output=True, text=True, env=os.environ)
+
+
+def _credentials(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        if separator:
+            values[key] = value
+    return values
+
+
+def _contains_all(output: str, values: tuple[str, ...]) -> bool:
+    return all(value in output for value in values)
+
+
+def _contains_none(output: str, values: tuple[str, ...]) -> bool:
+    return all(value not in output for value in values)
 
 
 def test_generates_and_writes_all_three(tmp_path: Path) -> None:
@@ -118,6 +146,61 @@ def test_missing_client_or_edge_yaml_is_not_fatal(tmp_path: Path) -> None:
     cfg = load_center_config(center)
     assert cfg.tokens is not None
     assert cfg.tokens.client_id == payload["client_id"]
+
+
+def test_default_output_hides_generated_secrets(tmp_path: Path) -> None:
+    center, client, edge = _stage(tmp_path)
+    data = tmp_path / "data"
+
+    result = _execute(
+        center,
+        client,
+        edge,
+        "--data-dir",
+        str(data),
+        "--admin-user",
+        ADMIN_USER,
+        "--admin-password",
+        ADMIN_PASSWORD,
+    )
+
+    values = _credentials(data / "credentials.txt")
+    assert {"client_id", "client_token", "edge_enroll_token", "admin_password"} <= set(values)
+    secrets = (
+        values["client_token"],
+        values["edge_enroll_token"],
+        values["admin_password"],
+    )
+    hidden = _contains_none(result.stdout, secrets)
+    assert hidden, "default stdout must not include generated secrets"
+    assert _contains_all(result.stdout, (values["client_id"], str(data / "credentials.txt")))
+
+
+def test_show_secrets_prints_values_explicitly(tmp_path: Path) -> None:
+    center, client, edge = _stage(tmp_path)
+    data = tmp_path / "data"
+
+    result = _execute(
+        center,
+        client,
+        edge,
+        "--show-secrets",
+        "--data-dir",
+        str(data),
+        "--admin-user",
+        ADMIN_USER,
+        "--admin-password",
+        ADMIN_PASSWORD,
+    )
+
+    values = _credentials(data / "credentials.txt")
+    secrets = (
+        values["client_token"],
+        values["edge_enroll_token"],
+        values["admin_password"],
+    )
+    shown = _contains_all(result.stdout, secrets)
+    assert shown, "--show-secrets must print generated secrets"
 
 
 def test_credentials_file_is_private_and_complete(tmp_path: Path) -> None:

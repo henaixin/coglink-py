@@ -22,6 +22,7 @@ ADMIN_USER=""
 ADMIN_PASSWORD=""
 CENTER_URL=""
 AS_JSON=0
+SHOW_SECRETS=0
 
 usage() {
   cat <<'EOF'
@@ -34,7 +35,8 @@ usage() {
   --admin-user <u>      可选：一并记进 credentials.txt
   --admin-password <p>  可选：一并记进 credentials.txt
   --center-url <u>      可选：一并记进 credentials.txt
-  --json                只输出一行 JSON（不打印说明）
+  --json                只输出一行 JSON（显式机器可读，含 client_token / edge_token）
+  --show-secrets        人类可读输出显示 client_token / edge_token / admin_password
   -h, --help            本帮助
 EOF
 }
@@ -49,6 +51,7 @@ while [ $# -gt 0 ]; do
     --admin-password) ADMIN_PASSWORD="${2:-}"; shift 2 ;;
     --center-url)     CENTER_URL="${2:-}"; shift 2 ;;
     --json)           AS_JSON=1; shift ;;
+    --show-secrets)   SHOW_SECRETS=1; shift ;;
     -h|--help)        usage; exit 0 ;;
     *) echo "未知参数：$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -226,9 +229,17 @@ fi
 
 echo "   已生成部署凭据："
 echo "     client_id   : $CLIENT_ID"
-echo "     client_token: $CLIENT_TOKEN"
-echo "     edge_token  : $EDGE_TOKEN"
+if [ "$SHOW_SECRETS" -eq 1 ]; then
+  echo "     client_token: $CLIENT_TOKEN"
+  echo "     edge_token  : $EDGE_TOKEN"
+  if [ -n "$ADMIN_PASSWORD" ]; then
+    echo "     admin_password: $ADMIN_PASSWORD"
+  fi
+else
+  echo "     client_token: [已隐藏；--show-secrets 显示]"
+  echo "     edge_token  : [已隐藏；--show-secrets 显示]"
+fi
 if [ -n "$CLIENT_NOTE" ]; then echo "     $CLIENT_NOTE"; fi
 if [ -n "$EDGE_NOTE" ]; then echo "     $EDGE_NOTE"; fi
 if [ -n "$DATA_DIR" ]; then echo "     汇总文件    : $DATA_DIR/credentials.txt（0600）"; fi
-echo "   注意：改完需重启 center 才会把 tokens.* 同步进库。"
+echo "   注意：默认不打印 token；改完需重启 center 才会把 tokens.* 同步进库。"
