@@ -11,6 +11,7 @@ The package is one zip per architecture:
         ├── compose.yaml
         ├── install.sh
         ├── uninstall.sh
+        ├── gen-secrets.sh
         ├── center.yaml.example
         ├── certs/coglink-center-ca.crt
         ├── manifest.json
@@ -80,11 +81,12 @@ FORBIDDEN_TEXT: Final[tuple[bytes, ...]] = (
 TEXT_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".crt", ".json", ".md", ".sh", ".txt", ".yaml", ".yml"}
 )
-SCRIPT_FILES: Final[tuple[str, ...]] = ("install.sh", "uninstall.sh")
+SCRIPT_FILES: Final[tuple[str, ...]] = ("install.sh", "uninstall.sh", "gen-secrets.sh")
 EXPECTED_PAYLOAD: Final[tuple[str, ...]] = (
     "compose.yaml",
     "install.sh",
     "uninstall.sh",
+    "gen-secrets.sh",
     "center.yaml.example",
     "certs/coglink-center-ca.crt",
 )
@@ -344,6 +346,7 @@ def build_center_package(
     compose_source = _resolve_source(center_dir / COMPOSE_BY_ARCH[arch], "compose 模板")
     install_source = _resolve_source(center_dir / "install.sh", "install.sh")
     uninstall_source = _resolve_source(center_dir / "uninstall.sh", "uninstall.sh")
+    gen_secrets_source = _resolve_source(center_dir / "gen-secrets.sh", "gen-secrets.sh")
     example_source = _resolve_source(center_dir / "center.yaml.example", "center.yaml.example")
     _resolve_source(ca_source, "center CA")
 
@@ -388,6 +391,7 @@ def build_center_package(
         _copy_and_render(
             uninstall_source, package / "uninstall.sh", version=version, platform=platform
         )
+        shutil.copy2(gen_secrets_source, package / "gen-secrets.sh")
         shutil.copy2(example_source, package / "center.yaml.example")
         shutil.copy2(ca_source, certs / "coglink-center-ca.crt")
 

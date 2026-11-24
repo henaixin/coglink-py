@@ -65,6 +65,7 @@ def _expected_names(stem: str) -> set[str]:
         "compose.yaml",
         "install.sh",
         "uninstall.sh",
+        "gen-secrets.sh",
         "center.yaml.example",
         "certs/coglink-center-ca.crt",
         "manifest.json",
@@ -102,6 +103,10 @@ def test_naming_and_compose_selection(
     assert (package / "images" / f"coglink-center-{VERSION}-linux-{arch}.tar").read_bytes() == (
         image_tar.read_bytes()
     )
+
+    with zipfile.ZipFile(archive) as bundle:
+        mode = bundle.getinfo(f"{stem}/gen-secrets.sh").external_attr >> 16
+    assert (mode & 0o777) == 0o755
 
 
 def test_exact_tree_and_no_build_or_source_files(
@@ -147,6 +152,8 @@ def test_manifest_fields_and_file_hashes(
         assert entry["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
         assert entry["mode"] in {"0644", "0755"}
 
+    assert listed["gen-secrets.sh"]["mode"] == "0755"
+
 
 def test_sha256sums_cover_every_file_except_itself(
     builder: ModuleType, tmp_path: Path, image_tar: Path
@@ -171,6 +178,7 @@ def test_sha256sums_cover_every_file_except_itself(
     }
     assert set(listed) == expected
     assert "manifest.json" in listed
+    assert "gen-secrets.sh" in listed
     assert "images" in {Path(path).parts[0] for path in listed}
 
 
