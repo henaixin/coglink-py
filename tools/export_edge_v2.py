@@ -47,6 +47,7 @@ PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_WINDOWS)
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_EDGE_ENROLL_TOKEN_RE: Final = re.compile(r"edge_enroll-[0-9a-f]{32}")
 _PEM_CERT_RE: Final = re.compile(
     r"-----BEGIN CERTIFICATE-----\s*(?P<body>.+?)\s*-----END CERTIFICATE-----",
     re.DOTALL,
@@ -220,6 +221,10 @@ def _load_center_info(path: Path, version: str) -> CenterInfo:
     edge_enroll_token = _require_text(
         tokens.get("edge_enroll_token"), "center-info.tokens.edge_enroll_token"
     )
+    if _EDGE_ENROLL_TOKEN_RE.fullmatch(edge_enroll_token) is None:
+        raise ExportError(
+            "center-info.tokens.edge_enroll_token 必须是 edge_enroll-<32 位小写十六进制>"
+        )
     return CenterInfo(
         center_id=center_id,
         version=info_version,

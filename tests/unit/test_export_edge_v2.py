@@ -454,6 +454,7 @@ def test_version_mismatch_fails(
         "tls_verify",
         "ca_pem",
         "edge_token",
+        "edge_token_format",
     ],
 )
 def test_bad_center_info_fails(
@@ -480,6 +481,8 @@ def test_bad_center_info_fails(
         payload["tls"]["ca_pem"] = "not a certificate"
     elif mutate == "edge_token":
         payload["tokens"].pop("edge_enroll_token")
+    elif mutate == "edge_token_format":
+        payload["tokens"]["edge_enroll_token"] = "edge_enroll-not-hex"
 
     info = _write_center_info(tmp_path / f"bad-{mutate}.yaml", payload)
     binary = _binary(tmp_path, "linux-x86_64")
