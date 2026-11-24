@@ -43,7 +43,12 @@ from coglink.common.time import utc_now_rfc3339
 ROOT = Path(__file__).resolve().parents[2]
 EDGE_BINARY = ROOT / "dist" / "coglink-edge"
 #: 测试自己的「内置令牌」：与构建脚本注入的是同一条读取路径，值由本用例掌握。
-EDGE_TOKEN = "edge_enroll-" + "0123456789abcdef" * 2
+#: 同 test_edge_binary：编译期内嵌的就是 `ops/packaging/edge.yaml` 里的那一枚。
+EDGE_TOKEN = str(
+    yaml.safe_load((ROOT / "ops" / "packaging" / "edge.yaml").read_text(encoding="utf-8"))[
+        "tokens"
+    ]["edge_token"]
+)
 CENTER_TIMEOUT_S = 15.0
 
 
@@ -76,8 +81,6 @@ def edge_binary() -> Path:
             str(ROOT / "tools" / "build.py"),
             "--only",
             "edge",
-            "--edge-token",
-            EDGE_TOKEN,
         ],
         cwd=ROOT,
         capture_output=True,

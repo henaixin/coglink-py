@@ -461,8 +461,6 @@ def edge_binary() -> Path:
             str(ROOT / "tools" / "build.py"),
             "--only",
             "edge",
-            "--edge-token",
-            TOK_EDGE_TOKEN,
         ],
         cwd=ROOT,
         capture_output=True,

@@ -166,3 +166,78 @@ def test_unchanged_token_is_not_rewritten(tmp_path: Path) -> None:
         await _with_writers(tmp_path, work)
 
     asyncio.run(run())
+
+
+def _config_with_client_id(tmp_path: Path, client_id: str) -> CenterConfig:
+    """R20：部署脚本生成的控制端身份写进 `tokens.client_id`。"""
+    text = render_center_config(
+        public_url="https://center.example.com",
+        client=CLIENT_TOKEN,
+        edge_enroll=EDGE_TOKEN,
+    )
+    text = text.replace("tokens:\n", f'tokens:\n  client_id: "{client_id}"\n', 1)
+    path = tmp_path / "center.yaml"
+    path.write_text(text, encoding="utf-8")
+    return load_center_config(path)
+
+
+def test_configured_client_id_becomes_entity_and_node(tmp_path: Path) -> None:
+    client_id = "01M84H0000000000000000000B"
+    config = _config_with_client_id(tmp_path, client_id)
+
+    async def run() -> None:
+        async def work(forward: SingleWriter, knowledge: SingleWriter) -> None:
+            await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
+
+            row = await forward.fetch_one(
+                "SELECT principal_id, role, entity_id, name, secret_hash"
+                " FROM principal WHERE entity_id = ?",
+                (client_id,),
+            )
+            assert row is not None
+            assert row["principal_id"] == "config-client"  # 内部行固定，不随轮换新增
+            assert row["entity_id"] == client_id
+            assert row["name"] == client_id
+            assert verify_secret(row["secret_hash"], CLIENT_TOKEN)
+
+            node = await knowledge.fetch_one(
+                "SELECT name FROM kb_node WHERE node_id = ?", (client_id,)
+            )
+            assert node is not None
+            assert node["name"] == client_id
+
+        await _with_writers(tmp_path, work)
+
+    asyncio.run(run())
+
+
+def test_client_id_rotation_updates_in_place(tmp_path: Path) -> None:
+    first = "01M84H0000000000000000000C"
+    second = "01M84H0000000000000000000D"
+    config = _config_with_client_id(tmp_path, first)
+    rotated = _config_with_client_id(tmp_path, second)
+
+    async def run() -> None:
+        async def work(forward: SingleWriter, knowledge: SingleWriter) -> None:
+            await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
+            await sync_tokens(rotated, forward_db=forward, knowledge_db=knowledge)
+
+            principals = await forward.fetch_all(
+                "SELECT principal_id, entity_id FROM principal WHERE role = 'client'"
+            )
+            assert len(principals) == 1  # 不新增孤儿行
+            assert principals[0]["principal_id"] == "config-client"
+            assert principals[0]["entity_id"] == second
+
+            nodes = await knowledge.fetch_all(
+                "SELECT node_id, enabled FROM kb_node ORDER BY node_id"
+            )
+            ids = [row["node_id"] for row in nodes]
+            # 新身份立即可用；旧节点保留（与 `create-client-token` 同口径：
+            # 轮换不删知识库节点，避免连带丢已发布内容），由管理员按需清理。
+            assert second in ids
+            assert first in ids
+
+        await _with_writers(tmp_path, work)
+
+    asyncio.run(run())

@@ -954,21 +954,16 @@ def test_devices_bad_cursor_is_400(center: TestClient, admin_headers: dict[str, 
 
 # ------------------------------------------------------------------ ADMIN-011
 
-#: `protocol.routes.HTTP_ROUTES` 里登记、但 R4 明确不挂的条目。
+#: `protocol.routes.HTTP_ROUTES` 里登记、但当前仍未挂的条目。
 #:
 #: - `GET /api/v1/admin/edge/devices`：注 7 把设备清单唯一端点定在
 #:   `GET /api/v1/admin/devices`，不允许再开第二个清单面；
-#: - 其余五个（enroll-token 批次 CRUD、enroll-events、禁用设备）不属于
-#:   P4-01~P4-08 任一工作包，本轮保持「已登记未挂载」，与 R3 §4.1 的 19 条
-#:   KB 路由当时的状态同性质。
+#: - 禁用设备与 enroll-events 仍未挂（R20 只补了登记令牌批次的三条）。
 #: 这不是放水：下面的 `documented - frozen` 必须为空，任何多出来的路由都会红。
 _OPENAPI_DEFERRED: frozenset[tuple[str, str]] = frozenset(
     {
         ("GET", "/api/v1/admin/edge/devices"),
         ("DELETE", "/api/v1/admin/edge/devices/{}"),
-        ("GET", "/api/v1/admin/edge/enroll-tokens"),
-        ("POST", "/api/v1/admin/edge/enroll-tokens"),
-        ("DELETE", "/api/v1/admin/edge/enroll-tokens/{}"),
         ("GET", "/api/v1/admin/edge/enroll-events"),
     }
 )
