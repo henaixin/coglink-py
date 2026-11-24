@@ -53,7 +53,9 @@
 | `CogLink-Center-<version>-linux-amd64.zip` | `center` | `linux-amd64` | 否 | 否 | zip |
 | `CogLink-Center-<version>-linux-arm64.zip` | `center` | `linux-arm64` | 否 | 否 | zip |
 | `CogLink-Edge-<version>-linux-x86_64.zip` | `edge` | `linux-x86_64` | 是 | 是，内嵌二进制 | zip |
+| `CogLink-Edge-<version>-windows-x86_64.zip` | `edge` | `windows-x86_64` | 是 | 是，内嵌二进制 | zip |
 | `CogLink-Client-MCP-<version>-linux-x86_64.zip` | `client-mcp` | `linux-x86_64` | 是 | 是，`client.yaml` | zip |
+| `CogLink-Client-MCP-<version>-windows-x86_64.zip` | `client-mcp` | `windows-x86_64` | 是 | 是，`client.yaml` | zip |
 | `CogLink-Client-Skill-<version>.zip` | `client-skill` | `any` | 是（带 `center_id`） | 否 | zip |
 | `CogLink-Admin-<version>.zip` | `admin` | `any` | 是 | 是，`admin.yaml` | zip |
 
@@ -61,9 +63,13 @@
 
 - `<version>` 与 `pyproject.toml`、`release.yaml`、二进制 `--version` 同源。
 - 解压后的顶层目录名等于压缩包去掉扩展名，例如
-  `CogLink-Edge-<version>-linux-x86_64/`。
+  `CogLink-Edge-<version>-linux-x86_64/`；Windows 对应
+  `CogLink-Edge-<version>-windows-x86_64/`。
 - Center 的架构段只能用 `linux-amd64`、`linux-arm64`；一个包只含一个架构的镜像。
-- client MCP 与 edge 的架构段使用 `linux-x86_64`；client Skill 与 admin 无架构段。
+- client MCP 与 edge 的架构段使用 `linux-x86_64` 或 `windows-x86_64`；两种平台包均属
+  v2 范围，同一版本按平台分别出包。client Skill 与 admin 无架构段。
+- 本文中的 `x86` 一律指 `x86_64`（64 位）；32 位 x86（`i386` / `i686`）不在 v2 范围，
+  不提供对应产物。
 - 不允许同一版本同时发布“多架构 center 包”和“分架构 center 包”。
 
 ## 3. 包目录树
@@ -108,12 +114,24 @@ CogLink-Edge-<version>-linux-x86_64/
 └── SHA256SUMS
 ```
 
+```text
+CogLink-Edge-<version>-windows-x86_64/
+├── coglink-edge.exe
+├── manifest.json
+└── SHA256SUMS
+```
+
 约束：
 
-- `coglink-edge` 权限 `0755`；除 manifest/checksums 外不得再有第二个可执行文件。
+- Linux 包内 `coglink-edge` 权限 `0755`；Windows 包内可执行文件只有 `coglink-edge.exe`，
+  其 manifest `mode` 记为 `0755`；两种包除 manifest/checksums 外都不得再有第二个可执行文件。
 - 不得包含 `edge.yaml`、`certs/`、`install.sh`、`start.sh`、`skills/`、MCP 配置或源码。
+- Windows edge 包不得包含 YAML、CA、安装脚本或 Skill；上述内容只能内嵌在
+  `coglink-edge.exe` 中。
 - center URL、enroll URL、`edge_enroll` 令牌与 CA 全部在构建期嵌入。
 - 不提供“替换包内 YAML 即换配置”的升级路径；改 URL、令牌或 CA 必须重新构建/导出。
+- Windows `.exe` 必须在 Windows runner/主机上用 PyInstaller 构建；不得用 Linux 交叉
+  编译或伪造 Windows 产物。
 
 ### 3.3 Client MCP
 
@@ -129,12 +147,28 @@ CogLink-Client-MCP-<version>-linux-x86_64/
 └── SHA256SUMS
 ```
 
+```text
+CogLink-Client-MCP-<version>-windows-x86_64/
+├── bin/
+│   └── coglink-client.exe
+├── config/
+│   └── client.yaml
+├── certs/
+│   └── coglink-center-ca.crt
+├── manifest.json
+└── SHA256SUMS
+```
+
 约束：
 
-- `coglink-client` 权限 `0755`；`client.yaml` 权限 `0600`；CA 权限 `0644`。
+- Linux 包内 `coglink-client` 权限 `0755`；Windows 包内 `bin/coglink-client.exe` 的
+  manifest `mode` 记为 `0755`；两种包的 `client.yaml` 权限 `0600`，CA 权限 `0644`。
 - MCP 只读 `config/client.yaml`。包内不得出现 `.json`/`.toml` 形式的 MCP 配置、
   `mcpServers` 模板、环境变量配置或第二份 `client.yaml`。
-- 不得包含 Skill、`skills/`、安装器、源码或额外的令牌文件。
+- 不得包含 Skill、`skills/`、安装器、源码或额外的令牌文件；Windows client MCP 包
+  同样不得包含 skills。
+- Windows `coglink-client.exe` 必须在 Windows runner/主机上用 PyInstaller 构建；不得
+  用 Linux 交叉编译或伪造 Windows 产物。
 
 ### 3.4 Client Skill
 
@@ -386,6 +420,7 @@ python tools/export_packages.py \
   --version <version> \
   --client-name <client-display-name> \
   --edge-name <edge-display-name> \
+  --client-platform linux-x86_64 \
   --edge-platform linux-x86_64 \
   --component client-mcp \
   --component client-skill \
@@ -394,6 +429,9 @@ python tools/export_packages.py \
   --out dist/<version>/centers/<center_id>
 ```
 
+`--client-platform` 与 `--edge-platform` 接受 `linux-x86_64` 或 `windows-x86_64`；
+需要两种平台时分别导出。Windows 产物必须在 Windows 构建主机生成（见第 12 节）。
+
 导出步骤：
 
 | # | 动作 | 结果 |
@@ -401,9 +439,9 @@ python tools/export_packages.py \
 | 1 | 校验 center-info schema、权限、URL、令牌格式、`center_id` | 不合格直接失败 |
 | 2 | 渲染 `client.yaml`、`admin.yaml`、edge 内嵌配置 | 使用 center-info 的地址/令牌/CA |
 | 3 | 复制 client Skill 源文件 | `client-skill` 包，无秘密 |
-| 4 | 用 client MCP 二进制模板 + 渲染后的 `client.yaml` 装配 | `client-mcp` 包 |
+| 4 | 用 client MCP 二进制模板 + 渲染后的 `client.yaml` 装配；按目标平台选择 `coglink-client` 或 `coglink-client.exe` | `client-mcp` 包 |
 | 5 | 用 admin Skill 模板 + 渲染后的 `admin.yaml` 装配 | `admin` 包 |
-| 6 | 用渲染后的 edge 配置重新构建 onefile | `edge` 包，单可执行文件 |
+| 6 | 用渲染后的 edge 配置重新构建 onefile；Linux 在 Linux 主机、Windows 在 Windows 主机分别构建 | `edge` 包，单可执行文件 |
 | 7 | 写 `manifest.json`、`SHA256SUMS`，按平台/组件命名 | 可交付 |
 
 硬性规则：
@@ -413,6 +451,8 @@ python tools/export_packages.py \
   `client-skill` 包或任何公共模板。
 - 同一 `center_id` 下导出包的 `manifest.center_id` 必须相同；不同 center 的包不得混用。
 - 每次导出都从 center-info 重新渲染，不复用上一次导出的 `client.yaml`/`admin.yaml`。
+- PyInstaller 不跨平台：Windows client MCP 与 edge 必须在 Windows runner/主机构建，
+  不得用 Linux 交叉编译或伪造 `.exe`。
 
 ## 7. 版本、manifest 与校验和
 
@@ -424,7 +464,7 @@ python tools/export_packages.py \
 | `api_version` | 协议与管理 API 版本，当前固定 `v1` |
 | `center_id` | per-center 导出包的绑定身份；center 基础包为 `null` |
 | `component` | `center` / `edge` / `client-mcp` / `client-skill` / `admin` |
-| `platform` | `linux-amd64` / `linux-arm64` / `linux-x86_64` / `any` |
+| `platform` | `linux-amd64` / `linux-arm64` / `linux-x86_64` / `windows-x86_64` / `any` |
 
 ### 7.2 manifest.json
 
@@ -472,6 +512,10 @@ python tools/export_packages.py \
 | `secrets.rotation` | 是 | `edit-yaml` / `rebuild` / `none` |
 | `files[]` | 是 | 每项含 `path`、`size`、`sha256`、`mode` |
 
+Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[].path`
+使用实际文件名（`bin/coglink-client.exe`、`coglink-edge.exe`）。Windows 包内
+`.exe` 的 `mode` 记为 `0755`，解压到 Windows 后不使用 POSIX 权限位。
+
 ### 7.3 SHA256SUMS
 
 - 每个包根必须有 `SHA256SUMS`。
@@ -488,7 +532,7 @@ python tools/export_packages.py \
 | S2 | 公共/通用包（center、client-skill）不得含真实令牌或 `center_id` 之外的秘密。 |
 | S3 | per-center 包含秘密，只允许通过受控渠道交给目标环境；不得上传公共 release 目录。 |
 | S4 | `center-info.yaml`、`client.yaml`、`admin.yaml`、`credentials.txt` 权限 `0600`；目录权限 `0700` 优先。 |
-| S5 | `coglink-client`、`coglink-edge`、`install.sh`、`uninstall.sh` 权限 `0755`；CA、manifest、`SHA256SUMS` 权限 `0644`。 |
+| S5 | Linux 包内 `coglink-client`、`coglink-edge`、`install.sh`、`uninstall.sh` 权限 `0755`；Windows 包内 `.exe` 在 manifest 中记为 `0755`（解压后不使用 POSIX 位）；CA、manifest、`SHA256SUMS` 权限 `0644`。 |
 | S6 | edge 二进制含内嵌令牌与 CA，按秘密资产登记、分发和销毁；不得放进示例包或公开缓存。 |
 | S7 | 任何脚本都不得把令牌、CA 私钥或 admin 密码写入 stdout/日志；机器可读输出必须显式请求。 |
 | S8 | 包内不得有 `.env`、`*.pem` 私钥、`*.key`、`device.json`、`install_id`、日志、`__pycache__`、测试夹具。 |
@@ -527,12 +571,13 @@ python tools/export_packages.py \
 | V7 | Center 无源码 | 包内无 `Dockerfile`、`src/`、`migrations/`、`pyproject.toml`；compose 无 `build:` | 任一命中 |
 | V8 | client MCP 配置 | 仅一份 `config/client.yaml`；无 MCP JSON/TOML；`load_client_config` 通过 | 多配置或解析失败 |
 | V9 | admin 配置 | 仅有 `admin.yaml`；无顶层 `connect/`、`openapi/`、`prompts/`、`install.sh`、MCP | 任一命中 |
-| V10 | edge 单文件 | 包内只有 `coglink-edge` + manifest/checksums；无 YAML/CA/install/skill | 任一命中 |
+| V10 | edge 单文件 | 包内只有 `coglink-edge`（Linux）或 `coglink-edge.exe`（Windows）+ manifest/checksums；无 YAML/CA/install/skill | 任一命中 |
 | V11 | edge 内嵌可用 | 用导出时的 center 执行 `enroll`/`status`；不得依赖外部配置 | 需要外部 YAML 才可启动 |
 | V12 | 秘密落点 | `client.yaml`/`admin.yaml` 含对应令牌；client-skill/center 不含令牌 | 令牌越界 |
 | V13 | CA 一致 | `center-info.tls.ca_pem` == 各包内 CA/内嵌 CA；`openssl x509` 可解析 | 任意不一致 |
-| V14 | 权限 | `center-info.yaml`/`client.yaml`/`admin.yaml` 为 `0600`，二进制为 `0755` | 任一不符 |
+| V14 | 权限 | Linux 包内 `center-info.yaml`/`client.yaml`/`admin.yaml` 为 `0600`，二进制为 `0755`；Windows 包内 `.exe` 的 manifest `mode` 为 `0755` | 任一不符 |
 | V15 | `center_id` 绑定 | 同一批导出包的 `manifest.center_id` 相同，且与 center-info 一致 | 混包 |
+| V16 | Windows 产物来源 | Windows client MCP 与 edge 的 `.exe` 由 Windows runner/主机上的 PyInstaller 生成 | 使用 Linux 交叉编译或伪造 `.exe` |
 
 ## 11. 从 v1 四包布局迁移
 
@@ -554,8 +599,8 @@ python tools/export_packages.py \
 packs:
   coglink-center-amd64:   { platforms: [linux-amd64] }
   coglink-center-arm64:   { platforms: [linux-arm64] }
-  coglink-edge:           { platforms: [linux-x86_64] }
-  coglink-client-mcp:     { platforms: [linux-x86_64] }
+  coglink-edge:           { platforms: [linux-x86_64, windows-x86_64] }
+  coglink-client-mcp:     { platforms: [linux-x86_64, windows-x86_64] }
   coglink-client-skill:   { platforms: [any] }
   coglink-admin:          { platforms: [any] }
 ```
@@ -565,20 +610,23 @@ packs:
 - v2 首次发布不得与 v1 四包产物混在同一版本目录。
 - v2 的 center 包必须能被现有 `data/` 备份恢复流程接管；不改变数据库 schema。
 - v2 文档、`release.yaml`、装配器、校验器必须同批落地；任一未完成不得发 v2。
+- Windows client MCP 与 edge 必须在 Windows runner/主机构建；不得把 Linux 产物改名
+  为 `.exe` 混入 v2。
 
 ## 12. 平台矩阵
 
 | 组件 | v2 初始平台 | 说明 |
 |---|---|---|
 | center | `linux-amd64`、`linux-arm64` | 每架构独立包、独立镜像 tar；缺任一架构不得发版 |
-| client MCP | `linux-x86_64` | 初始只出 x86_64 预编译包 |
+| client MCP | `linux-x86_64`、`windows-x86_64` | 每平台独立预编译包；Windows 包用 `coglink-client.exe`，不含 skills |
 | client Skill | `any` | 纯文档，无平台差异 |
 | admin | `any` | 纯文档 + YAML，无平台差异 |
-| edge | `linux-x86_64` | 初始只出 x86_64 单文件 |
+| edge | `linux-x86_64`、`windows-x86_64` | 每平台独立单文件包；Windows 包用 `coglink-edge.exe` |
 
-Windows 说明：当前仓库已有 `build-client.cmd` / `build-edge.cmd` 和 `.exe` 分支，
-但 `release.yaml` 只声明 `linux-x86_64`。**v2 初始发版门禁不包含 Windows**；
-Windows client/edge 作为后续增量，需另行冻结命名、manifest 平台值与验收矩阵。
+Windows 说明：v2 支持 `windows-x86_64` 的 client MCP 与 edge，manifest 平台值固定为
+`windows-x86_64`，可执行文件为 `.exe`。Windows PyInstaller 产物必须在 Windows
+runner/主机构建；PyInstaller 不支持 Linux→Windows 交叉编译，v2 不提供交叉构建路径。
+此处的 `x86` 一律指 `x86_64`（64 位）；32 位 x86 不在 v2 范围。
 
 ## 13. 待决问题
 
