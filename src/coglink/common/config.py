@@ -35,6 +35,7 @@ from pydantic import (
     model_validator,
 )
 
+from coglink.common.certs import validate_ca_pem
 from coglink.common.log import get_logger
 from coglink.common.redact import MASK as _REDACT_MASK
 
@@ -147,6 +148,7 @@ class ClientCenter(_Section):
     ws_url: str
     api_url: str
     tls_verify: bool = True
+    ca_pem: str | None = None
     connect_timeout_ms: int = Field(default=10000, gt=0)
     reconnect_min_ms: int = Field(default=1000, gt=0)
     reconnect_max_ms: int = Field(default=60000, gt=0)
@@ -160,6 +162,13 @@ class ClientCenter(_Section):
     @classmethod
     def _check_api_url(cls, value: str) -> str:
         return _validate_url(value, _HTTP_SCHEMES, field="center.api_url")
+
+    @field_validator("ca_pem")
+    @classmethod
+    def _check_ca_pem(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_ca_pem(value)
 
     @model_validator(mode="after")
     def _check_reconnect_window(self) -> Self:

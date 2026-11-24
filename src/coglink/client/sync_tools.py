@@ -32,6 +32,7 @@ import httpx
 
 from coglink.client.kb_tools import KbTools
 from coglink.client.tool_results import tool_error
+from coglink.common.certs import https_verify_for
 from coglink.common.config import ClientConfig
 from coglink.common.errors import CogLinkError
 from coglink.common.time import to_rfc3339
@@ -142,6 +143,7 @@ class SyncTools:
         version_timeout_s: float = 5.0,
         download_timeout_s: float = 60.0,
         tls_verify: bool = True,
+        ca_pem: str | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.node_id = node_id
@@ -155,6 +157,7 @@ class SyncTools:
         self.version_timeout_s = version_timeout_s
         self.download_timeout_s = download_timeout_s
         self.tls_verify = tls_verify
+        self.ca_pem = ca_pem
         self._mirror = MirrorStore(state_dir, max_bundle_mb=max_bundle_mb, max_file_mb=max_file_mb)
         self._http = http_client
         self._owns_http = http_client is None
@@ -181,6 +184,7 @@ class SyncTools:
             version_timeout_s=knowledge.version_check_timeout_ms / 1000,
             download_timeout_s=knowledge.download_timeout_ms / 1000,
             tls_verify=config.center.tls_verify,
+            ca_pem=config.center.ca_pem,
         )
 
     async def aclose(self) -> None:
@@ -589,8 +593,8 @@ class SyncTools:
             self._http = httpx.AsyncClient(
                 base_url=self._api_base,
                 timeout=self.version_timeout_s,
-                # 自签/内网 CA 部署必须能关校验；与 WS 用同一个配置键 `center.tls_verify`。
-                verify=self.tls_verify,
+                # 与 WS 共用同一组 TLS 配置：关闭校验或加载 `center.ca_pem` 内联 CA。
+                verify=https_verify_for(self.tls_verify, self.ca_pem),
             )
             self._owns_http = True
         return self._http
