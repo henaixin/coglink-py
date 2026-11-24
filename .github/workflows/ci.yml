@@ -49,7 +49,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -58,3 +58,89 @@ jobs:
           python-version: "3.12"
       - run: uv sync --frozen --all-extras
       - run: uv run --frozen pytest -q tests/unit/test_export_client_mcp_v2.py tests/unit/test_export_edge_v2.py tests/unit/test_verify_v2_packages.py
+      - name: Real Windows v2 build validation
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="${RUNNER_TEMP//\\//}/coglink-v2-win"
+          if [ -e "$tmp" ]; then
+            rm -rf "$tmp"
+          fi
+          mkdir -p "$tmp"
+          chmod 700 "$tmp"
+          trap 'rm -rf "$tmp"' EXIT
+          umask 077
+
+          cat > "$tmp/center.yaml" <<'YAML'
+          tokens:
+            client_id: "client-0123456789abcdef0123456789abcdef"
+            client: "client-0123456789abcdef0123456789abcdef"
+            edge_enroll: "edge_enroll-0123456789abcdef0123456789abcdef"
+          YAML
+
+          uv run --frozen python -c "import secrets; print(secrets.token_hex(32))" > "$tmp/admin.token"
+          chmod 600 "$tmp/center.yaml" "$tmp/admin.token"
+
+          uv run --frozen python tools/build_center_info.py \
+            --center-yaml "$tmp/center.yaml" \
+            --public-url https://center.example.com \
+            --ca-file ops/packaging/certs/coglink-center-ca.crt \
+            --admin-token-file "$tmp/admin.token" \
+            --version 1.4.0 \
+            --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
+            --out "$tmp/center-info.yaml"
+
+          uv run --frozen python tools/build.py --only client
+
+          mkdir -p "$tmp/edge-config-only"
+          uv run --frozen python tools/export_edge_v2.py \
+            --center-info "$tmp/center-info.yaml" \
+            --version 1.4.0 \
+            --platform windows-x86_64 \
+            --binary dist/coglink-client.exe \
+            --edge-config-out "$tmp/edge.yaml" \
+            --out "$tmp/edge-config-only"
+
+          uv run --frozen python tools/build.py --only edge --edge-config "$tmp/edge.yaml"
+
+          mkdir -p "$tmp/packages"
+          uv run --frozen python tools/export_client_mcp_v2.py \
+            --center-info "$tmp/center-info.yaml" \
+            --version 1.4.0 \
+            --platform windows-x86_64 \
+            --binary dist/coglink-client.exe \
+            --out "$tmp/packages" \
+            --client-name ci-windows-client
+          uv run --frozen python tools/export_skills_v2.py \
+            --center-info "$tmp/center-info.yaml" \
+            --version 1.4.0 \
+            --out "$tmp/packages"
+          uv run --frozen python tools/export_edge_v2.py \
+            --center-info "$tmp/center-info.yaml" \
+            --version 1.4.0 \
+            --platform windows-x86_64 \
+            --binary dist/coglink-edge.exe \
+            --out "$tmp/packages" \
+            --edge-name ci-windows-edge
+
+          uv run --frozen python - "$tmp/release-v2-subset.yaml" <<'PY'
+          from pathlib import Path
+          import sys
+
+          import yaml
+
+          source = Path("release-v2.yaml")
+          payload = yaml.safe_load(source.read_text(encoding="utf-8"))
+          keep = ("client-mcp-windows", "client-skill", "admin", "edge-windows")
+          payload["components"] = {key: payload["components"][key] for key in keep}
+          Path(sys.argv[1]).write_text(
+              yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+              encoding="utf-8",
+          )
+          PY
+
+          uv run --frozen python tools/verify_v2_packages.py \
+            --release "$tmp/release-v2-subset.yaml" \
+            --packages "$tmp/packages" \
+            --expect-center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV
