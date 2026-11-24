@@ -87,6 +87,7 @@ CogLink-Center-<version>-linux-amd64/
 ├── install.sh
 ├── uninstall.sh
 ├── gen-secrets.sh
+├── gen-center-info.sh
 ├── center.yaml.example
 ├── certs/
 │   └── coglink-center-ca.crt
@@ -99,6 +100,10 @@ CogLink-Center-<version>-linux-amd64/
 - `install.sh` 只 `docker load` 包内 tar，再 `docker compose up -d`；不得访问网络拉镜像。
 - `install.sh` 依赖同目录 `gen-secrets.sh` 生成凭据；`gen-secrets.sh` 必须位于包根、
   权限 `0755`，缺失时安装必须显式失败，不得静默跳过。
+- `install.sh` 依赖同目录 `gen-center-info.sh` 在首次安装成功后生成
+  `data/center-info.yaml`；该脚本同样必须位于包根、权限 `0755`，缺失时安装必须显式失败。
+  `SKIP_SECRETS=1` 时不得伪造令牌或 admin 凭据，只能跳过并提示，或要求显式提供
+  `ADMIN_TOKEN_FILE`。
 - `compose.yaml` 必须使用 `image:`，不得包含 `build:`，也不得引用包外源码。
 - 包内不得出现 `Dockerfile`、`src/`、`migrations/`、`pyproject.toml`、`uv.lock` 或任何构建上下文。
 - `uninstall.sh` 默认只停服务；清理数据必须显式传 `--purge`，且 `data/` 与
@@ -222,6 +227,12 @@ CogLink-Admin-<version>/
 | 生命周期 | 首次部署生成；升级保留；备份必须与 `data/` 一起做 |
 | 禁止 | 不提交 git、不放入任何交付包、不打印、不贴日志 |
 | 身份 | `center_id` 在 center 生命周期内稳定；恢复备份不得改变 |
+
+生成方式：首次安装成功后由 `install.sh` 调用同目录 `gen-center-info.sh` 生成。
+`tokens.client_id/client_token/edge_enroll_token` 直接复用 `center.yaml`（不重新签发）；
+`tokens.admin_token` 由容器内 `coglink-center create-admin-token` 写入数据库后捕获到
+`0600` 临时文件再写入本文件，stdout / 日志均不得出现令牌或 CA。`SKIP_SECRETS=1` 且文件
+不存在时跳过并提示，不伪造凭据。
 
 ```yaml
 schema: "coglink.center-info/v1"

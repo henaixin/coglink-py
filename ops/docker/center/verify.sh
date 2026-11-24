@@ -12,12 +12,15 @@ echo "== 文件存在性 =="
 chk "install.sh 存在且非空"           '[ -s install.sh ]'
 chk "center.yaml.example 存在且非空"  '[ -s center.yaml.example ]'
 chk "gen-secrets.sh 存在且非空"        '[ -s gen-secrets.sh ]'
+chk "gen-center-info.sh 存在且非空"    '[ -s gen-center-info.sh ]'
 chk "install.sh 可执行"               '[ -x install.sh ]'
 chk "gen-secrets.sh 可执行"            '[ -x gen-secrets.sh ]'
+chk "gen-center-info.sh 可执行"        '[ -x gen-center-info.sh ]'
 
 echo "== 脚本语法 =="
-chk "bash -n install.sh"      "bash -n install.sh"
-chk "bash -n gen-secrets.sh"  "bash -n gen-secrets.sh"
+chk "bash -n install.sh"          "bash -n install.sh"
+chk "bash -n gen-secrets.sh"      "bash -n gen-secrets.sh"
+chk "bash -n gen-center-info.sh"  "bash -n gen-center-info.sh"
 
 echo "== install.sh 关键逻辑 =="
 chk "含 compose 探测（docker compose / docker-compose）" "grep -q 'docker compose' install.sh && grep -q 'docker-compose' install.sh"
@@ -30,6 +33,12 @@ chk "含 chmod 600"                                     "grep -q 'chmod 600' ins
 chk "超时会 exit 1（非假成功）"                        "grep -qE 'exit 1' install.sh"
 chk "拒绝 compose v1"                                  "grep -q 'version v1' install.sh"
 chk "compose 以数组+函数封装（不受 alias 影响）"      "grep -q 'COMPOSE=(' install.sh && grep -q 'dc()' install.sh"
+chk "center-info 走 gen-center-info.sh"               "grep -q 'gen-center-info.sh' install.sh"
+chk "升级时 --verify 保留已有 center-info"            "grep -q -- '--verify' install.sh"
+chk "admin token 走 create-admin-token --json"        "grep -q 'create-admin-token' install.sh && grep -q -- '--json' install.sh"
+chk "SKIP_SECRETS 跳过而非伪造"                       "grep -q 'SKIP_SECRETS' install.sh"
+nochk "install.sh 不打印 client_token"                "grep -qE 'client_token[[:space:]]*:' install.sh"
+nochk "install.sh 不打印 edge_token"                  "grep -qE 'edge_token[[:space:]]*:' install.sh"
 chk "uninstall 兼容 docker compose / docker-compose" "grep -q 'docker compose' uninstall.sh && grep -q 'docker-compose' uninstall.sh"
 
 echo "== center.yaml.example 路径 =="
@@ -45,7 +54,7 @@ nochk "无空串 client: \"\"（会被校验拒绝）"    "grep -qE '^\\s*client
 
 echo "== 校验和 =="
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum install.sh center.yaml.example | sed 's/^/  /'
+  sha256sum install.sh center.yaml.example gen-secrets.sh gen-center-info.sh | sed 's/^/  /'
 fi
 
 echo
