@@ -22,7 +22,8 @@
 **不做的**：不补传（断线期间不缓存任务，`outbox` 属 P5-03）、不自动重试任务
 （TASK-003：`retryable=true` 才允许重试，且由调用方决定）。
 
-**TLS**：`tls_verify=false` 时只在 `wss://` 下构造关闭校验的 `SSLContext`。
+**TLS**：`tls_verify=false` 时只在 `wss://` 下构造关闭校验的 `SSLContext`；
+`tls_verify=true` 且配置了 `center.ca_pem` 时，用内联 CA 构造校验上下文。
 `websockets` 对 `ws://` 传 `ssl=` 会直接抛 `ValueError: ssl argument is incompatible
 with a ws:// URI`——本机联调用的就是 `ws://`，这条组合必须有兜底（G-1）。
 """
@@ -457,13 +458,15 @@ class ClientRuntime:
         return token.get_secret_value()
 
 
-def ssl_context_for(ws_url: str, tls_verify: bool) -> ssl.SSLContext | bool | None:
+def ssl_context_for(
+    ws_url: str, tls_verify: bool, ca_pem: str | None = None
+) -> ssl.SSLContext | bool | None:
     """兼容入口：实现已移到 `coglink.common.certs`（edge 也要用，不能依赖 client 包）。"""
     from coglink.common.certs import ssl_context_for as implementation
 
     if not tls_verify and ws_url.lower().startswith("wss://"):
         logger.warning("已按配置关闭 center TLS 证书校验（center.tls_verify=false）")
-    return implementation(ws_url, tls_verify)
+    return implementation(ws_url, tls_verify, ca_pem)
 
 
 def _closed_error() -> ErrorObject:
@@ -509,12 +512,12 @@ def _client_version() -> str:
 async def _open_socket(config: ClientConfig) -> ClosableFrameSocket:
     """按配置建一条连接（首次连接与每次重连共用这一条路径）。
 
-    `ssl` 只在 `wss://` 且 `tls_verify: false` 时才显式传入；`ws://` 传 `ssl=` 是
+    `ssl` 在 `wss://` 且（关闭校验或有内联 CA）时显式传入；`ws://` 传 `ssl=` 是
     `websockets` 的非法组合，会直接 `ValueError`（G-1）。
     """
     url = config.center.ws_url
     timeout = config.center.connect_timeout_ms / 1000
-    context = ssl_context_for(url, config.center.tls_verify)
+    context = ssl_context_for(url, config.center.tls_verify, config.center.ca_pem)
     if context is None:
         connection = await websockets.connect(url, open_timeout=timeout, ping_interval=None)
     else:
