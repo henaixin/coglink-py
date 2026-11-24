@@ -17,12 +17,21 @@ import pytest
 import yaml
 
 from coglink.common.config import EdgeConfig
+from coglink.edge import __main__ as edge_entry
 from coglink.edge.__main__ import build_registry, capabilities
 from coglink.edge.__main__ import main as edge_main
 
 DEVICE_SECRET = "device-secret-must-never-leak"
 DEVICE_CODE = "7K2M-9QX4-RBDV"
 DEVICE_ID = "dev-0123456789abcdef0123456789abcdef"
+
+
+@pytest.fixture(autouse=True)
+def _embedded_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`status` 会读内嵌配置指纹；用临时文件替代 clean clone 里不存在的构建期配置。"""
+    embedded = tmp_path / "embedded-edge.yaml"
+    embedded.write_text("version: 1\n", encoding="utf-8")
+    monkeypatch.setattr(edge_entry, "embedded_config_path", lambda: embedded)
 
 
 def write_edge_config(tmp_path: Path, *, ws_url: str, enroll_url: str) -> tuple[Path, EdgeConfig]:

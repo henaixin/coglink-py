@@ -21,7 +21,26 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "ops" / "docker" / "center" / "gen-secrets.sh"
 CENTER_EXAMPLE = ROOT / "ops" / "docker" / "center" / "center.yaml.example"
 CLIENT_YAML = ROOT / "ops" / "packaging" / "client.yaml"
-EDGE_YAML = ROOT / "ops" / "packaging" / "edge.yaml"
+
+#: 构建期 `ops/packaging/edge.yaml` 被 gitignore，clean clone 里不存在；
+#: 这里给出同形的自包含夹具，脚本的写回行为不依赖本机构建配置。
+EDGE_TOKEN = "edge_enroll-" + "0" * 32
+EDGE_YAML = f"""\
+# CogLink edge 测试夹具
+version: 1
+agent:
+  name: "edge-01"
+  state_dir: "/tmp/coglink-edge"
+center:
+  ws_url: "wss://coglink.example.com/ws/v1/edge"
+  enroll_url: "https://coglink.example.com/api/v1/edge/enroll"
+tokens:
+  # 保留注释：gen-secrets.sh 只替换值，不抹掉现场说明。
+  edge_token: "{EDGE_TOKEN}"
+logging:
+  level: "info"
+  dir: "/tmp/coglink-edge-log"
+"""
 
 pytestmark = pytest.mark.skipif(
     sys.platform.startswith("win") or shutil.which("bash") is None,
@@ -35,7 +54,7 @@ def _stage(tmp_path: Path) -> tuple[Path, Path, Path]:
     client = tmp_path / "client.yaml"
     shutil.copy2(CLIENT_YAML, client)
     edge = tmp_path / "edge.yaml"
-    shutil.copy2(EDGE_YAML, edge)
+    edge.write_text(EDGE_YAML, encoding="utf-8")
     return center, client, edge
 
 
