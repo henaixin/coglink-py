@@ -66,6 +66,7 @@ _CENTER_REQUIRED: Final = frozenset(
         "install.sh",
         "uninstall.sh",
         "gen-secrets.sh",
+        "gen-center-info.sh",
         "center.yaml.example",
         "certs/coglink-center-ca.crt",
     }
@@ -267,7 +268,12 @@ def _expected_mode(component: str, platform: str, relative: str) -> int:
     if relative in {"manifest.json", "SHA256SUMS"}:
         return 0o644
     if component == "center":
-        if relative in {"install.sh", "uninstall.sh", "gen-secrets.sh"}:
+        if relative in {
+            "install.sh",
+            "uninstall.sh",
+            "gen-secrets.sh",
+            "gen-center-info.sh",
+        }:
             return 0o755
         return 0o644
     if component == "client-mcp":

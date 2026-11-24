@@ -16,11 +16,17 @@
 #   WAIT_SECONDS         等待 /admin/login 就绪的秒数（默认 90）
 #
 # 首次部署会创建管理员 admin，登录后请立刻改密码；凭据汇总在 data/credentials.txt。
+# 首次安装还会生成 data/center-info.yaml（v2 导出唯一输入，0600）：center_id 之后不再变化，
+# 令牌复用 center.yaml；admin token 由 center CLI 签发，只写文件、不打印。
+# 若 server.public_url 不是 https：基础安装继续，但跳过 center-info 生成（v2 导出要求 HTTPS）；
+# 已有 center-info 时则直接失败，避免保留与当前配置不一致的导出信息。
 set -euo pipefail
 
 cd "$(dirname "$0")"
 HERE="$(pwd)"
 
+#: 由发布包构建器替换为真实版本；本地直接运行源码树时保持占位符。
+CENTER_VERSION="@VERSION@"
 DEFAULT_ADMIN_PASSWORD="Corerain@coglink2026"
 ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-$DEFAULT_ADMIN_PASSWORD}"
@@ -40,7 +46,7 @@ die()  { printf 'xx %s\n' "$*" >&2; exit 1; }
 trap 'warn "安装中断（第 ${LINENO} 行），请把上面的报错一起发出来"' ERR
 
 # ---------------------------------------------------------------- [1/7]
-step 1/8 "检查 docker / compose / curl"
+step 1/9 "检查 docker / compose / curl"
 command -v docker >/dev/null 2>&1 || die "未找到 docker，请先安装 Docker Engine"
 command -v curl   >/dev/null 2>&1 || die "未找到 curl，无法探测服务就绪（yum install -y curl）"
 [ -f "$COMPOSE_FILE" ] || die "缺少 compose.yaml，请在发布包根目录执行本脚本"
@@ -63,7 +69,7 @@ dc() { "${COMPOSE[@]}" -f "$COMPOSE_FILE" "$@"; }
 log "   compose: ${COMPOSE[*]}  ($(${COMPOSE[@]} version 2>/dev/null | head -1))"
 
 # ---------------------------------------------------------------- [2/7]
-step 2/8 "载入镜像"
+step 2/9 "载入镜像"
 case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   x86_64|amd64)  ARCH=amd64 ;;
@@ -93,8 +99,8 @@ fi
 
 docker load -i "$IMAGE_TAR" | sed 's/^/   /'
 
-# ---------------------------------------------------------------- [3/8]
-step 3/8 "准备配置"
+# ---------------------------------------------------------------- [3/9]
+step 3/9 "准备配置"
 mkdir -p "$DATA_DIR"
 if [ ! -f "$CONFIG" ]; then
   [ -f "$EXAMPLE" ] || die "缺少 center.yaml.example，无法生成配置"
@@ -152,8 +158,8 @@ container_running() {
 #: 模板里的占位值；视为「还没生成」。
 PLACEHOLDER_EDGE_TOKEN="edge_enroll-00000000000000000000000000000000"
 
-# ---------------------------------------------------------------- [4/8]
-step 4/8 "准备凭据（client id / client token / edge 登记令牌）"
+# ---------------------------------------------------------------- [4/9]
+step 4/9 "准备凭据（client id / client token / edge 登记令牌）"
 if container_running; then
   log "   检测到容器正在运行：保留 center.yaml、data/ 与全部凭据（不重新生成）"
 elif [ "${SKIP_SECRETS:-0}" = "1" ]; then
@@ -180,11 +186,9 @@ else
   fi
 fi
 chmod 600 "$CONFIG"
-chmod 600 "$CONFIG"
 
-# ---------------------------------------------------------------- [4/7]
-# ---------------------------------------------------------------- [5/8]
-step 5/8 "准备会话签名密钥"
+# ---------------------------------------------------------------- [5/9]
+step 5/9 "准备会话签名密钥"
 # 程序只要求“非空字节”，缺失或为空都会拒绝启动，且绝不自动生成。
 if [ -s "$SECRET_KEY" ]; then
   chmod 600 "$SECRET_KEY" 2>/dev/null || true
@@ -196,7 +200,8 @@ else
 fi
 [ -s "$SECRET_KEY" ] || die "data/secret_key 生成失败或为空，请检查 $DATA_DIR 权限"
 
-# ---------------------------------------------------------------- [6/8]
+# ---------------------------------------------------------------- [6/9]
+step 6/9 "启动 center 并等待就绪"
 # center.yaml 里的 server.port 是容器内监听端口；宿主机访问端口以 compose.yaml 的 ports 为准。
 CONTAINER_PORT="$(awk '
   /^server:[[:space:]]*$/ { f = 1; next }
@@ -235,6 +240,59 @@ container_health() {
   if [ -z "$cid" ]; then printf '\n'; return 0; fi
   docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
     "$cid" 2>/dev/null || printf '\n'
+}
+
+# ---------------------------------------------------------------- center-info
+
+#: 发布版本：优先构建器替换的 CENTER_VERSION，其次包内 manifest.json。
+center_version() {
+  local v="${CENTER_VERSION:-}"
+  if [ -n "$v" ] && [ "$v" != "@VERSION@" ]; then printf '%s\n' "$v"; return 0; fi
+  if [ -f "$HERE/manifest.json" ]; then
+    v="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$HERE/manifest.json" | head -1)"
+  fi
+  [ -n "$v" ] || return 1
+  printf '%s\n' "$v"
+}
+
+#: 部署包自带的 center CA 证书；CENTER_CA_FILE 可显式覆盖。
+center_ca_file() {
+  local c
+  for c in "${CENTER_CA_FILE:-}" "$HERE/certs/coglink-center-ca.crt"; do
+    [ -n "$c" ] && [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+  done
+  return 1
+}
+
+#: 用 center CLI 签发 DB-backed admin token，写入 0600 文件（$1）。
+#: token 只经由管道落到文件，stdout / 日志都不出现。
+mint_admin_token() {
+  local dest="$1" out err token
+  out="$(mktemp "${TMPDIR:-/tmp}/coglink-admin-token.XXXXXX")"
+  err="$(mktemp "${TMPDIR:-/tmp}/coglink-admin-token-err.XXXXXX")"
+  chmod 600 "$out" "$err"
+  if ! dc exec -T center coglink-center create-admin-token \
+         --config "$CONFIG_IN_CONTAINER" --role admin --expires-days 90 --json \
+         >"$out" 2>"$err"; then
+    warn "admin token 签发失败："
+    tail -n 10 "$err" 2>/dev/null | sed 's/^/   /' || true
+    rm -f "$out" "$err"
+    return 1
+  fi
+  token="$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$out" | head -1)"
+  rm -f "$out" "$err"
+  [ -n "$token" ] || { warn "admin token 签发结果为空"; return 1; }
+  ( umask 077 && printf '%s\n' "$token" >"$dest" ) || { unset token; return 1; }
+  chmod 600 "$dest"
+  unset token
+}
+
+#: center-info / v2 导出只接受 https 对外地址（通常是 TLS 反向代理）。
+center_info_https() {
+  case "$1" in
+    https://*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 HOST_PORT="$(compose_host_port)"
@@ -281,8 +339,8 @@ if [ "$ok" -ne 1 ]; then
 fi
 log "   ${URL} -> 200（宿主机 ${HOST_PORT} -> 容器 ${CONTAINER_PORT}）"
 
-# ---------------------------------------------------------------- [6/7]
-step 7/8 "初始化管理员（仅在还没有管理员时）"
+# ---------------------------------------------------------------- [7/9]
+step 7/9 "初始化管理员（仅在还没有管理员时）"
 if ! grep -q "$CONFIG_IN_CONTAINER" "$COMPOSE_FILE"; then
   warn "compose.yaml 未见 ${CONFIG_IN_CONTAINER} 挂载，管理员初始化可能失败"
 fi
@@ -303,25 +361,98 @@ else
    ${COMPOSE[*]} -f compose.yaml exec -T center coglink-center create-admin --config ${CONFIG_IN_CONTAINER} --username ${ADMIN_USER}"
 fi
 
-# ---------------------------------------------------------------- [8/8]
-step 8/8 "完成"
+# ---------------------------------------------------------------- [8/9]
+step 8/9 "生成 center-info.yaml（v2 导出输入）"
+CENTER_INFO="$DATA_DIR/center-info.yaml"
+CENTER_INFO_GEN="$HERE/gen-center-info.sh"
+CENTER_INFO_CA=""
+CENTER_INFO_VERSION=""
+CENTER_INFO_TMP=""
+
+if [ -f "$CENTER_INFO" ]; then
+  chmod 600 "$CENTER_INFO" 2>/dev/null || true
+fi
+CENTER_INFO_PUBLIC_URL="$(yaml_value "$CONFIG" server public_url)"
+
+if ! center_info_https "$CENTER_INFO_PUBLIC_URL"; then
+  if [ -f "$CENTER_INFO" ]; then
+    die "server.public_url 不是 https（当前：${CENTER_INFO_PUBLIC_URL:-<空>}），但已存在 data/center-info.yaml。
+   继续保留会留下与当前配置不一致的导出信息（v2 center-info 只接受 HTTPS）。
+   请恢复 HTTPS public_url（通常是 TLS 反向代理）后重跑；
+   确认旧导出包不再使用后，可先备份并移走该文件，本次安装会跳过 center-info 生成。"
+  fi
+  warn "server.public_url 不是 https（当前：${CENTER_INFO_PUBLIC_URL:-<空>}），跳过 center-info.yaml 生成。"
+  warn "v2 center-info / 导出要求 HTTPS 对外地址（通常是 TLS 反向代理）。"
+  warn "基础安装继续；配置 HTTPS 后重跑本脚本即可补生成。"
+elif [ "${SKIP_SECRETS:-0}" = "1" ] && [ ! -f "$CENTER_INFO" ] && [ -z "${ADMIN_TOKEN_FILE:-}" ]; then
+  log "   SKIP_SECRETS=1：跳过 center-info.yaml 生成（不会伪造令牌或 admin 凭据）"
+  log "   自行维护 tokens.* 后，设置 ADMIN_TOKEN_FILE=/path/admin.token 重跑可生成"
+elif [ -f "$CENTER_INFO" ]; then
+  [ -f "$CENTER_INFO_GEN" ] || die "缺少 gen-center-info.sh，部署包不完整"
+  CENTER_INFO_CA="$(center_ca_file)" || die "找不到 center CA 证书（应为 certs/coglink-center-ca.crt，可用 CENTER_CA_FILE 指定）"
+  CENTER_INFO_VERSION="$(center_version)" || die "无法确定 center 版本（manifest.json 缺失或 CENTER_VERSION 未渲染）"
+  if ! bash "$CENTER_INFO_GEN" --verify --refresh-version \
+         --center-yaml "$CONFIG" --ca-file "$CENTER_INFO_CA" \
+         --version "$CENTER_INFO_VERSION" --out "$CENTER_INFO"; then
+    die "data/center-info.yaml 与本次安装输入不一致，已保留旧文件。
+   确认要更换 center_id / URL / 令牌或 CA，请先备份并移走旧文件，再显式重跑；
+   不要直接覆盖，否则已导出的 client/edge/admin 包会与 center 不匹配。"
+  fi
+  log "   已校验并保留 data/center-info.yaml（center_id 与令牌不变；版本随发布刷新）"
+else
+  [ -f "$CENTER_INFO_GEN" ] || die "缺少 gen-center-info.sh，部署包不完整"
+  CENTER_INFO_VERSION="$(center_version)" || die "无法确定 center 版本（manifest.json 缺失或 CENTER_VERSION 未渲染）"
+  CENTER_INFO_CA="$(center_ca_file)" || die "找不到 center CA 证书（应为 certs/coglink-center-ca.crt，可用 CENTER_CA_FILE 指定）"
+
+  # 先校验除 admin token 外的全部输入，避免签发后才发现配置不合法（留下孤儿 token）。
+  bash "$CENTER_INFO_GEN" --validate \
+    --center-yaml "$CONFIG" --ca-file "$CENTER_INFO_CA" \
+    --version "$CENTER_INFO_VERSION" \
+    --public-url "$(yaml_value "$CONFIG" server public_url)"
+
+  if [ -n "${ADMIN_TOKEN_FILE:-}" ]; then
+    [ -f "$ADMIN_TOKEN_FILE" ] || die "ADMIN_TOKEN_FILE 不存在：$ADMIN_TOKEN_FILE"
+    CENTER_INFO_ADMIN="$ADMIN_TOKEN_FILE"
+    log "   使用显式提供的 ADMIN_TOKEN_FILE 作为 admin token"
+  else
+    CENTER_INFO_ADMIN="$(mktemp "${TMPDIR:-/tmp}/coglink-center-info-admin.XXXXXX")"
+    chmod 600 "$CENTER_INFO_ADMIN"
+    CENTER_INFO_TMP="$CENTER_INFO_ADMIN"
+    if ! mint_admin_token "$CENTER_INFO_ADMIN"; then
+      rm -f "$CENTER_INFO_TMP"
+      die "admin token 签发失败，center-info.yaml 未生成"
+    fi
+    log "   已签发 DB-backed admin token（只写入临时 0600 文件，不打印）"
+  fi
+
+  if ! bash "$CENTER_INFO_GEN" \
+        --center-yaml "$CONFIG" --ca-file "$CENTER_INFO_CA" \
+        --admin-token-file "$CENTER_INFO_ADMIN" \
+        --version "$CENTER_INFO_VERSION" \
+        --public-url "$(yaml_value "$CONFIG" server public_url)" \
+        --out "$CENTER_INFO"; then
+    if [ -n "$CENTER_INFO_TMP" ]; then rm -f "$CENTER_INFO_TMP"; fi
+    die "center-info.yaml 生成失败"
+  fi
+  if [ -n "$CENTER_INFO_TMP" ]; then rm -f "$CENTER_INFO_TMP"; fi
+  log "   已生成 data/center-info.yaml（0600；内容不打印）"
+fi
+unset CENTER_INFO_ADMIN CENTER_INFO_TMP
+
+# ---------------------------------------------------------------- [9/9]
+step 9/9 "完成"
 log "   管理页  : $URL"
 log "   账号    : $ADMIN_USER"
 log "   数据目录: $DATA_DIR  （备份 = data/ + center.yaml，secret_key 必须一起备份）"
 CLIENT_ID_SHOWN="$(yaml_value "$CONFIG" tokens client_id)"
-CLIENT_TOKEN_SHOWN="$(yaml_value "$CONFIG" tokens client)"
-EDGE_TOKEN_SHOWN="$(yaml_value "$CONFIG" tokens edge_enroll)"
 if [ -n "$CLIENT_ID_SHOWN" ]; then
   log "   client_id   : $CLIENT_ID_SHOWN"
 fi
-if [ -n "$CLIENT_TOKEN_SHOWN" ]; then
-  log "   client_token: $CLIENT_TOKEN_SHOWN"
-fi
-if [ -n "$EDGE_TOKEN_SHOWN" ]; then
-  log "   edge_token  : $EDGE_TOKEN_SHOWN"
+if [ -f "$DATA_DIR/center-info.yaml" ]; then
+  log "   导出输入    : $DATA_DIR/center-info.yaml（0600，含令牌，勿外传）"
 fi
 if [ -f "$DATA_DIR/credentials.txt" ]; then
-  log "   同上汇总    : $DATA_DIR/credentials.txt（0600）"
+  log "   凭据汇总    : $DATA_DIR/credentials.txt（0600）"
 fi
 log "   构建用配置  : $HERE/client.yaml、$HERE/edge.yaml（放进 ops/packaging/ 后编译）"
 log ""

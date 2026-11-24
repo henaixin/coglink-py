@@ -1,0 +1,416 @@
+"""安装期 center-info 生成：`ops/docker/center/gen-center-info.sh`。
+
+部署机不保证有 python，生成器是纯 bash；这里直接跑真实脚本（Linux/macOS），
+断言契约 v1 字段、派生 URL、令牌复用、权限、幂等/保留，以及不打印秘密。
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "ops" / "docker" / "center" / "gen-center-info.sh"
+INSTALL = ROOT / "ops" / "docker" / "center" / "install.sh"
+
+VERSION = "9.9.9"
+PUBLIC_URL = "https://center.example:10083"
+CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+CLIENT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+CLIENT_TOKEN = "client-" + "a" * 32
+EDGE_TOKEN = "edge_enroll-" + "b" * 32
+ADMIN_TOKEN = "admin-" + "c" * 32
+CA_PEM = """-----BEGIN CERTIFICATE-----
+MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAwDQYJKoZIhvcNAQEL
+-----END CERTIFICATE-----
+"""
+OTHER_CA_PEM = """-----BEGIN CERTIFICATE-----
+MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAxDQYJKoZIhvcNAQEL
+-----END CERTIFICATE-----
+"""
+
+pytestmark = pytest.mark.skipif(
+    sys.platform.startswith("win") or shutil.which("bash") is None,
+    reason="gen-center-info.sh 是部署机（Linux/macOS）脚本",
+)
+
+
+def _write_center_yaml(path: Path, *, client_token: str = CLIENT_TOKEN) -> None:
+    payload = {
+        "version": 1,
+        "server": {"public_url": PUBLIC_URL},
+        "tokens": {
+            "client_id": CLIENT_ID,
+            "client": client_token,
+            "edge_enroll": EDGE_TOKEN,
+        },
+    }
+    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+
+
+def _stage(tmp_path: Path) -> tuple[Path, Path, Path]:
+    center_yaml = tmp_path / "center.yaml"
+    _write_center_yaml(center_yaml)
+    ca_file = tmp_path / "coglink-center-ca.crt"
+    ca_file.write_text(CA_PEM, encoding="utf-8")
+    admin_file = tmp_path / "admin.token"
+    admin_file.write_text(f"{ADMIN_TOKEN}\n", encoding="utf-8")
+    return center_yaml, ca_file, admin_file
+
+
+def _run(*args: object) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(SCRIPT), *(str(arg) for arg in args)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _write_exec(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _fake_install_package(tmp_path: Path) -> tuple[Path, Path]:
+    """构造一个最小发布包，并用 PATH stub 跑通 install.sh（不碰 Docker/网络）。"""
+    pkg = tmp_path / "center"
+    pkg.mkdir()
+    for name in ("install.sh", "gen-secrets.sh", "gen-center-info.sh", "center.yaml.example"):
+        shutil.copy2(ROOT / "ops" / "docker" / "center" / name, pkg / name)
+    (pkg / "compose.yaml").write_text(
+        "services:\n"
+        "  center:\n"
+        "    image: coglink-center:test\n"
+        "    container_name: coglink-center\n"
+        '    ports: ["8080:8080"]\n'
+        "    volumes:\n"
+        "      - ./center.yaml:/etc/coglink/center.yaml:ro\n"
+        "      - ./data:/data\n",
+        encoding="utf-8",
+    )
+    images = pkg / "images"
+    images.mkdir()
+    (images / "coglink-center-amd64.tar").write_bytes(b"fake-image")
+    (images / "coglink-center-arm64.tar").write_bytes(b"fake-image")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_exec(
+        bin_dir / "docker",
+        "#!/usr/bin/env bash\n"
+        "set -u\n"
+        'if [ "${1:-}" = "compose" ]; then\n'
+        "  shift\n"
+        "  while [ $# -gt 0 ]; do\n"
+        '    case "$1" in\n'
+        "      -f) shift 2 ;;\n"
+        "      version) printf 'Docker Compose version v2.24.0\\n'; exit 0 ;;\n"
+        "      exec) printf '管理员已创建\\n'; exit 0 ;;\n"
+        "      ps) exit 0 ;;\n"
+        "      up|down|restart|logs) exit 0 ;;\n"
+        "      *) shift ;;\n"
+        "    esac\n"
+        "  done\n"
+        "  exit 0\n"
+        "fi\n"
+        'case "${1:-}" in\n'
+        "  load) printf 'Loaded image\\n'; exit 0 ;;\n"
+        "  ps|inspect) exit 0 ;;\n"
+        "esac\n"
+        "exit 0\n",
+    )
+    _write_exec(bin_dir / "curl", "#!/usr/bin/env bash\nprintf '200'\n")
+    _write_exec(
+        bin_dir / "ss",
+        "#!/usr/bin/env bash\n"
+        "printf 'State Recv-Q Send-Q Local Address:Port Peer Address:Port\\n'\n",
+    )
+    _write_exec(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+    return pkg, bin_dir
+
+
+def _run_install(pkg: Path, bin_dir: Path) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.pop("ADMIN_TOKEN_FILE", None)
+    env.pop("CENTER_CA_FILE", None)
+    env.pop("ROTATE_CREDENTIALS", None)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["SKIP_SECRETS"] = "1"
+    env["WAIT_SECONDS"] = "5"
+    return subprocess.run(
+        ["bash", str(pkg / "install.sh")],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+
+
+def _generate(
+    tmp_path: Path,
+    center_yaml: Path,
+    ca_file: Path,
+    admin_file: Path,
+    *extra: object,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    out = tmp_path / "data" / "center-info.yaml"
+    result = _run(
+        "--center-yaml",
+        center_yaml,
+        "--ca-file",
+        ca_file,
+        "--admin-token-file",
+        admin_file,
+        "--version",
+        VERSION,
+        "--center-id",
+        CENTER_ID,
+        "--out",
+        out,
+        *extra,
+    )
+    return result, out
+
+
+def test_generates_contract_v1_and_reuses_center_tokens(tmp_path: Path) -> None:
+    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+
+    assert result.returncode == 0, result.stderr
+    assert str(out) in result.stdout
+    # 不允许把任何令牌打进 stdout/stderr。
+    for secret in (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN):
+        assert secret not in result.stdout
+        assert secret not in result.stderr
+
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    assert stat.S_IMODE(out.parent.stat().st_mode) == 0o700
+
+    data = yaml.safe_load(out.read_text(encoding="utf-8"))
+    assert data["schema"] == "coglink.center-info/v1"
+    assert data["center_id"] == CENTER_ID
+    assert data["version"] == VERSION
+    assert data["api_version"] == "v1"
+    assert data["server"] == {
+        "public_url": PUBLIC_URL,
+        "client_ws_url": "wss://center.example:10083/ws/v1/client",
+        "edge_ws_url": "wss://center.example:10083/ws/v1/edge",
+        "api_url": "https://center.example:10083/api/v1",
+        "edge_enroll_url": "https://center.example:10083/api/v1/edge/enroll",
+    }
+    assert data["tls"]["verify"] is True
+    assert data["tls"]["ca_pem"].strip() == CA_PEM.strip()
+    assert data["tokens"] == {
+        "client_id": CLIENT_ID,
+        "client_token": CLIENT_TOKEN,
+        "edge_enroll_token": EDGE_TOKEN,
+        "admin_token": ADMIN_TOKEN,
+    }
+
+
+def test_existing_center_info_is_not_overwritten(tmp_path: Path) -> None:
+    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+    assert result.returncode == 0, result.stderr
+    before = out.read_bytes()
+
+    again = _run(
+        "--center-yaml",
+        center_yaml,
+        "--ca-file",
+        ca_file,
+        "--admin-token-file",
+        admin_file,
+        "--version",
+        VERSION,
+        "--out",
+        out,
+    )
+    assert again.returncode != 0
+    assert "已存在" in again.stderr
+    assert out.read_bytes() == before
+
+
+def test_verify_accepts_same_inputs_and_rejects_token_change(tmp_path: Path) -> None:
+    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+    assert result.returncode == 0, result.stderr
+
+    ok = _run("--verify", "--center-yaml", center_yaml, "--ca-file", ca_file, "--out", out)
+    assert ok.returncode == 0, ok.stderr
+
+    _write_center_yaml(center_yaml, client_token="client-" + "d" * 32)
+    changed = _run("--verify", "--center-yaml", center_yaml, "--ca-file", ca_file, "--out", out)
+    assert changed.returncode != 0
+    assert "client_token" in changed.stderr
+
+
+def test_verify_rejects_ca_change(tmp_path: Path) -> None:
+    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+    assert result.returncode == 0, result.stderr
+
+    ca_file.write_text(OTHER_CA_PEM, encoding="utf-8")
+    changed = _run("--verify", "--center-yaml", center_yaml, "--ca-file", ca_file, "--out", out)
+    assert changed.returncode != 0
+    assert "ca_pem" in changed.stderr
+
+
+def test_verify_refresh_version_keeps_identity_and_tokens(tmp_path: Path) -> None:
+    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    out = tmp_path / "data" / "center-info.yaml"
+    first = _run(
+        "--center-yaml",
+        center_yaml,
+        "--ca-file",
+        ca_file,
+        "--admin-token-file",
+        admin_file,
+        "--version",
+        "1.0.0",
+        "--center-id",
+        CENTER_ID,
+        "--out",
+        out,
+    )
+    assert first.returncode == 0, first.stderr
+    before = yaml.safe_load(out.read_text(encoding="utf-8"))
+
+    refreshed = _run(
+        "--verify",
+        "--refresh-version",
+        "--center-yaml",
+        center_yaml,
+        "--ca-file",
+        ca_file,
+        "--version",
+        VERSION,
+        "--out",
+        out,
+    )
+    assert refreshed.returncode == 0, refreshed.stderr
+    after = yaml.safe_load(out.read_text(encoding="utf-8"))
+
+    assert after["version"] == VERSION
+    assert after["center_id"] == before["center_id"] == CENTER_ID
+    assert after["tokens"] == before["tokens"]
+    assert after["tls"] == before["tls"]
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+
+
+def test_verify_rejects_malformed_existing_center_id(tmp_path: Path) -> None:
+    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+    assert result.returncode == 0, result.stderr
+    out.write_text(
+        out.read_text(encoding="utf-8").replace(CENTER_ID, "not-a-ulid"),
+        encoding="utf-8",
+    )
+
+    changed = _run("--verify", "--center-yaml", center_yaml, "--ca-file", ca_file, "--out", out)
+    assert changed.returncode != 0
+    assert "ULID" in changed.stderr
+
+
+def test_validate_needs_no_admin_token_and_writes_nothing(tmp_path: Path) -> None:
+    center_yaml, ca_file, _admin_file = _stage(tmp_path)
+    out = tmp_path / "data" / "center-info.yaml"
+    result = _run(
+        "--validate",
+        "--center-yaml",
+        center_yaml,
+        "--ca-file",
+        ca_file,
+        "--version",
+        VERSION,
+        "--out",
+        out,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not out.exists()
+
+
+def test_rejects_http_public_url(tmp_path: Path) -> None:
+    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    result, _out = _generate(
+        tmp_path, center_yaml, ca_file, admin_file, "--public-url", "http://center.example"
+    )
+    assert result.returncode != 0
+    assert "https" in result.stderr
+
+
+def test_rejects_private_key_in_ca_file(tmp_path: Path) -> None:
+    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    ca_file.write_text(
+        "-----BEGIN CERTIFICATE-----\nxx\n-----END CERTIFICATE-----\n"
+        "-----BEGIN " + "PRIVATE KEY-----\n",
+        encoding="utf-8",
+    )
+    result, _out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+    assert result.returncode != 0
+    assert "私钥" in result.stderr
+
+
+def test_admin_token_file_must_contain_one_line(tmp_path: Path) -> None:
+    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    admin_file.write_text(f"{ADMIN_TOKEN}\n{ADMIN_TOKEN}\n", encoding="utf-8")
+    result, _out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+    assert result.returncode != 0
+    assert "一行" in result.stderr
+
+
+def test_http_public_url_skips_center_info_without_failing_install(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+
+    result = _run_install(pkg, bin_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert "跳过 center-info.yaml 生成" in result.stderr
+    assert "HTTPS" in result.stderr
+    assert not (pkg / "data" / "center-info.yaml").exists()
+    # SKIP_SECRETS 仍然生效：没有签发凭据文件。
+    assert not (pkg / "data" / "credentials.txt").exists()
+    assert "== [9/9] 完成" in result.stdout
+
+
+def test_http_public_url_with_existing_center_info_fails_and_preserves_file(
+    tmp_path: Path,
+) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    info = pkg / "data" / "center-info.yaml"
+    info.parent.mkdir()
+    stale = (
+        'schema: "coglink.center-info/v1"\n'
+        f'center_id: "{CENTER_ID}"\n'
+        'server:\n'
+        '  public_url: "https://old.example"\n'
+    )
+    info.write_text(stale, encoding="utf-8")
+    info.chmod(0o600)
+
+    result = _run_install(pkg, bin_dir)
+
+    assert result.returncode != 0
+    assert "不是 https" in result.stderr
+    assert "center-info.yaml" in result.stderr
+    assert info.read_text(encoding="utf-8") == stale
+
+
+def test_install_script_wires_generator_without_printing_tokens() -> None:
+    text = INSTALL.read_text(encoding="utf-8")
+    assert "gen-center-info.sh" in text
+    assert "create-admin-token" in text
+    assert "--json" in text
+    assert "--verify" in text
+    assert "SKIP_SECRETS" in text
+    assert "client_token:" not in text
+    assert "edge_token:" not in text
+    assert "ADMIN_TOKEN_FILE" in text

@@ -66,6 +66,7 @@ def _expected_names(stem: str) -> set[str]:
         "install.sh",
         "uninstall.sh",
         "gen-secrets.sh",
+        "gen-center-info.sh",
         "center.yaml.example",
         "certs/coglink-center-ca.crt",
         "manifest.json",
@@ -105,8 +106,13 @@ def test_naming_and_compose_selection(
     )
 
     with zipfile.ZipFile(archive) as bundle:
-        mode = bundle.getinfo(f"{stem}/gen-secrets.sh").external_attr >> 16
-    assert (mode & 0o777) == 0o755
+        for script in ("gen-secrets.sh", "gen-center-info.sh"):
+            mode = bundle.getinfo(f"{stem}/{script}").external_attr >> 16
+            assert (mode & 0o777) == 0o755
+    install = (package / "install.sh").read_text(encoding="utf-8")
+    assert "@VERSION@" not in install
+    assert f'CENTER_VERSION="{VERSION}"' in install
+    assert "gen-center-info.sh" in install
 
 
 def test_exact_tree_and_no_build_or_source_files(

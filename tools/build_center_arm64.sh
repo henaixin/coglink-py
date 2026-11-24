@@ -109,9 +109,10 @@ cp "$ROOT/ops/docker/center/RELEASE.md" "$PKG/RELEASE.md"
 cp "$ROOT/ops/docker/center/center.yaml.example" "$PKG/center.yaml.example"
 # R20：部署期凭据生成 + 两份待填的客户端 / 被控端配置（安装脚本写完后可直接拿去编译）
 cp "$ROOT/ops/docker/center/gen-secrets.sh" "$PKG/gen-secrets.sh"
+cp "$ROOT/ops/docker/center/gen-center-info.sh" "$PKG/gen-center-info.sh"
 cp "$ROOT/ops/packaging/client.yaml" "$PKG/client.yaml"
 cp "$ROOT/ops/packaging/edge.yaml" "$PKG/edge.yaml"
-chmod +x "$PKG/install.sh" "$PKG/uninstall.sh" "$PKG/gen-secrets.sh"
+chmod +x "$PKG/install.sh" "$PKG/uninstall.sh" "$PKG/gen-secrets.sh" "$PKG/gen-center-info.sh"
 sed -i "s/@VERSION@/$VERSION/g; s/@ARCH@/linux\/arm64/g" "$PKG/compose.yaml" "$PKG/install.sh" "$PKG/uninstall.sh" "$PKG/RELEASE.md"
 cat > "$PKG/manifest.json" <<JSON
 {
@@ -127,6 +128,7 @@ cat > "$PKG/manifest.json" <<JSON
     "compose.yaml",
     "center.yaml.example",
     "gen-secrets.sh",
+    "gen-center-info.sh",
     "client.yaml",
     "edge.yaml",
     "RELEASE.md"
@@ -136,7 +138,8 @@ JSON
 
 echo "== [5/6] 校验和与 zip"
 ( cd "$PKG" && sha256sum images/coglink-center-${VERSION}-arm64.tar install.sh uninstall.sh \
-    compose.yaml center.yaml.example gen-secrets.sh client.yaml edge.yaml \
+    compose.yaml center.yaml.example gen-secrets.sh gen-center-info.sh \
+    client.yaml edge.yaml \
     manifest.json RELEASE.md > SHA256SUMS )
 python3 - "$PKG" "$ZIP" <<'PY'
 import sys, zipfile

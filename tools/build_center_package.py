@@ -81,12 +81,18 @@ FORBIDDEN_TEXT: Final[tuple[bytes, ...]] = (
 TEXT_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".crt", ".json", ".md", ".sh", ".txt", ".yaml", ".yml"}
 )
-SCRIPT_FILES: Final[tuple[str, ...]] = ("install.sh", "uninstall.sh", "gen-secrets.sh")
+SCRIPT_FILES: Final[tuple[str, ...]] = (
+    "install.sh",
+    "uninstall.sh",
+    "gen-secrets.sh",
+    "gen-center-info.sh",
+)
 EXPECTED_PAYLOAD: Final[tuple[str, ...]] = (
     "compose.yaml",
     "install.sh",
     "uninstall.sh",
     "gen-secrets.sh",
+    "gen-center-info.sh",
     "center.yaml.example",
     "certs/coglink-center-ca.crt",
 )
@@ -347,6 +353,9 @@ def build_center_package(
     install_source = _resolve_source(center_dir / "install.sh", "install.sh")
     uninstall_source = _resolve_source(center_dir / "uninstall.sh", "uninstall.sh")
     gen_secrets_source = _resolve_source(center_dir / "gen-secrets.sh", "gen-secrets.sh")
+    gen_center_info_source = _resolve_source(
+        center_dir / "gen-center-info.sh", "gen-center-info.sh"
+    )
     example_source = _resolve_source(center_dir / "center.yaml.example", "center.yaml.example")
     _resolve_source(ca_source, "center CA")
 
@@ -392,6 +401,7 @@ def build_center_package(
             uninstall_source, package / "uninstall.sh", version=version, platform=platform
         )
         shutil.copy2(gen_secrets_source, package / "gen-secrets.sh")
+        shutil.copy2(gen_center_info_source, package / "gen-center-info.sh")
         shutil.copy2(example_source, package / "center.yaml.example")
         shutil.copy2(ca_source, certs / "coglink-center-ca.crt")
 

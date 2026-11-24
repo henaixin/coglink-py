@@ -110,6 +110,7 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
             "install.sh": (b"#!/bin/sh\n", 0o755),
             "uninstall.sh": (b"#!/bin/sh\n", 0o755),
             "gen-secrets.sh": (b"#!/bin/sh\n", 0o755),
+            "gen-center-info.sh": (b"#!/bin/sh\n", 0o755),
             "center.yaml.example": (b"version: 1\n", 0o644),
             "certs/coglink-center-ca.crt": (b"fake-ca\n", 0o644),
         }
@@ -567,6 +568,21 @@ def test_center_missing_gen_secrets_fails(
 
     assert code == 1
     assert "gen-secrets.sh" in output
+
+
+def test_center_missing_gen_center_info_fails(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload = _payload("center-amd64")
+    payload.pop("gen-center-info.sh")
+    code, output, _release, _packages = _one_component(
+        verifier, tmp_path, capsys, "center-amd64", payload=payload
+    )
+
+    assert code == 1
+    assert "gen-center-info.sh" in output
 
 
 def test_admin_root_install_script_fails(
