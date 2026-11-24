@@ -1,4 +1,4 @@
-"""v2 client-skill and admin package exporter."""
+"""v2 client-skill and admin zip exporter."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import re
 import stat
 import sys
+import zipfile
 from pathlib import Path
 from types import ModuleType
 
@@ -95,32 +96,63 @@ def _export(
     return exporter.export_skills(**kwargs)
 
 
-def _files(root: Path) -> set[str]:
-    return {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
-
-
 def _source_files(root: Path) -> set[str]:
     return {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
 
 
-def _load_yaml(path: Path) -> dict[str, object]:
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
+def _zip_entries(archive: Path) -> set[str]:
+    with zipfile.ZipFile(archive) as bundle:
+        return {name for name in bundle.namelist() if not name.endswith("/")}
 
 
-def test_client_skill_exact_tree(exporter: ModuleType, center_info: Path, tmp_path: Path) -> None:
+def _zip_modes(archive: Path) -> dict[str, int]:
+    with zipfile.ZipFile(archive) as bundle:
+        return {
+            info.filename: (info.external_attr >> 16) & 0o777
+            for info in bundle.infolist()
+            if not info.is_dir()
+        }
+
+
+def _zip_read(archive: Path, name: str) -> bytes:
+    with zipfile.ZipFile(archive) as bundle:
+        return bundle.read(name)
+
+
+def _assert_zip_shape(archive: Path) -> None:
+    stem = archive.stem
+    with zipfile.ZipFile(archive) as bundle:
+        names = bundle.namelist()
+    assert names
+    assert all(name.startswith(f"{stem}/") for name in names)
+    assert len(names) == len(set(names))
+    assert names.count(f"{stem}/manifest.json") == 1
+    assert names.count(f"{stem}/SHA256SUMS") == 1
+
+
+def test_client_skill_exact_zip_tree(
+    exporter: ModuleType, center_info: Path, tmp_path: Path
+) -> None:
     client, admin = _export(exporter, center_info, tmp_path / "out")
 
-    assert client.name == f"CogLink-Client-Skill-{VERSION}"
-    assert admin.name == f"CogLink-Admin-{VERSION}"
-    assert {path.name for path in client.iterdir()} == {
-        "skills",
-        "manifest.json",
-        "SHA256SUMS",
-    }
-    expected = {"manifest.json", "SHA256SUMS"}
-    expected.update(f"skills/{relative}" for relative in _source_files(CLIENT_SKILL_SOURCE))
-    assert _files(client) == expected
-    skill_files = [relative for relative in _files(client) if relative.startswith("skills/")]
+    assert client.name == f"CogLink-Client-Skill-{VERSION}.zip"
+    assert admin.name == f"CogLink-Admin-{VERSION}.zip"
+    assert client.is_file() and admin.is_file()
+    assert stat.S_IMODE(client.stat().st_mode) == 0o644
+    _assert_zip_shape(client)
+    _assert_zip_shape(admin)
+
+    prefix = f"{client.stem}/"
+    expected = {f"{prefix}manifest.json", f"{prefix}SHA256SUMS"}
+    expected.update(
+        f"{prefix}skills/{relative}" for relative in _source_files(CLIENT_SKILL_SOURCE)
+    )
+    assert _zip_entries(client) == expected
+    skill_files = [
+        name.removeprefix(f"{prefix}skills/")
+        for name in _zip_entries(client)
+        if name.startswith(f"{prefix}skills/")
+    ]
     assert all(relative.endswith((".md", ".json")) for relative in skill_files)
 
 
@@ -128,12 +160,14 @@ def test_client_skill_contains_no_secrets(
     exporter: ModuleType, center_info: Path, tmp_path: Path
 ) -> None:
     client, _ = _export(exporter, center_info, tmp_path / "out")
-    texts = [
-        path.read_text(encoding="utf-8")
-        for path in (client / "skills").rglob("*")
-        if path.is_file()
-    ]
-    texts.append((client / "manifest.json").read_text(encoding="utf-8"))
+    prefix = f"{client.stem}/"
+    with zipfile.ZipFile(client) as bundle:
+        texts = [
+            bundle.read(name).decode("utf-8")
+            for name in bundle.namelist()
+            if name.startswith(f"{prefix}skills/") and not name.endswith("/")
+        ]
+        texts.append(bundle.read(f"{prefix}manifest.json").decode("utf-8"))
     joined = "\n".join(texts)
 
     for secret in (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN, CA_PEM.strip()):
@@ -141,24 +175,25 @@ def test_client_skill_contains_no_secrets(
     assert "-----BEGIN CERTIFICATE-----" not in joined
 
 
-def test_admin_exact_tree_and_yaml(exporter: ModuleType, center_info: Path, tmp_path: Path) -> None:
+def test_admin_exact_zip_tree_and_yaml(
+    exporter: ModuleType, center_info: Path, tmp_path: Path
+) -> None:
     _, admin = _export(exporter, center_info, tmp_path / "out")
+    prefix = f"{admin.stem}/"
 
-    assert {path.name for path in admin.iterdir()} == {
-        "admin.yaml",
-        "skills",
-        "manifest.json",
-        "SHA256SUMS",
-    }
-    expected = {"admin.yaml", "manifest.json", "SHA256SUMS"}
+    expected = {f"{prefix}admin.yaml", f"{prefix}manifest.json", f"{prefix}SHA256SUMS"}
     expected.update(
-        f"skills/coglink-admin/{relative}" for relative in _source_files(ADMIN_SKILL_SOURCE)
+        f"{prefix}skills/coglink-admin/{relative}"
+        for relative in _source_files(ADMIN_SKILL_SOURCE)
     )
-    assert _files(admin) == expected
+    assert _zip_entries(admin) == expected
 
-    admin_yaml = admin / "admin.yaml"
-    assert stat.S_IMODE(admin_yaml.stat().st_mode) == 0o600
-    assert _load_yaml(admin_yaml) == {
+    modes = _zip_modes(admin)
+    assert modes[f"{prefix}admin.yaml"] == 0o600
+    for name in expected - {f"{prefix}admin.yaml"}:
+        assert modes[name] == 0o644
+
+    assert yaml.safe_load(_zip_read(admin, f"{prefix}admin.yaml")) == {
         "version": 1,
         "center": {
             "api_base": PUBLIC_URL,
@@ -173,7 +208,9 @@ def test_admin_exact_tree_and_yaml(exporter: ModuleType, center_info: Path, tmp_
 def test_manifest_fields(exporter: ModuleType, center_info: Path, tmp_path: Path) -> None:
     client, admin = _export(exporter, center_info, tmp_path / "out")
 
-    client_manifest = json.loads((client / "manifest.json").read_text(encoding="utf-8"))
+    client_manifest = json.loads(
+        _zip_read(client, f"{client.stem}/manifest.json").decode("utf-8")
+    )
     assert client_manifest["schema"] == "coglink.package/v2"
     assert client_manifest["component"] == "client-skill"
     assert client_manifest["platform"] == "any"
@@ -183,7 +220,9 @@ def test_manifest_fields(exporter: ModuleType, center_info: Path, tmp_path: Path
     assert client_manifest["secrets"] == {"embedded": False, "rotation": "none"}
     assert client_manifest["reproducible"] is False
 
-    admin_manifest = json.loads((admin / "manifest.json").read_text(encoding="utf-8"))
+    admin_manifest = json.loads(
+        _zip_read(admin, f"{admin.stem}/manifest.json").decode("utf-8")
+    )
     assert admin_manifest["component"] == "admin"
     assert admin_manifest["platform"] == "any"
     assert admin_manifest["center_id"] == CENTER_ID
@@ -195,33 +234,38 @@ def test_manifest_files_and_checksums(
     exporter: ModuleType, center_info: Path, tmp_path: Path, component: str
 ) -> None:
     client, admin = _export(exporter, center_info, tmp_path / "out")
-    package = client if component == "client" else admin
+    archive = client if component == "client" else admin
+    prefix = f"{archive.stem}/"
 
-    manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads(_zip_read(archive, f"{prefix}manifest.json").decode("utf-8"))
+    entries = _zip_entries(archive)
     payload_files = sorted(
-        relative
-        for relative in _files(package)
-        if relative not in {"manifest.json", "SHA256SUMS"}
+        name.removeprefix(prefix)
+        for name in entries
+        if name not in {f"{prefix}manifest.json", f"{prefix}SHA256SUMS"}
     )
     listed = {entry["path"]: entry for entry in manifest["files"]}
     assert sorted(listed) == payload_files
+    modes = _zip_modes(archive)
     for relative, entry in listed.items():
-        target = package / relative
-        assert entry["size"] == target.stat().st_size
-        assert entry["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+        data = _zip_read(archive, f"{prefix}{relative}")
+        assert entry["size"] == len(data)
+        assert entry["sha256"] == hashlib.sha256(data).hexdigest()
         expected_mode = "0600" if relative == "admin.yaml" else "0644"
         assert entry["mode"] == expected_mode
+        assert modes[f"{prefix}{relative}"] == int(expected_mode, 8)
 
-    lines = (package / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    lines = _zip_read(archive, f"{prefix}SHA256SUMS").decode("utf-8").splitlines()
     assert lines
     checksums: dict[str, str] = {}
     for line in lines:
         digest, relative = line.split("  ", 1)
         assert len(digest) == 64 and digest == digest.lower()
         assert not Path(relative).is_absolute()
-        assert hashlib.sha256((package / relative).read_bytes()).hexdigest() == digest
+        data = _zip_read(archive, f"{prefix}{relative}")
+        assert hashlib.sha256(data).hexdigest() == digest
         checksums[relative] = digest
-    assert set(checksums) == set(_files(package)) - {"SHA256SUMS"}
+    assert set(checksums) == set(payload_files) | {"manifest.json"}
     assert "manifest.json" in checksums
     if component == "admin":
         assert "admin.yaml" in checksums
@@ -259,15 +303,15 @@ def test_no_install_scripts_binaries_or_forbidden_files(
     forbidden_dirs = {"openapi", "connect", "prompts", "mcp"}
     forbidden_suffixes = {".exe", ".bin", ".pem", ".key", ".crt", ".dll", ".so"}
 
-    for package in (client, admin):
-        for path in package.rglob("*"):
-            if path.is_dir():
-                assert path.name not in forbidden_dirs
-                continue
-            assert path.name not in forbidden_names
-            assert path.suffix.lower() not in forbidden_suffixes
-    assert not (client / "admin.yaml").exists()
-    assert (admin / "admin.yaml").is_file()
+    for archive in (client, admin):
+        prefix = f"{archive.stem}/"
+        for name in _zip_entries(archive):
+            relative = Path(name.removeprefix(prefix))
+            assert not (set(relative.parts[:-1]) & forbidden_dirs)
+            assert relative.name not in forbidden_names
+            assert relative.suffix.lower() not in forbidden_suffixes
+    assert f"{client.stem}/admin.yaml" not in _zip_entries(client)
+    assert f"{admin.stem}/admin.yaml" in _zip_entries(admin)
 
 
 @pytest.mark.parametrize(
@@ -320,7 +364,7 @@ def test_install_script_in_client_source_is_rejected(
         _export(exporter, center_info, tmp_path / "out", client_skills_source=source)
 
 
-def test_cli_prints_paths_only_and_does_not_leak_secrets(
+def test_cli_prints_zip_paths_only_and_does_not_leak_secrets(
     exporter: ModuleType,
     center_info: Path,
     tmp_path: Path,
@@ -339,9 +383,12 @@ def test_cli_prints_paths_only_and_does_not_leak_secrets(
     )
     captured = capsys.readouterr()
 
+    client_zip = out / f"CogLink-Client-Skill-{VERSION}.zip"
+    admin_zip = out / f"CogLink-Admin-{VERSION}.zip"
     assert code == 0
-    assert str(out / f"CogLink-Client-Skill-{VERSION}") in captured.out
-    assert str(out / f"CogLink-Admin-{VERSION}") in captured.out
+    assert str(client_zip) in captured.out
+    assert str(admin_zip) in captured.out
+    assert client_zip.is_file() and admin_zip.is_file()
     for secret in (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN, CA_PEM.strip()):
         assert secret not in captured.out
         assert secret not in captured.err

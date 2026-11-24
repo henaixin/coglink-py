@@ -4,18 +4,20 @@
 Contract: `docs/delivery/package-contract-v2.md` §2, §3.4, §3.5, §5.2, §6, §7, §10.
 
 This tool intentionally does not build or export client MCP / edge binaries.
-It writes two directories under `--out`:
+It writes two deterministic zip archives under `--out`:
 
-    CogLink-Client-Skill-<version>/
-    ├── skills/...
-    ├── manifest.json
-    └── SHA256SUMS
+    CogLink-Client-Skill-<version>.zip
+    └── CogLink-Client-Skill-<version>/
+        ├── skills/...
+        ├── manifest.json
+        └── SHA256SUMS
 
-    CogLink-Admin-<version>/
-    ├── admin.yaml
-    ├── skills/coglink-admin/...
-    ├── manifest.json
-    └── SHA256SUMS
+    CogLink-Admin-<version>.zip
+    └── CogLink-Admin-<version>/
+        ├── admin.yaml
+        ├── skills/coglink-admin/...
+        ├── manifest.json
+        └── SHA256SUMS
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -510,6 +513,38 @@ def _remove_existing(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _zip_package(package: Path, archive: Path) -> Path:
+    """Write a deterministic zip whose single top-level dir is the zip stem."""
+    temporary = archive.with_name(archive.name + ".tmp")
+    prefix = f"{package.name}/"
+    try:
+        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for path in _files_under(package):
+                relative = path.relative_to(package).as_posix()
+                info = zipfile.ZipInfo(f"{prefix}{relative}", date_time=(1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | stat.S_IMODE(path.stat().st_mode)) << 16
+                with path.open("rb") as source, bundle.open(info, "w") as destination:
+                    shutil.copyfileobj(source, destination, 1024 * 1024)
+        with zipfile.ZipFile(temporary) as bundle:
+            names = bundle.namelist()
+        if any(not name.startswith(prefix) for name in names):
+            raise ExportError(f"zip 顶层目录不符合包名：{archive}")
+        if len(names) != len(set(names)):
+            raise ExportError(f"zip 含重复条目：{archive}")
+        if names.count(f"{prefix}manifest.json") != 1:
+            raise ExportError(f"zip 必须恰好包含一次 manifest.json：{archive}")
+        if names.count(f"{prefix}SHA256SUMS") != 1:
+            raise ExportError(f"zip 必须恰好包含一次 SHA256SUMS：{archive}")
+        os.replace(temporary, archive)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    archive.chmod(0o644)
+    return archive
+
+
 def export_skills(
     *,
     center_info: Path,
@@ -519,7 +554,7 @@ def export_skills(
     admin_skill_source: Path = DEFAULT_ADMIN_SKILL_SOURCE,
     force: bool = False,
 ) -> tuple[Path, Path]:
-    """Build the client-skill and admin package directories; return their paths."""
+    """Build the client-skill and admin zip archives; return their paths."""
     version = _validate_version(version)
     info = _load_center_info(center_info, version)
 
@@ -534,11 +569,11 @@ def export_skills(
     destination_root.mkdir(parents=True, exist_ok=True)
     client_stem = f"CogLink-Client-Skill-{version}"
     admin_stem = f"CogLink-Admin-{version}"
-    client_final = destination_root / client_stem
-    admin_final = destination_root / admin_stem
+    client_final = destination_root / f"{client_stem}.zip"
+    admin_final = destination_root / f"{admin_stem}.zip"
     for path in (client_final, admin_final):
         if (path.exists() or path.is_symlink()) and not force:
-            raise ExportError(f"输出目录已存在；如需覆盖请加 --force：{path}")
+            raise ExportError(f"输出文件已存在；如需覆盖请加 --force：{path}")
 
     with tempfile.TemporaryDirectory(prefix=".coglink-skills-", dir=destination_root) as temporary:
         staging = Path(temporary)
@@ -546,7 +581,9 @@ def export_skills(
         admin_package = staging / admin_stem
         _build_client_skill(client_package, client_source, client_files, info)
         _build_admin(admin_package, admin_source, admin_files, info)
-        for source, target in ((client_package, client_final), (admin_package, admin_final)):
+        client_archive = _zip_package(client_package, staging / client_final.name)
+        admin_archive = _zip_package(admin_package, staging / admin_final.name)
+        for source, target in ((client_archive, client_final), (admin_archive, admin_final)):
             if target.exists() or target.is_symlink():
                 _remove_existing(target)
             shutil.move(str(source), str(target))
