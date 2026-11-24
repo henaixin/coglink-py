@@ -271,6 +271,68 @@ def test_manifest_files_and_checksums(
         assert "admin.yaml" in checksums
 
 
+def test_zip_modes_are_normalized_from_package_paths(
+    exporter: ModuleType, center_info: Path, tmp_path: Path
+) -> None:
+    client_source = tmp_path / "client-skills"
+    (client_source / "coglink").mkdir(parents=True)
+    (client_source / "coglink" / "SKILL.md").write_text("# client\n", encoding="utf-8")
+    (client_source / "coglink" / "reference.json").write_text(
+        '{"ok": true}\n', encoding="utf-8"
+    )
+
+    admin_source = tmp_path / "admin-skill"
+    (admin_source / "reference").mkdir(parents=True)
+    (admin_source / "scripts").mkdir()
+    (admin_source / "SKILL.md").write_text(
+        "# Admin\n\nSee ../../admin.yaml.\n", encoding="utf-8"
+    )
+    (admin_source / "reference" / "api.md").write_text("# API\n", encoding="utf-8")
+    (admin_source / "scripts" / "helper.sh").write_text(
+        "#!/bin/sh\nexit 0\n", encoding="utf-8"
+    )
+    (admin_source / "scripts" / "helper.ps1").write_text(
+        "Write-Output ok\n", encoding="utf-8"
+    )
+    for path in [*client_source.rglob("*"), *admin_source.rglob("*")]:
+        if path.is_file():
+            path.chmod(0o666)
+
+    client, admin = _export(
+        exporter,
+        center_info,
+        tmp_path / "out",
+        client_skills_source=client_source,
+        admin_skill_source=admin_source,
+    )
+
+    client_prefix = f"{client.stem}/"
+    client_modes = _zip_modes(client)
+    assert client_modes[f"{client_prefix}skills/coglink/SKILL.md"] == 0o644
+    assert client_modes[f"{client_prefix}skills/coglink/reference.json"] == 0o644
+    assert client_modes[f"{client_prefix}manifest.json"] == 0o644
+    assert client_modes[f"{client_prefix}SHA256SUMS"] == 0o644
+
+    admin_prefix = f"{admin.stem}/"
+    admin_modes = _zip_modes(admin)
+    assert admin_modes[f"{admin_prefix}admin.yaml"] == 0o600
+    assert admin_modes[f"{admin_prefix}skills/coglink-admin/SKILL.md"] == 0o644
+    assert admin_modes[f"{admin_prefix}skills/coglink-admin/reference/api.md"] == 0o644
+    assert admin_modes[f"{admin_prefix}skills/coglink-admin/scripts/helper.sh"] == 0o755
+    assert admin_modes[f"{admin_prefix}skills/coglink-admin/scripts/helper.ps1"] == 0o755
+    assert admin_modes[f"{admin_prefix}manifest.json"] == 0o644
+    assert admin_modes[f"{admin_prefix}SHA256SUMS"] == 0o644
+
+    manifest = json.loads(
+        _zip_read(admin, f"{admin_prefix}manifest.json").decode("utf-8")
+    )
+    manifest_modes = {entry["path"]: entry["mode"] for entry in manifest["files"]}
+    assert manifest_modes["admin.yaml"] == "0600"
+    assert manifest_modes["skills/coglink-admin/SKILL.md"] == "0644"
+    assert manifest_modes["skills/coglink-admin/scripts/helper.sh"] == "0755"
+    assert manifest_modes["skills/coglink-admin/scripts/helper.ps1"] == "0755"
+
+
 def test_admin_skill_source_has_no_hardcoded_center_or_env() -> None:
     skill = (ADMIN_SKILL_SOURCE / "SKILL.md").read_text(encoding="utf-8")
     assert "../../admin.yaml" in skill

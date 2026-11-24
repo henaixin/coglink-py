@@ -202,7 +202,9 @@ def build_one(target: str, *, edge_config: Path | None = None) -> Path:
         # R14：裁掉用不到的 Qt 大模块并 strip，把体积压回 120 MB 以内（P14-022）。
         for module in EDGE_QT_EXCLUDES:
             command.extend(["--exclude-module", module])
-        command.append("--strip")
+        # PyInstaller 不推荐在 Windows 上使用 --strip；Windows runner 也可能没有可用的 strip。
+        if sys.platform != "win32":
+            command.append("--strip")
 
     if EXE_SUFFIX == ".exe":
         # Windows 打包实测：onefile 里 `_ssl.pyd` 依赖的 OpenSSL DLL 没被自动收集，

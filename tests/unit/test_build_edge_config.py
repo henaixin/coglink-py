@@ -102,6 +102,29 @@ def test_build_one_omitted_uses_default_edge_config(
     assert f"{default.resolve()}{os.pathsep}." in _add_data_args(commands[0])
 
 
+def test_build_one_skips_strip_on_windows(
+    build_module: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    custom = tmp_path / "center-edge.yaml"
+    custom.write_text("version: 1\n", encoding="utf-8")
+    dist = tmp_path / "dist"
+    build = tmp_path / "build"
+    monkeypatch.setattr(build_module, "DIST", dist)
+    monkeypatch.setattr(build_module, "BUILD", build)
+    monkeypatch.setattr(build_module.sys, "platform", "win32")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(build_module.subprocess, "run", _fake_run(commands, dist))
+
+    build_module.build_one("edge", edge_config=custom)
+
+    assert commands
+    assert "--windowed" in commands[0]
+    assert "--strip" not in commands[0]
+    assert "PySide6.QtWebEngineCore" in commands[0]
+
+
 def test_missing_edge_config_fails_clearly(
     build_module: ModuleType, tmp_path: Path
 ) -> None:
