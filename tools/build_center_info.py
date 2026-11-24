@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Generate a v2 `center-info.yaml` export manifest for one center.
+
+Contract: `docs/delivery/package-contract-v2.md` §4.
+
+The file is the single input for the later per-center export tool. It contains
+the center identity, URLs, CA and tokens, so it is written with mode 0600 inside
+a 0700 parent directory (when this tool creates the parent).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from typing import Any, Final
+from urllib.parse import SplitResult, urlsplit
+
+import yaml
+
+from coglink.common.ids import new_ulid
+from coglink.common.time import utc_now_rfc3339
+
+ROOT: Final = Path(__file__).resolve().parents[1]
+DEFAULT_OUT: Final = ROOT / "data" / "center-info.yaml"
+SCHEMA: Final = "coglink.center-info/v1"
+API_VERSION: Final = "v1"
+
+_ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
+_VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_PEM_CERT_RE: Final = re.compile(
+    r"-----BEGIN CERTIFICATE-----\s*(?P<body>.+?)\s*-----END CERTIFICATE-----",
+    re.DOTALL,
+)
+_PRIVATE_KEY_MARKERS: Final = (
+    "-----BEGIN PRIVATE KEY-----",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "-----BEGIN EC PRIVATE KEY-----",
+)
+
+
+class CenterInfoError(RuntimeError):
+    """An input or output path violates the center-info contract."""
+
+
+def _read_text(path: Path, label: str) -> str:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise CenterInfoError(f"缺少{label}：{path}") from None
+    except OSError as exc:
+        raise CenterInfoError(f"无法读取{label}：{path}（{exc.strerror or exc}）") from None
+    if not text.strip():
+        raise CenterInfoError(f"{label}为空：{path}")
+    return text
+
+
+def _load_center_yaml(path: Path) -> dict[str, Any]:
+    text = _read_text(path, "center.yaml")
+    try:
+        loaded = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise CenterInfoError(f"center.yaml 解析失败：{path}") from None
+    if not isinstance(loaded, dict):
+        raise CenterInfoError(f"center.yaml 必须是映射：{path}")
+    return loaded
+
+
+def _token(tokens: dict[str, Any], key: str) -> str:
+    value = tokens.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise CenterInfoError(f"center.yaml 缺少非空 tokens.{key}")
+    return value.strip()
+
+
+def _parse_public_url(value: str) -> SplitResult:
+    url = value.strip()
+    if not url or any(char.isspace() for char in url):
+        raise CenterInfoError("public URL 不合法：必须是非空绝对 https URL")
+    try:
+        split = urlsplit(url)
+        # Accessing `.port` also validates the port range.
+        _ = split.port
+    except ValueError:
+        raise CenterInfoError("public URL 不合法：端口无效") from None
+    if split.scheme != "https" or not split.netloc:
+        raise CenterInfoError(f"public URL 必须是绝对 https://：{url!r}")
+    if split.username is not None or split.password is not None:
+        raise CenterInfoError("public URL 不得包含用户名或密码")
+    if split.query or split.fragment:
+        raise CenterInfoError("public URL 不得包含 query 或 fragment")
+    if split.path not in {"", "/"}:
+        raise CenterInfoError("public URL 不得包含路径；导出器会按固定路径派生 URL")
+    return split
+
+
+def _read_ca_pem(path: Path) -> str:
+    text = _read_text(path, "CA 文件")
+    if any(marker in text for marker in _PRIVATE_KEY_MARKERS):
+        raise CenterInfoError(f"CA 文件不得包含私钥：{path}")
+    if _PEM_CERT_RE.search(text) is None:
+        raise CenterInfoError(f"CA 文件缺少 PEM CERTIFICATE 块：{path}")
+    return text.rstrip("\n") + "\n"
+
+
+def _read_admin_token(path: Path) -> str:
+    text = _read_text(path, "admin token 文件")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        raise CenterInfoError(f"admin token 文件为空：{path}")
+    if len(lines) != 1:
+        raise CenterInfoError(f"admin token 文件必须只包含一行：{path}")
+    return lines[0]
+
+
+def _center_id(value: str | None) -> str:
+    if value is None:
+        return new_ulid()
+    candidate = value.strip()
+    if _ULID_RE.fullmatch(candidate.upper()) is None:
+        raise CenterInfoError("center-id 必须是 26 字符 ULID")
+    return candidate
+
+
+def _validate_version(value: str) -> str:
+    version = value.strip()
+    if not version or _VERSION_RE.fullmatch(version) is None or ".." in version:
+        raise CenterInfoError(f"版本号不合法：{value!r}")
+    return version
+
+
+def pyproject_version(root: Path = ROOT) -> str:
+    path = root / "pyproject.toml"
+    try:
+        with path.open("rb") as handle:
+            loaded = tomllib.load(handle)
+    except FileNotFoundError:
+        raise CenterInfoError(f"缺少 pyproject.toml：{path}") from None
+    except (OSError, tomllib.TOMLDecodeError):
+        raise CenterInfoError(f"无法读取版本：{path}") from None
+    project = loaded.get("project")
+    version = project.get("version") if isinstance(project, dict) else None
+    if not isinstance(version, str) or not version.strip():
+        raise CenterInfoError(f"pyproject.toml 缺少 project.version：{path}")
+    return _validate_version(version)
+
+
+def _derived_server(split: SplitResult) -> dict[str, str]:
+    netloc = split.netloc
+    return {
+        "public_url": split.geturl(),
+        "client_ws_url": f"wss://{netloc}/ws/v1/client",
+        "edge_ws_url": f"wss://{netloc}/ws/v1/edge",
+        "api_url": f"https://{netloc}/api/v1",
+        "edge_enroll_url": f"https://{netloc}/api/v1/edge/enroll",
+    }
+
+
+def _ensure_parent(path: Path) -> None:
+    parent = path.parent
+    missing: list[Path] = []
+    probe = parent
+    while not probe.exists():
+        missing.append(probe)
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for created in missing:
+        os.chmod(created, 0o700)
+
+
+def _write_private(path: Path, text: str) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        os.chmod(temporary, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def build_center_info(
+    *,
+    center_yaml: Path,
+    public_url: str,
+    ca_file: Path,
+    admin_token_file: Path,
+    out: Path = DEFAULT_OUT,
+    version: str | None = None,
+    center_id: str | None = None,
+    force: bool = False,
+) -> Path:
+    """Validate inputs, write `center-info.yaml`, and return its path."""
+    split = _parse_public_url(public_url)
+    center = _load_center_yaml(center_yaml.expanduser())
+    tokens = center.get("tokens")
+    if not isinstance(tokens, dict):
+        raise CenterInfoError("center.yaml 缺少 tokens 映射")
+
+    payload: dict[str, Any] = {
+        "schema": SCHEMA,
+        "center_id": _center_id(center_id),
+        "version": _validate_version(version) if version is not None else pyproject_version(),
+        "api_version": API_VERSION,
+        "generated_at": utc_now_rfc3339(),
+        "server": _derived_server(split),
+        "tls": {
+            "verify": True,
+            "ca_pem": _read_ca_pem(ca_file.expanduser()),
+        },
+        "tokens": {
+            "client_id": _token(tokens, "client_id"),
+            "client_token": _token(tokens, "client"),
+            "edge_enroll_token": _token(tokens, "edge_enroll"),
+            "admin_token": _read_admin_token(admin_token_file.expanduser()),
+        },
+    }
+
+    destination = out.expanduser()
+    if destination.exists() or destination.is_symlink():
+        if destination.is_dir():
+            raise CenterInfoError(f"输出路径是目录：{destination}")
+        if not force:
+            raise CenterInfoError(f"center-info.yaml 已存在；如需覆盖请加 --force：{destination}")
+
+    try:
+        _ensure_parent(destination)
+        _write_private(destination, yaml.safe_dump(payload, allow_unicode=True, sort_keys=False))
+    except OSError as exc:
+        raise CenterInfoError(
+            f"无法写入 center-info.yaml：{destination}（{exc.strerror or exc}）"
+        ) from None
+    return destination
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="生成 v2 center-info.yaml 导出清单")
+    parser.add_argument("--center-yaml", type=Path, required=True)
+    parser.add_argument("--public-url", required=True, help="例如 https://host:10083")
+    parser.add_argument("--ca-file", type=Path, required=True)
+    parser.add_argument(
+        "--admin-token-file",
+        type=Path,
+        required=True,
+        help="0600 文件，内容为 admin Bearer token；不在命令行传令牌",
+    )
+    parser.add_argument(
+        "--version", default=None, help="默认读取 pyproject.toml 的 project.version"
+    )
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--center-id", default=None, help="26 字符 ULID；省略则生成新值")
+    parser.add_argument("--force", action="store_true", help="允许覆盖已有 center-info.yaml")
+    args = parser.parse_args(argv)
+
+    try:
+        path = build_center_info(
+            center_yaml=args.center_yaml,
+            public_url=args.public_url,
+            ca_file=args.ca_file,
+            admin_token_file=args.admin_token_file,
+            out=args.out,
+            version=args.version,
+            center_id=args.center_id,
+            force=args.force,
+        )
+    except CenterInfoError as exc:
+        print(f"xx {exc}", file=sys.stderr)
+        return 1
+    print(f"center-info: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
