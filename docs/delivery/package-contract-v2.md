@@ -1,0 +1,586 @@
+# CogLink 交付包契约 v2
+
+> 状态：已批准，v2 发布流程的实施依据。
+> 范围：`release.yaml` v2、构建/导出脚本、交付包内容与校验。
+> 基线：`master` 的 `1239b94`；本文不修改当前 v1 流水线。
+> 原则：**Center 是基线；client MCP、client skill、admin、edge 都由具体 center 的
+> `center-info.yaml` 导出。** 除生成后的 per-center 产物外，仓库与公共包不得含真实令牌。
+
+## 目录
+
+- [1. 目标与非目标](#1-目标与非目标)
+- [2. 组件与产物矩阵](#2-组件与产物矩阵)
+- [3. 包目录树](#3-包目录树)
+- [4. center-info.yaml](#4-center-infoyaml)
+- [5. 配置 schema](#5-配置-schema)
+- [6. Center 导出流程](#6-center-导出流程)
+- [7. 版本、manifest 与校验和](#7-版本manifest-与校验和)
+- [8. 安全规则](#8-安全规则)
+- [9. 升级与轮换语义](#9-升级与轮换语义)
+- [10. 验证矩阵](#10-验证矩阵)
+- [11. 从 v1 四包布局迁移](#11-从-v1-四包布局迁移)
+- [12. 平台矩阵](#12-平台矩阵)
+- [13. 待决问题](#13-待决问题)
+
+## 1. 目标与非目标
+
+### 目标
+
+| # | 目标 |
+|---|---|
+| G1 | Center 按 CPU 架构独立出包；目标机只需 Docker 与包内镜像 tar，断网可部署。 |
+| G2 | edge 只交付一个可执行文件；URL、登记令牌、CA 在构建期嵌入，运行期不依赖外部配置。 |
+| G3 | client 拆成 MCP 包与 Skill 包，各自可独立交付、升级。 |
+| G4 | admin 只交付一个中心管理 Skill 包，不冒充 MCP，不携带独立安装器。 |
+| G5 | 所有下游包都由具体 center 的 `center-info.yaml` 生成，令牌与 `center_id` 可追溯。 |
+| G6 | 包内容可静态校验：文件白名单、权限、SHA-256、manifest/schema 一致。 |
+
+### 非目标
+
+| # | 非目标 |
+|---|---|
+| N1 | 不在本契约内改动业务代码、配置模型或数据库 schema。 |
+| N2 | 不承诺多架构镜像合一的 center 包。 |
+| N3 | 不承诺 edge 可编辑外部 YAML；edge 的配置轮换必须重新构建。 |
+| N4 | 不把 client Skill 与 MCP 二进制重新合并。 |
+| N5 | 不为 admin 提供 MCP server、独立 `install.sh` 或顶层 `connect/`、`openapi/`、`prompts/` 目录。 |
+| N6 | 不定义签名体系；v2 只要求 SHA-256 完整性校验。 |
+
+## 2. 组件与产物矩阵
+
+| 产物 | `component` | 平台 | 是否 per-center | 含秘密 | 压缩格式 |
+|---|---|---|---|---|---|
+| `CogLink-Center-<version>-linux-amd64.zip` | `center` | `linux-amd64` | 否 | 否 | zip |
+| `CogLink-Center-<version>-linux-arm64.zip` | `center` | `linux-arm64` | 否 | 否 | zip |
+| `CogLink-Edge-<version>-linux-x86_64.zip` | `edge` | `linux-x86_64` | 是 | 是，内嵌二进制 | zip |
+| `CogLink-Client-MCP-<version>-linux-x86_64.zip` | `client-mcp` | `linux-x86_64` | 是 | 是，`client.yaml` | zip |
+| `CogLink-Client-Skill-<version>.zip` | `client-skill` | `any` | 是（带 `center_id`） | 否 | zip |
+| `CogLink-Admin-<version>.zip` | `admin` | `any` | 是 | 是，`admin.yaml` | zip |
+
+命名规则：
+
+- `<version>` 与 `pyproject.toml`、`release.yaml`、二进制 `--version` 同源。
+- 解压后的顶层目录名等于压缩包去掉扩展名，例如
+  `CogLink-Edge-<version>-linux-x86_64/`。
+- Center 的架构段只能用 `linux-amd64`、`linux-arm64`；一个包只含一个架构的镜像。
+- client MCP 与 edge 的架构段使用 `linux-x86_64`；client Skill 与 admin 无架构段。
+- 不允许同一版本同时发布“多架构 center 包”和“分架构 center 包”。
+
+## 3. 包目录树
+
+以下文件集是**精确白名单**；未列出的顶层文件默认禁止。`manifest.json` 与
+`SHA256SUMS` 是所有包的必有文件。
+
+### 3.1 Center（每架构一包）
+
+```text
+CogLink-Center-<version>-linux-amd64/
+├── images/
+│   └── coglink-center-<version>-linux-amd64.tar
+├── compose.yaml
+├── install.sh
+├── uninstall.sh
+├── center.yaml.example
+├── certs/
+│   └── coglink-center-ca.crt
+├── manifest.json
+└── SHA256SUMS
+```
+
+约束：
+
+- `install.sh` 只 `docker load` 包内 tar，再 `docker compose up -d`；不得访问网络拉镜像。
+- `compose.yaml` 必须使用 `image:`，不得包含 `build:`，也不得引用包外源码。
+- 包内不得出现 `Dockerfile`、`src/`、`migrations/`、`pyproject.toml`、`uv.lock` 或任何构建上下文。
+- `uninstall.sh` 默认只停服务；清理数据必须显式传 `--purge`，且 `data/` 与
+  `data/secret_key` 的备份提示必须保留。
+- arm64 包与 amd64 包目录树完全相同，仅镜像 tar 名、镜像架构和 `manifest.platform` 不同。
+
+### 3.2 Edge（单可执行文件）
+
+```text
+CogLink-Edge-<version>-linux-x86_64/
+├── coglink-edge
+├── manifest.json
+└── SHA256SUMS
+```
+
+约束：
+
+- `coglink-edge` 权限 `0755`；除 manifest/checksums 外不得再有第二个可执行文件。
+- 不得包含 `edge.yaml`、`certs/`、`install.sh`、`start.sh`、`skills/`、MCP 配置或源码。
+- center URL、enroll URL、`edge_enroll` 令牌与 CA 全部在构建期嵌入。
+- 不提供“替换包内 YAML 即换配置”的升级路径；改 URL、令牌或 CA 必须重新构建/导出。
+
+### 3.3 Client MCP
+
+```text
+CogLink-Client-MCP-<version>-linux-x86_64/
+├── bin/
+│   └── coglink-client
+├── config/
+│   └── client.yaml
+├── certs/
+│   └── coglink-center-ca.crt
+├── manifest.json
+└── SHA256SUMS
+```
+
+约束：
+
+- `coglink-client` 权限 `0755`；`client.yaml` 权限 `0600`；CA 权限 `0644`。
+- MCP 只读 `config/client.yaml`。包内不得出现 `.json`/`.toml` 形式的 MCP 配置、
+  `mcpServers` 模板、环境变量配置或第二份 `client.yaml`。
+- 不得包含 Skill、`skills/`、安装器、源码或额外的令牌文件。
+
+### 3.4 Client Skill
+
+```text
+CogLink-Client-Skill-<version>/
+├── skills/
+│   ├── coglink/
+│   ├── ask/
+│   ├── crip/
+│   ├── remote/
+│   ├── sync-data/
+│   └── _shared/
+├── manifest.json
+└── SHA256SUMS
+```
+
+约束：
+
+- 只含 Skill 文档与 `_shared/` 共用文档；目录内容以 `ops/packaging/skills/` 为准。
+- 不得含二进制、`client.yaml`、CA、MCP 配置或安装脚本。
+
+### 3.5 Admin
+
+```text
+CogLink-Admin-<version>/
+├── admin.yaml
+├── skills/
+│   └── coglink-admin/
+│       ├── SKILL.md
+│       ├── references/          # 可选，仅限 skill 目录内
+│       └── scripts/             # 可选，仅限 skill 目录内
+├── manifest.json
+└── SHA256SUMS
+```
+
+约束：
+
+- `admin.yaml` 位于包根，权限 `0600`；skill 文档按 `../../admin.yaml` 引用它。
+- 不得有 MCP 二进制、`mcp/`、`mcpServers`、独立 `install.sh`。
+- 不得有顶层 `connect/`、`openapi/`、`prompts/`；必要的参考文档或辅助脚本只能放进
+  `skills/coglink-admin/` 内。
+
+## 4. center-info.yaml
+
+`center-info.yaml` 是 per-center 导出唯一输入，包含该 center 的地址、CA 与令牌。
+
+| 项 | 规定 |
+|---|---|
+| 位置 | center 部署目录 `data/center-info.yaml`，或导出时显式传入的路径 |
+| 权限 | `0600`；父目录不得为全局可写 |
+| 生命周期 | 首次部署生成；升级保留；备份必须与 `data/` 一起做 |
+| 禁止 | 不提交 git、不放入任何交付包、不打印、不贴日志 |
+| 身份 | `center_id` 在 center 生命周期内稳定；恢复备份不得改变 |
+
+```yaml
+schema: "coglink.center-info/v1"
+center_id: "<26 位 ULID>"
+version: "<center 版本>"
+api_version: "v1"
+generated_at: "<RFC 3339 时间>"
+
+server:
+  public_url: "https://<center-host>:<port>"
+  client_ws_url: "wss://<center-host>:<port>/ws/v1/client"
+  edge_ws_url: "wss://<center-host>:<port>/ws/v1/edge"
+  api_url: "https://<center-host>:<port>/api/v1"
+  edge_enroll_url: "https://<center-host>:<port>/api/v1/edge/enroll"
+
+tls:
+  verify: true
+  ca_pem: |
+    -----BEGIN CERTIFICATE-----
+    <CA PEM>
+    -----END CERTIFICATE-----
+
+tokens:
+  client_id: "<client_id>"
+  client_token: "<client_token>"
+  edge_enroll_token: "<edge_enroll token>"
+  admin_token: "<admin Bearer token>"
+```
+
+字段规则：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `schema` | 是 | 固定 `coglink.center-info/v1` |
+| `center_id` | 是 | ULID；写进所有导出包的 manifest |
+| `version` | 是 | center 发布版本；导出包默认必须同版本 |
+| `api_version` | 是 | 固定 `v1` |
+| `server.*` | 是 | 均为绝对 URL；client/edge 的 WS 与 enroll 路径必须与 center 一致 |
+| `tls.ca_pem` | 是 | 完整 PEM；必须与 center 实际服务的证书链和包内 CA 一致 |
+| `tokens.client_id` | 是 | 同时作为 `client.yaml.client.id` 与 `knowledge.node_id` |
+| `tokens.client_token` | 是 | 写进 client MCP 的 `client.yaml` |
+| `tokens.edge_enroll_token` | 是 | 嵌入 edge 二进制 |
+| `tokens.admin_token` | 是 | 写进 admin 的 `admin.yaml`；由 center 管理端签发 |
+
+CA 与令牌都必须视为秘密：`center-info.yaml` 整文件按 secret 管理，不因 `client_id`
+可展示而降低权限。
+
+## 5. 配置 schema
+
+### 5.1 client.yaml
+
+`client.yaml` 由 center-info 渲染，导出后允许现场编辑。`version: 1` 沿用现有
+`ClientConfig`；v2 新增 `center.ca_pem`，并要求包内使用 `token_store: inline`。
+
+```yaml
+version: 1
+client:
+  id: "<center-info.tokens.client_id>"
+  name: "<导出参数 --client-name>"
+center:
+  ws_url: "<center-info.server.client_ws_url>"
+  api_url: "<center-info.server.api_url>"
+  tls_verify: true
+  ca_pem: |
+    -----BEGIN CERTIFICATE-----
+    <CA PEM>
+    -----END CERTIFICATE-----
+  connect_timeout_ms: 10000
+  reconnect_min_ms: 1000
+  reconnect_max_ms: 60000
+credentials:
+  token_store: inline
+  token: "<center-info.tokens.client_token>"
+knowledge:
+  node_id: "<必须等于 client.id>"
+  workspace: "~/.local/state/coglink/workspace"
+  state_dir: "~/.local/state/coglink"
+  ignore_file: ".coglinkignore"
+  version_check_timeout_ms: 5000
+  download_timeout_ms: 60000
+  max_bundle_mb: 200
+  max_file_mb: 5
+tasks:
+  heartbeat_interval_ms: 30000
+  deadline_ms: 1800000
+  stale_ttl_ms: 65000
+serial:
+  allow: []
+  max_read_bytes: 65536
+logging:
+  level: "info"
+  file: "~/.local/state/coglink/logs/client.log"
+```
+
+不变量：`knowledge.node_id == client.id`；未知字段必须拒绝（`extra=forbid`）；
+真实 `client.yaml` 权限 `0600` 且不得提交。
+
+### 5.2 admin.yaml
+
+admin 不使用 MCP，只读这一份配置。`api_base` 不含 `/api/v1`，`api_version` 单独给。
+
+```yaml
+version: 1
+center:
+  api_base: "<center-info.server.public_url>"
+  api_version: "v1"
+  tls_verify: true
+  ca_pem: |
+    -----BEGIN CERTIFICATE-----
+    <CA PEM>
+    -----END CERTIFICATE-----
+credentials:
+  admin_token: "<center-info.tokens.admin_token>"
+```
+
+不变量：`admin_token` 是 `Authorization: Bearer` 管理凭据，不得与 `client_token`
+或 edge enroll token 混用；`admin.yaml` 权限 `0600`。
+
+### 5.3 Edge 内嵌配置
+
+edge 的完整配置在构建期嵌入二进制；包内不得有外部副本。内嵌字段如下：
+
+```yaml
+version: 1
+agent:
+  name: "<导出参数 --edge-name>"
+  state_dir: "/var/lib/coglink-edge"
+center:
+  ws_url: "<center-info.server.edge_ws_url>"
+  enroll_url: "<center-info.server.edge_enroll_url>"
+  tls_verify: true
+  ca_pem: |
+    -----BEGIN CERTIFICATE-----
+    <CA PEM>
+    -----END CERTIFICATE-----
+  reconnect_min_ms: 1000
+  reconnect_max_ms: 60000
+  register_timeout_seconds: 60
+tokens:
+  edge_token: "<center-info.tokens.edge_enroll_token>"
+runtime:
+  fast_lane: 8
+  slow_lane: 2
+  queue_size: 32
+  max_output_bytes: 1048576
+  heartbeat_interval_ms: 30000
+  default_deadline_ms: 1800000
+serial:
+  allow:
+    - "/dev/ttyUSB*"
+    - "/dev/ttyACM*"
+  max_read_bytes: 65536
+upgrade:
+  enabled: true
+  releases_dir: "/opt/coglink-edge/releases"
+  current_link: "/opt/coglink-edge/current"
+  previous_link: "/opt/coglink-edge/previous"
+  self_check_seconds: 60
+logging:
+  level: "info"
+  dir: "/var/log/coglink-edge"
+```
+
+不变量：`tokens.edge_token` 与 center-info 的 `edge_enroll_token` 同值；
+URL/令牌/CA 变更必须重新导出并重建二进制。内嵌内容可被逆向提取，因此**二进制本身
+按秘密资产管理**。
+
+### 5.4 CA 的落点
+
+| 消费方 | CA 形态 |
+|---|---|
+| center 包 | `certs/coglink-center-ca.crt` |
+| client MCP | `client.yaml` 的 `center.ca_pem` + 包内 `certs/coglink-center-ca.crt` |
+| admin | `admin.yaml` 的 `center.ca_pem` |
+| edge | 二进制内嵌配置的 `center.ca_pem`；无外部 CA 文件 |
+
+所有 `ca_pem` 必须与 center-info 的 `tls.ca_pem` 逐字节一致。
+
+## 6. Center 导出流程
+
+### 6.1 前置条件
+
+1. center 已按对应架构包部署并通过 `/admin/login` 健康检查。
+2. `data/center-info.yaml` 已生成，权限 `0600`，包含 client、edge、admin 三类令牌。
+3. 导出环境持有 v2 release 模板与目标平台构建工具链；若导出机不是 center 主机，
+   `center-info.yaml` 必须以受控方式传输，不得进入工单、聊天或普通日志。
+
+### 6.2 导出器契约
+
+v2 导出器必须满足以下输入/输出；入口脚本在实现时固定为
+`tools/export_packages.py`（或等价的 center 子命令），参数名可调整但语义不得变化。
+
+```bash
+python tools/export_packages.py \
+  --center-info /secure/center-info.yaml \
+  --version <version> \
+  --client-name <client-display-name> \
+  --edge-name <edge-display-name> \
+  --edge-platform linux-x86_64 \
+  --component client-mcp \
+  --component client-skill \
+  --component admin \
+  --component edge \
+  --out dist/<version>/centers/<center_id>
+```
+
+导出步骤：
+
+| # | 动作 | 结果 |
+|---|---|---|
+| 1 | 校验 center-info schema、权限、URL、令牌格式、`center_id` | 不合格直接失败 |
+| 2 | 渲染 `client.yaml`、`admin.yaml`、edge 内嵌配置 | 使用 center-info 的地址/令牌/CA |
+| 3 | 复制 client Skill 源文件 | `client-skill` 包，无秘密 |
+| 4 | 用 client MCP 二进制模板 + 渲染后的 `client.yaml` 装配 | `client-mcp` 包 |
+| 5 | 用 admin Skill 模板 + 渲染后的 `admin.yaml` 装配 | `admin` 包 |
+| 6 | 用渲染后的 edge 配置重新构建 onefile | `edge` 包，单可执行文件 |
+| 7 | 写 `manifest.json`、`SHA256SUMS`，按平台/组件命名 | 可交付 |
+
+硬性规则：
+
+- 导出器不得改写预编译 edge 二进制内的字符串来“注入”令牌；必须重新构建。
+- 导出器不得把 `center-info.yaml`、`client.yaml`、`admin.yaml` 或 edge 配置放进
+  `client-skill` 包或任何公共模板。
+- 同一 `center_id` 下导出包的 `manifest.center_id` 必须相同；不同 center 的包不得混用。
+- 每次导出都从 center-info 重新渲染，不复用上一次导出的 `client.yaml`/`admin.yaml`。
+
+## 7. 版本、manifest 与校验和
+
+### 7.1 版本规则
+
+| 字段 | 规则 |
+|---|---|
+| `version` | 同一批交付的 center/client/edge/admin 使用同一发布版本 |
+| `api_version` | 协议与管理 API 版本，当前固定 `v1` |
+| `center_id` | per-center 导出包的绑定身份；center 基础包为 `null` |
+| `component` | `center` / `edge` / `client-mcp` / `client-skill` / `admin` |
+| `platform` | `linux-amd64` / `linux-arm64` / `linux-x86_64` / `any` |
+
+### 7.2 manifest.json
+
+`manifest.json` 是包内机器可读清单；`files` 覆盖除 `manifest.json` 与
+`SHA256SUMS` 以外的所有文件。
+
+```json
+{
+  "schema": "coglink.package/v2",
+  "component": "client-mcp",
+  "version": "<version>",
+  "center_id": "<center_id 或 null>",
+  "api_version": "v1",
+  "platform": "linux-x86_64",
+  "built_at": "<RFC 3339>",
+  "commit": "<git commit>",
+  "reproducible": false,
+  "secrets": {
+    "embedded": true,
+    "rotation": "edit-yaml"
+  },
+  "files": [
+    {
+      "path": "bin/coglink-client",
+      "size": 12345678,
+      "sha256": "<64 位小写 hex>",
+      "mode": "0755"
+    }
+  ]
+}
+```
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `schema` | 是 | 固定 `coglink.package/v2` |
+| `component` | 是 | 第 7.1 节的枚举 |
+| `version` | 是 | 发布版本 |
+| `center_id` | 是 | center 基础包写 `null`；其余写非空 ULID |
+| `api_version` | 是 | 当前固定 `v1` |
+| `platform` | 是 | 第 7.1 节的枚举 |
+| `built_at` | 是 | RFC 3339 |
+| `commit` | 是 | 构建源 commit；无法取得时写 `"unknown"` |
+| `reproducible` | 是 | PyInstaller 产物固定 `false`，不得伪装可复现 |
+| `secrets.embedded` | 是 | client-mcp/admin/edge 为 `true`；center/client-skill 为 `false` |
+| `secrets.rotation` | 是 | `edit-yaml` / `rebuild` / `none` |
+| `files[]` | 是 | 每项含 `path`、`size`、`sha256`、`mode` |
+
+### 7.3 SHA256SUMS
+
+- 每个包根必须有 `SHA256SUMS`。
+- 格式固定为 `<64 位小写 sha256>  <包内相对路径>`，两空格分隔。
+- 覆盖除 `SHA256SUMS` 自身以外的全部文件，包含 `manifest.json`。
+- 安装/解压后先执行 `sha256sum -c SHA256SUMS`，任一不符即停止。
+- SHA-256 只证明内容未损坏；不能替代传输渠道保护或身份认证。
+
+## 8. 安全规则
+
+| # | 规则 |
+|---|---|
+| S1 | 仓库只允许占位令牌；`center-info.yaml`、真实 `client.yaml`、`admin.yaml`、edge 构建配置、`credentials.txt` 一律不提交。 |
+| S2 | 公共/通用包（center、client-skill）不得含真实令牌或 `center_id` 之外的秘密。 |
+| S3 | per-center 包含秘密，只允许通过受控渠道交给目标环境；不得上传公共 release 目录。 |
+| S4 | `center-info.yaml`、`client.yaml`、`admin.yaml`、`credentials.txt` 权限 `0600`；目录权限 `0700` 优先。 |
+| S5 | `coglink-client`、`coglink-edge`、`install.sh`、`uninstall.sh` 权限 `0755`；CA、manifest、`SHA256SUMS` 权限 `0644`。 |
+| S6 | edge 二进制含内嵌令牌与 CA，按秘密资产登记、分发和销毁；不得放进示例包或公开缓存。 |
+| S7 | 任何脚本都不得把令牌、CA 私钥或 admin 密码写入 stdout/日志；机器可读输出必须显式请求。 |
+| S8 | 包内不得有 `.env`、`*.pem` 私钥、`*.key`、`device.json`、`install_id`、日志、`__pycache__`、测试夹具。 |
+| S9 | 导出前后都对产物做 SHA-256 清单；导出机与交付目录不得残留未列入清单的文件。 |
+| S10 | 令牌轮换后，旧 per-center 包视为失效；不得同时分发新旧包。 |
+
+## 9. 升级与轮换语义
+
+| 变更 | client MCP | admin | edge | center |
+|---|---|---|---|---|
+| client token | 编辑 `client.yaml`，重启/重连 | 不变 | 不变 | center 侧同步新 principal |
+| admin token | 不变 | 编辑 `admin.yaml` | 不变 | 吊销旧 token、签发新 token |
+| center 地址（client WS/API） | 编辑 `client.yaml` | 编辑 `admin.yaml` | **重新导出/重建** | 更新 center 配置 |
+| center 地址（edge WS/enroll） | 不变 | 不变 | **重新导出/重建** | 更新 center 配置 |
+| edge enroll token | 不变 | 不变 | **重新导出/重建** | 签发新 enroll token |
+| CA 轮换 | 编辑 `client.yaml` + 换 CA 文件 | 编辑 `admin.yaml` | **重新导出/重建** | 换 CA 后重新导出全部下游包 |
+| center 升级 | 通常不变 | 通常不变 | 通常不变 | 换包保留 `data/` 与 `center.yaml` |
+
+升级规则：
+
+- `center_id` 变更等同于新 center：所有下游包必须重新导出，不得混用旧包。
+- center 升级保留 `center-info.yaml`；若 CA、URL 或 API 版本变化，必须重新导出。
+- client/admin 的 YAML 可现场编辑，重启进程即可生效；不得通过改包内二进制绕过。
+- edge 没有外部 YAML 升级路径；任何配置变更都必须重新构建 onefile。
+
+## 10. 验证矩阵
+
+| # | 检查 | 方法 | 失败判定 |
+|---|---|---|---|
+| V1 | clean-clone 可构建 | 临时 worktree 不含 `ops/packaging/edge.yaml` 等忽略文件，从提交内容执行构建/导出 | 依赖本地未跟踪文件即失败 |
+| V2 | 产物文件集精确 | 解压后与第 3 节目录树逐项比对 | 多文件或少文件 |
+| V3 | 禁止文件为零 | 扫描 `src/`、`Dockerfile`、`install.sh`（非 center）、`*.pem`、`.env`、日志、state、测试夹具 | 任一命中 |
+| V4 | 校验和 | `sha256sum -c SHA256SUMS` | 任一不符 |
+| V5 | manifest 一致 | `schema/component/version/center_id/api_version/platform` 合法；`files` 与实际文件、大小、sha256、mode 一致 | 任一不符 |
+| V6 | Center 离线部署 | `docker load` + `compose up`，断网，`/admin/login=200`，镜像架构与包名一致 | 需要联网或架构不符 |
+| V7 | Center 无源码 | 包内无 `Dockerfile`、`src/`、`migrations/`、`pyproject.toml`；compose 无 `build:` | 任一命中 |
+| V8 | client MCP 配置 | 仅一份 `config/client.yaml`；无 MCP JSON/TOML；`load_client_config` 通过 | 多配置或解析失败 |
+| V9 | admin 配置 | 仅有 `admin.yaml`；无顶层 `connect/`、`openapi/`、`prompts/`、`install.sh`、MCP | 任一命中 |
+| V10 | edge 单文件 | 包内只有 `coglink-edge` + manifest/checksums；无 YAML/CA/install/skill | 任一命中 |
+| V11 | edge 内嵌可用 | 用导出时的 center 执行 `enroll`/`status`；不得依赖外部配置 | 需要外部 YAML 才可启动 |
+| V12 | 秘密落点 | `client.yaml`/`admin.yaml` 含对应令牌；client-skill/center 不含令牌 | 令牌越界 |
+| V13 | CA 一致 | `center-info.tls.ca_pem` == 各包内 CA/内嵌 CA；`openssl x509` 可解析 | 任意不一致 |
+| V14 | 权限 | `center-info.yaml`/`client.yaml`/`admin.yaml` 为 `0600`，二进制为 `0755` | 任一不符 |
+| V15 | `center_id` 绑定 | 同一批导出包的 `manifest.center_id` 相同，且与 center-info 一致 | 混包 |
+
+## 11. 从 v1 四包布局迁移
+
+当前 `release.yaml` 的 v1 四包布局在 v2 中废弃；迁移完成前 v1 仍是唯一可发布的流水线。
+
+| v1 产物/内容 | v2 处置 |
+|---|---|
+| `coglink-client`（二进制 + `client.yaml` + CA + MCP + skills + 安装说明） | 拆为 `client-mcp` 与 `client-skill` |
+| `coglink-edge`（二进制 + `install.sh`/`start.sh` + certs） | 收敛为单可执行文件包；安装/启动脚本与 certs 删除 |
+| `coglink-admin`（`install.sh` + `connect/` + `openapi/` + `prompts/` + skills） | 收敛为 `admin.yaml` + `skills/coglink-admin/`；其余内容按需移入 skill 目录或删除 |
+| `coglink-center`（Dockerfile + 源码 + 构建上下文） | 改为每架构镜像 tar + compose + install/uninstall + example + CA；禁止源码树 |
+| `center-source` tar.gz | 从交付目录移除；源码只保留在 git/内部构建缓存 |
+| `CogLink-Client-Build-*`、`CogLink-Edge-Build-*` 编译包 | 从对外交付移除；如需内部构建缓存，不得列入 release 产物 |
+| `install.json` / `checksums.txt` / MD5 清单 | 由 `manifest.json` / `SHA256SUMS` 取代 |
+
+`release.yaml` v2 组件键固定为：
+
+```yaml
+packs:
+  coglink-center-amd64:   { platforms: [linux-amd64] }
+  coglink-center-arm64:   { platforms: [linux-arm64] }
+  coglink-edge:           { platforms: [linux-x86_64] }
+  coglink-client-mcp:     { platforms: [linux-x86_64] }
+  coglink-client-skill:   { platforms: [any] }
+  coglink-admin:          { platforms: [any] }
+```
+
+迁移门禁：
+
+- v2 首次发布不得与 v1 四包产物混在同一版本目录。
+- v2 的 center 包必须能被现有 `data/` 备份恢复流程接管；不改变数据库 schema。
+- v2 文档、`release.yaml`、装配器、校验器必须同批落地；任一未完成不得发 v2。
+
+## 12. 平台矩阵
+
+| 组件 | v2 初始平台 | 说明 |
+|---|---|---|
+| center | `linux-amd64`、`linux-arm64` | 每架构独立包、独立镜像 tar；缺任一架构不得发版 |
+| client MCP | `linux-x86_64` | 初始只出 x86_64 预编译包 |
+| client Skill | `any` | 纯文档，无平台差异 |
+| admin | `any` | 纯文档 + YAML，无平台差异 |
+| edge | `linux-x86_64` | 初始只出 x86_64 单文件 |
+
+Windows 说明：当前仓库已有 `build-client.cmd` / `build-edge.cmd` 和 `.exe` 分支，
+但 `release.yaml` 只声明 `linux-x86_64`。**v2 初始发版门禁不包含 Windows**；
+Windows client/edge 作为后续增量，需另行冻结命名、manifest 平台值与验收矩阵。
+
+## 13. 待决问题
+
+| # | 问题 | 影响 |
+|---|---|---|
+| Q1 | CA 私钥的生成、保管与轮换责任在发布方还是现场 center 管理员？CA 是每个 center 独立还是同一发布版本共用？ | 决定 center 包能否通用、CA 轮换时的重导出范围 |
+| Q2 | 各包是否继续携带 `LICENSE` / `THIRD-PARTY-NOTICES.md`？v1 有，本次批准的 v2 包树未列出 | 影响法律合规与包树白名单 |
+| Q3 | 发布索引是否继续使用现有 `coglink-index.json`，还是为 v2 引入独立索引？本文只冻结包内 `SHA256SUMS` | 影响发布目录聚合与自动化 |
