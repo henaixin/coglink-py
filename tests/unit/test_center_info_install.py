@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 import subprocess
@@ -70,6 +71,86 @@ def _run(*args: object) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         check=False,
+    )
+
+
+def _write_exec(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _fake_install_package(tmp_path: Path) -> tuple[Path, Path]:
+    """构造一个最小发布包，并用 PATH stub 跑通 install.sh（不碰 Docker/网络）。"""
+    pkg = tmp_path / "center"
+    pkg.mkdir()
+    for name in ("install.sh", "gen-secrets.sh", "gen-center-info.sh", "center.yaml.example"):
+        shutil.copy2(ROOT / "ops" / "docker" / "center" / name, pkg / name)
+    (pkg / "compose.yaml").write_text(
+        "services:\n"
+        "  center:\n"
+        "    image: coglink-center:test\n"
+        "    container_name: coglink-center\n"
+        '    ports: ["8080:8080"]\n'
+        "    volumes:\n"
+        "      - ./center.yaml:/etc/coglink/center.yaml:ro\n"
+        "      - ./data:/data\n",
+        encoding="utf-8",
+    )
+    images = pkg / "images"
+    images.mkdir()
+    (images / "coglink-center-amd64.tar").write_bytes(b"fake-image")
+    (images / "coglink-center-arm64.tar").write_bytes(b"fake-image")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_exec(
+        bin_dir / "docker",
+        "#!/usr/bin/env bash\n"
+        "set -u\n"
+        'if [ "${1:-}" = "compose" ]; then\n'
+        "  shift\n"
+        "  while [ $# -gt 0 ]; do\n"
+        '    case "$1" in\n'
+        "      -f) shift 2 ;;\n"
+        "      version) printf 'Docker Compose version v2.24.0\\n'; exit 0 ;;\n"
+        "      exec) printf '管理员已创建\\n'; exit 0 ;;\n"
+        "      ps) exit 0 ;;\n"
+        "      up|down|restart|logs) exit 0 ;;\n"
+        "      *) shift ;;\n"
+        "    esac\n"
+        "  done\n"
+        "  exit 0\n"
+        "fi\n"
+        'case "${1:-}" in\n'
+        "  load) printf 'Loaded image\\n'; exit 0 ;;\n"
+        "  ps|inspect) exit 0 ;;\n"
+        "esac\n"
+        "exit 0\n",
+    )
+    _write_exec(bin_dir / "curl", "#!/usr/bin/env bash\nprintf '200'\n")
+    _write_exec(
+        bin_dir / "ss",
+        "#!/usr/bin/env bash\n"
+        "printf 'State Recv-Q Send-Q Local Address:Port Peer Address:Port\\n'\n",
+    )
+    _write_exec(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+    return pkg, bin_dir
+
+
+def _run_install(pkg: Path, bin_dir: Path) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.pop("ADMIN_TOKEN_FILE", None)
+    env.pop("CENTER_CA_FILE", None)
+    env.pop("ROTATE_CREDENTIALS", None)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["SKIP_SECRETS"] = "1"
+    env["WAIT_SECONDS"] = "5"
+    return subprocess.run(
+        ["bash", str(pkg / "install.sh")],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
     )
 
 
@@ -284,6 +365,43 @@ def test_admin_token_file_must_contain_one_line(tmp_path: Path) -> None:
     result, _out = _generate(tmp_path, center_yaml, ca_file, admin_file)
     assert result.returncode != 0
     assert "一行" in result.stderr
+
+
+def test_http_public_url_skips_center_info_without_failing_install(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+
+    result = _run_install(pkg, bin_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert "跳过 center-info.yaml 生成" in result.stderr
+    assert "HTTPS" in result.stderr
+    assert not (pkg / "data" / "center-info.yaml").exists()
+    # SKIP_SECRETS 仍然生效：没有签发凭据文件。
+    assert not (pkg / "data" / "credentials.txt").exists()
+    assert "== [9/9] 完成" in result.stdout
+
+
+def test_http_public_url_with_existing_center_info_fails_and_preserves_file(
+    tmp_path: Path,
+) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    info = pkg / "data" / "center-info.yaml"
+    info.parent.mkdir()
+    stale = (
+        'schema: "coglink.center-info/v1"\n'
+        f'center_id: "{CENTER_ID}"\n'
+        'server:\n'
+        '  public_url: "https://old.example"\n'
+    )
+    info.write_text(stale, encoding="utf-8")
+    info.chmod(0o600)
+
+    result = _run_install(pkg, bin_dir)
+
+    assert result.returncode != 0
+    assert "不是 https" in result.stderr
+    assert "center-info.yaml" in result.stderr
+    assert info.read_text(encoding="utf-8") == stale
 
 
 def test_install_script_wires_generator_without_printing_tokens() -> None:

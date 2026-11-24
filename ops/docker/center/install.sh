@@ -18,6 +18,8 @@
 # 首次部署会创建管理员 admin，登录后请立刻改密码；凭据汇总在 data/credentials.txt。
 # 首次安装还会生成 data/center-info.yaml（v2 导出唯一输入，0600）：center_id 之后不再变化，
 # 令牌复用 center.yaml；admin token 由 center CLI 签发，只写文件、不打印。
+# 若 server.public_url 不是 https：基础安装继续，但跳过 center-info 生成（v2 导出要求 HTTPS）；
+# 已有 center-info 时则直接失败，避免保留与当前配置不一致的导出信息。
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -285,6 +287,14 @@ mint_admin_token() {
   unset token
 }
 
+#: center-info / v2 导出只接受 https 对外地址（通常是 TLS 反向代理）。
+center_info_https() {
+  case "$1" in
+    https://*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 HOST_PORT="$(compose_host_port)"
 HOST_PORT="${HOST_PORT:-$CONTAINER_PORT}"
 if ss -ltn 2>/dev/null | tail -n +2 | grep -qE "[:.]${HOST_PORT}[[:space:]]"; then
@@ -362,8 +372,19 @@ CENTER_INFO_TMP=""
 if [ -f "$CENTER_INFO" ]; then
   chmod 600 "$CENTER_INFO" 2>/dev/null || true
 fi
+CENTER_INFO_PUBLIC_URL="$(yaml_value "$CONFIG" server public_url)"
 
-if [ "${SKIP_SECRETS:-0}" = "1" ] && [ ! -f "$CENTER_INFO" ] && [ -z "${ADMIN_TOKEN_FILE:-}" ]; then
+if ! center_info_https "$CENTER_INFO_PUBLIC_URL"; then
+  if [ -f "$CENTER_INFO" ]; then
+    die "server.public_url 不是 https（当前：${CENTER_INFO_PUBLIC_URL:-<空>}），但已存在 data/center-info.yaml。
+   继续保留会留下与当前配置不一致的导出信息（v2 center-info 只接受 HTTPS）。
+   请恢复 HTTPS public_url（通常是 TLS 反向代理）后重跑；
+   确认旧导出包不再使用后，可先备份并移走该文件，本次安装会跳过 center-info 生成。"
+  fi
+  warn "server.public_url 不是 https（当前：${CENTER_INFO_PUBLIC_URL:-<空>}），跳过 center-info.yaml 生成。"
+  warn "v2 center-info / 导出要求 HTTPS 对外地址（通常是 TLS 反向代理）。"
+  warn "基础安装继续；配置 HTTPS 后重跑本脚本即可补生成。"
+elif [ "${SKIP_SECRETS:-0}" = "1" ] && [ ! -f "$CENTER_INFO" ] && [ -z "${ADMIN_TOKEN_FILE:-}" ]; then
   log "   SKIP_SECRETS=1：跳过 center-info.yaml 生成（不会伪造令牌或 admin 凭据）"
   log "   自行维护 tokens.* 后，设置 ADMIN_TOKEN_FILE=/path/admin.token 重跑可生成"
 elif [ -f "$CENTER_INFO" ]; then

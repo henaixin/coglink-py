@@ -103,7 +103,10 @@ CogLink-Center-<version>-linux-amd64/
 - `install.sh` 依赖同目录 `gen-center-info.sh` 在首次安装成功后生成
   `data/center-info.yaml`；该脚本同样必须位于包根、权限 `0755`，缺失时安装必须显式失败。
   `SKIP_SECRETS=1` 时不得伪造令牌或 admin 凭据，只能跳过并提示，或要求显式提供
-  `ADMIN_TOKEN_FILE`。
+  `ADMIN_TOKEN_FILE`。若 `server.public_url` 不是 `https://`，基础安装必须继续，
+  但跳过 center-info 生成并明确告警（v2 导出要求 HTTPS，通常是 TLS 反向代理）；
+  若此时已存在 `data/center-info.yaml`，必须显式失败并保留原文件，不得静默沿用
+  与当前配置不一致的导出信息。
 - `compose.yaml` 必须使用 `image:`，不得包含 `build:`，也不得引用包外源码。
 - 包内不得出现 `Dockerfile`、`src/`、`migrations/`、`pyproject.toml`、`uv.lock` 或任何构建上下文。
 - `uninstall.sh` 默认只停服务；清理数据必须显式传 `--purge`，且 `data/` 与
@@ -233,6 +236,11 @@ CogLink-Admin-<version>/
 `tokens.admin_token` 由容器内 `coglink-center create-admin-token` 写入数据库后捕获到
 `0600` 临时文件再写入本文件，stdout / 日志均不得出现令牌或 CA。`SKIP_SECRETS=1` 且文件
 不存在时跳过并提示，不伪造凭据。
+
+`server.public_url` 必须是 `https://`（v2 的 client/edge URL 由它派生为 `https`/`wss`）。
+若安装时仍是 `http://`：首次安装只告警并跳过 center-info，基础服务照常可用；配置 HTTPS
+反向代理后重跑 `install.sh` 即可补生成。若已有 center-info 而 `public_url` 不是 HTTPS，
+安装必须失败并保留旧文件，由运维决定恢复 HTTPS 还是备份移走旧文件后重新生成。
 
 ```yaml
 schema: "coglink.center-info/v1"
@@ -566,6 +574,8 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 
 - `center_id` 变更等同于新 center：所有下游包必须重新导出，不得混用旧包。
 - center 升级保留 `center-info.yaml`；若 CA、URL 或 API 版本变化，必须重新导出。
+- 升级时若 `server.public_url` 退回 HTTP，安装会失败并要求先移走旧 center-info，避免
+  继续使用声明 HTTPS 的旧导出信息。
 - client/admin 的 YAML 可现场编辑，重启进程即可生效；不得通过改包内二进制绕过。
 - edge 没有外部 YAML 升级路径；任何配置变更都必须重新构建 onefile。
 
