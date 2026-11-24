@@ -2,10 +2,8 @@
 """产出 client / edge 的**编译包**（到目标机现编，不是预编译产物）。
 
 用法：
-    python3 tools/make_build_kit.py --kind client --version 1.2.0 \
-        --token <client_token> [--center-url https://host:port] [--out dist/1.2.0]
-    python3 tools/make_build_kit.py --kind edge --version 1.2.0 \
-        --token <edge_enroll_token> [--center-url https://host:port] [--out dist/1.2.0]
+    python3 tools/make_build_kit.py --kind client --version 1.2.0 [--out dist/1.2.0]
+    python3 tools/make_build_kit.py --kind edge --version 1.2.0 [--out dist/1.2.0]
 
 包内容（不含 .venv / dist / packs）：
     src/ migrations/ tools/ ops/packaging/ pyproject.toml uv.lock release.yaml
@@ -13,9 +11,10 @@
     README.md  LICENSE  THIRD-PARTY-NOTICES.md
     SHA256SUMS
 
-约定（`12` §9.2.3）：
+约定（`12` §9.2.3 / R20）：
 - 编译脚本调 `tools/build.py --only <kind>`，不重复实现构建逻辑；
-- token 由参数注入到 `ops/packaging/{client,edge}.yaml`（**明文只在 yaml 里**，不另出 token 文件）；
+- **编译不涉及任何 token 或地址**：`ops/packaging/{client,edge}.yaml` 原样进包，
+  本脚本不生成、不注入、不校验（凭据由 center 部署脚本写好后覆盖这两份文件）；
 - 编译包**只做内部构建**，对外交付编译产物。
 """
 
@@ -23,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import re
 import shutil
 import sys
 import zipfile
@@ -77,14 +75,7 @@ def _write(path: Path, text: str, *, mode: int = 0o644) -> None:
     path.chmod(mode)
 
 
-def build_kit(
-    kind: str,
-    version: str,
-    token: str,
-    center_url: str,
-    out: Path,
-    node_id: str | None = None,
-) -> Path:
+def build_kit(kind: str, version: str, out: Path) -> Path:
     name = f"CogLink-{kind.capitalize()}-Build-{version}"
     stage = out / name
     if stage.exists():
@@ -117,41 +108,6 @@ def build_kit(
             shutil.copytree(src, dst, ignore=IGNORE)
         else:
             shutil.copy2(src, dst)
-
-    # 把真实 token / 中心地址写进包内的构建配置（仓库里仍是占位符）
-    if kind == "client":
-        cfg = stage / "ops" / "packaging" / "client.yaml"
-        text = cfg.read_text(encoding="utf-8")
-        text = re.sub(r'(?m)^(\s+)token:\s*".*"', rf'\g<1>token: "{token}"', text)
-        if node_id:
-            text = re.sub(r'(?m)^(\s+)id:\s*"client-home"', rf'\g<1>id: "{node_id}"', text)
-            text = re.sub(
-                r'(?m)^(\s+)node_id:\s*"client-home"', rf'\g<1>node_id: "{node_id}"', text
-            )
-        if center_url:
-            text = text.replace(
-                "wss://coglink.example.com/ws/v1/client",
-                center_url.replace("https://", "wss://") + "/ws/v1/client",
-            )
-            text = text.replace("https://coglink.example.com/api/v1", center_url + "/api/v1")
-            text = text.replace("tls_verify: true", "tls_verify: true")
-        cfg.write_text(text, encoding="utf-8")
-        token_file = "ops/packaging/client.yaml"
-    else:
-        cfg = stage / "ops" / "packaging" / "edge.yaml"
-        text = cfg.read_text(encoding="utf-8")
-        text = re.sub(r'(?m)^(\s+)edge_token:\s*".*"', rf'\g<1>edge_token: "{token}"', text)
-        if center_url:
-            text = text.replace(
-                "wss://coglink.example.com/ws/v1/edge",
-                center_url.replace("https://", "wss://") + "/ws/v1/edge",
-            )
-            text = text.replace(
-                "https://coglink.example.com/api/v1/edge/enroll", center_url + "/api/v1/edge/enroll"
-            )
-            text = text.replace("tls_verify: true", "tls_verify: true")
-        cfg.write_text(text, encoding="utf-8")
-        token_file = "ops/packaging/edge.yaml"
 
     # 编译脚本必须是纯 ASCII：Windows cmd.exe 默认 GBK 码页，UTF-8 中文会让整行解析失败
     sh = f"""#!/usr/bin/env bash
@@ -208,6 +164,8 @@ exit /b %RC%
 """
     _write(stage / f"build-{kind}.cmd", cmd)
 
+    token_file = f"ops/packaging/{kind}.yaml"
+    basename = f"{kind}.yaml"
     readme = f"""# CogLink {kind} 编译包 {version}
 
 **这是编译包，不是预编译产物**：在目标机（或 CI 的对应平台）上跑一次编译，产出该平台的安装包。
@@ -223,19 +181,20 @@ build-{kind}.cmd           # Windows
 edge 会额外装 PySide6（界面所需），体积较 client 大属正常。
 编译产物在 `dist/`，形如 `coglink-{kind}-{version}-<平台>.zip`。
 
-## 包内已注入的凭据
+## 凭据从哪来
 
-`{token_file}` 里已带本次部署的 token
-{"（client_token）" if kind == "client" else "（edge_enroll，编译期内嵌进二进制）"}；
-编译时无需再传。
-{
-        ""
-        if kind == "client"
-        else '''
-> edge 的 token 会内嵌进二进制：编译后包内文本文件 grep 该 token
-> 必须 0 命中（`tools/build.py` 会校验）。
-'''
-    }
+`{token_file}` 就是本包要用的配置，**编译不生成、不改写、不校验它**：
+yaml 里写什么，编出来的产物就是什么。
+
+正式流程（R20）：
+
+1. 在 center 部署机上跑 `install.sh`（容器首次启动时生成凭据），它会把生成的
+   `center.yaml` / `client.yaml` / `edge.yaml` 一起放在部署目录；
+2. 把其中的 `{basename}` 拷进本包的 `ops/packaging/` 覆盖同名文件；
+3. 再跑 `build-{kind}.sh|cmd`。
+
+没做第 1、2 步时会用包内模板里的占位值：**能编出来，但连不上 center**。
+
 ## 中心端管理页默认账号
 
 首次部署 center 时自动创建：`admin` / `Corerain@coglink2026`（登录后请立即修改）。
@@ -243,8 +202,8 @@ edge 会额外装 PySide6（界面所需），体积较 client 大属正常。
 
 ## 不要做的事
 
-- 不要把本包（含 token）转发给客户：对外只交付编译产物。
-- 改 token 请改 `ops/packaging/{kind}.yaml` 后重新编译。
+- 不要把带真实凭据的编译包转发给客户：对外只交付编译产物。
+- 换凭据 = 换 `ops/packaging/{kind}.yaml`（取部署目录里新生成的那份）后重新编译。
 """
     _write(stage / "README.md", readme)
 
@@ -271,21 +230,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="产出 client/edge 编译包")
     parser.add_argument("--kind", choices=("client", "edge"), required=True)
     parser.add_argument("--version", required=True)
-    parser.add_argument("--token", required=True, help="client_token 或 edge_enroll token")
-    parser.add_argument("--center-url", default="", help="如 https://8.160.112.188:10083")
-    parser.add_argument(
-        "--node-id",
-        default=None,
-        help="client 节点 id（写进 client.id / knowledge.node_id）",
-    )
     parser.add_argument("--out", type=Path, default=None, help="输出目录（默认 dist/<版本>）")
     args = parser.parse_args(argv)
 
     out = args.out or (ROOT / "dist" / args.version)
     out.mkdir(parents=True, exist_ok=True)
-    archive = build_kit(
-        args.kind, args.version, args.token, args.center_url, out, node_id=args.node_id
-    )
+    archive = build_kit(args.kind, args.version, out)
     print(f"已生成：{archive}（{archive.stat().st_size / 1_048_576:.1f} MiB）")
     return 0
 

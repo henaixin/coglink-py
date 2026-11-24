@@ -6,7 +6,8 @@
 1. 调 `tools/build.py --only <kind>` 产出 onefile 二进制（`--skip-build` 时改用
    `tools/assemble.py` 复用 `dist/` 里已有的二进制，并刷新 `packs/`）；
 2. 从 `ops/product/` 复制静态文件（安装器、卸载器、自检脚本、README、Agent 协议）；
-3. 生成 `client.yaml` / `edge.yaml`，并复制 `packs/<pkg>/` 里的 `mcp/`、`skills/`；
+3. 复制 `ops/packaging/client.yaml` / `edge.yaml` 进包（**逐字**，不生成、不校验、
+   不注入任何 token 或地址）；并复制 `packs/<pkg>/` 里的 `mcp/`、`skills/`；
 4. 打 zip（Windows）或 tar.gz（Linux），**随即打开归档逐项自校验**。
 
 旧 PowerShell / bash 脚本里用 heredoc 拼装的全部内容都在 `ops/product/` 下，
@@ -40,23 +41,12 @@ ROOT: Final = Path(__file__).resolve().parents[1]
 PRODUCT: Final = ROOT / "ops" / "product"
 DIST: Final = ROOT / "dist"
 PACKS: Final = ROOT / "packs"
-
-#: 现场 center 地址：wss 与 enroll 都指向它（与旧脚本一致）。
-CENTER: Final = "https://8.160.112.188:10083"
+PACKAGING: Final = ROOT / "ops" / "packaging"
 
 #: 两种平台的归档规则。Windows 用 zip（双击即解压），Linux 用 tar.gz（保留权限位）。
 PLATFORMS: Final[frozenset[str]] = frozenset({"windows-x86_64", "linux-x86_64"})
 
 _KIND_TITLE: Final[dict[str, str]] = {"client": "Client", "edge": "Edge"}
-
-_TOKEN_FILE: Final[dict[str, str]] = {
-    "client": "client-token.txt",
-    "edge": "enroll-token.txt",
-}
-_TOKEN_ENV: Final[dict[str, str]] = {
-    "client": "COGLINK_CLIENT_TOKEN",
-    "edge": "COGLINK_EDGE_TOKEN",
-}
 
 #: 不同 kind 额外带的静态文件；公共部分（安装器/README/协议）两者都有。
 _KIND_FILES: Final[dict[str, tuple[str, ...]]] = {
@@ -112,19 +102,15 @@ def _runner() -> list[str]:
     return [sys.executable]
 
 
-def _read_token(kind: str) -> str:
-    path = ROOT / _TOKEN_FILE[kind]
-    if path.is_file():
-        value = path.read_text(encoding="utf-8", errors="replace").strip()
-        if value:
-            return value
-    value = os.environ.get(_TOKEN_ENV[kind], "").strip()
-    if value:
-        return value
-    raise SystemExit(
-        f"缺少 {_TOKEN_FILE[kind]}（或环境变量 {_TOKEN_ENV[kind]}）："
-        "编译包里应自带该文件，不要手写新 token"
-    )
+def _packaging_yaml(kind: str) -> str:
+    """读 `ops/packaging/<kind>.yaml`：包内副本的**唯一来源**。
+
+    编译不生成、不改写、不校验 token；yaml 里写什么，包与二进制里就是什么。
+    """
+    path = PACKAGING / f"{kind}.yaml"
+    if not path.is_file():
+        raise SystemExit(f"缺少打包配置：{path}（编译包应自带它，不要手写）")
+    return path.read_text(encoding="utf-8")
 
 
 def _run(label: str, command: list[str], env: dict[str, str]) -> None:
@@ -134,11 +120,9 @@ def _run(label: str, command: list[str], env: dict[str, str]) -> None:
         raise SystemExit(f"{label} 失败（exit {result.returncode}）")
 
 
-def _build(kind: str, platform: str, *, skip_build: bool, token: str) -> Path:
+def _build(kind: str, platform: str, *, skip_build: bool) -> Path:
     env = os.environ.copy()
     env["COGLINK_BUILD_PLATFORM"] = platform
-    if kind == "edge":
-        env["COGLINK_EDGE_TOKEN"] = token
 
     if skip_build:
         # 复用已有二进制时只重装 packs/；`build.py --assemble-only` 在 Windows 上
@@ -190,55 +174,32 @@ def _copy_static(kind: str, pkg: Path, version: str) -> None:
             path.chmod(0o755)
 
 
-def _client_yaml(token: str) -> str:
-    return (
-        "version: 1\n"
-        "client:\n"
-        '  id: "01M7FNRZTPEQSX9QJXA3NSZW41"\n'
-        '  name: "office-pc"\n'
-        "center:\n"
-        '  ws_url: "wss://8.160.112.188:10083/ws/v1/client"\n'
-        f'  api_url: "{CENTER}/api/v1"\n'
-        "  tls_verify: false\n"
-        "  connect_timeout_ms: 5000\n"
-        "  reconnect_min_ms: 1000\n"
-        "  reconnect_max_ms: 30000\n"
-        "credentials:\n"
-        f'  token: "{token}"\n'
-        '  token_store: "inline"\n'
-        "knowledge:\n"
-        '  node_id: "01M7FNRZTPEQSX9QJXA3NSZW41"\n'
-        '  workspace: "workspace"\n'
-        '  state_dir: "state"\n'
-        '  ignore_file: ".coglinkignore"\n'
-        "  version_check_timeout_ms: 5000\n"
-        "  download_timeout_ms: 60000\n"
-        "  max_bundle_mb: 200\n"
-        "  max_file_mb: 5\n"
-        "logging:\n"
-        '  level: "info"\n'
-        '  file: "logs/client.log"\n'
+def _client_yaml() -> str:
+    """包内 `client.yaml`：`ops/packaging/client.yaml` 原文。
+
+    这份文件是 client 的运行期配置（安装器复制到用户目录），部署脚本生成 token 后
+    直接改它；编译只负责原样带走。
+    """
+    return _packaging_yaml("client")
+
+
+def _edge_yaml() -> str:
+    """包内 `edge.yaml`：`ops/packaging/edge.yaml` 原文，**仅 token 行脱敏**。
+
+    真正的配置在编译期用 `--add-data` 内嵌进 onefile，二进制里是 yaml 原文；包内这份
+    只给人看。token 在文本面出现等于把登记令牌随包扩散，所以这一行写成空串 +
+    注释，其余逐字保留。
+    """
+    text = _packaging_yaml("edge")
+    return re.sub(
+        r'(?m)^([ \t]*)edge_token:[^\n]*$',
+        r'\1edge_token: ""   # 已内嵌进二进制，此处脱敏；改配置需重新编译',
+        text,
+        count=1,
     )
 
 
-def _edge_yaml(platform: str) -> str:
-    name = "edge-windows" if platform == "windows-x86_64" else "edge-linux"
-    return (
-        "version: 1\n"
-        "agent:\n"
-        f'  name: "{name}"\n'
-        '  state_dir: "./state"\n'
-        "center:\n"
-        '  ws_url: "wss://8.160.112.188:10083/ws/v1/edge"\n'
-        f'  enroll_url: "{CENTER}"\n'
-        "  tls_verify: false\n"
-        "logging:\n"
-        '  level: "info"\n'
-        '  dir: "./logs"\n'
-    )
-
-
-def _populate(kind: str, platform: str, version: str, token: str, binary: Path) -> Path:
+def _populate(kind: str, platform: str, version: str, binary: Path) -> Path:
     """在 `dist/pkg-<kind>-<plat>/` 下铺好包目录，返回包根。"""
     stage = DIST / f"pkg-{kind}-{platform}"
     if stage.exists():
@@ -262,12 +223,12 @@ def _populate(kind: str, platform: str, version: str, token: str, binary: Path) 
         for name in ("mcp", "skills"):
             if (pack / name).is_dir():
                 shutil.copytree(pack / name, pkg / name)
-        (pkg / "client.yaml").write_text(_client_yaml(token), encoding="ascii")
+        (pkg / "client.yaml").write_text(_client_yaml(), encoding="utf-8")
         workspace = pkg / "workspace"
         workspace.mkdir(exist_ok=True)
         (workspace / "README.txt").write_text("CogLink workspace\n", encoding="ascii")
     else:
-        (pkg / "edge.yaml").write_text(_edge_yaml(platform), encoding="ascii")
+        (pkg / "edge.yaml").write_text(_edge_yaml(), encoding="utf-8")
 
     return pkg
 
@@ -385,10 +346,9 @@ def main(argv: list[str] | None = None) -> int:
     kind: str = args.kind
     platform = _resolve_platform(args.platform)
     version = _version()
-    token = _read_token(kind)
 
-    binary = _build(kind, platform, skip_build=args.skip_build, token=token)
-    pkg = _populate(kind, platform, version, token, binary)
+    binary = _build(kind, platform, skip_build=args.skip_build)
+    pkg = _populate(kind, platform, version, binary)
 
     folder = pkg.name
     extension = ".zip" if platform == "windows-x86_64" else ".tar.gz"

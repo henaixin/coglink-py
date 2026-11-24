@@ -19,8 +19,9 @@ C 扩展的构建期路径等），因此包内 `manifest.json` 固定写 `repro
     .venv/bin/python tools/build.py                  # 四包全流程
     .venv/bin/python tools/build.py --only edge      # 只 build/assemble/verify/package edge
     .venv/bin/python tools/build.py --assemble-only  # 跳过 PyInstaller，用 dist/ 已有二进制
-    COGLINK_EDGE_TOKEN=<token> .venv/bin/python tools/build.py --only edge
-    .venv/bin/python tools/build.py --only edge --edge-token <token>
+
+编译**不涉及任何 token**：edge 的内嵌配置就是 `ops/packaging/edge.yaml` 原文，
+yaml 由 center 部署脚本生成后放进去；本脚本不生成、不校验、不改写它。
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ BUILD: Final = rc.BUILD
 PACKS: Final = rc.PACKS
 PACKAGING: Final = ROOT / "ops" / "packaging"
 
-#: 构建期 edge 配置（含 tokens.edge_token，不入库；内嵌后不进包目录）。
+#: 构建期 edge 配置：原样 `--add-data` 内嵌；token 由 center 部署脚本写入这份文件。
 EDGE_CONFIG: Final = PACKAGING / "edge.yaml"
 
 #: Windows 产物带 `.exe`；其余平台为空串。装配与 install.json 都按它命名。
@@ -128,12 +129,12 @@ def _openssl_dlls() -> list[Path]:
     return sorted(set(found))
 
 
-def build_one(target: str, *, edge_token: str | None = None) -> Path:
+def build_one(target: str) -> Path:
     """跑一次 PyInstaller，返回产物路径。构建日志留在 `build/<name>.log`。
 
     `edge` 的配置来自 `ops/packaging/edge.yaml`：用 `--add-data` 内嵌进 onefile，
     源码目录那份不进入装配包，包内也没有可编辑的 `config/edge.yaml`。
-    `edge_token` 参数仅为兼容旧调用保留；令牌现由配置文件提供。
+    token 就在这份 yaml 里，本函数不读也不改它——改 yaml 后重新编译即可。
     """
     if target not in ENTRYPOINTS:
         raise SystemExit(f"{target} 没有 PyInstaller 入口")
@@ -151,7 +152,7 @@ def build_one(target: str, *, edge_token: str | None = None) -> Path:
         embedded_config = EDGE_CONFIG
         if not embedded_config.is_file():
             raise SystemExit(
-                f"缺少构建期配置：{embedded_config}（含 tokens.edge_token，需现场准备，不入库）"
+                f"缺少构建期配置：{embedded_config}（部署脚本生成后放进 ops/packaging/）"
             )
 
     command = [
@@ -282,24 +283,6 @@ def _write_global_manifest(binaries: dict[str, Path], release: rc.Release) -> Pa
     return manifest_path
 
 
-def _token_from_packaging_config() -> str | None:
-    """从 `ops/packaging/edge.yaml` 读注册令牌。
-
-    编译包里没有环境变量这一层（用户只解压后双击脚本），所以令牌必须能从包里自带的
-    配置读到，否则 `verify_pack` 的 `edge_token` 检查永远「未验证」（Windows 实测）。
-    """
-    config_path = ROOT / "ops" / "packaging" / "edge.yaml"
-    try:
-        import yaml
-
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-        tokens = data.get("tokens") or {}
-        value = tokens.get("edge_token")
-        return str(value) if value else None
-    except (OSError, AttributeError, TypeError, ValueError):
-        return None
-
-
 def _inject_admin_token(token: str) -> Callable[[], None]:
     """把管理员令牌写进 admin 包源，返回还原函数（P5-R17，安装即用）。
 
@@ -344,17 +327,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="跳过 PyInstaller，用 dist/ 里已有的二进制装配",
     )
-    parser.add_argument(
-        "--edge-token",
-        default=None,
-        help="构建期注入 coglink-edge 的注册令牌（默认读 COGLINK_EDGE_TOKEN）",
-    )
     args = parser.parse_args(argv)
 
     targets = tuple(args.only) if args.only else release.kinds
-    edge_token = (
-        args.edge_token or os.environ.get("COGLINK_EDGE_TOKEN") or _token_from_packaging_config()
-    )
     admin_token = os.environ.get("COGLINK_ADMIN_TOKEN") or None
     binaries: dict[str, Path] = {}
 
@@ -379,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         path = (
             DIST / BINARY_NAMES[target]
             if args.assemble_only
-            else build_one(target, edge_token=edge_token if target == "edge" else None)
+            else build_one(target)
         )
         if not path.is_file():
             raise SystemExit(f"找不到已有产物：{path}（先跑一次完整构建）")
@@ -405,12 +380,9 @@ def main(argv: list[str] | None = None) -> int:
     for package in packages:
         print(f"[assemble] 包目录：{_relative(package)}", flush=True)
 
-    report = verify_mod.verify(
-        PACKS,
-        kinds=targets,
-        release=release,
-        edge_token=edge_token,
-    )
+    # 编译期不再持有 token，`edge_token` 检查由 verify_pack 自行跳过；
+    # 需要核对「二进制里是哪枚令牌」时用 `coglink-edge status` 的配置指纹。
+    report = verify_mod.verify(PACKS, kinds=targets, release=release)
     for check in report.checks:
         if not check.ok:
             print(f"[verify] FAIL {check.id}: {check.detail}", file=sys.stderr, flush=True)
