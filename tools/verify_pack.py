@@ -1,10 +1,10 @@
 """P6-05：`12` §9.4 的静态门禁——对 `packs/` 里的四包做「缺一即失败」检查。
 
 检查项：
-- 白名单：包内每个文件都能被 `release.yaml` 的 `include` 匹配，`exclude` 命中即失败；
+- 白名单：包内每个文件都能被 `release-v1.yaml` 的 `include` 匹配，`exclude` 命中即失败；
 - 结构：`install.sh` / `install.json` / `checksums.txt` / `manifest.json` 与各包必填项齐全；
 - 版本：目录名、`manifest.json`、wheel 元数据、`--version` 输出四处，
-  都与 `release.yaml` 的 version 一致；
+  都与 `release-v1.yaml` 的 version 一致；
 - 哈希：`checksums.txt` / `manifest.json` / `install.json` 的 md5 都是
   32 位小写 hex，且无 `sha256`；
 - 敏感文件：无 `.env` / `*.pem` / 日志 / `__pycache__` / 测试夹具 / state；
@@ -534,7 +534,7 @@ def _check_skills(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
 
 
 def _check_declared(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
-    """R6-01：`release.yaml` 里声明的 include 项必须在包里有落点。
+    """R6-01：`release-v1.yaml` 里声明的 include 项必须在包里有落点。
 
     白名单只能证明「包里没有多余文件」，不能证明「声明的东西真的进包」。
     这一条把后者补上：`service/**` 这类只写在 yaml、装配器却静默跳过的声明会点名失败。

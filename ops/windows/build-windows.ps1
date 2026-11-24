@@ -36,7 +36,7 @@ Write-Host "== [2/4] uv sync --all-groups (first run: 3-8 minutes)" -ForegroundC
 if ($LASTEXITCODE -ne 0) { Fail "uv sync failed (exit $LASTEXITCODE)" }
 
 Write-Host "== [3/4] Platform override: windows-x86_64" -ForegroundColor Cyan
-# Override via env var: no file rewriting, so no encoding risk on release.yaml.
+# Override via env var: no file rewriting, so no encoding risk on release-v1.yaml.
 $env:COGLINK_BUILD_PLATFORM = "windows-x86_64"
 Write-Host "   COGLINK_BUILD_PLATFORM=$env:COGLINK_BUILD_PLATFORM"
 

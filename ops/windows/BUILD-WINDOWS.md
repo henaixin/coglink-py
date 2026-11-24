@@ -24,8 +24,9 @@ cd <仓库根目录>
 powershell -ExecutionPolicy Bypass -File ops\windows\build-windows.ps1
 ```
 
-脚本会：检查环境 → `uv sync` → 临时把 `release.yaml` 的 `platforms` 改成 `windows-x86_64`
-→ `tools/build.py --only client --only edge` → 打印产物与 MD5 → **还原 `release.yaml`**。
+脚本会：检查环境 → `uv sync` → 用 `COGLINK_BUILD_PLATFORM=windows-x86_64` 覆盖
+`release-v1.yaml` 声明的平台（**不改文件**）→ `tools/build.py --only client --only edge`
+→ 打印产物与 MD5。
 
 ## 三、预期产物
 

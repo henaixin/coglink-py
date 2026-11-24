@@ -68,15 +68,15 @@ _VERSION_RE: Final = re.compile(r'^version:\s*["\']?([^"\'\s#]+)', re.MULTILINE)
 
 
 def _version() -> str:
-    """从 `release.yaml` 取版本号。
+    """从 `release-v1.yaml` 取版本号。
 
     只认顶层 `version:` 一行，不引 yaml：入口脚本可能在只有系统 python3 的
     机器上跑（uv 负责真正的构建环境），这里保持零第三方依赖。
     """
-    text = (ROOT / "release.yaml").read_text(encoding="utf-8")
+    text = (ROOT / "release-v1.yaml").read_text(encoding="utf-8")
     match = _VERSION_RE.search(text)
     if match is None:
-        raise SystemExit("release.yaml 顶层缺少 version")
+        raise SystemExit("release-v1.yaml 顶层缺少 version")
     return match.group(1)
 
 

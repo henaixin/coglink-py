@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify v2 delivery packages against `release-v2.yaml`.
+"""Verify v2 delivery packages against `release.yaml`.
 
 Checks each component archive without unpacking it to disk:
 
@@ -29,6 +29,9 @@ import yaml
 
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
 RELEASE_SCHEMA: Final = "coglink.release/v2"
+
+ROOT: Final = Path(__file__).resolve().parents[1]
+DEFAULT_RELEASE: Final = ROOT / "release.yaml"
 
 _CHUNK_SIZE: Final = 1024 * 1024
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
@@ -620,7 +623,7 @@ def verify_package(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="校验 CogLink v2 交付包")
-    parser.add_argument("--release", type=Path, required=True)
+    parser.add_argument("--release", type=Path, default=DEFAULT_RELEASE)
     parser.add_argument("--packages", type=Path, required=True)
     parser.add_argument("--expect-center-id", default=None)
     args = parser.parse_args(argv)

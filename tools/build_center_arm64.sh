@@ -49,7 +49,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$VERSION" ]; then
-  VERSION=$(sed -n 's/^version:[[:space:]]*//p' "$ROOT/release.yaml" | head -1)
+  VERSION=$(sed -n 's/^version:[[:space:]]*//p' "$ROOT/release-v1.yaml" | head -1)
 fi
 [ -n "$VERSION" ] || { echo "用法：$0 <版本>" >&2; exit 2; }
 

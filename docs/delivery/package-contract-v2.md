@@ -2,7 +2,7 @@
 
 > 状态：已批准，v2 发布流程的实施依据。
 > 范围：`release.yaml` v2、构建/导出脚本、交付包内容与校验。
-> 基线：`master` 的 `1239b94`；本文不修改当前 v1 流水线。
+> 基线：`master` 的 `1239b94`；v1 流水线保留并改读 `release-v1.yaml`。
 > 原则：**Center 是基线；client MCP、client skill、admin、edge 都由具体 center 的
 > `center-info.yaml` 导出。** 除生成后的 per-center 产物外，仓库与公共包不得含真实令牌。
 
@@ -602,7 +602,10 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 
 ## 11. 从 v1 四包布局迁移
 
-当前 `release.yaml` 的 v1 四包布局在 v2 中废弃；迁移完成前 v1 仍是唯一可发布的流水线。
+已切换：`release.yaml` 是 v2 的唯一事实源（`schema: coglink.release/v2`）；
+v1 四包流水线改读 `release-v1.yaml`，两份清单互不覆盖。v1 工具（`build.py` /
+`assemble.py` / `verify_pack.py` / `package.py` / `make_bundle.py` / 编译包）只认
+`release-v1.yaml`，v2 校验器（`tools/verify_v2_packages.py`）默认只认 `release.yaml`。
 
 | v1 产物/内容 | v2 处置 |
 |---|---|
@@ -614,23 +617,29 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 | `CogLink-Client-Build-*`、`CogLink-Edge-Build-*` 编译包 | 从对外交付移除；如需内部构建缓存，不得列入 release 产物 |
 | `install.json` / `checksums.txt` / MD5 清单 | 由 `manifest.json` / `SHA256SUMS` 取代 |
 
-`release.yaml` v2 组件键固定为：
+`release.yaml` v2 的组件键固定为（顶层键是 `components`，每项带 `component` /
+`platform` / `artifact` / `center_bound`）：
 
 ```yaml
-packs:
-  coglink-center-amd64:   { platforms: [linux-amd64] }
-  coglink-center-arm64:   { platforms: [linux-arm64] }
-  coglink-edge:           { platforms: [linux-x86_64, windows-x86_64] }
-  coglink-client-mcp:     { platforms: [linux-x86_64, windows-x86_64] }
-  coglink-client-skill:   { platforms: [any] }
-  coglink-admin:          { platforms: [any] }
+schema: coglink.release/v2
+version: "1.4.0"
+api_version: v1
+components:
+  center-amd64:          { component: center,       platform: linux-amd64 }
+  center-arm64:          { component: center,       platform: linux-arm64 }
+  client-mcp-linux:      { component: client-mcp,   platform: linux-x86_64 }
+  client-mcp-windows:    { component: client-mcp,   platform: windows-x86_64 }
+  client-skill:          { component: client-skill, platform: any }
+  admin:                 { component: admin,        platform: any }
+  edge-linux:            { component: edge,         platform: linux-x86_64 }
+  edge-windows:          { component: edge,         platform: windows-x86_64 }
 ```
 
 迁移门禁：
 
 - v2 首次发布不得与 v1 四包产物混在同一版本目录。
 - v2 的 center 包必须能被现有 `data/` 备份恢复流程接管；不改变数据库 schema。
-- v2 文档、`release.yaml`、装配器、校验器必须同批落地；任一未完成不得发 v2。
+- 保留 `release-v1.yaml` 直到 v1 流水线正式下线；任何 v1 工具都不得回读 `release.yaml`。
 - Windows client MCP 与 edge 必须在 Windows runner/主机构建；不得把 Linux 产物改名
   为 `.exe` 混入 v2。
 

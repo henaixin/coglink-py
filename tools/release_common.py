@@ -1,4 +1,4 @@
-"""P6-05：`release.yaml` 的读取、白名单匹配与发布层公共工具。
+"""P6-05：`release-v1.yaml` 的读取、白名单匹配与发布层公共工具。
 
 四个流水线脚本（build / assemble / verify_pack / package）共用这一份定义，
 避免「包内容清单」在脚本里再抄一遍。这里不导入 `coglink`，只依赖标准库 + pyyaml，
@@ -22,8 +22,8 @@ from typing import Final
 import yaml
 
 ROOT: Final = Path(__file__).resolve().parents[1]
-RELEASE_PATH: Final = ROOT / "release.yaml"
-#: 跨平台构建时覆盖 `release.yaml` 的 platforms（例如 windows-x86_64）。
+RELEASE_PATH: Final = ROOT / "release-v1.yaml"
+#: 跨平台构建时覆盖 `release-v1.yaml` 的 platforms（例如 windows-x86_64）。
 BUILD_PLATFORM_ENV: Final = "COGLINK_BUILD_PLATFORM"
 
 PACKS: Final = ROOT / "packs"
@@ -107,7 +107,7 @@ REQUIRED_BY_KIND: Final[dict[str, tuple[str, ...]]] = {
 
 @dataclass(frozen=True, slots=True)
 class SourceSpec:
-    """`release.yaml` 里的一条「包内容来源」。
+    """`release-v1.yaml` 里的一条「包内容来源」。
 
     `from` 是仓库内路径（目录会整棵展开），`to` 是包内落点。
     只有 `generated: notices` 是构建期生成物，其余都必须真实存在。
@@ -120,7 +120,7 @@ class SourceSpec:
 
 @dataclass(frozen=True, slots=True)
 class PackSpec:
-    """一个交付包在 `release.yaml` 里的声明。"""
+    """一个交付包在 `release-v1.yaml` 里的声明。"""
 
     name: str
     platforms: tuple[str, ...]
@@ -143,7 +143,7 @@ class Release:
         try:
             return self.packs[key]
         except KeyError as exc:
-            raise SystemExit(f"release.yaml 里没有包：{kind_or_name}") from exc
+            raise SystemExit(f"release-v1.yaml 里没有包：{kind_or_name}") from exc
 
     @property
     def kinds(self) -> tuple[str, ...]:
@@ -155,31 +155,31 @@ def load_release(path: Path | None = None) -> Release:
     try:
         loaded = yaml.safe_load(source.read_text(encoding="utf-8"))
     except OSError as exc:
-        raise SystemExit(f"读不到 release.yaml：{source}（{exc}）") from exc
+        raise SystemExit(f"读不到 release-v1.yaml：{source}（{exc}）") from exc
     if not isinstance(loaded, dict):
-        raise SystemExit(f"release.yaml 顶层不是对象：{source}")
+        raise SystemExit(f"release-v1.yaml 顶层不是对象：{source}")
 
     version = loaded.get("version")
     if not isinstance(version, str) or not version:
-        raise SystemExit("release.yaml 缺少非空 version")
+        raise SystemExit("release-v1.yaml 缺少非空 version")
 
     raw_packs = loaded.get("packs")
     if not isinstance(raw_packs, dict) or not raw_packs:
-        raise SystemExit("release.yaml 缺少 packs 段")
+        raise SystemExit("release-v1.yaml 缺少 packs 段")
 
     packs: dict[str, PackSpec] = {}
     for name, raw in raw_packs.items():
         if not isinstance(name, str) or not name.startswith("coglink-"):
-            raise SystemExit(f"release.yaml 的包名不规范：{name!r}")
+            raise SystemExit(f"release-v1.yaml 的包名不规范：{name!r}")
         if not isinstance(raw, dict):
-            raise SystemExit(f"release.yaml 的 {name} 不是对象")
+            raise SystemExit(f"release-v1.yaml 的 {name} 不是对象")
         platforms = _string_list(raw.get("platforms"), f"{name}.platforms")
         include = _string_list(raw.get("include"), f"{name}.include")
         exclude = _string_list(raw.get("exclude"), f"{name}.exclude", allow_empty=True)
         sources = _sources_list(raw.get("sources"), f"{name}.sources")
         if not platforms:
-            raise SystemExit(f"release.yaml 的 {name}.platforms 不能为空")
-        # 跨平台构建：`COGLINK_BUILD_PLATFORM` 覆盖声明，避免构建脚本改 `release.yaml`
+            raise SystemExit(f"release-v1.yaml 的 {name}.platforms 不能为空")
+        # 跨平台构建：`COGLINK_BUILD_PLATFORM` 覆盖声明，避免构建脚本改 `release-v1.yaml`
         # （PowerShell 5.1 按 ANSI 读写会让中文注释损坏，进而毁掉 YAML）。
         override = os.environ.get(BUILD_PLATFORM_ENV)
         if override:
@@ -197,20 +197,20 @@ def load_release(path: Path | None = None) -> Release:
 def _sources_list(value: object, label: str) -> list[SourceSpec]:
     """解析 `<pack>.sources`：每项必须有非空 `from` / `to`。"""
     if not isinstance(value, list) or not value:
-        raise SystemExit(f"release.yaml 的 {label} 必须是非空列表")
+        raise SystemExit(f"release-v1.yaml 的 {label} 必须是非空列表")
     sources: list[SourceSpec] = []
     for item in value:
         if not isinstance(item, dict):
-            raise SystemExit(f"release.yaml 的 {label} 条目必须是对象")
+            raise SystemExit(f"release-v1.yaml 的 {label} 条目必须是对象")
         source = item.get("from")
         dest = item.get("to")
         generated = item.get("generated")
         if not isinstance(source, str) or not source:
-            raise SystemExit(f"release.yaml 的 {label} 条目缺少非空 from")
+            raise SystemExit(f"release-v1.yaml 的 {label} 条目缺少非空 from")
         if not isinstance(dest, str) or not dest:
-            raise SystemExit(f"release.yaml 的 {label} 条目缺少非空 to")
+            raise SystemExit(f"release-v1.yaml 的 {label} 条目缺少非空 to")
         if generated is not None and generated != "notices":
-            raise SystemExit(f"release.yaml 的 {label} 不支持 generated={generated!r}")
+            raise SystemExit(f"release-v1.yaml 的 {label} 不支持 generated={generated!r}")
         sources.append(SourceSpec(source=source, dest=dest, generated=generated))
     return sources
 
@@ -219,9 +219,9 @@ def _string_list(value: object, label: str, *, allow_empty: bool = False) -> lis
     if value is None and allow_empty:
         return []
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
-        raise SystemExit(f"release.yaml 的 {label} 必须是字符串列表")
+        raise SystemExit(f"release-v1.yaml 的 {label} 必须是字符串列表")
     if not value and not allow_empty:
-        raise SystemExit(f"release.yaml 的 {label} 不能为空")
+        raise SystemExit(f"release-v1.yaml 的 {label} 不能为空")
     return list(value)
 
 
@@ -230,7 +230,7 @@ def matches_any(relative: str, patterns: tuple[str, ...]) -> bool:
 
 
 def strip_platform_suffix(relative: str) -> str:
-    """去掉平台后缀：Windows 包内是 `bin/coglink-client.exe`，`release.yaml` 写的是无后缀名。"""
+    """去掉平台后缀：Windows 包内是 `bin/coglink-client.exe`，`release-v1.yaml` 写的是无后缀名。"""
     if EXE_SUFFIX and relative.endswith(EXE_SUFFIX):
         return relative[: -len(EXE_SUFFIX)]
     return relative
@@ -263,7 +263,7 @@ def platform_for(spec: PackSpec) -> str:
     """包名里的平台段。
 
     `client` / `edge` 的产物与本机架构相关，**默认按当前机器命名**（在 Windows 上
-    编译就该叫 `windows-x86_64`，不能沿用 `release.yaml` 里的 linux）。
+    编译就该叫 `windows-x86_64`，不能沿用 `release-v1.yaml` 里的 linux）。
     交叉构建时用 `COGLINK_TARGET_PLATFORM` 显式指定。
     """
     override = os.environ.get("COGLINK_TARGET_PLATFORM", "").strip()
