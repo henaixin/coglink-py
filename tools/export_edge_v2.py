@@ -343,7 +343,10 @@ def _commit() -> str:
 
 
 def _files_under(root: Path) -> list[Path]:
-    return [path for path in sorted(root.rglob("*")) if path.is_file()]
+    return sorted(
+        (path for path in root.rglob("*") if path.is_file()),
+        key=lambda path: path.relative_to(root).as_posix(),
+    )
 
 
 def _package_mode(relative: str, platform: str) -> int:

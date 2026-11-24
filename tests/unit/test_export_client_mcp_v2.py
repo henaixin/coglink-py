@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import stat
 import sys
 import zipfile
@@ -191,7 +192,8 @@ def test_zip_name_and_exact_tree(
 
     assert archive.name == f"CogLink-Client-MCP-{VERSION}-{platform}.zip"
     assert archive.is_file()
-    assert stat.S_IMODE(archive.stat().st_mode) == 0o644
+    if os.name != "nt":
+        assert stat.S_IMODE(archive.stat().st_mode) == 0o644
     _assert_zip_shape(archive)
 
     prefix = f"{archive.stem}/"

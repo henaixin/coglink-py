@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import stat
 import sys
 import zipfile
@@ -168,14 +169,19 @@ def _zip_read(archive: Path, name: str) -> bytes:
         return bundle.read(name)
 
 
-def _assert_zip_shape(archive: Path) -> None:
+def _expected_zip_entries(stem: str, platform: str) -> set[str]:
+    binary = PLATFORM[platform]["binary"]
+    return {f"{stem}/{binary}", f"{stem}/manifest.json", f"{stem}/SHA256SUMS"}
+
+
+def _assert_zip_shape(archive: Path, expected: set[str]) -> None:
     stem = archive.stem
     with zipfile.ZipFile(archive) as bundle:
         infos = bundle.infolist()
     names = [entry.filename for entry in infos]
     assert names
     assert all(name.startswith(f"{stem}/") for name in names)
-    assert names == sorted(names)
+    assert sorted(names) == sorted(expected)
     assert len(names) == len(set(names))
     assert names.count(f"{stem}/manifest.json") == 1
     assert names.count(f"{stem}/SHA256SUMS") == 1
@@ -201,8 +207,9 @@ def test_zip_name_and_exact_tree(
 
     assert archive.name == f"CogLink-Edge-{VERSION}-{platform}.zip"
     assert archive.is_file()
-    assert stat.S_IMODE(archive.stat().st_mode) == 0o644
-    _assert_zip_shape(archive)
+    if os.name != "nt":
+        assert stat.S_IMODE(archive.stat().st_mode) == 0o644
+    _assert_zip_shape(archive, _expected_zip_entries(archive.stem, platform))
 
     prefix = f"{archive.stem}/"
     binary_name = PLATFORM[platform]["binary"]
@@ -325,7 +332,8 @@ def test_edge_config_out_renders_platform_paths(
     settings = PLATFORM[platform]
 
     assert config_path.is_file()
-    assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     assert config == {
         "version": 1,
@@ -522,7 +530,7 @@ def test_existing_output_requires_force(
     )
     assert replaced == archive
     assert replaced.is_file()
-    _assert_zip_shape(replaced)
+    _assert_zip_shape(replaced, _expected_zip_entries(replaced.stem, "linux-x86_64"))
 
 
 def test_cli_prints_zip_path_only_and_does_not_leak_secrets(
