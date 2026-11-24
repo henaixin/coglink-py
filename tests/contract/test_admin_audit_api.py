@@ -87,6 +87,7 @@ def _insert_raw_audit(
     ip: str = "203.0.113.9",
     result: str = "ok",
     detail: dict[str, object] | None = None,
+    created_at: str | None = None,
 ) -> str:
     """直接写一行含内联凭据的审计：模拟「旧行 / 其他写入点」留下的敏感文本。"""
     audit_id = new_ulid()
@@ -111,7 +112,7 @@ def _insert_raw_audit(
                 ip,
                 result,
                 json.dumps(payload, ensure_ascii=False),
-                utc_now_rfc3339(),
+                created_at if created_at is not None else utc_now_rfc3339(),
             ),
         )
     finally:
@@ -327,8 +328,20 @@ def test_audit_query_filters_and_cursor(
     admin_headers: dict[str, str],
     admin_db: Path,
 ) -> None:
-    first = _insert_raw_audit(admin_db, action="admin.alpha", resource_id="a")
-    second = _insert_raw_audit(admin_db, action="admin.beta", resource_id="b")
+    # The query is created_at DESC, so give the first-inserted row the newer
+    # timestamp; then page 1 is `first` and the cursor's second page is `second`.
+    first = _insert_raw_audit(
+        admin_db,
+        action="admin.alpha",
+        resource_id="a",
+        created_at="2099-01-01T00:00:01.000Z",
+    )
+    second = _insert_raw_audit(
+        admin_db,
+        action="admin.beta",
+        resource_id="b",
+        created_at="2099-01-01T00:00:00.000Z",
+    )
 
     alpha = center.get(AUDIT_PATH, headers=admin_headers, params={"action": "admin.alpha"})
     assert [item["audit_id"] for item in _audits(alpha.json())] == [first]
