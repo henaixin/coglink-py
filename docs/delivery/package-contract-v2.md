@@ -80,6 +80,7 @@ CogLink-Center-<version>-linux-amd64/
 ├── compose.yaml
 ├── install.sh
 ├── uninstall.sh
+├── gen-secrets.sh
 ├── center.yaml.example
 ├── certs/
 │   └── coglink-center-ca.crt
@@ -90,6 +91,8 @@ CogLink-Center-<version>-linux-amd64/
 约束：
 
 - `install.sh` 只 `docker load` 包内 tar，再 `docker compose up -d`；不得访问网络拉镜像。
+- `install.sh` 依赖同目录 `gen-secrets.sh` 生成凭据；`gen-secrets.sh` 必须位于包根、
+  权限 `0755`，缺失时安装必须显式失败，不得静默跳过。
 - `compose.yaml` 必须使用 `image:`，不得包含 `build:`，也不得引用包外源码。
 - 包内不得出现 `Dockerfile`、`src/`、`migrations/`、`pyproject.toml`、`uv.lock` 或任何构建上下文。
 - `uninstall.sh` 默认只停服务；清理数据必须显式传 `--purge`，且 `data/` 与
