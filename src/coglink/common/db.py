@@ -64,6 +64,8 @@ PRAGMAS: tuple[str, ...] = (
     "PRAGMA foreign_keys = ON",
     f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}",
     "PRAGMA synchronous = NORMAL",
+    # 避免排序/临时表溢出到不可写的 /var/tmp；test_tok_026 的 200 行批量 UPDATE 需要临时文件。
+    "PRAGMA temp_store = MEMORY",
 )
 
 
