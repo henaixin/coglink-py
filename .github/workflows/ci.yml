@@ -66,6 +66,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          uv pip install --python .venv/Scripts/python.exe "PySide6>=6.6"
+
           tmp="${RUNNER_TEMP//\\//}/coglink-v2-win"
           if [ -e "$tmp" ]; then
             rm -rf "$tmp"
@@ -105,7 +107,7 @@ jobs:
             --edge-config-out "$tmp/edge.yaml" \
             --out "$tmp/edge-config-only"
 
-          uv run --frozen --all-extras python tools/build.py --only edge --edge-config "$tmp/edge.yaml"
+          uv run --frozen --no-sync python tools/build.py --only edge --edge-config "$tmp/edge.yaml"
 
           mkdir -p "$tmp/packages"
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
