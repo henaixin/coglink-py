@@ -37,7 +37,7 @@ Python 3.12 + uv；测试 `pytest`；打包 PyInstaller onefile。
 .venv/bin/mypy src                     # 类型
 .venv/bin/python -m pytest tests/unit -q --ignore=tests/unit/test_edge_gui_style.py
 .venv/bin/python tools/build.py --only edge --only client   # 编译产物
-.venv/bin/python tools/make_build_kit.py --kind edge --version <v> --token <t> --center-url <url>
+.venv/bin/python tools/make_build_kit.py --kind edge --version <v>   # 编译不碰 token
 .venv/bin/python tools/verify_pack.py  # 包校验
 bash tools/deploy_center.sh <版本>      # 部署 center
 ```

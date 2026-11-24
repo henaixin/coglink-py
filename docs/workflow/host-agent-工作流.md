@@ -135,7 +135,7 @@ ssh 宿主 "cd <repo> && QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest te
 
 ```bash
 # 出包 → 部署 → 验证
-python3 tools/make_build_kit.py --kind client --version <v> --token <t> --center-url <url>
-python3 tools/make_build_kit.py --kind edge   --version <v> --token <t> --center-url <url>
+python3 tools/make_build_kit.py --kind client --version <v>    # 不需要 token
+python3 tools/make_build_kit.py --kind edge   --version <v>    # 不需要 token
 bash tools/deploy_center.sh <v>
 ```

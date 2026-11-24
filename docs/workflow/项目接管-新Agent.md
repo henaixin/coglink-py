@@ -122,6 +122,22 @@ Agent
 .venv/bin/python -m pytest tests/unit -q -k crip
 ```
 
+**跑测试前先清代理和显示环境**（两个都会让用例假红/假挂，且都跟本轮代码无关）：
+
+| 环境 | 现象 | 处理 |
+|---|---|---|
+| `http_proxy` 等 | 本机代理劫持 `127.0.0.1:1` 这类「故意不通」的地址，`doctor` 用例里 `outbound_center` 假通过 → 整条用例红 | `env -u http_proxy ...` |
+| `DISPLAY` / `WAYLAND_DISPLAY` | 桌面会话里 `edge run` 会进 GUI 分支并**永久阻塞**，`test_edge_identity.py` 两条 `run` 用例挂死 | `env -u DISPLAY -u WAYLAND_DISPLAY` |
+
+```bash
+env -u DISPLAY -u WAYLAND_DISPLAY \
+    -u http_proxy -u https_proxy -u all_proxy \
+    -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+    TMPDIR=$PWD/.pytest-tmp .venv/bin/python -m pytest tests/unit -q
+```
+
+`.pytest-tmp` 会被删掉要重建（`mkdir -p`），否则 sqlite 用例报 `database or disk is full`。
+
 GUI 需宿主机（容器缺 libGL）：
 
 ```bash
@@ -137,11 +153,11 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/unit/test_edge_gui_st
 ```bash
 V=1.3.4   # 示例
 
-# 1) client / edge 编译包（token 由发布人提供；client 可带 --node-id）
-.venv/bin/python tools/make_build_kit.py --kind client --version $V \
-  --token <client_token> --node-id <center_node_id> --center-url https://8.160.112.188:10083
-.venv/bin/python tools/make_build_kit.py --kind edge --version $V \
-  --token <edge_enroll_token> --center-url https://8.160.112.188:10083
+# 1) client / edge 编译包（按 ops/packaging/*.yaml 原样打包，不接受任何 token 参数）
+.venv/bin/python tools/make_build_kit.py --kind client --version $V
+.venv/bin/python tools/make_build_kit.py --kind edge --version $V
+# 编译不接 token：凭据在 center 部署时由 ops/docker/center/gen-secrets.sh 生成，
+# 写进部署目录的 center.yaml / client.yaml / edge.yaml；编译只把打包目录里的 yaml 原样塞进去（R20）。
 
 # 2) 从编译包实编（不要在仓库 .venv 里直接编 client，会带上 edge 依赖）
 #    解压到 dist/$V/test/CogLink-Client-Build-$V，执行 build-client.sh
