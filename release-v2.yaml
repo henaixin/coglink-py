@@ -1,0 +1,56 @@
+# CogLink v2 delivery manifest.
+#
+# Artifact names intentionally keep the literal `<version>` placeholder; the v2
+# verifier substitutes `version` when resolving files in a release directory.
+schema: coglink.release/v2
+version: "1.4.0"
+api_version: v1
+
+components:
+  center-amd64:
+    component: center
+    platform: linux-amd64
+    artifact: CogLink-Center-<version>-linux-amd64.zip
+    center_bound: false
+
+  center-arm64:
+    component: center
+    platform: linux-arm64
+    artifact: CogLink-Center-<version>-linux-arm64.zip
+    center_bound: false
+
+  client-mcp-linux:
+    component: client-mcp
+    platform: linux-x86_64
+    artifact: CogLink-Client-MCP-<version>-linux-x86_64.zip
+    center_bound: true
+
+  client-mcp-windows:
+    component: client-mcp
+    platform: windows-x86_64
+    artifact: CogLink-Client-MCP-<version>-windows-x86_64.zip
+    center_bound: true
+
+  client-skill:
+    component: client-skill
+    platform: any
+    artifact: CogLink-Client-Skill-<version>.zip
+    center_bound: true
+
+  admin:
+    component: admin
+    platform: any
+    artifact: CogLink-Admin-<version>.zip
+    center_bound: true
+
+  edge-linux:
+    component: edge
+    platform: linux-x86_64
+    artifact: CogLink-Edge-<version>-linux-x86_64.zip
+    center_bound: true
+
+  edge-windows:
+    component: edge
+    platform: windows-x86_64
+    artifact: CogLink-Edge-<version>-windows-x86_64.zip
+    center_bound: true
