@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+"""Verify v2 delivery packages against `release-v2.yaml`.
+
+Checks each component archive without unpacking it to disk:
+
+* one top-level directory equal to the zip stem;
+* `manifest.json` identity, component/platform/version, center binding;
+* exact component file tree (extra files are failures);
+* `SHA256SUMS` covers every file except itself with matching hashes;
+* `manifest.files[]` size/hash/mode match the actual entries;
+* safe zip entries (no traversal, absolute paths, symlinks, or duplicates).
+
+The verifier never prints file contents, tokens, or CA material.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import stat
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final
+
+import yaml
+
+PACKAGE_SCHEMA: Final = "coglink.package/v2"
+RELEASE_SCHEMA: Final = "coglink.release/v2"
+
+_CHUNK_SIZE: Final = 1024 * 1024
+_ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
+_VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_HEX_RE: Final = re.compile(r"[0-9a-f]{64}")
+_MODE_RE: Final = re.compile(r"[0-7]{4}")
+_DRIVE_RE: Final = re.compile(r"^[A-Za-z]:")
+
+_COMPONENT_PLATFORMS: Final = {
+    "center": frozenset({"linux-amd64", "linux-arm64"}),
+    "client-mcp": frozenset({"linux-x86_64", "windows-x86_64"}),
+    "client-skill": frozenset({"any"}),
+    "admin": frozenset({"any"}),
+    "edge": frozenset({"linux-x86_64", "windows-x86_64"}),
+}
+
+_SECRETS: Final = {
+    "center": (False, "none"),
+    "client-mcp": (True, "edit-yaml"),
+    "client-skill": (False, "none"),
+    "admin": (True, "edit-yaml"),
+    "edge": (True, "rebuild"),
+}
+
+_BINARY_PATHS: Final = {
+    ("client-mcp", "linux-x86_64"): "bin/coglink-client",
+    ("client-mcp", "windows-x86_64"): "bin/coglink-client.exe",
+    ("edge", "linux-x86_64"): "coglink-edge",
+    ("edge", "windows-x86_64"): "coglink-edge.exe",
+}
+
+_CENTER_REQUIRED: Final = frozenset(
+    {
+        "compose.yaml",
+        "install.sh",
+        "uninstall.sh",
+        "gen-secrets.sh",
+        "center.yaml.example",
+        "certs/coglink-center-ca.crt",
+    }
+)
+
+_FORBIDDEN_SKILL_NAMES: Final = frozenset(
+    {
+        "client.yaml",
+        "edge.yaml",
+        "admin.yaml",
+        "center-info.yaml",
+        "client.json",
+        "mcp.json",
+        "mcpServers",
+        "client.toml",
+    }
+)
+_FORBIDDEN_CLIENT_SKILL_NAMES: Final = frozenset(
+    {"install.sh", "install.ps1", "start.sh", "start.cmd"}
+)
+_FORBIDDEN_SKILL_SUFFIXES: Final = (
+    ".exe",
+    ".bin",
+    ".so",
+    ".dll",
+    ".dylib",
+    ".pem",
+    ".key",
+    ".crt",
+    ".pyc",
+    ".log",
+    ".jsonl",
+)
+
+
+class VerifyError(RuntimeError):
+    """The release manifest or a package violates the v2 contract."""
+
+
+@dataclass(frozen=True)
+class ComponentSpec:
+    key: str
+    component: str
+    platform: str
+    artifact: str
+    center_bound: bool
+
+
+@dataclass(frozen=True)
+class ReleaseSpec:
+    version: str
+    api_version: str
+    components: tuple[ComponentSpec, ...]
+
+
+def _read_text(path: Path, label: str) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise VerifyError(f"缺少{label}：{path}") from None
+    except OSError as exc:
+        raise VerifyError(f"无法读取{label}：{path}（{exc.strerror or exc}）") from None
+
+
+def _require_mapping(value: object, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise VerifyError(f"{label}必须是映射")
+    return value
+
+
+def _require_text(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise VerifyError(f"{label}必须是非空字符串")
+    return value.strip()
+
+
+def _validate_version(value: str) -> str:
+    version = value.strip()
+    if not version or _VERSION_RE.fullmatch(version) is None or ".." in version:
+        raise VerifyError(f"版本号不合法：{value!r}")
+    return version
+
+
+def _validate_artifact_filename(value: str) -> str:
+    if (
+        not value
+        or value in {".", ".."}
+        or "/" in value
+        or "\\" in value
+        or "\x00" in value
+        or _DRIVE_RE.match(value)
+    ):
+        raise VerifyError(f"产物名必须是包目录内的文件名：{value!r}")
+    return value
+
+
+def _artifact_template(component: str, platform: str) -> str:
+    if component == "center":
+        return f"CogLink-Center-<version>-{platform}.zip"
+    if component == "client-mcp":
+        return f"CogLink-Client-MCP-<version>-{platform}.zip"
+    if component == "client-skill":
+        return "CogLink-Client-Skill-<version>.zip"
+    if component == "admin":
+        return "CogLink-Admin-<version>.zip"
+    if component == "edge":
+        return f"CogLink-Edge-<version>-{platform}.zip"
+    raise VerifyError(f"未知组件：{component}")
+
+
+def load_release(path: Path) -> ReleaseSpec:
+    text = _read_text(path.expanduser(), "release manifest")
+    try:
+        loaded = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise VerifyError(f"release manifest 解析失败：{path}") from None
+    data = _require_mapping(loaded, "release manifest")
+
+    if data.get("schema") != RELEASE_SCHEMA:
+        raise VerifyError(f"release.schema 必须是 {RELEASE_SCHEMA}")
+    version = _validate_version(_require_text(data.get("version"), "release.version"))
+    api_version = _require_text(data.get("api_version", "v1"), "release.api_version")
+    raw_components = _require_mapping(data.get("components"), "release.components")
+    if not raw_components:
+        raise VerifyError("release.components 不能为空")
+
+    components: list[ComponentSpec] = []
+    artifacts: set[str] = set()
+    for key, raw in raw_components.items():
+        if not isinstance(key, str) or not key.strip():
+            raise VerifyError("release.components 的键必须是非空字符串")
+        item = _require_mapping(raw, f"release.components.{key}")
+        component = _require_text(item.get("component"), f"components.{key}.component")
+        if component not in _COMPONENT_PLATFORMS:
+            raise VerifyError(f"components.{key}.component 不合法：{component}")
+        platform = _require_text(item.get("platform"), f"components.{key}.platform")
+        if platform not in _COMPONENT_PLATFORMS[component]:
+            raise VerifyError(f"components.{key}.platform 不合法：{platform}")
+        artifact = _require_text(item.get("artifact"), f"components.{key}.artifact")
+        expected_template = _artifact_template(component, platform)
+        if artifact != expected_template:
+            raise VerifyError(
+                f"components.{key}.artifact 不符合命名规则：期望 {expected_template}"
+            )
+        center_bound = item.get("center_bound")
+        if not isinstance(center_bound, bool):
+            raise VerifyError(f"components.{key}.center_bound 必须是布尔值")
+        if center_bound != (component != "center"):
+            raise VerifyError(f"components.{key}.center_bound 与 component 不一致")
+
+        resolved = artifact.replace("<version>", version)
+        if "<" in resolved or ">" in resolved:
+            raise VerifyError(f"components.{key}.artifact 含未解析占位符")
+        resolved = _validate_artifact_filename(resolved)
+        if resolved in artifacts:
+            raise VerifyError(f"release 含重复产物名：{resolved}")
+        artifacts.add(resolved)
+        components.append(
+            ComponentSpec(
+                key=key,
+                component=component,
+                platform=platform,
+                artifact=artifact,
+                center_bound=center_bound,
+            )
+        )
+    return ReleaseSpec(version=version, api_version=api_version, components=tuple(components))
+
+
+def _validate_entry_name(name: str) -> None:
+    if not name or "\x00" in name:
+        raise VerifyError("zip 含空名称或 NUL 字符")
+    if name.startswith(("/", "\\")) or "\\" in name or _DRIVE_RE.match(name):
+        raise VerifyError(f"zip 含绝对路径条目：{name!r}")
+    core = name[:-1] if name.endswith("/") else name
+    if not core:
+        raise VerifyError(f"zip 含非法条目：{name!r}")
+    parts = core.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise VerifyError(f"zip 条目含路径穿越：{name!r}")
+
+
+def _validate_relative(path: str) -> str:
+    if not path or path.startswith(("/", "\\")) or "\\" in path or "\x00" in path:
+        raise VerifyError(f"包内路径不合法：{path!r}")
+    if _DRIVE_RE.match(path):
+        raise VerifyError(f"包内路径不得是绝对路径：{path!r}")
+    parts = path.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise VerifyError(f"包内路径含路径穿越：{path!r}")
+    return path
+
+
+def _zip_mode(info: zipfile.ZipInfo) -> int:
+    return stat.S_IMODE((info.external_attr >> 16) & 0xFFFF)
+
+
+def _expected_mode(component: str, platform: str, relative: str) -> int:
+    if relative in {"manifest.json", "SHA256SUMS"}:
+        return 0o644
+    if component == "center":
+        if relative in {"install.sh", "uninstall.sh", "gen-secrets.sh"}:
+            return 0o755
+        return 0o644
+    if component == "client-mcp":
+        binary = _BINARY_PATHS.get(("client-mcp", platform))
+        if relative == binary:
+            return 0o755
+        if relative == "config/client.yaml":
+            return 0o600
+        return 0o644
+    if component == "client-skill":
+        return 0o644
+    if component == "admin":
+        if relative == "admin.yaml":
+            return 0o600
+        if relative.startswith("skills/coglink-admin/scripts/"):
+            return 0o755
+        return 0o644
+    if component == "edge":
+        binary = _BINARY_PATHS.get(("edge", platform))
+        if relative == binary:
+            return 0o755
+        return 0o644
+    raise VerifyError(f"未知组件：{component}")
+
+
+def _assert_exact(payload: set[str], expected: set[str]) -> None:
+    if payload != expected:
+        raise VerifyError(
+            f"包文件集不符：多 {sorted(payload - expected)}，缺 {sorted(expected - payload)}"
+        )
+
+
+def _check_skill_file(relative: str, *, component: str) -> None:
+    name = relative.rsplit("/", 1)[-1]
+    if name in _FORBIDDEN_SKILL_NAMES:
+        raise VerifyError(f"Skill 内含禁止文件：{relative}")
+    if component == "client-skill" and name in _FORBIDDEN_CLIENT_SKILL_NAMES:
+        raise VerifyError(f"Skill 内含安装/启动脚本：{relative}")
+    if name.lower().endswith(_FORBIDDEN_SKILL_SUFFIXES):
+        raise VerifyError(f"Skill 内含二进制/密钥文件：{relative}")
+
+
+def _check_component_tree(component: str, platform: str, payload: set[str]) -> None:
+    if component == "center":
+        images = sorted(path for path in payload if path.startswith("images/"))
+        if len(images) != 1:
+            raise VerifyError("center 包必须且只能包含一个 images/*.tar 镜像")
+        image = images[0]
+        if image.count("/") != 1 or not image.endswith(".tar") or image == "images/.tar":
+            raise VerifyError(f"center 镜像路径不合法：{image}")
+        _assert_exact(payload, set(_CENTER_REQUIRED) | {image})
+        for relative in payload:
+            name = relative.rsplit("/", 1)[-1]
+            if name in {"Dockerfile", "pyproject.toml", "uv.lock"}:
+                raise VerifyError(f"center 包含构建/源码文件：{relative}")
+            if set(relative.split("/")[:-1]) & {"src", "migrations", ".git"}:
+                raise VerifyError(f"center 包含源码目录：{relative}")
+        return
+
+    if component == "client-mcp":
+        binary = _BINARY_PATHS.get(("client-mcp", platform))
+        if binary is None:
+            raise VerifyError("client-mcp 平台不合法")
+        _assert_exact(
+            payload,
+            {binary, "config/client.yaml", "certs/coglink-center-ca.crt"},
+        )
+        return
+
+    if component == "client-skill":
+        if not payload:
+            raise VerifyError("client-skill 包为空")
+        for relative in payload:
+            parts = relative.split("/")
+            if len(parts) < 2 or parts[0] != "skills":
+                raise VerifyError(f"client-skill 文件必须在 skills/ 下：{relative}")
+            _check_skill_file(relative, component=component)
+        return
+
+    if component == "admin":
+        if "admin.yaml" not in payload:
+            raise VerifyError("admin 包缺少 admin.yaml")
+        skills = {
+            relative
+            for relative in payload
+            if relative.startswith("skills/coglink-admin/")
+            and len(relative.split("/")) >= 3
+        }
+        if not skills:
+            raise VerifyError("admin 包缺少 skills/coglink-admin/ 内容")
+        _assert_exact(payload, {"admin.yaml"} | skills)
+        for relative in skills:
+            _check_skill_file(relative, component=component)
+        return
+
+    if component == "edge":
+        binary = _BINARY_PATHS.get(("edge", platform))
+        if binary is None:
+            raise VerifyError("edge 平台不合法")
+        _assert_exact(payload, {binary})
+        return
+
+    raise VerifyError(f"未知组件：{component}")
+
+
+def _read_entry(bundle: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
+    try:
+        with bundle.open(info) as handle:
+            return handle.read()
+    except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
+        raise VerifyError(f"无法读取 zip 条目：{info.filename}") from exc
+
+
+def _hash_entry(bundle: zipfile.ZipFile, info: zipfile.ZipInfo) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with bundle.open(info) as handle:
+            for chunk in iter(lambda: handle.read(_CHUNK_SIZE), b""):
+                size += len(chunk)
+                digest.update(chunk)
+    except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
+        raise VerifyError(f"无法读取 zip 条目：{info.filename}") from exc
+    if size != info.file_size:
+        raise VerifyError(f"zip 条目大小与头部不一致：{info.filename}")
+    return digest.hexdigest(), size
+
+
+def _parse_manifest(data: bytes) -> dict[str, Any]:
+    try:
+        loaded = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise VerifyError("manifest.json 不是合法 UTF-8 JSON") from None
+    if not isinstance(loaded, dict):
+        raise VerifyError("manifest.json 顶层必须是对象")
+    return loaded
+
+
+def _validate_manifest_identity(
+    manifest: dict[str, Any],
+    spec: ComponentSpec,
+    release: ReleaseSpec,
+    expected_center_id: str | None,
+) -> str | None:
+    checks = {
+        "schema": PACKAGE_SCHEMA,
+        "component": spec.component,
+        "version": release.version,
+        "platform": spec.platform,
+        "api_version": release.api_version,
+    }
+    for field, expected in checks.items():
+        if manifest.get(field) != expected:
+            raise VerifyError(f"manifest.{field} 不匹配：期望 {expected}")
+
+    built_at = manifest.get("built_at")
+    if not isinstance(built_at, str) or not built_at.strip():
+        raise VerifyError("manifest.built_at 必须是非空字符串")
+    commit = manifest.get("commit")
+    if not isinstance(commit, str) or not commit.strip():
+        raise VerifyError("manifest.commit 必须是非空字符串")
+    if not isinstance(manifest.get("reproducible"), bool):
+        raise VerifyError("manifest.reproducible 必须是布尔值")
+
+    secrets = manifest.get("secrets")
+    if not isinstance(secrets, dict):
+        raise VerifyError("manifest.secrets 必须是对象")
+    embedded, rotation = _SECRETS[spec.component]
+    if secrets.get("embedded") is not embedded or secrets.get("rotation") != rotation:
+        raise VerifyError("manifest.secrets 与组件不匹配")
+
+    if "center_id" not in manifest:
+        raise VerifyError("manifest.center_id 缺失")
+    center_id = manifest.get("center_id")
+    if not spec.center_bound:
+        if center_id is not None:
+            raise VerifyError("center 包的 manifest.center_id 必须为 null")
+        return None
+
+    if not isinstance(center_id, str) or _ULID_RE.fullmatch(center_id.upper()) is None:
+        raise VerifyError("manifest.center_id 必须是非空 ULID")
+    if expected_center_id is not None and center_id.upper() != expected_center_id.upper():
+        raise VerifyError("manifest.center_id 与其他包或 --expect-center-id 不一致")
+    return center_id
+
+
+def _validate_manifest_files(
+    manifest: dict[str, Any],
+    spec: ComponentSpec,
+    payload: set[str],
+    files: dict[str, zipfile.ZipInfo],
+    hashes: dict[str, str],
+    sizes: dict[str, int],
+) -> None:
+    raw = manifest.get("files")
+    if not isinstance(raw, list):
+        raise VerifyError("manifest.files 必须是数组")
+    entries: dict[str, dict[str, Any]] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            raise VerifyError("manifest.files 的每项必须是对象")
+        relative = item.get("path")
+        if not isinstance(relative, str):
+            raise VerifyError("manifest.files[].path 必须是字符串")
+        _validate_relative(relative)
+        if relative in entries:
+            raise VerifyError(f"manifest.files 含重复路径：{relative}")
+        size = item.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise VerifyError(f"manifest.files[{relative}].size 不合法")
+        digest = item.get("sha256")
+        if not isinstance(digest, str) or _HEX_RE.fullmatch(digest) is None:
+            raise VerifyError(f"manifest.files[{relative}].sha256 不合法")
+        mode = item.get("mode")
+        if not isinstance(mode, str) or _MODE_RE.fullmatch(mode) is None:
+            raise VerifyError(f"manifest.files[{relative}].mode 不合法")
+        if relative not in payload:
+            raise VerifyError(f"manifest.files 含包内不存在的文件：{relative}")
+        actual_mode = _zip_mode(files[relative])
+        expected_mode = _expected_mode(spec.component, spec.platform, relative)
+        if int(mode, 8) != expected_mode or actual_mode != expected_mode:
+            raise VerifyError(f"{relative} 权限必须是 {expected_mode:04o}")
+        if size != sizes[relative] or digest != hashes[relative]:
+            raise VerifyError(f"manifest.files[{relative}] 的 size/sha256 与实体不符")
+        entries[relative] = item
+    if set(entries) != payload:
+        raise VerifyError(
+            f"manifest.files 未覆盖全部文件：多 {sorted(set(entries) - payload)}，"
+            f"缺 {sorted(payload - set(entries))}"
+        )
+
+
+def _validate_checksums(
+    text: str,
+    payload: set[str],
+    hashes: dict[str, str],
+) -> None:
+    seen: set[str] = set()
+    for line in text.splitlines():
+        if not line.strip():
+            raise VerifyError("SHA256SUMS 含空行")
+        if "  " not in line:
+            raise VerifyError("SHA256SUMS 行格式必须是 '<sha256>  <path>'")
+        digest, relative = line.split("  ", 1)
+        if _HEX_RE.fullmatch(digest) is None:
+            raise VerifyError(f"SHA256SUMS 含非法 sha256：{relative}")
+        _validate_relative(relative)
+        if relative in seen:
+            raise VerifyError(f"SHA256SUMS 含重复路径：{relative}")
+        if relative not in hashes:
+            raise VerifyError(f"SHA256SUMS 含包内不存在的文件：{relative}")
+        if digest != hashes[relative]:
+            raise VerifyError(f"SHA256SUMS 校验失败：{relative}")
+        seen.add(relative)
+    expected = payload | {"manifest.json"}
+    if seen != expected:
+        raise VerifyError(
+            f"SHA256SUMS 覆盖不完整：多 {sorted(seen - expected)}，"
+            f"缺 {sorted(expected - seen)}"
+        )
+
+
+def verify_package(
+    spec: ComponentSpec,
+    release: ReleaseSpec,
+    packages_dir: Path,
+    expected_center_id: str | None,
+) -> str | None:
+    artifact = spec.artifact.replace("<version>", release.version)
+    archive = packages_dir / artifact
+    if archive.is_symlink() or not archive.is_file():
+        raise VerifyError("产物文件不存在")
+    stem = artifact[:-4] if artifact.endswith(".zip") else Path(artifact).stem
+    prefix = f"{stem}/"
+
+    try:
+        bundle = zipfile.ZipFile(archive)
+    except (OSError, zipfile.BadZipFile):
+        raise VerifyError("不是可读取的 zip") from None
+
+    with bundle:
+        infos = bundle.infolist()
+        if not infos:
+            raise VerifyError("zip 为空")
+        names = [info.filename for info in infos]
+        if len(names) != len(set(names)):
+            raise VerifyError("zip 含重复条目")
+        for name in names:
+            _validate_entry_name(name)
+            if name != prefix and not name.startswith(prefix):
+                raise VerifyError(f"顶层目录必须唯一为 {stem}/")
+        if {name.split("/", 1)[0] for name in names} != {stem}:
+            raise VerifyError(f"顶层目录必须唯一为 {stem}/")
+
+        files: dict[str, zipfile.ZipInfo] = {}
+        for info in infos:
+            if info.flag_bits & 0x1:
+                raise VerifyError(f"zip 条目不得加密：{info.filename}")
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                raise VerifyError(f"zip 不得包含符号链接：{info.filename}")
+            if info.is_dir():
+                continue
+            relative = info.filename[len(prefix) :]
+            _validate_relative(relative)
+            files[relative] = info
+
+        if "manifest.json" not in files:
+            raise VerifyError("缺少 manifest.json")
+        if "SHA256SUMS" not in files:
+            raise VerifyError("缺少 SHA256SUMS")
+
+        manifest = _parse_manifest(_read_entry(bundle, files["manifest.json"]))
+        center_id = _validate_manifest_identity(manifest, spec, release, expected_center_id)
+        payload = set(files) - {"manifest.json", "SHA256SUMS"}
+        _check_component_tree(spec.component, spec.platform, payload)
+
+        try:
+            sums_text = _read_entry(bundle, files["SHA256SUMS"]).decode("utf-8")
+        except UnicodeDecodeError:
+            raise VerifyError("SHA256SUMS 不是 UTF-8 文本") from None
+
+        hashes: dict[str, str] = {}
+        sizes: dict[str, int] = {}
+        manifest_bytes = _read_entry(bundle, files["manifest.json"])
+        hashes["manifest.json"] = hashlib.sha256(manifest_bytes).hexdigest()
+        sizes["manifest.json"] = len(manifest_bytes)
+        for relative, info in files.items():
+            if relative in {"manifest.json", "SHA256SUMS"}:
+                continue
+            digest, size = _hash_entry(bundle, info)
+            hashes[relative] = digest
+            sizes[relative] = size
+
+        _validate_manifest_files(manifest, spec, payload, files, hashes, sizes)
+        _validate_checksums(sums_text, payload, hashes)
+
+        for relative, info in files.items():
+            expected_mode = _expected_mode(spec.component, spec.platform, relative)
+            if _zip_mode(info) != expected_mode:
+                raise VerifyError(f"{relative} 权限必须是 {expected_mode:04o}")
+        return center_id
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="校验 CogLink v2 交付包")
+    parser.add_argument("--release", type=Path, required=True)
+    parser.add_argument("--packages", type=Path, required=True)
+    parser.add_argument("--expect-center-id", default=None)
+    args = parser.parse_args(argv)
+
+    try:
+        release = load_release(args.release)
+    except VerifyError as exc:
+        print(f"FAIL release: {exc}")
+        return 1
+
+    expected_center_id = args.expect_center_id
+    if expected_center_id is not None:
+        expected_center_id = expected_center_id.strip()
+        if _ULID_RE.fullmatch(expected_center_id.upper()) is None:
+            print("FAIL release: --expect-center-id 必须是 26 字符 ULID")
+            return 1
+
+    packages_dir = args.packages.expanduser()
+    if not packages_dir.is_dir():
+        print(f"FAIL packages: 目录不存在：{packages_dir}")
+        return 1
+
+    failures = 0
+    for spec in release.components:
+        artifact = spec.artifact.replace("<version>", release.version)
+        try:
+            center_id = verify_package(
+                spec, release, packages_dir, expected_center_id=expected_center_id
+            )
+        except VerifyError as exc:
+            print(f"FAIL {artifact}: {exc}")
+            failures += 1
+            continue
+        print(f"OK   {artifact}")
+        if spec.center_bound and expected_center_id is None and center_id is not None:
+            expected_center_id = center_id
+
+    if failures:
+        print(f"FAIL {failures} package(s)")
+        return 1
+    print(f"OK   {len(release.components)} package(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
