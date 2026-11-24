@@ -357,13 +357,26 @@ def _files_under(root: Path) -> list[Path]:
     return [path for path in sorted(root.rglob("*")) if path.is_file()]
 
 
+def _package_mode(relative: str) -> int:
+    """Return the contract mode by package path, independent of host chmod semantics."""
+    if relative == "admin.yaml":
+        return 0o600
+    if relative in {"manifest.json", "SHA256SUMS"}:
+        return 0o644
+    if relative.startswith("skills/coglink-admin/scripts/"):
+        return 0o755
+    if relative.startswith("skills/") and Path(relative).suffix.lower() in {".sh", ".ps1"}:
+        return 0o755
+    return 0o644
+
+
 def _manifest_files(package: Path) -> list[dict[str, object]]:
     entries: list[dict[str, object]] = []
     for path in _files_under(package):
         if path.name in {"manifest.json", "SHA256SUMS"}:
             continue
         relative = path.relative_to(package).as_posix()
-        mode = stat.S_IMODE(path.stat().st_mode)
+        mode = _package_mode(relative)
         entries.append(
             {
                 "path": relative,
@@ -524,7 +537,7 @@ def _zip_package(package: Path, archive: Path) -> Path:
                 info = zipfile.ZipInfo(f"{prefix}{relative}", date_time=(1980, 1, 1, 0, 0, 0))
                 info.compress_type = zipfile.ZIP_DEFLATED
                 info.create_system = 3
-                info.external_attr = (stat.S_IFREG | stat.S_IMODE(path.stat().st_mode)) << 16
+                info.external_attr = (stat.S_IFREG | _package_mode(relative)) << 16
                 with path.open("rb") as source, bundle.open(info, "w") as destination:
                     shutil.copyfileobj(source, destination, 1024 * 1024)
         with zipfile.ZipFile(temporary) as bundle:
