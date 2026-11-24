@@ -71,7 +71,14 @@ bash gen-secrets.sh --center-yaml ./center.yaml \
 # 然后重启 center（把 tokens.* 同步进库），把新的 client.yaml 拷给这台机器
 ```
 
-脚本会打印 `client_id` / `client_token` / `edge_token`，并写进 `data/credentials.txt`（0600）。
+默认输出只显示 `client_id`、写入路径和状态说明；`client_token` / `edge_token` 隐藏，
+`admin_password` 不打印。生成的值仍写进三份 yaml；给了 `--data-dir` 时另存
+`data/credentials.txt`（0600，含生成值）。
+
+需要在终端查看明文时显式加 `--show-secrets`；需要机器读取时用 `--json`
+（一行 JSON，含 `client_token` / `edge_token`）。两者都是显式选择，默认不会输出；
+不要把带凭据的输出贴进日志或 CI。
+
 重复执行会轮换，**已发出的旧配置立即失效**；`install.sh` 在容器运行中不会自动轮换，
 单独跑脚本时请自己确认这点。
 
