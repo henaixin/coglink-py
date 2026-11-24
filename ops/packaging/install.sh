@@ -763,6 +763,15 @@ do_install() {
         mkdir -p "$STATE"
         chmod 0700 "$STATE"
 
+        # edge 的令牌内嵌在二进制里；`config/edge.example.yaml` 是给人改的样例，
+        # 不含 tokens 段。只有那份文件确实带了 `edge_token` 才把 `--config` 交给单元，
+        # 否则 unit 里的 `--config` 会把内嵌配置（含令牌）挡掉，首启登记必失败。
+        _use_external_config=0
+        if [ "$KIND" = "edge" ] && [ -f "$CONFIG" ] \
+           && grep -qE '^[[:space:]]+edge_token:[[:space:]]*"?edge_enroll-' "$CONFIG"; then
+            _use_external_config=1
+        fi
+
         if ! is_root; then
             mkdir -p "$HOME/.local/bin"
             ln -sfn "$PREFIX/$BIN_REL" "$HOME/.local/bin/$BIN_NAME"
@@ -779,7 +788,17 @@ do_install() {
                 printf 'Description=CogLink edge agent\n'
                 printf 'After=network-online.target\n\n'
                 printf '[Service]\n'
-                printf 'ExecStart=%s/%s run --config %s\n' "$PREFIX" "$BIN_REL" "$CONFIG"
+                # 有可编辑配置就用它（换令牌只改这一份）；没有就退回内嵌配置，
+                # 免得单元里的 `--config` 指向一个不存在的文件导致启动即失败。
+                if [ -f "$CONFIG" ]; then
+                    if [ "$_use_external_config" = "1" ]; then
+                        printf 'ExecStart=%s/%s run --config %s\n' "$PREFIX" "$BIN_REL" "$CONFIG"
+                    else
+                        printf 'ExecStart=%s/%s run\n' "$PREFIX" "$BIN_REL"
+                    fi
+                else
+                    printf 'ExecStart=%s/%s run\n' "$PREFIX" "$BIN_REL"
+                fi
                 printf 'Restart=always\n'
                 printf 'RestartSec=5\n\n'
                 printf '[Install]\n'

@@ -60,6 +60,21 @@ coglink-client doctor --config <配置路径>
 
 最后一行必须是 `结论：ok`。
 
+**要这台机器自己的身份**（别跟别人共用包里那套）：不要在安装机上生成——凭据必须先在
+center 侧落库，凭空造的随机值连不上。正确做法是在 center 部署目录重跑一次生成脚本，
+再把这台机器配成拿到的那份配置：
+
+```bash
+# 在 center 主机上（会改写该目录的 center.yaml / client.yaml / edge.yaml）
+bash gen-secrets.sh --center-yaml ./center.yaml \
+    --client-yaml ./client.yaml --edge-yaml ./edge.yaml --data-dir ./data
+# 然后重启 center（把 tokens.* 同步进库），把新的 client.yaml 拷给这台机器
+```
+
+脚本会打印 `client_id` / `client_token` / `edge_token`，并写进 `data/credentials.txt`（0600）。
+重复执行会轮换，**已发出的旧配置立即失效**；`install.sh` 在容器运行中不会自动轮换，
+单独跑脚本时请自己确认这点。
+
 ## 第 4 步：装 Skill
 
 把包内 `skills/` 下的目录复制到你的 Skill 目录（例如 `~/.claude/skills/` 或

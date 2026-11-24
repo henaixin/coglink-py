@@ -124,9 +124,20 @@ if ($runningCount -gt 0) {
 }
 
 # ---- 3. install the config (never clobber an existing one by default)
+# 凭据由 center 部署脚本写进包内 client.yaml；安装器只负责拷过来，不生成、不改写。
 if (-not (Test-Path $configDir)) { New-Item -ItemType Directory -Force -Path $configDir | Out-Null }
 if ((Test-Path $configPath) -and (-not $ForceConfig)) {
     $configNote = "kept existing"
+    # 静默保留是本机「换了包还是连旧地址」的第一原因：包内那份已经换了 token / id，
+    # 运行期读的却是这里这份旧的。哈希不同就明说，别让人猜。
+    $installedHash = (Get-FileHash -Algorithm SHA256 -Path $configPath).Hash
+    $packageHash = (Get-FileHash -Algorithm SHA256 -Path $configSrc).Hash
+    if ($installedHash -ne $packageHash) {
+        Write-Output "WARNING: the package ships a different client.yaml, but the installed one was kept."
+        Write-Output ("  installed: {0}" -f $configPath)
+        Write-Output ("  package:   {0}" -f $configSrc)
+        Write-Output "  Edit the installed file, or rerun with -ForceConfig to take the package one."
+    }
 } else {
     if (Test-Path $configPath) { $configNote = "overwritten" } else { $configNote = "installed" }
     Copy-Item -Path $configSrc -Destination $configPath -Force

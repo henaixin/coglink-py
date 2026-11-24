@@ -11,15 +11,20 @@ nochk(){ if eval "$2" >/dev/null 2>&1; then bad "$1"; else ok "$1"; fi; }
 echo "== 文件存在性 =="
 chk "install.sh 存在且非空"           '[ -s install.sh ]'
 chk "center.yaml.example 存在且非空"  '[ -s center.yaml.example ]'
+chk "gen-secrets.sh 存在且非空"        '[ -s gen-secrets.sh ]'
 chk "install.sh 可执行"               '[ -x install.sh ]'
+chk "gen-secrets.sh 可执行"            '[ -x gen-secrets.sh ]'
 
-echo "== install.sh 语法 =="
-chk "bash -n install.sh" "bash -n install.sh"
+echo "== 脚本语法 =="
+chk "bash -n install.sh"      "bash -n install.sh"
+chk "bash -n gen-secrets.sh"  "bash -n gen-secrets.sh"
 
 echo "== install.sh 关键逻辑 =="
 chk "含 compose 探测（docker compose / docker-compose）" "grep -q 'docker compose' install.sh && grep -q 'docker-compose' install.sh"
 chk "含路径规范化（/var/lib/coglink → /data）"          "grep -q 'var/lib/coglink' install.sh"
-chk "含 read/write_client_token（令牌补全）"          "grep -q 'read_client_token' install.sh && grep -q 'write_client_token' install.sh"
+chk "凭据生成走 gen-secrets.sh（不在 install.sh 里手拼）" "grep -q 'gen-secrets.sh' install.sh"
+chk "容器在跑则跳过生成"                                 "grep -q 'container_running' install.sh"
+chk "轮换需显式 ROTATE_CREDENTIALS"                      "grep -q 'ROTATE_CREDENTIALS' install.sh"
 chk "含端口解析 compose_host_port"                      "grep -q 'compose_host_port' install.sh"
 chk "含 chmod 600"                                     "grep -q 'chmod 600' install.sh"
 chk "超时会 exit 1（非假成功）"                        "grep -qE 'exit 1' install.sh"
@@ -35,6 +40,7 @@ chk   "secret_key_file 指向 /data/secret_key" "grep -q 'secret_key_file:.*\"/d
 chk   "logging.dir 指向 /data/logs"           "grep -q 'dir:.*\"/data/logs\"' center.yaml.example"
 chk   "tokens 段有 edge_enroll"               "grep -q 'edge_enroll:' center.yaml.example"
 chk   "tokens.client 有注释占位说明"          "grep -q '# client:' center.yaml.example"
+chk   "tokens.client_id 有注释说明"           "grep -q '# client_id:' center.yaml.example"
 nochk "无空串 client: \"\"（会被校验拒绝）"    "grep -qE '^\\s*client:\\s*\"\"' center.yaml.example"
 
 echo "== 校验和 =="

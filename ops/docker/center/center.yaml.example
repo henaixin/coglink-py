@@ -88,10 +88,16 @@ logging:
   dir: "/data/logs"
 
 # 令牌（只有 center 有这一段）
+# 下面三条由部署脚本 `install.sh`（内部调 `gen-secrets.sh`）在**首次安装**时生成，
+# 同时写进同目录的 client.yaml / edge.yaml；容器已在运行时不会改动。
+# 编译 client / edge **不需要**这些值：编译只按 ops/packaging/*.yaml 原样打包。
 tokens:
   # 被控端内置注册令牌，格式 edge_enroll-<32 位十六进制>；只写进 edge 构建配置
-  edge_enroll: "edge_enroll-89d7e0fd9b7e0a61a54448a939a1e957"
-  # 客户端固定令牌：center 启动时同步成 principal(config-client)，客户端可直接用它登录。
+  # 占位值仅用于「模板本身能被解析」；正式部署由 install.sh 覆盖为随机值
+  edge_enroll: "edge_enroll-00000000000000000000000000000000"
+  # 客户端固定令牌：center 启动时同步成 principal(<tokens.client_id>)。
   # 注意不能写成空串（client: "" 会因长度 < 20 启动报错）；不用就保持注释。
-  # 运行 install.sh 会自动生成并写入这一行，无需手填。
   # client: "client-<32 位十六进制>"
+  # 该令牌对应的控制端身份：必须与 client.yaml 的 client.id / knowledge.node_id 同值。
+  # 不写时沿用固定的 config-client（存量部署的旧行为）。
+  # client_id: "<26 位 ULID>"

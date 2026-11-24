@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
-# CogLink center 1.3.3 离线安装脚本（Docker Compose）。
+# CogLink center 离线安装脚本（Docker Compose）。
 # 可在任意目录执行，脚本会切到发布包根目录；不需要联网。
 #
-# 幂等：可重复执行。已存在的 center.yaml、data/secret_key、管理员都会保留。
+# 幂等：可重复执行。
+#   - 容器正在运行  → center.yaml、data/、管理员与全部凭据一律不动；
+#   - 容器没运行且已初始化 → 保留现有凭据（要轮换见 ROTATE_CREDENTIALS）；
+#   - 首次安装      → 生成 admin 默认账号、client_id / client_token / edge_enroll，
+#                     写进 center.yaml 以及同目录的 client.yaml / edge.yaml。
 #
 # 可选环境变量：
-#   ADMIN_PASSWORD      初始管理员密码（默认见 DEFAULT_ADMIN_PASSWORD）
-#   SKIP_CLIENT_TOKEN=1 不自动补 tokens.client
-#   WAIT_SECONDS        等待 /admin/login 就绪的秒数（默认 90）
+#   ADMIN_USER           初始管理员账号（默认 admin）
+#   ADMIN_PASSWORD       初始管理员密码（默认见 DEFAULT_ADMIN_PASSWORD）
+#   ROTATE_CREDENTIALS=1 容器未运行时强制重新生成凭据（会作废已发出的客户端配置）
+#   SKIP_SECRETS=1       完全不生成凭据（自行维护 tokens.*）
+#   WAIT_SECONDS         等待 /admin/login 就绪的秒数（默认 90）
 #
-# 首次部署会创建管理员 admin，登录后请立刻改密码。
+# 首次部署会创建管理员 admin，登录后请立刻改密码；凭据汇总在 data/credentials.txt。
 set -euo pipefail
 
 cd "$(dirname "$0")"
 HERE="$(pwd)"
 
 DEFAULT_ADMIN_PASSWORD="Corerain@coglink2026"
-ADMIN_USER="admin"
+ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-$DEFAULT_ADMIN_PASSWORD}"
 WAIT_SECONDS="${WAIT_SECONDS:-90}"
 
@@ -34,7 +40,7 @@ die()  { printf 'xx %s\n' "$*" >&2; exit 1; }
 trap 'warn "安装中断（第 ${LINENO} 行），请把上面的报错一起发出来"' ERR
 
 # ---------------------------------------------------------------- [1/7]
-step 1/7 "检查 docker / compose / curl"
+step 1/8 "检查 docker / compose / curl"
 command -v docker >/dev/null 2>&1 || die "未找到 docker，请先安装 Docker Engine"
 command -v curl   >/dev/null 2>&1 || die "未找到 curl，无法探测服务就绪（yum install -y curl）"
 [ -f "$COMPOSE_FILE" ] || die "缺少 compose.yaml，请在发布包根目录执行本脚本"
@@ -57,7 +63,7 @@ dc() { "${COMPOSE[@]}" -f "$COMPOSE_FILE" "$@"; }
 log "   compose: ${COMPOSE[*]}  ($(${COMPOSE[@]} version 2>/dev/null | head -1))"
 
 # ---------------------------------------------------------------- [2/7]
-step 2/7 "载入镜像"
+step 2/8 "载入镜像"
 case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   x86_64|amd64)  ARCH=amd64 ;;
@@ -87,8 +93,8 @@ fi
 
 docker load -i "$IMAGE_TAR" | sed 's/^/   /'
 
-# ---------------------------------------------------------------- [3/7]
-step 3/7 "准备配置"
+# ---------------------------------------------------------------- [3/8]
+step 3/8 "准备配置"
 mkdir -p "$DATA_DIR"
 if [ ! -f "$CONFIG" ]; then
   [ -f "$EXAMPLE" ] || die "缺少 center.yaml.example，无法生成配置"
@@ -115,82 +121,70 @@ normalize_config() {
 }
 normalize_config "$CONFIG"
 
-# tokens.client 是可选字段（长度 >= 20）。模板里给了空的 client: "" 占位，
-# 没填就自动生成：center 启动时把它同步成 principal(config-client)，客户端可直接用它登录。
-# 下面几个函数只看 tokens: 段内，避免误命中别处的同名键。
-tokens_line_no() { awk '/^tokens:[[:space:]]*$/ { print NR; exit }' "$1"; }
-
-read_client_token() {
-  awk '
-    /^tokens:[[:space:]]*$/ { intok = 1; next }
-    /^[^[:space:]#]/        { intok = 0 }
-    intok && /^[[:space:]]+client:/ {
+# center 的 tokens.* 只由部署脚本写；客户端 / edge 的配置文件同批写入（R20）。
+# 判定顺序（不可交换）：
+#   容器在跑                 → 一律不动（重复执行 / 升级不换凭据）；
+#   容器没跑 + 已有 tokens    → 保留，轮换要显式 ROTATE_CREDENTIALS=1；
+#   容器没跑 + 首次           → 生成 client_id / client_token / edge_enroll。
+yaml_value() {  # $1=文件 $2=段 $3=键
+  awk -v s="$2" -v k="$3" '
+    $0 ~ "^" s ":[[:space:]]*$" { inseg = 1; next }
+    /^[^[:space:]#]/          { inseg = 0 }
+    inseg && $0 ~ "^[[:space:]]+" k ":" {
       v = $0
-      sub(/^[[:space:]]+client:[[:space:]]*/, "", v)
+      sub("^[[:space:]]+" k ":[[:space:]]*", "", v)
       sub(/[[:space:]]+#.*$/, "", v)
-      gsub(/["\047[:space:]]/, "", v)
+      gsub(/["\047]/, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
       print v
       exit
     }
   ' "$1"
 }
 
-write_client_token() {   # $1=文件 $2=令牌；段内有 client 行就就地替换，没有就插到 tokens: 之后
-  local f="$1" tok="$2" tmp
-  if [ -z "$(tokens_line_no "$f")" ]; then
-    {
-      printf '\n# 令牌（只有 center 有这一段）\n'
-      printf 'tokens:\n'
-      printf '  # 客户端固定令牌：center 启动时同步为 principal(config-client)，长度须 >= 20\n'
-      printf '  client: "%s"\n' "$tok"
-    } >> "$f"
-    return 0
-  fi
-  tmp="$(mktemp "${f}.XXXXXX")"
-  if awk -v tok="$tok" '
-      /^tokens:[[:space:]]*$/ { intok = 1; print; next }
-      /^[^[:space:]#]/        { intok = 0 }
-      intok && !done && /^[[:space:]]+client:/ {
-        print "  # 客户端固定令牌：center 启动时同步为 principal(config-client)，长度须 >= 20"
-        print "  client: \"" tok "\""
-        done = 1
-        next
-      }
-      { print }
-      END { exit(done ? 0 : 3) }
-    ' "$f" > "$tmp"; then
-    cat "$tmp" > "$f"                       # cat 回写，保留原文件属主与权限
-  else
-    awk -v tok="$tok" '
-      /^tokens:[[:space:]]*$/ && !done {
-        print
-        print "  # 客户端固定令牌：center 启动时同步为 principal(config-client)，长度须 >= 20"
-        print "  client: \"" tok "\""
-        done = 1
-        next
-      }
-      { print }
-    ' "$f" > "$tmp"
-    [ -s "$tmp" ] || { rm -f "$tmp"; die "写回 tokens.client 失败：$f"; }
-    cat "$tmp" > "$f"
-  fi
-  rm -f "$tmp"
+container_running() {
+  local cid
+  cid="$(dc ps -q center 2>/dev/null | head -1)"
+  [ -n "$cid" ] || return 1
+  [ "$(docker inspect -f '{{.State.Running}}' "$cid" 2>/dev/null || true)" = "true" ]
 }
 
-CLIENT_TOKEN="$(read_client_token "$CONFIG")"
-if [ "${SKIP_CLIENT_TOKEN:-0}" = "1" ]; then
-  log "   跳过 tokens.client 自动补全（SKIP_CLIENT_TOKEN=1）"
-elif [ -n "$CLIENT_TOKEN" ]; then
-  log "   tokens.client 已存在，保留"
+#: 模板里的占位值；视为「还没生成」。
+PLACEHOLDER_EDGE_TOKEN="edge_enroll-00000000000000000000000000000000"
+
+# ---------------------------------------------------------------- [4/8]
+step 4/8 "准备凭据（client id / client token / edge 登记令牌）"
+if container_running; then
+  log "   检测到容器正在运行：保留 center.yaml、data/ 与全部凭据（不重新生成）"
+elif [ "${SKIP_SECRETS:-0}" = "1" ]; then
+  log "   跳过凭据生成（SKIP_SECRETS=1），请自行维护 tokens.*"
 else
-  CLIENT_TOKEN="client-$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
-  write_client_token "$CONFIG" "$CLIENT_TOKEN"
-  log "   已补 tokens.client = $CLIENT_TOKEN"
+  EXIST_CLIENT="$(yaml_value "$CONFIG" tokens client)"
+  EXIST_EDGE="$(yaml_value "$CONFIG" tokens edge_enroll)"
+  [ "$EXIST_EDGE" = "$PLACEHOLDER_EDGE_TOKEN" ] && EXIST_EDGE=""
+  if [ -n "$EXIST_CLIENT" ] && [ -n "$EXIST_EDGE" ] && [ "${ROTATE_CREDENTIALS:-0}" != "1" ]; then
+    log "   已初始化（容器未运行）：保留现有凭据"
+    log "   需要重新生成请用 ROTATE_CREDENTIALS=1 重跑（会作废已发出的客户端配置）"
+  else
+    [ -f "$HERE/gen-secrets.sh" ] || die "缺少 gen-secrets.sh，部署包不完整"
+    PUBLIC_URL="$(yaml_value "$CONFIG" server public_url)"
+    bash "$HERE/gen-secrets.sh" \
+      --center-yaml "$CONFIG" \
+      --client-yaml "$HERE/client.yaml" \
+      --edge-yaml "$HERE/edge.yaml" \
+      --data-dir "$DATA_DIR" \
+      --admin-user "$ADMIN_USER" \
+      --admin-password "$ADMIN_PASSWORD" \
+      --center-url "$PUBLIC_URL"
+    log "   已写入 center.yaml / client.yaml / edge.yaml"
+  fi
 fi
+chmod 600 "$CONFIG"
 chmod 600 "$CONFIG"
 
 # ---------------------------------------------------------------- [4/7]
-step 4/7 "准备会话签名密钥"
+# ---------------------------------------------------------------- [5/8]
+step 5/8 "准备会话签名密钥"
 # 程序只要求“非空字节”，缺失或为空都会拒绝启动，且绝不自动生成。
 if [ -s "$SECRET_KEY" ]; then
   chmod 600 "$SECRET_KEY" 2>/dev/null || true
@@ -202,7 +196,7 @@ else
 fi
 [ -s "$SECRET_KEY" ] || die "data/secret_key 生成失败或为空，请检查 $DATA_DIR 权限"
 
-# ---------------------------------------------------------------- [5/7]
+# ---------------------------------------------------------------- [6/8]
 # center.yaml 里的 server.port 是容器内监听端口；宿主机访问端口以 compose.yaml 的 ports 为准。
 CONTAINER_PORT="$(awk '
   /^server:[[:space:]]*$/ { f = 1; next }
@@ -288,7 +282,7 @@ fi
 log "   ${URL} -> 200（宿主机 ${HOST_PORT} -> 容器 ${CONTAINER_PORT}）"
 
 # ---------------------------------------------------------------- [6/7]
-step 6/7 "初始化管理员（仅在还没有管理员时）"
+step 7/8 "初始化管理员（仅在还没有管理员时）"
 if ! grep -q "$CONFIG_IN_CONTAINER" "$COMPOSE_FILE"; then
   warn "compose.yaml 未见 ${CONFIG_IN_CONTAINER} 挂载，管理员初始化可能失败"
 fi
@@ -309,14 +303,27 @@ else
    ${COMPOSE[*]} -f compose.yaml exec -T center coglink-center create-admin --config ${CONFIG_IN_CONTAINER} --username ${ADMIN_USER}"
 fi
 
-# ---------------------------------------------------------------- [7/7]
-step 7/7 "完成"
+# ---------------------------------------------------------------- [8/8]
+step 8/8 "完成"
 log "   管理页  : $URL"
 log "   账号    : $ADMIN_USER"
 log "   数据目录: $DATA_DIR  （备份 = data/ + center.yaml，secret_key 必须一起备份）"
-if [ -n "${CLIENT_TOKEN:-}" ]; then
-  log "   客户端令牌: $CLIENT_TOKEN  （principal_id=config-client）"
+CLIENT_ID_SHOWN="$(yaml_value "$CONFIG" tokens client_id)"
+CLIENT_TOKEN_SHOWN="$(yaml_value "$CONFIG" tokens client)"
+EDGE_TOKEN_SHOWN="$(yaml_value "$CONFIG" tokens edge_enroll)"
+if [ -n "$CLIENT_ID_SHOWN" ]; then
+  log "   client_id   : $CLIENT_ID_SHOWN"
 fi
+if [ -n "$CLIENT_TOKEN_SHOWN" ]; then
+  log "   client_token: $CLIENT_TOKEN_SHOWN"
+fi
+if [ -n "$EDGE_TOKEN_SHOWN" ]; then
+  log "   edge_token  : $EDGE_TOKEN_SHOWN"
+fi
+if [ -f "$DATA_DIR/credentials.txt" ]; then
+  log "   同上汇总    : $DATA_DIR/credentials.txt（0600）"
+fi
+log "   构建用配置  : $HERE/client.yaml、$HERE/edge.yaml（放进 ops/packaging/ 后编译）"
 log ""
 log "   常用命令（在 $HERE 下执行）："
 log "     ${COMPOSE[*]} -f compose.yaml ps"
