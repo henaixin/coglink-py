@@ -148,6 +148,7 @@ def test_client_skill_exact_zip_tree(
         f"{prefix}skills/{relative}" for relative in _source_files(CLIENT_SKILL_SOURCE)
     )
     assert _zip_entries(client) == expected
+    assert f"{prefix}skills/_shared/tool-contract.md" in expected
     skill_files = [
         name.removeprefix(f"{prefix}skills/")
         for name in _zip_entries(client)

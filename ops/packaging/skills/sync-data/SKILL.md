@@ -16,11 +16,13 @@ description: 控制端与 center 的知识库版本同步：看版本、判门�
 | ✅ | `sync_status` `sync_submit` `sync_download` `sync_list_submissions` `sync_get_submission` |
 | ❌ | 一切 `ljb_*`（远程执行）、`kb_*`（知识库检索与重建） |
 
+> 工具名、action 与跨域边界的唯一权威清单：[`_shared/tool-contract.md`](../_shared/tool-contract.md)。
+
 两处最容易越界：
 
 - **查重不属于本 Skill**：提交前先用 `/ask` 确认是不是重复知识。
-- **下载后不需要重建索引**：`sync_download` 成功后由客户端内部重建，本 Skill 不调
-  `kb_reindex`；要复查内容请用 `/ask`。
+- **下载后不需要重建索引**：`sync_download` 成功后由客户端内部调用索引重建（等价于
+  `kb_reindex`），本 Skill 不再调 `kb_reindex`；要复查内容请用 `/ask`。
 
 **审核与发布只在 center。** 控制端只能"看"和"交"，找不到发布入口是正常的。
 
