@@ -33,6 +33,7 @@ EXPECTED_CLIENT_SKILL_FILES = frozenset(
     {
         "_shared/knowledge-flow.md",
         "_shared/remote-flow.md",
+        "_shared/routing.md",
         "_shared/sync-flow.md",
         "_shared/tool-contract.md",
         "ask/SKILL.md",

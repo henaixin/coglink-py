@@ -50,6 +50,13 @@ ACTIONS: Final[frozenset[str]] = frozenset(
         "serial_exec",
     }
 )
+SKILL_NAMES: Final[tuple[str, ...]] = (
+    "coglink",
+    "ask",
+    "remote",
+    "crip",
+    "sync-data",
+)
 
 _FRONTMATTER_RE: Final = re.compile(r"\A---\r?\n(?P<body>.*?)\r?\n---\r?\n", re.DOTALL)
 _BACKTICK_RE: Final = re.compile(r"`([^`\n]+)`")
@@ -234,6 +241,75 @@ def _check_contract(label: str, text: str, errors: list[str]) -> None:
             )
 
 
+def _contains_skill_name(text: str, skill: str) -> bool:
+    pattern = rf"(?<![A-Za-z0-9_-]){re.escape(skill)}(?![A-Za-z0-9_-])"
+    return re.search(pattern, text) is not None
+
+
+def _check_routing(label: str, text: str, errors: list[str]) -> None:
+    for skill in SKILL_NAMES:
+        if not _contains_skill_name(text, skill):
+            errors.append(f"{label}:1: routing guide is missing skill {skill!r}")
+
+    routed: set[str] = set()
+    lines = text.splitlines()
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("#") and any(
+            _contains_skill_name(stripped, skill) for skill in SKILL_NAMES
+        ):
+            routed.update(skill for skill in SKILL_NAMES if _contains_skill_name(stripped, skill))
+
+    cards = _find_section(text, r"Skill\s*路由卡|Skill\s*routing\s*cards?")
+    if cards is not None:
+        start, end = cards
+        for line in lines[start:end]:
+            stripped = line.strip()
+            if not stripped.startswith("|"):
+                continue
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if not cells:
+                continue
+            first = cells[0].strip("`").strip()
+            if first in SKILL_NAMES:
+                routed.add(first)
+
+    for skill in SKILL_NAMES:
+        if skill not in routed:
+            errors.append(
+                f"{label}:1: routing guide has no routing row or section for skill {skill!r}"
+            )
+
+
+def _check_routing_actions(label: str, text: str, errors: list[str]) -> None:
+    scenario = _find_section(text, r"场景路由表|Scenario\s+routing")
+    if scenario is None:
+        return
+    start, end = scenario
+    lines = text.splitlines()
+    action_column: int | None = None
+    for line_number, line in enumerate(lines[start:end], start=start + 1):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if action_column is None:
+            for index, cell in enumerate(cells):
+                lowered = cell.lower()
+                if "首个动作" in cell or "first action" in lowered:
+                    action_column = index
+                    break
+            continue
+        if set(stripped) <= {"|", "-", ":", " "} or action_column >= len(cells):
+            continue
+        for token in _SIMPLE_NAME_RE.findall(cells[action_column]):
+            if token in ALL_TOOLS or token in ACTIONS or token in {"action", "args"}:
+                continue
+            errors.append(
+                f"{label}:{line_number}: unknown action name `{token}` in routing table"
+            )
+
+
 def _read_markdown(path: Path, label: str, errors: list[str]) -> str | None:
     try:
         return path.read_text(encoding="utf-8")
@@ -251,6 +327,7 @@ def lint(skills_root: Path = DEFAULT_SKILLS_ROOT, contract: Path | None = None) 
         if contract is not None
         else skills_root / "_shared" / "tool-contract.md"
     )
+    routing_path = skills_root / "_shared" / "routing.md"
 
     if not skills_root.is_dir():
         return [f"{skills_root}:1: skills root does not exist"]
@@ -291,6 +368,18 @@ def lint(skills_root: Path = DEFAULT_SKILLS_ROOT, contract: Path | None = None) 
             contract_text = contract_path.read_text(encoding="utf-8")
         if contract_text is not None:
             _check_contract(contract_label, contract_text, errors)
+
+    routing_label = _label(routing_path, skills_root.parent)
+    if not routing_path.is_file():
+        errors.append(f"{routing_label}:1: canonical routing guide is missing")
+    else:
+        routing_text = _read_markdown(routing_path, routing_label, errors)
+        if routing_text is not None:
+            _check_routing(routing_label, routing_text, errors)
+            _check_routing_actions(routing_label, routing_text, errors)
+            if routing_path.resolve() not in {path.resolve() for path in markdown_files}:
+                _check_tool_names(routing_label, routing_text, errors)
+                _check_actions(routing_label, routing_text, errors)
     return errors
 
 
