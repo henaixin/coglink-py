@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lint the client Skill tool contract against the canonical shared document."""
+"""Lint the client Skill tool contract across entries, references, and shared docs."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import yaml
 
 ROOT: Final = Path(__file__).resolve().parents[1]
 DEFAULT_SKILLS_ROOT: Final = ROOT / "ops" / "packaging" / "skills"
+MAX_SKILL_LINES: Final = 120
 
 KB_TOOLS: Final[frozenset[str]] = frozenset(
     {
@@ -58,6 +59,17 @@ _ACTION_CALL_RE: Final = re.compile(
 )
 _SIMPLE_NAME_RE: Final = re.compile(r"[A-Za-z0-9_]+")
 _STALE_COUNTS: Final = ("四个", "四项", "五个", "五项", "六个", "六项")
+_NEGATIONS: Final = (
+    "不要",
+    "不得",
+    "禁止",
+    "无需",
+    "不再",
+    "不需要",
+    "别再",
+    "别调",
+    "别执行",
+)
 
 
 def _label(path: Path, root: Path) -> str:
@@ -69,6 +81,12 @@ def _label(path: Path, root: Path) -> str:
 
 def _line_of(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
+
+
+def _line_count(text: str) -> int:
+    if not text:
+        return 0
+    return text.count("\n") + (0 if text.endswith("\n") else 1)
 
 
 def _check_frontmatter(label: str, path: Path, text: str, errors: list[str]) -> None:
@@ -103,14 +121,20 @@ def _check_frontmatter(label: str, path: Path, text: str, errors: list[str]) -> 
         )
 
 
+def _check_skill_line_limit(label: str, text: str, errors: list[str]) -> None:
+    count = _line_count(text)
+    if count > MAX_SKILL_LINES:
+        errors.append(
+            f"{label}:1: SKILL.md exceeds {MAX_SKILL_LINES} lines (found {count})"
+        )
+
+
 def _check_tool_names(label: str, text: str, errors: list[str]) -> None:
-    for span in _BACKTICK_RE.finditer(text):
-        inner = span.group(1)
-        for match in _TOOL_RE.finditer(inner):
-            name = match.group(1)
-            if name not in ALL_TOOLS:
-                line = _line_of(text, span.start(1) + match.start())
-                errors.append(f"{label}:{line}: unknown tool name `{name}`")
+    for match in _TOOL_RE.finditer(text):
+        name = match.group(1)
+        if name not in ALL_TOOLS:
+            line = _line_of(text, match.start(1))
+            errors.append(f"{label}:{line}: unknown tool name `{name}`")
 
 
 def _check_actions(label: str, text: str, errors: list[str]) -> None:
@@ -137,13 +161,17 @@ def _check_action_counts(label: str, text: str, errors: list[str]) -> None:
 def _check_sync_download_policy(label: str, text: str, errors: list[str]) -> None:
     lines = text.splitlines()
     for index, line in enumerate(lines):
-        if "sync_download" not in line:
+        if "sync_download" not in line or line.lstrip().startswith("#"):
             continue
-        window = lines[index : index + 3]
-        if any("kb_reindex" in candidate for candidate in window):
+        for candidate in lines[index + 1 : index + 4]:
+            if "kb_reindex" not in candidate:
+                continue
+            if any(negation in candidate for negation in _NEGATIONS):
+                continue
             errors.append(
                 f"{label}:{index + 1}: sync_download must not be followed by kb_reindex"
             )
+            break
 
 
 def _find_section(text: str, heading_pattern: str) -> tuple[int, int] | None:
@@ -206,6 +234,14 @@ def _check_contract(label: str, text: str, errors: list[str]) -> None:
             )
 
 
+def _read_markdown(path: Path, label: str, errors: list[str]) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"{label}:1: cannot read skill file ({exc})")
+        return None
+
+
 def lint(skills_root: Path = DEFAULT_SKILLS_ROOT, contract: Path | None = None) -> list[str]:
     """Return every contract violation as a `file:line: message` string."""
     errors: list[str] = []
@@ -218,33 +254,42 @@ def lint(skills_root: Path = DEFAULT_SKILLS_ROOT, contract: Path | None = None) 
 
     if not skills_root.is_dir():
         return [f"{skills_root}:1: skills root does not exist"]
-    skill_files = sorted(skills_root.rglob("SKILL.md"))
+    markdown_files = sorted(skills_root.rglob("*.md"))
+    skill_files = [path for path in markdown_files if path.name == "SKILL.md"]
     if not skill_files:
         errors.append(f"{skills_root}:1: no SKILL.md files found")
+    if not markdown_files:
+        errors.append(f"{skills_root}:1: no Markdown files found")
 
-    for path in skill_files:
+    for path in markdown_files:
         label = _label(path, skills_root.parent)
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            errors.append(f"{label}:1: cannot read skill file ({exc})")
+        text = _read_markdown(path, label, errors)
+        if text is None:
             continue
-        _check_frontmatter(label, path, text, errors)
+        if path.name == "SKILL.md":
+            _check_frontmatter(label, path, text, errors)
+            _check_skill_line_limit(label, text, errors)
         _check_tool_names(label, text, errors)
         _check_actions(label, text, errors)
         _check_action_counts(label, text, errors)
-        if path.parent.name == "coglink":
-            _check_sync_download_policy(label, text, errors)
+        _check_sync_download_policy(label, text, errors)
 
     contract_label = _label(contract_path, skills_root.parent)
+    contract_text: str | None
     if not contract_path.is_file():
         errors.append(f"{contract_label}:1: canonical tool contract is missing")
+        contract_text = None
     else:
-        try:
-            contract_text = contract_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            errors.append(f"{contract_label}:1: cannot read canonical contract ({exc})")
+        if contract_path.resolve() not in {path.resolve() for path in markdown_files}:
+            contract_text = _read_markdown(contract_path, contract_label, errors)
+            if contract_text is not None:
+                _check_tool_names(contract_label, contract_text, errors)
+                _check_actions(contract_label, contract_text, errors)
+                _check_action_counts(contract_label, contract_text, errors)
+                _check_sync_download_policy(contract_label, contract_text, errors)
         else:
+            contract_text = contract_path.read_text(encoding="utf-8")
+        if contract_text is not None:
             _check_contract(contract_label, contract_text, errors)
     return errors
 
@@ -261,7 +306,10 @@ def main(argv: list[str] | None = None) -> int:
             print(error, file=sys.stderr)
         print(f"skill contract lint failed: {len(errors)} error(s)", file=sys.stderr)
         return 1
-    print("skill contract lint passed: 17 tools, 7 actions")
+    print(
+        "skill contract lint passed: 17 tools, 7 actions, "
+        f"all SKILL.md <= {MAX_SKILL_LINES} lines"
+    )
     return 0
 
 

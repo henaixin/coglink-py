@@ -21,6 +21,19 @@
 | 建任务返回 400 `field "name" is not set` | 用了 `job_name`，平台字段是 `name` | 改 `name`；见 `fields.md` 第二章 |
 | 相机列表少了大半 | `GET /usm/camera/list` 默认只回 10 条 | 永远带 `current=1&page_size=200` |
 
+## 确认与拒绝
+
+确认类拒绝全部复用 `E_INVALID_PARAMS`，按 message 判读：
+
+| message 含 | 含义 | 怎么办 |
+|---|---|---|
+| 「R1 需要确认」 | 缺 `confirmed=true` | 加上重试 |
+| 「R2 需要确认」 | 缺 `confirm_token` | 先取 plan |
+| 「确认无效」 | token 与参数不符 / 签名不符 | 重新取 plan |
+| 「确认已过期」 | 超过 5 分钟 | 重新取 plan |
+| 「确认已使用」 | 同一 token 用了第二次 | 重新取 plan |
+| 「未验证字段」 | 缺 `acknowledge_unverified` | 先说明，再带上重试 |
+
 ## 排障顺序（不要跳步）
 
 1. 会话真的在客户内网吗（`executed_on`）
