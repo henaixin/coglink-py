@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 from pathlib import Path
 
@@ -10,6 +11,8 @@ from tools import lint_skills
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = ROOT / "ops" / "packaging" / "skills"
+ROUTING = SKILLS / "_shared" / "routing.md"
+SKILL_NAMES = ("coglink", "ask", "remote", "crip", "sync-data")
 
 
 def _copy_skills(tmp_path: Path) -> Path:
@@ -23,8 +26,82 @@ def _append(path: Path, text: str) -> None:
         handle.write(text)
 
 
+def _scenario_rows(text: str) -> list[list[str]]:
+    rows: list[list[str]] = []
+    in_table = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == "## 场景路由表":
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if stripped.startswith("## "):
+            break
+        if not stripped.startswith("|"):
+            continue
+        if set(stripped) <= {"|", "-", ":", " "}:
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        cells[0] = cells[0].strip("`").strip()
+        if cells[0] != "Primary skill":
+            rows.append(cells)
+    return rows
+
+
 def test_current_tree_passes() -> None:
     assert lint_skills.lint() == []
+
+
+def test_routing_guide_covers_all_skills_and_scenarios() -> None:
+    assert ROUTING.is_file()
+    rows = _scenario_rows(ROUTING.read_text(encoding="utf-8"))
+
+    assert len(rows) >= 15
+    assert {row[0] for row in rows} == set(SKILL_NAMES)
+    assert all(row[0] in SKILL_NAMES for row in rows)
+    assert all(len(row) >= 3 and row[2] for row in rows)
+
+
+def test_routing_missing_skill_fails(tmp_path: Path) -> None:
+    root = _copy_skills(tmp_path)
+    routing = root / "_shared" / "routing.md"
+    text = routing.read_text(encoding="utf-8")
+    routing.write_text(
+        re.sub(r"(?<![A-Za-z0-9_-])ask(?![A-Za-z0-9_-])", "help", text),
+        encoding="utf-8",
+    )
+
+    errors = lint_skills.lint(root)
+
+    assert any("routing guide is missing skill 'ask'" in error for error in errors)
+
+
+def test_routing_unknown_tool_name_fails(tmp_path: Path) -> None:
+    root = _copy_skills(tmp_path)
+    _append(root / "_shared" / "routing.md", "\n`kb_delete_everything`\n")
+
+    errors = lint_skills.lint(root)
+
+    assert any("unknown tool name `kb_delete_everything`" in error for error in errors)
+
+
+def test_routing_unknown_action_name_fails(tmp_path: Path) -> None:
+    root = _copy_skills(tmp_path)
+    routing = root / "_shared" / "routing.md"
+    text = routing.read_text(encoding="utf-8")
+    routing.write_text(
+        text.replace(
+            "`kb_status` → `kb_search` | 纯知识只读",
+            "`reboot_everything` | 纯知识只读",
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+    errors = lint_skills.lint(root)
+
+    assert any("unknown action name `reboot_everything`" in error for error in errors)
 
 
 def test_frontmatter_name_mismatch_fails(tmp_path: Path) -> None:

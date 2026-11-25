@@ -2,6 +2,8 @@
 
 本文件是 client Skill 的工具名、`ljb_call` action 与跨域边界的唯一权威清单；
 各 `SKILL.md` 只引用，不另立第二份数量口径。
+请求应由哪个 Skill 接管、单域与跨域如何取舍、越界后升级到哪里，见
+[`routing.md`](routing.md)。
 
 ## 17 个工具（冻结）
 
