@@ -97,6 +97,30 @@ if grep -q 'platform:' "$COMPOSE_FILE" \
   warn "compose.yaml 的 platform 与 $(uname -m) 不一致，容器可能起不来，请确认该字段"
 fi
 
+# 先校验完整性与 manifest，再碰 Docker。包内路径为包根相对路径；在
+# install.sh 所在目录执行 sha256sum，避免把宿主机上的同名文件当成包内文件。
+command -v sha256sum >/dev/null 2>&1 || die "未找到 sha256sum，无法校验发布包"
+[ -s "$HERE/manifest.json" ] || die "缺少 manifest.json，发布包不完整"
+[ -s "$HERE/SHA256SUMS" ] || die "缺少 SHA256SUMS，发布包不完整"
+grep -Eq '"schema"[[:space:]]*:[[:space:]]*"coglink.package/v2"' "$HERE/manifest.json" \
+  || die "manifest.json schema 不是 coglink.package/v2"
+grep -Eq '"component"[[:space:]]*:[[:space:]]*"center"' "$HERE/manifest.json" \
+  || die "manifest.json component 不是 center"
+grep -Eq "\"platform\"[[:space:]]*:[[:space:]]*\"linux-${ARCH}\"" "$HERE/manifest.json" \
+  || die "manifest.json platform 与本机架构($ARCH)不一致"
+
+IMAGE_REL="${IMAGE_TAR#"$HERE"/}"
+has_checksum() {
+  awk -v expected="$1" '
+    length($1) == 64 && $1 ~ /^[0-9a-f]+$/ && $2 == expected { found = 1 }
+    END { exit(found ? 0 : 1) }
+  ' "$HERE/SHA256SUMS"
+}
+has_checksum "$IMAGE_REL" || die "SHA256SUMS 未覆盖镜像包：$IMAGE_REL"
+has_checksum "manifest.json" || die "SHA256SUMS 未覆盖 manifest.json"
+( cd "$HERE" && sha256sum -c SHA256SUMS ) \
+  || die "SHA256SUMS 校验失败：拒绝载入镜像"
+
 docker load -i "$IMAGE_TAR" | sed 's/^/   /'
 
 # ---------------------------------------------------------------- [3/9]

@@ -32,6 +32,7 @@ from pydantic import ValidationError
 from coglink import __version__
 from coglink.center.app import create_app
 from coglink.center.backup import BackupError, create_backup, restore_backup
+from coglink.common.atomic_write import atomic_write_text
 from coglink.common.config import (
     CONFIG_PATH_ENV,
     CenterConfig,
@@ -276,14 +277,14 @@ def _init_config(argv: list[str]) -> int:
         print(f"--public-url 不合法：{exc.errors()[0]['msg']}", file=sys.stderr)
         return 2
 
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
+    atomic_write_text(
+        out,
         render_center_config(
             public_url=args.public_url,
             client=f"client-{secrets.token_hex(16)}",
             edge_enroll=f"edge_enroll-{secrets.token_hex(16)}",
         ),
-        encoding="utf-8",
+        mode=0o600,
     )
     print(f"已生成：{out}")
     return 0
@@ -361,6 +362,11 @@ def _create_admin(argv: list[str]) -> int:
         password = _read_password()
         if password is None:
             print("密码不能为空", file=sys.stderr)
+            return 1
+        try:
+            validate_admin_password(password)
+        except PasswordPolicyError as exc:
+            print(f"密码强度不足：{exc.message}", file=sys.stderr)
             return 1
         conn.execute(
             "INSERT INTO admin_user (user_id, username, password_hash, role, enabled, created_at)"
