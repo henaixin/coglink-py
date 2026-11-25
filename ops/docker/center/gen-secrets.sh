@@ -122,6 +122,7 @@ yaml_has() {
 yaml_set() {
   local f="$1" section="$2" key="$3" value="$4" tmp
   tmp="$(mktemp "${f}.XXXXXX")"
+  cp -p -- "$f" "$tmp"
 
   if yaml_has "$f" "$section" "$key"; then
     awk -v s="$section" -v k="$key" -v v="$value" '
@@ -165,8 +166,9 @@ yaml_set() {
   fi
 
   [ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
-  cat "$tmp" >"$f"   # cat 回写，保留原文件属主与权限
-  rm -f "$tmp"
+  # 同目录替换：先落盘再 rename；临时文件已用 cp -p 继承目标权限/属主。
+  sync -f "$tmp" 2>/dev/null || sync || true
+  mv -f -- "$tmp" "$f"
 }
 
 # ---------------------------------------------------------------- 生成

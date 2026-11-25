@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import os
 import secrets
 import stat
 import warnings
@@ -29,6 +28,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from argon2.low_level import Type
 
+from coglink.common.atomic_write import atomic_write_text
 from coglink.common.config import ClientCredentials
 
 __all__ = [
@@ -222,12 +222,7 @@ class FileTokenStore(TokenStore):
         return Secret(value)
 
     def save(self, ref: str, secret: Secret) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, TOKEN_FILE_MODE)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(secret.reveal())
-        # umask 可能削掉位，落盘后再确权一次。
-        self._path.chmod(TOKEN_FILE_MODE)
+        atomic_write_text(self._path, secret.reveal(), mode=TOKEN_FILE_MODE)
 
     def delete(self, ref: str) -> None:
         self._path.unlink(missing_ok=True)

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from pathlib import Path
 
+import yaml
+from starlette.testclient import TestClient
+
 from coglink.center.__main__ import render_center_config
+from coglink.center.app import create_app
 from coglink.center.tokens_sync import sync_tokens
 from coglink.common.config import CenterConfig, load_center_config
-from coglink.common.credentials import verify_secret
+from coglink.common.credentials import fingerprint_secret, verify_secret
 from coglink.common.db import Database, SingleWriter, default_migrations_dir
 
 CLIENT_TOKEN = "client-a" * 5  # 40 字符，足够长
@@ -119,7 +124,7 @@ def test_edge_only_writes_enroll_token_and_leaves_principal(tmp_path: Path) -> N
             assert row["max_uses"] == 1000000
             assert row["used_count"] == 0
             assert row["expires_at"] is None
-            assert verify_secret(row["token_hash"], EDGE_TOKEN)
+            assert row["token_hash"] == fingerprint_secret(EDGE_TOKEN)
 
             principals = await forward.fetch_all("SELECT principal_id FROM principal")
             assert principals == []
@@ -129,6 +134,47 @@ def test_edge_only_writes_enroll_token_and_leaves_principal(tmp_path: Path) -> N
         await _with_writers(tmp_path, work)
 
     asyncio.run(run())
+
+
+def test_config_edge_enroll_token_round_trip(
+    tmp_path: Path, center_config_model: CenterConfig
+) -> None:
+    """配置里的 enrollment token 经真实 startup sync 后必须能完成 enroll。"""
+
+    payload = center_config_model.model_dump(mode="json")
+    payload["tokens"] = {
+        "client_id": "config-client",
+        "client": "client-" + "c" * 32,
+        "edge_enroll": EDGE_TOKEN,
+    }
+    config_path = tmp_path / "round-trip.yaml"
+    config_path.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    with TestClient(create_app(load_center_config(config_path))) as center:
+        accepted = center.post(
+            "/api/v1/edge/enroll",
+            json={
+                "edge_token": EDGE_TOKEN,
+                "install_id": str(uuid.uuid4()),
+                "client_version": "1.0.0",
+            },
+        )
+        assert accepted.status_code == 201, accepted.text
+        assert accepted.json()["status"] == "registered"
+
+        rejected = center.post(
+            "/api/v1/edge/enroll",
+            json={
+                "edge_token": "edge_enroll-" + "b" * 32,
+                "install_id": str(uuid.uuid4()),
+                "client_version": "1.0.0",
+            },
+        )
+        assert rejected.status_code == 401, rejected.text
+        assert rejected.json()["error"]["code"] == "E_EDGE_TOKEN"
 
 
 def test_unchanged_token_is_not_rewritten(tmp_path: Path) -> None:

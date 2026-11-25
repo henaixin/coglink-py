@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import platform
 import shutil
 import stat
 import subprocess
@@ -79,6 +82,47 @@ def _write_exec(path: Path, text: str) -> None:
     path.chmod(0o755)
 
 
+def _write_package_metadata(pkg: Path, *, arch: str) -> None:
+    files: list[dict[str, object]] = []
+    for path in sorted(pkg.rglob("*")):
+        if not path.is_file() or path.name in {"manifest.json", "SHA256SUMS"}:
+            continue
+        relative = path.relative_to(pkg).as_posix()
+        files.append(
+            {
+                "path": relative,
+                "size": path.stat().st_size,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "mode": f"{stat.S_IMODE(path.stat().st_mode):04o}",
+            }
+        )
+    manifest = {
+        "schema": "coglink.package/v2",
+        "component": "center",
+        "version": VERSION,
+        "center_id": None,
+        "api_version": "v1",
+        "platform": f"linux-{arch}",
+        "built_at": "2026-11-25T00:00:00.000Z",
+        "commit": "test",
+        "reproducible": False,
+        "secrets": {"embedded": False, "rotation": "none"},
+        "files": files,
+    }
+    manifest_path = pkg / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    lines = []
+    for path in sorted(pkg.rglob("*")):
+        if not path.is_file() or path.name == "SHA256SUMS":
+            continue
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        lines.append(f"{digest}  {path.relative_to(pkg).as_posix()}")
+    (pkg / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _fake_install_package(tmp_path: Path) -> tuple[Path, Path]:
     """构造一个最小发布包，并用 PATH stub 跑通 install.sh（不碰 Docker/网络）。"""
     pkg = tmp_path / "center"
@@ -98,8 +142,10 @@ def _fake_install_package(tmp_path: Path) -> tuple[Path, Path]:
     )
     images = pkg / "images"
     images.mkdir()
-    (images / "coglink-center-amd64.tar").write_bytes(b"fake-image")
-    (images / "coglink-center-arm64.tar").write_bytes(b"fake-image")
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in {"aarch64", "arm64"} else "amd64"
+    (images / f"coglink-center-{arch}.tar").write_bytes(b"fake-image")
+    _write_package_metadata(pkg, arch=arch)
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -107,6 +153,9 @@ def _fake_install_package(tmp_path: Path) -> tuple[Path, Path]:
         bin_dir / "docker",
         "#!/usr/bin/env bash\n"
         "set -u\n"
+        'if [ -n "${COGLINK_DOCKER_LOG:-}" ]; then\n'
+        '  printf "%s\\n" "$*" >>"$COGLINK_DOCKER_LOG"\n'
+        "fi\n"
         'if [ "${1:-}" = "compose" ]; then\n'
         "  shift\n"
         "  while [ $# -gt 0 ]; do\n"
@@ -145,6 +194,7 @@ def _run_install(pkg: Path, bin_dir: Path) -> subprocess.CompletedProcess[str]:
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     env["SKIP_SECRETS"] = "1"
     env["WAIT_SECONDS"] = "5"
+    env["COGLINK_DOCKER_LOG"] = str(bin_dir / "docker.log")
     return subprocess.run(
         ["bash", str(pkg / "install.sh")],
         capture_output=True,
@@ -402,6 +452,19 @@ def test_http_public_url_with_existing_center_info_fails_and_preserves_file(
     assert "不是 https" in result.stderr
     assert "center-info.yaml" in result.stderr
     assert info.read_text(encoding="utf-8") == stale
+
+
+def test_corrupted_image_is_rejected_before_docker_load(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    image = next((pkg / "images").glob("*.tar"))
+    image.write_bytes(b"corrupted-image")
+
+    result = _run_install(pkg, bin_dir)
+
+    assert result.returncode != 0
+    assert "SHA256SUMS 校验失败" in result.stderr
+    calls = (bin_dir / "docker.log").read_text(encoding="utf-8").splitlines()
+    assert not any(line.startswith("load ") for line in calls), calls
 
 
 def test_install_script_wires_generator_without_printing_tokens() -> None:

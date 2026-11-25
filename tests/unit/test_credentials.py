@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import re
 import stat
 from pathlib import Path
@@ -149,6 +150,24 @@ def test_file_store_saves_with_0600(tmp_path: Path) -> None:
     path = tmp_path / "client.token"
     assert path.read_text(encoding="utf-8").strip() == TOKEN
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_file_store_failed_replace_keeps_old_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FileTokenStore(tmp_path)
+    store.save(REF, Secret(TOKEN))
+    path = tmp_path / "client.token"
+
+    def fail_replace(source: object, target: object) -> None:
+        raise OSError("injected replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="injected"):
+        store.save(REF, Secret("replacement-token"))
+
+    assert path.read_text(encoding="utf-8").strip() == TOKEN
+    assert not list(tmp_path.glob(".client.token.*"))
 
 
 def test_file_store_loads_back(tmp_path: Path) -> None:

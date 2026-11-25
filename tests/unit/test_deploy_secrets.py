@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -119,6 +120,17 @@ def test_generates_and_writes_all_three(tmp_path: Path) -> None:
     assert client_cfg.credentials.token.get_secret_value() == payload["client_token"]
     assert edge_cfg.tokens is not None
     assert edge_cfg.tokens.edge_token.get_secret_value() == payload["edge_token"]
+
+
+def test_atomic_rewrite_preserves_file_modes(tmp_path: Path) -> None:
+    center, client, edge = _stage(tmp_path)
+    for path in (center, client, edge):
+        path.chmod(0o640)
+
+    _run(center, client, edge)
+
+    for path in (center, client, edge):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
 
 def test_rerun_rotates_and_keeps_comments(tmp_path: Path) -> None:

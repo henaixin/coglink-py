@@ -12,7 +12,7 @@ R20：控制端身份可以随部署生成（`tokens.client_id`）。`principal`
 from __future__ import annotations
 
 from coglink.common.config import CenterConfig
-from coglink.common.credentials import hash_secret
+from coglink.common.credentials import fingerprint_secret, hash_secret
 from coglink.common.db import SingleWriter
 from coglink.common.time import utc_now_rfc3339
 
@@ -85,7 +85,7 @@ async def _sync_client(
 
 
 async def _sync_edge_enroll(forward_db: SingleWriter, token: str) -> None:
-    digest = hash_secret(token)
+    digest = fingerprint_secret(token)
     row = await forward_db.fetch_one(
         "SELECT token_hash, batch_label, enabled, max_uses, used_count, expires_at"
         " FROM edge_enroll_token WHERE enroll_id = ?",

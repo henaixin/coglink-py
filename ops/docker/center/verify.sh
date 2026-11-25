@@ -37,6 +37,8 @@ chk "center-info 走 gen-center-info.sh"               "grep -q 'gen-center-info
 chk "升级时 --verify 保留已有 center-info"            "grep -q -- '--verify' install.sh"
 chk "admin token 走 create-admin-token --json"        "grep -q 'create-admin-token' install.sh && grep -q -- '--json' install.sh"
 chk "SKIP_SECRETS 跳过而非伪造"                       "grep -q 'SKIP_SECRETS' install.sh"
+chk "先校验 SHA256SUMS 再 docker load"                "awk '/sha256sum -c SHA256SUMS/{s=NR} /docker load/{l=NR} END{exit !(s && l && s<l)}' install.sh"
+chk "manifest 校验在 docker load 前"                  "awk '/manifest.json schema/{m=NR} /docker load/{l=NR} END{exit !(m && l && m<l)}' install.sh"
 chk "非 https 跳过 center-info（不阻塞基础安装）"      "grep -q '跳过 center-info.yaml 生成' install.sh"
 chk "非 https 且已有 center-info 时显式失败"          "grep -q '不是 https' install.sh"
 nochk "install.sh 不打印 client_token"                "grep -qE 'client_token[[:space:]]*:' install.sh"

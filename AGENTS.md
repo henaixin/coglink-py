@@ -15,8 +15,10 @@ Python 3.12 + uv；测试 `pytest`；打包 PyInstaller onefile。
 3. `docs/workflow/项目状态.md` —— 现在在哪、下一步做什么
 4. `docs/workflow/未收口登记.md` —— 已确认暂不做的事项，避免误判“已修”
 5. `docs/workflow/host-agent-工作流.md` —— 开发/修复的标准流程（含提示词模板）
-6. 当前轮规格 `specs/R<n>-*.md`
-7. 需要背景时再读 `docs/refactor/`（只读主规格，**不要改**）
+6. `docs/workflow/架构与Agent导航.md` —— 模块地图、状态机、边界、改哪里
+7. `docs/workflow/审计台账.md` —— pre-production 审计项的 fixed/deferred/design
+8. 当前轮规格 `specs/R<n>-*.md`
+9. 需要背景时再读 `docs/refactor/`（只读主规格，**不要改**）
 
 ## 三、硬约束（违反即返工）
 
@@ -53,6 +55,8 @@ GUI 测试需宿主机（容器缺 libGL）：`QT_QPA_PLATFORM=offscreen`。
 | `docs/refactor/` | 只读主规格（09/12/08 最常查） |
 | `docs/delivery/` | 交付手册、测试流程、改造清单 |
 | `docs/workflow/` | 本工作流与项目状态 |
+| `docs/workflow/架构与Agent导航.md` | 模块/状态机/安全边界/测试入口 |
+| `docs/workflow/审计台账.md` | 审计发现、修复证据与延期项 |
 | `dist/<版本>/` | 交付包（center-deploy / center-source / 编译包） |
 | `packs/` | 装配中间产物（不入库） |
 

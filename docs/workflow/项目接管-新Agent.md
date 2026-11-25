@@ -16,9 +16,11 @@
 2. docs/workflow/项目接管-新Agent.md（本文）
 3. docs/workflow/项目状态.md
 4. docs/workflow/未收口登记.md
-5. docs/delivery/交付与部署手册.md
-6. docs/delivery/测试流程.md
-7. 最近一轮 specs/R18-B1.md、R18-B2.md、R18-B3.md
+5. docs/workflow/架构与Agent导航.md
+6. docs/workflow/审计台账.md
+7. docs/delivery/交付与部署手册.md
+8. docs/delivery/测试流程.md
+9. 最近一轮 specs/R18-B1.md、R18-B2.md、R18-B3.md
 
 读完用 ≤10 行复述：
 - 三层架构与 client 的工具分发链路
@@ -80,9 +82,11 @@ Agent
 | 2 | 本文 | 接手流程、发布/测试、已知坑 |
 | 3 | `docs/workflow/项目状态.md` | 当前版本、已收口/未收口、下一步 |
 | 4 | `docs/workflow/未收口登记.md` | 暂不做事项，避免重复捡/误报已修 |
-| 5 | `docs/delivery/交付与部署手册.md` | 交付物、CI 流程、amd64/arm64 部署 |
-| 6 | `docs/delivery/测试流程.md` | 发布验收门禁、ARM 测试、真实平台回归 |
-| 7 | `specs/R18-B1/B2/B3.md` | 最近一轮的判据与不做什么 |
+| 5 | `docs/workflow/架构与Agent导航.md` | 模块地图、状态机、安全边界、测试入口 |
+| 6 | `docs/workflow/审计台账.md` | 审计项 fixed/deferred/design 与证据 |
+| 7 | `docs/delivery/交付与部署手册.md` | 交付物、CI 流程、amd64/arm64 部署 |
+| 8 | `docs/delivery/测试流程.md` | 发布验收门禁、ARM 测试、真实平台回归 |
+| 9 | `specs/R18-B1/B2/B3.md` | 最近一轮的判据与不做什么 |
 
 需要背景再看 `docs/refactor/`（只读）。
 
@@ -268,8 +272,9 @@ bash tools/deploy_center.sh $V
 - `center.yaml.example` 的运行时路径必须全 `/data/*`，与 compose 的 `./data:/data` 匹配；裸机路径会导致容器启动失败。
 - `tokens.client` 不能写成空串（长度校验失败）；install.sh 会自动生成，重复执行保留。
 - `install.sh` 按 `uname -m` 选镜像 tar；ARM 包和 amd64 包不要混用。
+- `install.sh` 在 `docker load` 前强制校验包根 `manifest.json` 与 `SHA256SUMS`；缺文件或哈希不符直接失败。
 - compose 命令两种都支持；脚本自动探测，v1 不支持。
-- 默认管理员密码与 `edge_enroll` 仍是固定值（见未收口登记 #5）；现场部署要改。
+- 默认管理员密码仍是固定值（见未收口登记 #5）；`edge_enroll` 由部署期脚本生成，部署后不要把它改回样例值。
 
 ---
 
