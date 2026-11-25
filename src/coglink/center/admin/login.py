@@ -21,6 +21,7 @@ from datetime import timedelta
 
 from coglink.center.admin.audit import (
     ACTION_LOGIN_FAILED,
+    ACTION_LOGIN_SUCCEEDED,
     ACTION_LOGOUT,
     RESOURCE_ADMIN_SESSION,
     AdminAudit,
@@ -38,6 +39,7 @@ LOGIN_FAILED_MESSAGE = "用户名或密码不正确"
 LOGIN_FAILED_HINT = "凭据错误或账号已锁定；请联系管理员解锁，或稍后重试"
 LOCKED_MESSAGE = "登录尝试过于频繁，账号已临时锁定"
 LOCKED_HINT = "按用户名锁定 300 秒；管理员可执行 `coglink-center admin unlock <user>` 立即解锁"
+USER_AGENT_SUMMARY_LENGTH = 200
 
 #: 用户不存在时用来「陪跑」的哈希：让两条路径都付出一次 argon2 校验的成本。
 _DUMMY_HASH: str | None = None
@@ -128,8 +130,15 @@ class LoginService:
             ip=ip,
             user_agent=user_agent,
             replace_session_id=old_session_id,
+            before_commit=lambda conn: self._record_success(
+                conn,
+                user,
+                username=username,
+                request_id=request_id,
+                ip=ip,
+                user_agent=user_agent,
+            ),
         )
-        await self._clear_lock(user.user_id, username)
         return LoginResult(
             user_id=user.user_id,
             username=user.username,
@@ -228,15 +237,43 @@ class LoginService:
 
         await self._writer.transaction(work)
 
-    async def _clear_lock(self, user_id: str, username: str) -> None:
-        def work(conn: sqlite3.Connection) -> None:
-            conn.execute("DELETE FROM admin_login_lock WHERE username = ?", (username,))
-            conn.execute(
-                "UPDATE admin_user SET last_login_at = ? WHERE user_id = ?",
-                (utc_now_rfc3339(), user_id),
-            )
-
-        await self._writer.transaction(work)
+    def _record_success(
+        self,
+        conn: sqlite3.Connection,
+        user: AdminUser,
+        *,
+        username: str,
+        request_id: str,
+        ip: str | None,
+        user_agent: str | None,
+    ) -> None:
+        """在 `SessionStore.issue` 的同一事务里清锁、更新登录时间并写成功审计。"""
+        conn.execute("DELETE FROM admin_login_lock WHERE username = ?", (username,))
+        conn.execute(
+            "UPDATE admin_user SET last_login_at = ? WHERE user_id = ?",
+            (utc_now_rfc3339(), user.user_id),
+        )
+        self._audit.insert(
+            conn,
+            actor_type="user",
+            actor_id=user.user_id,
+            action=ACTION_LOGIN_SUCCEEDED,
+            request_id=request_id,
+            ip=ip,
+            result="ok",
+            resource_type=RESOURCE_ADMIN_SESSION,
+            resource_id=None,
+            detail={
+                "reason": "login_succeeded",
+                "target": username,
+                "source_ip": ip,
+                "request_id": request_id,
+                "role": user.role,
+                "user_agent": (
+                    None if user_agent is None else user_agent[:USER_AGENT_SUMMARY_LENGTH]
+                ),
+            },
+        )
 
     async def logout(
         self,

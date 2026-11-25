@@ -26,7 +26,7 @@ from coglink.common.credentials import hash_secret
 from coglink.common.db import SingleWriter
 from coglink.common.errors import CogLinkError
 from coglink.common.ids import new_ulid
-from coglink.common.time import to_rfc3339, utc_now
+from coglink.common.time import parse_rfc3339, to_rfc3339, utc_now
 from coglink.protocol.errors import ErrorCode
 
 __all__ = ["AdminTokenService", "TOKEN_BYTES", "TOKEN_PREFIX_LENGTH"]
@@ -129,11 +129,14 @@ class AdminTokenService:
         request_id: str,
         ip: str | None,
     ) -> dict[str, object]:
-        revoked_at = to_rfc3339(utc_now())
+        now = utc_now()
+        now_text = to_rfc3339(now)
+        revoked_at = now_text
 
         def work(conn: sqlite3.Connection) -> None:
             found = conn.execute(
-                "SELECT 1 FROM admin_token WHERE token_id = ?", (token_id,)
+                "SELECT role, enabled, expires_at FROM admin_token WHERE token_id = ?",
+                (token_id,),
             ).fetchone()
             if found is None:
                 raise CogLinkError(
@@ -142,6 +145,26 @@ class AdminTokenService:
                     hint="token_id 取自 GET /api/v1/admin/tokens 的列表",
                     details={"token_id": token_id},
                 )
+            expires_at = found["expires_at"]
+            still_valid = expires_at is None or parse_rfc3339(str(expires_at)) > now
+            if str(found["role"]) == "admin" and int(found["enabled"]) == 1 and still_valid:
+                active_admins = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM admin_token WHERE role = 'admin' AND enabled = 1"
+                        " AND (expires_at IS NULL OR expires_at > ?)",
+                        (now_text,),
+                    ).fetchone()[0]
+                )
+                if active_admins <= 1:
+                    raise CogLinkError(
+                        ErrorCode.E_CONFLICT,
+                        "不能撤销最后一个可用的 admin 令牌",
+                        hint=(
+                            "先运行 `coglink-center create-admin-token --role admin`"
+                            " 签发新令牌，再撤销旧令牌"
+                        ),
+                        details={"token_id": token_id},
+                    )
             conn.execute(
                 "UPDATE admin_token SET enabled = 0, revoked_at = ? WHERE token_id = ?",
                 (revoked_at, token_id),

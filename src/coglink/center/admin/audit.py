@@ -42,6 +42,7 @@ __all__ = [
     "ACTION_KB_RELEASE",
     "ACTION_KB_REVIEW",
     "ACTION_LOGIN_FAILED",
+    "ACTION_LOGIN_SUCCEEDED",
     "ACTION_LOGOUT",
     "ACTION_PURGE",
     "ACTION_RESET",
@@ -74,6 +75,7 @@ ACTION_PURGE = "edge.device.purge"
 
 #: P4-01 的认证审计动作。登录失败是必写场景（`specs/R4-P4.md` 注 10）。
 ACTION_LOGIN_FAILED = "auth.login.failed"
+ACTION_LOGIN_SUCCEEDED = "auth.login.succeeded"
 ACTION_LOGOUT = "auth.logout"
 ACTION_TOKEN_CREATE = "admin.token.create"
 ACTION_TOKEN_REVOKE = "admin.token.revoke"

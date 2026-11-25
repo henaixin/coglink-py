@@ -10,8 +10,9 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 __all__ = [
     "AdminLoginRequest",
@@ -21,10 +22,13 @@ __all__ = [
     "DeviceResetResponse",
     "DeviceRestoreResponse",
     "DeviceState",
+    "DraftFileDeleteRequest",
+    "DraftFilePutRequest",
     "PurgeAffected",
     "PurgeRequest",
     "PurgeResponse",
     "RESET_NOTE",
+    "SubmissionReviewRequest",
 ]
 
 #: 原因字段的长度上限：审计要留得住一句话，又不能让 detail 撑爆审计表。
@@ -172,3 +176,40 @@ class AdminTokenCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     role: AdminRole = AdminRole.VIEWER
     ttl_days: int | None = Field(default=None, ge=1, le=3650)
+
+
+class DraftFilePutRequest(BaseModel):
+    """`PUT /admin/kb/draft/files/{path}` 的请求体。
+
+    `content` 与 `content_base64` 必须二选一；`expected_revision` 防止覆盖别人
+    已经写入的草稿版本。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    content: str | None = None
+    content_base64: str | None = None
+    expected_revision: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _exactly_one_content(self) -> DraftFilePutRequest:
+        if (self.content is None) == (self.content_base64 is None):
+            raise ValueError("content 与 content_base64 必须且只能给一个")
+        return self
+
+
+class DraftFileDeleteRequest(BaseModel):
+    """`DELETE /admin/kb/draft/files/{path}` 的 body（也可用同名 query 参数）。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    expected_revision: int = Field(ge=1)
+
+
+class SubmissionReviewRequest(BaseModel):
+    """`POST /admin/kb/submissions/{id}/review` 的请求体。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: Literal["accepted", "rejected"]
+    comment: str | None = Field(default=None, max_length=2000)

@@ -25,6 +25,7 @@ from typing import cast
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from coglink.center.admin.audit import (
     ACTION_KB_APPLY,
@@ -54,6 +55,7 @@ from coglink.center.forward.registry import ConnectionRegistry
 from coglink.center.http import (
     error_response,
     json_response,
+    params_error,
     read_json_object,
     request_id_of,
 )
@@ -70,6 +72,11 @@ from coglink.common.errors import CogLinkError
 from coglink.common.ids import new_ulid
 from coglink.common.time import utc_now_rfc3339
 from coglink.kb.version import version_key
+from coglink.protocol.admin import (
+    DraftFileDeleteRequest,
+    DraftFilePutRequest,
+    SubmissionReviewRequest,
+)
 from coglink.protocol.errors import ErrorCode
 from coglink.protocol.routes import (
     ADMIN_KB_DOCUMENT_DETAIL_PATH,
@@ -149,31 +156,11 @@ def _optional_int_query(value: int | None, *, field: str) -> int | None:
     return value
 
 
-def _content_from_body(body: Mapping[str, object]) -> bytes:
-    has_plain = "content" in body
-    has_base64 = "content_base64" in body
-    if has_plain == has_base64:
-        raise CogLinkError(
-            ErrorCode.E_INVALID_PARAMS,
-            "content 与 content_base64 必须且只能给一个",
-            details={"field": "content"},
-        )
-    if has_plain:
-        value = body["content"]
-        if not isinstance(value, str):
-            raise CogLinkError(
-                ErrorCode.E_INVALID_PARAMS,
-                "content 必须是字符串",
-                details={"field": "content"},
-            )
-        return value.encode("utf-8")
-    value = body["content_base64"]
-    if not isinstance(value, str):
-        raise CogLinkError(
-            ErrorCode.E_INVALID_PARAMS,
-            "content_base64 必须是字符串",
-            details={"field": "content_base64"},
-        )
+def _content_from_request(parsed: DraftFilePutRequest) -> bytes:
+    if parsed.content is not None:
+        return parsed.content.encode("utf-8")
+    value = parsed.content_base64
+    assert value is not None
     try:
         return base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -1179,15 +1166,18 @@ def build_admin_kb_router(
             )
             validate_relative_path(path)
             body = await read_json_object(request)
+            parsed = DraftFilePutRequest.model_validate(body)
             payload = await service.put_draft_file(
                 path,
-                content=_content_from_body(body),
-                expected_revision=_required_int(body, "expected_revision"),
+                content=_content_from_request(parsed),
+                expected_revision=parsed.expected_revision,
                 actor=actor,
                 request_id=request_id,
                 ip=client_ip(request),
             )
             return json_response(payload, status_code=200, request_id=request_id)
+        except ValidationError as exc:
+            return error_response(params_error(exc), request_id=request_id)
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)
 
@@ -1204,14 +1194,18 @@ def build_admin_kb_router(
             )
             validate_relative_path(path)
             body = await _optional_json(request)
+            raw_revision = body.get("expected_revision", expected_revision)
+            parsed = DraftFileDeleteRequest.model_validate({"expected_revision": raw_revision})
             payload = await service.delete_draft_file(
                 path,
-                expected_revision=_required_revision(body, expected_revision),
+                expected_revision=parsed.expected_revision,
                 actor=actor,
                 request_id=request_id,
                 ip=client_ip(request),
             )
             return json_response(payload, status_code=200, request_id=request_id)
+        except ValidationError as exc:
+            return error_response(params_error(exc), request_id=request_id)
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)
 
@@ -1250,15 +1244,18 @@ def build_admin_kb_router(
                 request, OPERATOR_ROLES, action=ACTION_KB_REVIEW, resource_id=id
             )
             body = await read_json_object(request)
+            parsed = SubmissionReviewRequest.model_validate(body)
             payload = await service.review(
                 id,
-                status=_required_text(body, "status"),
-                comment=_optional_text(body, "comment"),
+                status=parsed.status,
+                comment=parsed.comment,
                 actor=actor,
                 request_id=request_id,
                 ip=client_ip(request),
             )
             return json_response(payload, status_code=200, request_id=request_id)
+        except ValidationError as exc:
+            return error_response(params_error(exc), request_id=request_id)
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)
 

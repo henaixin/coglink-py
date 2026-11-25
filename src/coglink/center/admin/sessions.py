@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import secrets
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -137,6 +138,7 @@ class SessionStore:
         ip: str | None,
         user_agent: str | None,
         replace_session_id: str | None = None,
+        before_commit: Callable[[sqlite3.Connection], None] | None = None,
     ) -> IssuedSession:
         """签发新会话；`replace_session_id` 非空时在同一事务里删掉旧会话（登录轮换）。"""
         session_id = new_session_id()
@@ -167,6 +169,8 @@ class SessionStore:
                     user_agent,
                 ),
             )
+            if before_commit is not None:
+                before_commit(conn)
 
         await self._writer.transaction(work)
         return IssuedSession(session_id=session_id, csrf_token=csrf_token, expires_at=expires_at)

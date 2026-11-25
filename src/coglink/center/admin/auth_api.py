@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
@@ -56,6 +58,43 @@ def _client_ip(request: Request) -> str | None:
 
 def _user_agent(request: Request) -> str | None:
     return request.headers.get("user-agent")
+
+
+def _origin_tuple(value: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urlsplit(value)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if scheme not in {"http", "https"} or not host:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host.lower(), port
+
+
+def _request_origin(request: Request, *, trust_proxy: bool) -> tuple[str, str, int] | None:
+    scheme = request.url.scheme
+    host = request.headers.get("host", request.url.netloc)
+    if trust_proxy:
+        scheme = request.headers.get("x-forwarded-proto", scheme).split(",")[0].strip() or scheme
+        host = request.headers.get("x-forwarded-host", host).split(",")[0].strip() or host
+    return _origin_tuple(f"{scheme}://{host}")
+
+
+def _same_origin_login(request: Request, *, trust_proxy: bool) -> bool:
+    """浏览器登录必须同源；没有 Origin/Referer 的非浏览器客户端继续允许。"""
+    expected = _request_origin(request, trust_proxy=trust_proxy)
+    if expected is None:
+        return False
+    candidate = request.headers.get("origin")
+    if candidate is None:
+        candidate = request.headers.get("referer")
+    if candidate is None:
+        return True
+    return _origin_tuple(candidate) == expected
 
 
 def _request_is_https(request: Request, *, trust_proxy: bool) -> bool:
@@ -134,6 +173,12 @@ def build_auth_router(
     async def login(request: Request) -> JSONResponse:
         request_id = request_id_of(request)
         try:
+            if not _same_origin_login(request, trust_proxy=trust_proxy):
+                raise CogLinkError(
+                    ErrorCode.E_AUTH_FORBIDDEN,
+                    "登录来源校验失败",
+                    hint="请从 center 的同源登录页提交；非浏览器客户端不要发送 Origin/Referer",
+                )
             body = await read_json_object(request)
             parsed = AdminLoginRequest.model_validate(body)
             old_session_id = request.cookies.get(COOKIE_NAME)

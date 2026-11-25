@@ -96,7 +96,7 @@ PAGE_KB_NODE_DETAIL_PATH = "/admin/kb/nodes/{node_id}"
 #: 页面上的写操作入口。它们是**页面路由**，不是 API；数据仍转交 `/api/v1/admin/*`。
 PAGE_KB_REVIEW_ACTION_PATH = "/admin/kb/submissions/{submission_id}/review"
 PAGE_DRAFT_FILE_SAVE_PATH = "/admin/kb/draft/files/{path:path}"
-PAGE_DRAFT_FILE_DELETE_PATH = "/admin/kb/draft/files/{path:path}/delete"
+PAGE_DRAFT_FILE_DELETE_PATH = "/admin/kb/draft/delete/{path:path}"
 PAGE_KB_PUBLISH_ACTION_PATH = "/admin/kb/releases"
 
 #: 转发给 Admin API 的凭据头。Host 不转发：进程内请求有自己的 base_url。
@@ -864,7 +864,7 @@ def _render_draft_file(payload: object, *, role: str, revision: object, csrf: st
     actions = ""
     if role == _ROLE_ADMIN:
         save_action = f"{PAGE_DRAFT_PATH}/files/{_quote_path(path)}"
-        delete_action = f"{save_action}/delete"
+        delete_action = f"{PAGE_DRAFT_PATH}/delete/{_quote_path(path)}"
         actions = (
             "<h2>编辑</h2>"
             f'<form method="post" action="{_e(save_action)}">'
@@ -1903,7 +1903,7 @@ def build_pages_router() -> APIRouter:
             back_label="返回草稿",
         )
 
-    # 先注册 `/delete`：路径里的 `{path:path}` 会吞掉后续段，顺序反了会把删除当成保存。
+    # 删除使用独立前缀，避免 `files/{path:path}` 把名为 `delete` 的文件当成删除动作。
     @router.post(PAGE_DRAFT_FILE_DELETE_PATH)
     async def draft_delete_action(path: str, request: Request) -> Response:
         form = await _form(request)

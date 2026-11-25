@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import sqlite3
+import sys
 from pathlib import Path
 
+import pytest
 import yaml
 from starlette.testclient import TestClient
 
@@ -108,6 +111,59 @@ def test_me_returns_current_user_and_csrf_state(https_center: TestClient) -> Non
     assert body["username"] == ADMIN_USERNAME
     assert body["role"] == "admin"
     assert body["csrf_required"] is True
+
+
+def test_login_success_is_audited(https_center: TestClient, admin_headers: dict[str, str]) -> None:
+    response = _login(https_center)
+    assert response.status_code == 200, response.text
+    user_id = response.json()["user"]["user_id"]
+
+    audit = https_center.get(
+        "/api/v1/admin/audit",
+        headers=admin_headers,
+        params={"action": "auth.login.succeeded"},
+    )
+    assert audit.status_code == 200, audit.text
+    entries = audit.json()["audits"]
+    assert len(entries) == 1, entries
+    entry = entries[0]
+    assert entry["actor_type"] == "user"
+    assert entry["actor_id"] == user_id
+    assert entry["result"] == "ok"
+    assert entry["source_ip"]
+    assert entry["detail"]["role"] == "admin"
+    assert "testclient" in entry["detail"]["user_agent"].lower()
+
+
+def test_login_origin_and_referer_must_be_same_origin(https_center: TestClient) -> None:
+    same_origin = https_center.post(
+        SESSION_PATH,
+        headers={"Origin": "https://coglink.test"},
+        json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD},
+    )
+    assert same_origin.status_code == 200, same_origin.text
+
+    cross_origin = https_center.post(
+        SESSION_PATH,
+        headers={"Origin": "https://evil.example"},
+        json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD},
+    )
+    assert cross_origin.status_code == 403, cross_origin.text
+    assert cross_origin.json()["error"]["code"] == "E_AUTH_FORBIDDEN"
+
+    cross_referer = https_center.post(
+        SESSION_PATH,
+        headers={"Referer": "https://evil.example/login"},
+        json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD},
+    )
+    assert cross_referer.status_code == 403, cross_referer.text
+
+    same_referer = https_center.post(
+        SESSION_PATH,
+        headers={"Referer": "https://coglink.test/admin/login"},
+        json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD},
+    )
+    assert same_referer.status_code == 200, same_referer.text
 
 
 def test_login_rotation_issues_new_session_and_invalidates_old(
@@ -352,6 +408,23 @@ def test_expired_token_is_401(
     assert response.status_code == 401
 
 
+def test_cannot_revoke_last_enabled_admin_token(
+    https_center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    listed = https_center.get(TOKENS_PATH, headers=admin_headers)
+    assert listed.status_code == 200, listed.text
+    admin_tokens = [item for item in listed.json()["tokens"] if item["role"] == "admin"]
+    assert len(admin_tokens) == 1
+
+    response = https_center.delete(
+        f"{TOKENS_PATH}/{admin_tokens[0]['token_id']}", headers=admin_headers
+    )
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert error["code"] == "E_CONFLICT"
+    assert "create-admin-token" in error["hint"]
+
+
 # ---------------------------------------------------------- 登录失败与锁定
 
 
@@ -402,3 +475,40 @@ def test_sec_010_five_failures_lock_user_and_cli_unlocks(
 
     after = _login(https_center)
     assert after.status_code == 200, after.text
+
+
+def test_admin_passwd_changes_hash_and_audits_login(
+    https_center: TestClient,
+    admin_db: Path,
+    tmp_path: Path,
+    center_config_model: CenterConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old = _login(https_center)
+    assert old.status_code == 200, old.text
+
+    config_path = _config_file(tmp_path, center_config_model)
+    new_password = "new-correct-horse-battery-staple"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{new_password}\n"))
+    assert (
+        cli_main(
+            [
+                "admin",
+                "passwd",
+                "--username",
+                ADMIN_USERNAME,
+                "--config",
+                str(config_path),
+            ]
+        )
+        == 0
+    )
+
+    rejected = _login(https_center, password=ADMIN_PASSWORD)
+    assert rejected.status_code == 401, rejected.text
+    accepted = _login(https_center, password=new_password)
+    assert accepted.status_code == 200, accepted.text
+    changed = _count(
+        admin_db, "SELECT COUNT(*) FROM admin_audit WHERE action = 'admin.user.passwd'"
+    )
+    assert changed == 1
