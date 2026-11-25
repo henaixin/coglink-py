@@ -2,8 +2,9 @@
 
 与 WS 注册共用同一个值，但 HTTP 没有 `entity_id` 帧字段：带节点范围的端点
 （submissions/applied）用请求里的 `node_id` 定位 `principal(role='client')` 后再做
-argon2id 恒定时校验；不带范围的轻查询（current/manifest/bundle）遍历活跃 client
-身份逐个校验。
+argon2id 恒定时校验；不带范围的轻查询（current/manifest/bundle）只校验一个活跃
+client 身份。控制端只有一个 `client_token`，因此这里不能在未认证请求上按客户端
+数量放大 argon2id 成本。
 
 **只校验、不签发**。`edge_token`/admin token 打这些端点一律 401：入口绑定在
 `04` §一 是硬约束，不是「查到了 principal 就放行」。
@@ -68,18 +69,13 @@ class ClientTokenAuthenticator:
                 raise _unauthorized()
             return ClientIdentity(node_id=str(row["entity_id"]))
 
-        rows = await self._writer.fetch_all(
+        row = await self._writer.fetch_one(
             "SELECT entity_id, secret_hash FROM principal"
-            " WHERE role = 'client' AND enabled = 1 ORDER BY entity_id"
+            " WHERE role = 'client' AND enabled = 1 ORDER BY entity_id LIMIT 1"
         )
-        matches = [
-            str(row["entity_id"]) for row in rows if verify_secret(str(row["secret_hash"]), token)
-        ]
-        if not matches:
+        if row is None or not verify_secret(str(row["secret_hash"]), token):
             raise _unauthorized()
-        # 同一个 token 理论上只对应一个控制端；夹具里 second_client 与默认控制端共用口令，
-        # 此时取字典序最小的一个。带节点范围的端点不会走到这里，因此不会把别人的数据交出去。
-        return ClientIdentity(node_id=matches[0])
+        return ClientIdentity(node_id=str(row["entity_id"]))
 
 
 def _unauthorized() -> CogLinkError:

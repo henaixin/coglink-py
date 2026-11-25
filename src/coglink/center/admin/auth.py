@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from dataclasses import dataclass, field
 
 from fastapi import Request
@@ -49,6 +50,9 @@ __all__ = [
 ]
 
 BEARER_SCHEME = "bearer"
+
+#: 同一令牌的 `last_used_at` 最多每 60 秒写一次；鉴权本身不受节流影响。
+LAST_USED_WRITE_INTERVAL_SECONDS = 60.0
 
 UNAUTHORIZED_MESSAGE = "管理员凭据无效"
 UNAUTHORIZED_HINT = (
@@ -110,6 +114,7 @@ class AdminAuthenticator:
     def __init__(self, writer: SingleWriter, *, signer: SessionSigner) -> None:
         self._writer = writer
         self._signer = signer
+        self._last_used_written: dict[str, float] = {}
 
     # ------------------------------------------------------------------ Bearer
 
@@ -136,6 +141,7 @@ class AdminAuthenticator:
         for row in rows:
             if verify_secret(str(row["token_hash"]), token):
                 matched = row
+                break
         if matched is None:
             raise _unauthorized()
 
@@ -148,10 +154,14 @@ class AdminAuthenticator:
         if expires_at is not None and parse_rfc3339(str(expires_at)) <= utc_now():
             raise _unauthorized()
 
-        await self._writer.execute(
-            "UPDATE admin_token SET last_used_at = ? WHERE token_id = ?",
-            (utc_now_rfc3339(), token_id),
-        )
+        now = time.monotonic()
+        last_written = self._last_used_written.get(token_id)
+        if last_written is None or now - last_written >= LAST_USED_WRITE_INTERVAL_SECONDS:
+            await self._writer.execute(
+                "UPDATE admin_token SET last_used_at = ? WHERE token_id = ?",
+                (utc_now_rfc3339(), token_id),
+            )
+            self._last_used_written[token_id] = now
         return AdminPrincipal(token_id=token_id, role=role, actor_type="token")
 
     # ----------------------------------------------------------------- 会话

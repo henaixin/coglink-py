@@ -482,7 +482,13 @@ def _admin_command(argv: list[str]) -> int:
     unlock = sub.add_parser("unlock", help="清除登录失败锁定（按用户名）")
     unlock.add_argument("username")
     unlock.add_argument("--config", type=Path, default=argparse.SUPPRESS)
+    passwd = sub.add_parser("passwd", help="修改管理员口令（从 stdin 读取，不接收命令行明文）")
+    passwd.add_argument("--username", required=True)
+    passwd.add_argument("--config", type=Path, default=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+
+    if args.command == "passwd":
+        return _admin_passwd(args.username, args.config)
 
     config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
     if config is None:
@@ -499,6 +505,68 @@ def _admin_command(argv: list[str]) -> int:
         print(f"已解锁：{args.username}")
     else:
         print(f"没有锁定记录：{args.username}")
+    return 0
+
+
+def _admin_passwd(username: str, config_path: Path | None) -> int:
+    config = _load_config(resolve_config_path(config_path, DEFAULT_CONFIG_PATH))
+    if config is None:
+        return 2
+
+    password = _read_password()
+    if password is None:
+        print("密码不能为空", file=sys.stderr)
+        return 1
+    try:
+        validate_admin_password(password)
+    except PasswordPolicyError as exc:
+        print(f"密码强度不足：{exc.message}", file=sys.stderr)
+        return 1
+
+    database = _admin_database(config)
+    conn = database.connect()
+    request_id = new_request_id()
+    try:
+        row = conn.execute(
+            "SELECT user_id FROM admin_user WHERE username = ?", (username,)
+        ).fetchone()
+        if row is None:
+            print(f"管理员不存在：{username}", file=sys.stderr)
+            return 1
+        user_id = str(row["user_id"])
+        with conn:
+            conn.execute(
+                "UPDATE admin_user SET password_hash = ? WHERE user_id = ?",
+                (hash_secret(password), user_id),
+            )
+            conn.execute(
+                "INSERT INTO admin_audit"
+                " (audit_id, actor_type, actor_id, action, resource_type, resource_id,"
+                " request_id, ip, result, error_code, detail_json, created_at)"
+                " VALUES (?, 'system', 'coglink-center', 'admin.user.passwd', 'admin_user',"
+                " ?, ?, NULL, 'ok', NULL, ?, ?)",
+                (
+                    new_ulid(),
+                    username,
+                    request_id,
+                    json.dumps(
+                        {
+                            "reason": "password_change",
+                            "target": username,
+                            "source_ip": None,
+                            "request_id": request_id,
+                            "user_id": user_id,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ),
+                    utc_now_rfc3339(),
+                ),
+            )
+    finally:
+        conn.close()
+
+    print(f"口令已更新：{username}")
     return 0
 
 
@@ -611,9 +679,7 @@ def _create_admin_token(argv: list[str]) -> int:
         choices=("viewer", "operator", "admin"),
         help="令牌角色（默认 admin）",
     )
-    parser.add_argument(
-        "--expires-days", type=int, default=90, help="有效期天数（默认 90）"
-    )
+    parser.add_argument("--expires-days", type=int, default=90, help="有效期天数（默认 90）")
     parser.add_argument("--json", action="store_true", help="只输出 JSON")
     args = parser.parse_args(argv)
 

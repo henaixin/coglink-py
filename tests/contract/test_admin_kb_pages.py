@@ -32,6 +32,7 @@ PAGE_SUBMISSIONS = "/admin/kb/submissions"
 PAGE_SUBMISSION_DETAIL = "/admin/kb/submissions/{submission_id}"
 PAGE_DRAFT = "/admin/kb/draft"
 PAGE_DRAFT_FILE = "/admin/kb/draft/files/{path:path}"
+PAGE_DRAFT_DELETE = "/admin/kb/draft/delete/{path:path}"
 PAGE_NODES = "/admin/kb/nodes"
 PAGE_NODE_DETAIL = "/admin/kb/nodes/{node_id}"
 
@@ -52,6 +53,10 @@ def _url_path(path: str) -> str:
 
 def _page_draft_file(path: str) -> str:
     return PAGE_DRAFT_FILE.replace("{path:path}", _url_path(path))
+
+
+def _page_draft_delete(path: str) -> str:
+    return PAGE_DRAFT_DELETE.replace("{path:path}", _url_path(path))
 
 
 def _seed_user(admin_db: Path, *, username: str, role: str, password: str) -> None:
@@ -312,7 +317,7 @@ def test_draft_page_visibility_and_editing(
     assert draft.json()["revision"] == 3
 
     removed = https_center.post(
-        _page_draft_file(file_path) + "/delete",
+        _page_draft_delete(file_path),
         data={"expected_revision": "3", "csrf_token": csrf},
         follow_redirects=False,
     )
@@ -320,6 +325,34 @@ def test_draft_page_visibility_and_editing(
 
     draft_after = https_center.get(f"{KB}/draft", headers=admin_headers)
     assert file_path not in [item["path"] for item in draft_after.json()["files"]]
+
+
+def test_draft_file_named_delete_can_be_saved_and_deleted(
+    https_center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(https_center, admin_headers)
+    csrf = _login(https_center, username=ADMIN_USERNAME, password=ADMIN_PASSWORD)
+    saved = https_center.post(
+        _page_draft_file("delete"),
+        data={
+            "content": "# a file literally named delete\n",
+            "expected_revision": "1",
+            "csrf_token": csrf,
+        },
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303, saved.text
+
+    page = https_center.get(_page_draft_file("delete"), headers=admin_headers)
+    assert page.status_code == 200, page.text
+    assert _LABEL_SAVE in page.text
+
+    removed = https_center.post(
+        _page_draft_delete("delete"),
+        data={"expected_revision": "2", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert removed.status_code == 303, removed.text
 
 
 def test_viewer_cannot_write_draft_from_page(

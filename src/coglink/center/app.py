@@ -52,6 +52,16 @@ from coglink.common.config import CenterConfig
 from coglink.common.log import bind_context
 from coglink.common.secret_key import load_secret_key
 
+_ADMIN_PATH_PREFIXES = ("/admin", "/api/v1/admin")
+_ADMIN_CSP = (
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none';"
+    " object-src 'none'; base-uri 'self'; form-action 'self'"
+)
+
+
+def _is_admin_surface(path: str) -> bool:
+    return any(path == prefix or path.startswith(f"{prefix}/") for prefix in _ADMIN_PATH_PREFIXES)
+
 
 def _quota_policy(config: CenterConfig) -> QuotaPolicy:
     """`11` §2.2 的 `edge.*` 五个键原样投影——不在实现里另立默认值。"""
@@ -111,8 +121,9 @@ def create_app(config: CenterConfig) -> FastAPI:
     )
     # R20：登记令牌批次（`04` §7.3/§7.5 的冻结路由，本轮补齐实现）。
     enroll_tokens = EnrollTokenService(runtime.forward_writer, audit=audit)
+    admin_authenticator = AdminAuthenticator(runtime.admin_writer, signer=signer)
     admin_gate = AdminGate(
-        authenticator=AdminAuthenticator(runtime.admin_writer, signer=signer),
+        authenticator=admin_authenticator,
         sessions=sessions,
         audit=audit,
     )
@@ -185,6 +196,23 @@ def create_app(config: CenterConfig) -> FastAPI:
     # P4-02/SEC-009：请求体上限。最后挂载 → 最外层，先于 CSRF 读表单之前挡住超大请求。
     install_body_limit_middleware(app, max_bytes=config.server.max_body_mb * 1024 * 1024)
 
+    @app.middleware("http")
+    async def _admin_security_headers(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """管理面统一安全头：拒绝被 iframe 套页，并禁止共享缓存保存敏感响应。
+
+        最后注册 → 最外层；CSRF/请求体上限提前返回的拒绝响应也必须带同一组头。
+        """
+        response = await call_next(request)
+        if _is_admin_surface(request.url.path):
+            response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Content-Security-Policy"] = _ADMIN_CSP
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     @app.exception_handler(RequestValidationError)
     async def _validation_failure(request: Request, exc: RequestValidationError) -> JSONResponse:
         """参数解析失败统一走 `{"error": {...}}` + 400（`03` §1、`09` §3.1 冻结）。
@@ -210,7 +238,7 @@ def create_app(config: CenterConfig) -> FastAPI:
     app.include_router(
         build_auth_router(
             gate=admin_gate,
-            authenticator=AdminAuthenticator(runtime.admin_writer, signer=signer),
+            authenticator=admin_authenticator,
             sessions=sessions,
             login_service=login_service,
             tokens=token_service,
