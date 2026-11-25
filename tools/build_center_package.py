@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -38,6 +39,7 @@ import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlsplit
 
 ROOT: Final = Path(__file__).resolve().parents[1]
 CENTER_DIR: Final = ROOT / "ops" / "docker" / "center"
@@ -80,6 +82,15 @@ FORBIDDEN_TEXT: Final[tuple[bytes, ...]] = (
 )
 TEXT_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".crt", ".json", ".md", ".sh", ".txt", ".yaml", ".yml"}
+)
+PEM_CERT_PATTERN: Final = re.compile(
+    r"-----BEGIN CERTIFICATE-----\s*.+?\s*-----END CERTIFICATE-----",
+    re.DOTALL,
+)
+PRIVATE_KEY_MARKERS: Final[tuple[str, ...]] = (
+    "-----BEGIN PRIVATE KEY-----",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "-----BEGIN EC PRIVATE KEY-----",
 )
 SCRIPT_FILES: Final[tuple[str, ...]] = (
     "install.sh",
@@ -133,6 +144,69 @@ def _validate_version(version: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version) or ".." in version:
         raise PackageError(f"版本号不合法：{version!r}")
     return version
+
+
+def _validate_public_url(public_url: str) -> str:
+    value = public_url.strip()
+    if not value.startswith("https://"):
+        raise PackageError(f"public_url 必须是 https://host[:port]：{public_url!r}")
+    authority = value.removeprefix("https://")
+    if (
+        not authority
+        or any(char in authority for char in "/?#@\\")
+        or any(char.isspace() for char in value)
+        or authority.endswith(":")
+    ):
+        raise PackageError(f"public_url 只允许 https://host[:port]：{public_url!r}")
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise PackageError(f"public_url 端口不合法：{public_url!r}") from exc
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc != authority
+        or parsed.hostname is None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise PackageError(f"public_url 只允许 https://host[:port]：{public_url!r}")
+    if port is not None and not 1 <= port <= 65535:
+        raise PackageError(f"public_url 端口越界：{public_url!r}")
+    return value
+
+
+def _validate_pem_certificate(path: Path) -> None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PackageError(f"无法读取 CA 证书：{path}") from exc
+    if any(marker in text for marker in PRIVATE_KEY_MARKERS):
+        raise PackageError(f"CA 证书不得包含私钥：{path}")
+    blocks = PEM_CERT_PATTERN.findall(text)
+    if not blocks:
+        raise PackageError(f"CA 证书不是 PEM 格式：{path}")
+    for block in blocks:
+        try:
+            der = ssl.PEM_cert_to_DER_cert(block)
+        except (ValueError, UnicodeEncodeError) as exc:
+            raise PackageError(f"CA 证书不是有效的 PEM：{path}") from exc
+        if not der:
+            raise PackageError(f"CA 证书为空：{path}")
+
+
+def _render_public_url(example: str, public_url: str) -> str:
+    pattern = re.compile(r"(?m)^(?P<prefix>[ \t]*public_url:[ \t]*).*$")
+    matches = list(pattern.finditer(example))
+    if len(matches) != 1:
+        raise PackageError(
+            "center.yaml.example 必须且只能有一个 server.public_url 行"
+            f"（实际 {len(matches)} 个）"
+        )
+    return pattern.sub(
+        lambda match: f'{match.group("prefix")}"{public_url}"', example, count=1
+    )
 
 
 def _resolve_source(path: Path, label: str) -> Path:
@@ -337,17 +411,25 @@ def build_center_package(
     out: Path,
     image_tar: Path | None = None,
     skip_build: bool = False,
+    ca_file: Path | None = None,
+    public_url: str | None = None,
     root: Path = ROOT,
 ) -> Path:
     """Build one v2 center package and return the zip path."""
     if arch not in COMPOSE_BY_ARCH:
         raise PackageError(f"不支持的架构：{arch!r}（只允许 amd64 / arm64）")
     version = _validate_version(version)
+    if public_url is not None:
+        public_url = _validate_public_url(public_url)
     platform = PLATFORM_BY_ARCH[arch]
     stem = f"CogLink-Center-{version}-linux-{arch}"
     image_name = f"coglink-center-{version}-linux-{arch}.tar"
     center_dir = root / "ops" / "docker" / "center"
-    ca_source = root / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
+    if ca_file is None:
+        ca_source = root / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
+    else:
+        ca_source = _resolve_source(ca_file.expanduser(), "CA 证书")
+        _validate_pem_certificate(ca_source)
 
     compose_source = _resolve_source(center_dir / COMPOSE_BY_ARCH[arch], "compose 模板")
     install_source = _resolve_source(center_dir / "install.sh", "install.sh")
@@ -357,7 +439,8 @@ def build_center_package(
         center_dir / "gen-center-info.sh", "gen-center-info.sh"
     )
     example_source = _resolve_source(center_dir / "center.yaml.example", "center.yaml.example")
-    _resolve_source(ca_source, "center CA")
+    if ca_file is None:
+        ca_source = _resolve_source(ca_source, "center CA")
 
     if image_tar is not None:
         image_source = _resolve_source(image_tar.expanduser(), "镜像 tar")
@@ -402,7 +485,14 @@ def build_center_package(
         )
         shutil.copy2(gen_secrets_source, package / "gen-secrets.sh")
         shutil.copy2(gen_center_info_source, package / "gen-center-info.sh")
-        shutil.copy2(example_source, package / "center.yaml.example")
+        if public_url is None:
+            shutil.copy2(example_source, package / "center.yaml.example")
+        else:
+            example_text = example_source.read_text(encoding="utf-8")
+            (package / "center.yaml.example").write_text(
+                _render_public_url(example_text, public_url),
+                encoding="utf-8",
+            )
         shutil.copy2(ca_source, certs / "coglink-center-ca.crt")
 
         for name in SCRIPT_FILES:
@@ -431,6 +521,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", required=True)
     parser.add_argument("--image-tar", type=Path, default=None, help="已有镜像 tar；不跑 docker")
     parser.add_argument(
+        "--ca-file",
+        type=Path,
+        default=None,
+        help="替换包内 center CA 的 PEM 证书；默认使用 ops/packaging/certs/coglink-center-ca.crt",
+    )
+    parser.add_argument(
+        "--public-url",
+        default=None,
+        help="写入 center.yaml.example 的 server.public_url（https://host[:port]）",
+    )
+    parser.add_argument(
         "--skip-build",
         action="store_true",
         help="不构建镜像；必须同时给出 --image-tar",
@@ -451,6 +552,8 @@ def main(argv: list[str] | None = None) -> int:
             out=out,
             image_tar=args.image_tar,
             skip_build=args.skip_build,
+            ca_file=args.ca_file,
+            public_url=args.public_url,
         )
     except PackageError as exc:
         print(f"xx {exc}", file=sys.stderr)

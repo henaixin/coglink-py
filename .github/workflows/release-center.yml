@@ -1,0 +1,200 @@
+name: Release center
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Center package version (for example 1.4.0)"
+        required: true
+        type: string
+      arch:
+        description: "Center image architecture"
+        required: true
+        default: amd64
+        type: choice
+        options:
+          - amd64
+          - arm64
+      public_url:
+        description: "Public center URL: https://host[:port], with no path/query/fragment"
+        required: true
+        type: string
+      ca_cert_b64:
+        description: "Optional base64-encoded PEM center CA; defaults to the repository CA"
+        required: false
+        type: string
+      release_tag:
+        description: "Optional release tag; defaults to v<version>"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-center:
+    name: Build center ${{ inputs.version }} (${{ inputs.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU for arm64
+        if: ${{ inputs.arch == 'arm64' }}
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Sync dependencies
+        run: uv sync --frozen --all-extras
+
+      - name: Resolve release tag
+        id: release-tag
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_RELEASE_TAG" in
+            *$'\n'*|*$'\r'*)
+              echo "release_tag must not contain newlines" >&2
+              exit 1
+              ;;
+          esac
+          tag="${INPUT_RELEASE_TAG:-v${VERSION}}"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Decode optional CA certificate
+        if: ${{ inputs.ca_cert_b64 != '' }}
+        env:
+          CA_CERT_B64: ${{ inputs.ca_cert_b64 }}
+        run: |
+          set -euo pipefail
+          ca_file="$RUNNER_TEMP/coglink-center-ca.crt"
+          umask 077
+          printf '%s' "$CA_CERT_B64" | base64 --decode > "$ca_file"
+          chmod 600 "$ca_file"
+          test -s "$ca_file"
+          printf 'CA_FILE=%s\n' "$ca_file" >> "$GITHUB_ENV"
+
+      - name: Build center package
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ inputs.arch }}
+          PUBLIC_URL: ${{ inputs.public_url }}
+        run: |
+          set -euo pipefail
+          args=(
+            --arch "$ARCH"
+            --version "$VERSION"
+            --public-url "$PUBLIC_URL"
+            --out "dist/$VERSION"
+          )
+          if [[ -n "${CA_FILE:-}" ]]; then
+            args+=(--ca-file "$CA_FILE")
+          fi
+          uv run --frozen python tools/build_center_package.py "${args[@]}"
+
+      - name: Verify center package
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          zip="dist/$VERSION/CogLink-Center-${VERSION}-linux-${ARCH}.zip"
+          test -f "$zip"
+          uv run --frozen python - "$RUNNER_TEMP/center-release.yaml" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          arch = os.environ["ARCH"]
+          version = os.environ["VERSION"]
+          payload = {
+              "schema": "coglink.release/v2",
+              "version": version,
+              "api_version": "v1",
+              "components": {
+                  f"center-{arch}": {
+                      "component": "center",
+                      "platform": f"linux-{arch}",
+                      "artifact": f"CogLink-Center-<version>-linux-{arch}.zip",
+                      "center_bound": False,
+                  }
+              },
+          }
+          Path(sys.argv[1]).write_text(
+              yaml.safe_dump(payload, sort_keys=False),
+              encoding="utf-8",
+          )
+          PY
+          uv run --frozen python tools/verify_v2_packages.py \
+            --release "$RUNNER_TEMP/center-release.yaml" \
+            --packages "dist/$VERSION"
+
+      - name: Write build report and release checksums
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ inputs.arch }}
+          PUBLIC_URL: ${{ inputs.public_url }}
+          RELEASE_TAG_VALUE: ${{ steps.release-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          out="dist/$VERSION"
+          zip="$out/CogLink-Center-${VERSION}-linux-${ARCH}.zip"
+          zip_sha="$(sha256sum "$zip" | cut -d' ' -f1)"
+          if [[ -n "${CA_FILE:-}" ]]; then
+            ca_source="custom ca_cert_b64"
+          else
+            ca_source="repository default"
+          fi
+          cat > "$out/BUILD-REPORT.md" <<EOF
+          # CogLink Center Release Build Report
+
+          - version: \`$VERSION\`
+          - arch: \`$ARCH\`
+          - platform: \`linux-$ARCH\`
+          - public_url: \`$PUBLIC_URL\`
+          - release_tag: \`$RELEASE_TAG_VALUE\`
+          - commit: \`$GITHUB_SHA\`
+          - workflow_run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          - package: \`$(basename "$zip")\`
+          - package_sha256: \`$zip_sha\`
+          - ca_source: $ca_source
+
+          The CA certificate and all token material are intentionally omitted.
+          EOF
+          (
+            cd "$out"
+            sha256sum "$(basename "$zip")" BUILD-REPORT.md > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Publish private GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release-tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: CogLink Center ${{ inputs.version }} (${{ inputs.arch }})
+          body: |
+            CogLink center package for version `${{ inputs.version }}` (`${{ inputs.arch }}`).
+
+            This release lives in the private repository. Additional component packages are
+            delivered by the phase 2 workflow.
+          files: |
+            dist/${{ inputs.version }}/CogLink-Center-${{ inputs.version }}-linux-${{ inputs.arch }}.zip
+            dist/${{ inputs.version }}/SHA256SUMS
+            dist/${{ inputs.version }}/BUILD-REPORT.md
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false

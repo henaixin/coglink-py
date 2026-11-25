@@ -11,9 +11,15 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "9.9.9"
+PUBLIC_URL = "https://center.example.com:10443"
+CUSTOM_CA_PEM = """-----BEGIN CERTIFICATE-----
+MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAxDQYJKoZIhvcNAQEL
+-----END CERTIFICATE-----
+"""
 
 
 def _load_builder() -> ModuleType:
@@ -186,6 +192,139 @@ def test_sha256sums_cover_every_file_except_itself(
     assert "manifest.json" in listed
     assert "gen-secrets.sh" in listed
     assert "images" in {Path(path).parts[0] for path in listed}
+
+
+def test_custom_ca_and_public_url_are_packaged_and_hashed(
+    builder: ModuleType, tmp_path: Path, image_tar: Path
+) -> None:
+    ca_file = tmp_path / "custom-ca.crt"
+    ca_file.write_text(CUSTOM_CA_PEM, encoding="utf-8")
+
+    archive = builder.build_center_package(
+        arch="amd64",
+        version=VERSION,
+        out=tmp_path / "out",
+        image_tar=image_tar,
+        ca_file=ca_file,
+        public_url=PUBLIC_URL,
+    )
+    package = _extract(archive, tmp_path / "custom")
+
+    assert (package / "certs" / "coglink-center-ca.crt").read_text(
+        encoding="utf-8"
+    ) == CUSTOM_CA_PEM
+    assert not (package / "center.yaml").exists()
+    example = yaml.safe_load((package / "center.yaml.example").read_text(encoding="utf-8"))
+    assert example["server"]["public_url"] == PUBLIC_URL
+
+    manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+    listed = {entry["path"]: entry for entry in manifest["files"]}
+    ca_entry = listed["certs/coglink-center-ca.crt"]
+    assert ca_entry["sha256"] == hashlib.sha256(CUSTOM_CA_PEM.encode()).hexdigest()
+    assert f"{ca_entry['sha256']}  certs/coglink-center-ca.crt" in (
+        package / "SHA256SUMS"
+    ).read_text(encoding="utf-8")
+
+
+def test_default_ca_and_example_are_unchanged(
+    builder: ModuleType, tmp_path: Path, image_tar: Path
+) -> None:
+    archive = _build(builder, tmp_path, image_tar)
+    package = _extract(archive, tmp_path / "defaults")
+
+    assert (package / "certs" / "coglink-center-ca.crt").read_bytes() == (
+        ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
+    ).read_bytes()
+    assert (package / "center.yaml.example").read_bytes() == (
+        ROOT / "ops" / "docker" / "center" / "center.yaml.example"
+    ).read_bytes()
+
+
+@pytest.mark.parametrize(
+    "public_url",
+    [
+        "center.example.com:10443",
+        "http://center.example.com",
+        "https:///missing-host",
+        "https://center.example.com/",
+        "https://center.example.com/base",
+        "https://center.example.com?x=1",
+        "https://center.example.com#fragment",
+        "https://user@center.example.com",
+        "https://center.example.com:",
+        "https://center.example.com:not-a-port",
+        "https://center.example.com:70000",
+    ],
+)
+def test_invalid_public_url_fails(
+    builder: ModuleType, tmp_path: Path, image_tar: Path, public_url: str
+) -> None:
+    with pytest.raises(builder.PackageError, match="public_url"):
+        builder.build_center_package(
+            arch="amd64",
+            version=VERSION,
+            out=tmp_path / "out",
+            image_tar=image_tar,
+            public_url=public_url,
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "not a certificate\n",
+        "-----BEGIN CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+        "-----BEGIN PRIVATE KEY-----\n",
+    ],
+)
+def test_invalid_ca_file_fails(
+    builder: ModuleType, tmp_path: Path, image_tar: Path, payload: str
+) -> None:
+    ca_file = tmp_path / "bad-ca.crt"
+    ca_file.write_text(payload, encoding="utf-8")
+
+    with pytest.raises(builder.PackageError, match="CA"):
+        builder.build_center_package(
+            arch="amd64",
+            version=VERSION,
+            out=tmp_path / "out",
+            image_tar=image_tar,
+            ca_file=ca_file,
+        )
+
+
+def test_cli_accepts_ca_file_and_public_url(
+    builder: ModuleType, tmp_path: Path, image_tar: Path
+) -> None:
+    ca_file = tmp_path / "cli-ca.crt"
+    ca_file.write_text(CUSTOM_CA_PEM, encoding="utf-8")
+    out = tmp_path / "cli-out"
+
+    code = builder.main(
+        [
+            "--arch",
+            "amd64",
+            "--version",
+            VERSION,
+            "--image-tar",
+            str(image_tar),
+            "--ca-file",
+            str(ca_file),
+            "--public-url",
+            PUBLIC_URL,
+            "--out",
+            str(out),
+        ]
+    )
+
+    assert code == 0
+    package = _extract(out / f"CogLink-Center-{VERSION}-linux-amd64.zip", tmp_path / "cli")
+    assert (package / "certs" / "coglink-center-ca.crt").read_text(
+        encoding="utf-8"
+    ) == CUSTOM_CA_PEM
+    example = yaml.safe_load((package / "center.yaml.example").read_text(encoding="utf-8"))
+    assert example["server"]["public_url"] == PUBLIC_URL
 
 
 @pytest.mark.parametrize(
