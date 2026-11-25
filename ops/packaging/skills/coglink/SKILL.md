@@ -41,6 +41,11 @@ description: CogLink 控制端唯一可跨域编排的 Skill，强制「先查�
    用**同一 query** 重试一次；仍零命中才明确说“知识库无此内容”，由用户决定是否继续。
 3. **才允许远程 / 本地控制**：第 1、2 步完成后，才可 `ljb_devices` → `ljb_connect` →
    `ljb_call` → `ljb_disconnect`。操作 agent 所在机器也不能跳过查库。
+   - **CRIP 按需加载门禁**：首次执行 `crip_scan` / `crip_call` 前，先加载 crip 内容。
+     首选宿主 skill loader（`skill(name="crip")`），不可用再读 `../crip/SKILL.md`；
+     需要路径/字段时只补读 crip 的 `references/fields.md`，其余参考按需再取。
+     加载失败就停止 CRIP 动作并转交 `/crip`，不得猜测 CRIP 路径或字段。
+     触发条件与加载顺序见 [`references/crip-handoff.md`](references/crip-handoff.md)。
 4. **最后判断是否沉淀**：只有可复用、已验证的新知识才写 Markdown 并 `sync_submit`；
    不值得就用一句话说明原因。
 
@@ -70,6 +75,7 @@ description: CogLink 控制端唯一可跨域编排的 Skill，强制「先查�
 
 - 四步流程、工具分组、版本门禁与决策表：[`references/flow.md`](references/flow.md)
 - 分步故障速查与完整错误表：[`references/errors.md`](references/errors.md)
+- coglink 内调用 CRIP 前的按需加载与交接：[`references/crip-handoff.md`](references/crip-handoff.md)
 - 工具名、action 与跨域边界：[`_shared/tool-contract.md`](../_shared/tool-contract.md)
 - 共用方法论：[知识检索与沉淀](../_shared/knowledge-flow.md)、
   [远程排查](../_shared/remote-flow.md)、[版本同步](../_shared/sync-flow.md)
@@ -81,3 +87,4 @@ description: CogLink 控制端唯一可跨域编排的 Skill，强制「先查�
 3. 不允许未经判断就提交，也不允许静默丢弃未提交改动。
 4. 不允许写错 `ljb_call` 的 `args` / action 名，或把 `exec` 当跳板访问第三台主机。
 5. 不允许在 `E_TASK_UNKNOWN` 后自动重放任务，或把 `pending` 说成“已发布”。
+6. 不允许未加载 crip 就调用 `crip_scan` / `crip_call`，或把 CRIP 字段表复制进本 Skill。

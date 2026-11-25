@@ -40,6 +40,7 @@ EXPECTED_CLIENT_SKILL_FILES = frozenset(
         "ask/references/errors.md",
         "ask/references/tools.md",
         "coglink/SKILL.md",
+        "coglink/references/crip-handoff.md",
         "coglink/references/errors.md",
         "coglink/references/flow.md",
         "crip/SKILL.md",

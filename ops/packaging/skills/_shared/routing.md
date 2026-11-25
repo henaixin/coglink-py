@@ -12,10 +12,16 @@
    只涉及 CRIP 平台用 `crip`，只涉及同步用 `sync-data`。
 3. **跨域或未显式指定用 `coglink`**：请求同时牵涉 `kb_` + `ljb_` + `sync_`，或用户没有明确
    slash command 时，由 `coglink` 执行“先查库 → 对齐版本 → 才允许控制 → 判断沉淀”四步编排。
-4. **CRIP 平台写操作归 `crip`**：配摄像头、建任务、调阈值、配告警等平台业务写操作走 `crip`；
+   跨域任务里包含 CRIP 动作（`crip_scan` / `crip_call`）时，`coglink` 必须在首次 CRIP 动作前
+   **按需加载 crip**（`skill(name="crip")` 或 `../crip/SKILL.md`），并且不复制/内联 JSON 字段表；
+   加载失败就转交 `/crip`。
+4. **CRIP 平台写操作归 `crip`，跨域任务除外**：单一 CRIP 平台写操作走 `crip`；
+   若同一任务还牵涉 `kb_*`、`sync_*` 等跨域步骤，按第 3 条由 `coglink` 编排并按需加载 crip。
    通用设备连接、进程、端口、串口等操作走 `remote`。
 5. **纯知识归 `ask`，纯同步归 `sync-data`**：只问资料不执行、只拉取或提交不做检索时，不要用
    `coglink` 绕一圈。
+
+`/crip` 明确指向 `crip`；CRIP-only 请求即使没有 slash command，也由 `crip` 接管。
 
 显式命令若已经越界（例如 `/ask` 后面要求连设备执行），不能为了保留命令而跨前缀调用；
 按第 3 条升级到 `coglink`，并在回复里说明升级原因。
@@ -56,6 +62,7 @@
 | `coglink` | 没指定命令，检查知识库和客户平台 | `kb_search` | 无显式命令，默认 `coglink` |
 | `coglink` | `/ask 顺便连设备重启` | `kb_search` | 显式命令已越界，升级为跨域编排 |
 | `coglink` | 把知识库版本和远程设备都看一下 | `kb_search` | 知识库与远程设备跨域 |
+| `coglink` | 查库+CRIP+沉淀：先查知识库，再按需加载 crip 操作客户平台，最后判断是否入库 | `kb_search` | 跨 `kb_*` 与 CRIP；coglink 编排，crip 字段不复制 |
 
 ## 跨 Skill 升级表
 
@@ -73,4 +80,6 @@
   明确说“这一步需要 `/ask`、`/remote`、`/crip` 或 `/sync-data`”，不得顺手调用。
 - `crip` 与 `remote` 都使用 `ljb_*`，但职责不同：平台业务写操作归 `crip`，通用设备与宿主诊断
   归 `remote`；CRIP 需要宿主诊断时按升级表转 `remote`，不要用 `http_request` 绕过平台登录态。
+- 跨域任务里的 CRIP 动作由 `coglink` 按需加载 crip 后执行；不得把 crip 的字段表或端点明细
+  复制进 `coglink`。
 - 专用 Skill 即使只“借用一次”其它前缀，也视为越界；跨域只能整体交给 `coglink`。

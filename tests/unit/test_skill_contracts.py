@@ -53,6 +53,93 @@ def test_current_tree_passes() -> None:
     assert lint_skills.lint() == []
 
 
+def test_coglink_crip_handoff_is_required(tmp_path: Path) -> None:
+    root = _copy_skills(tmp_path)
+    (root / "coglink" / "references" / "crip-handoff.md").unlink()
+
+    errors = lint_skills.lint(root)
+
+    assert any("coglink crip handoff reference is missing" in error for error in errors)
+
+
+def test_coglink_skill_requires_on_demand_crip_loading(tmp_path: Path) -> None:
+    root = _copy_skills(tmp_path)
+    path = root / "coglink" / "SKILL.md"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("按需加载", "加载"),
+        encoding="utf-8",
+    )
+
+    errors = lint_skills.lint(root)
+
+    assert any("must mention on-demand CRIP loading" in error for error in errors)
+
+
+@pytest.mark.parametrize("action", sorted(lint_skills.CRIP_ACTIONS))
+def test_coglink_skill_requires_both_crip_actions(tmp_path: Path, action: str) -> None:
+    root = _copy_skills(tmp_path)
+    path = root / "coglink" / "SKILL.md"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(action, f"{action}_x"),
+        encoding="utf-8",
+    )
+
+    errors = lint_skills.lint(root)
+
+    assert any(f"'{action}' missing" in error for error in errors)
+
+
+@pytest.mark.parametrize("marker", ["/usm/camera/list", "/vam/stream/job/list"])
+def test_crip_handoff_rejects_copied_endpoint_tables(
+    tmp_path: Path, marker: str
+) -> None:
+    root = _copy_skills(tmp_path)
+    _append(
+        root / "coglink" / "references" / "crip-handoff.md",
+        f"\n| 表格 | `GET {marker}` |\n",
+    )
+
+    errors = lint_skills.lint(root)
+
+    assert any("must not copy platform field tables" in error for error in errors)
+
+
+def test_crip_handoff_requires_skill_and_fields(tmp_path: Path) -> None:
+    root = _copy_skills(tmp_path)
+    path = root / "coglink" / "references" / "crip-handoff.md"
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        .replace("../", "")
+        .replace("fields.md", "field-doc.md"),
+        encoding="utf-8",
+    )
+
+    errors = lint_skills.lint(root)
+
+    assert any("must reference ../crip/SKILL.md" in error for error in errors)
+    assert any("must reference fields.md" in error for error in errors)
+
+
+def test_routing_requires_coglink_crip_on_demand(tmp_path: Path) -> None:
+    root = _copy_skills(tmp_path)
+    path = root / "_shared" / "routing.md"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("按需加载", "加载"),
+        encoding="utf-8",
+    )
+
+    errors = lint_skills.lint(root)
+
+    assert any("on-demand CRIP loading for coglink + CRIP" in error for error in errors)
+
+
+def test_routing_covers_coglink_crip_persist_scenario() -> None:
+    text = ROUTING.read_text(encoding="utf-8")
+
+    assert "查库+CRIP+沉淀" in text
+    assert "按需加载" in text
+
+
 def test_routing_guide_covers_all_skills_and_scenarios() -> None:
     assert ROUTING.is_file()
     rows = _scenario_rows(ROUTING.read_text(encoding="utf-8"))
