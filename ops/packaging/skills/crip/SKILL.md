@@ -4,12 +4,18 @@ description: /crip CRIP 平台操作：登录客户平台、摸清全站路由�
 ---
 
 # crip
-
 客户平台的巡检与变更：先确认设备与连通性，再决定扫全站还是查单个接口。
 产出结论而不是脚本；**路径与字段只认 `references/fields.md`**。
+参考文件索引见 [`references/index.md`](references/index.md)。
+
+## 何时使用 / 何时不用
+
+- 用：用户输入 `/crip`，要登录客户平台、扫接口、配摄像头/任务/告警或调阈值。
+- 用：引擎不生效，需要按平台回读 + 引擎指标做二次验证。
+- 不用：只查资料用 `/ask`；只做通用远程/串口用 `/remote`；提交经验用 `/sync-data`。
+- 不用：绕过登录态用 `curl` / `http_request` 直打平台业务接口。
 
 ## 三条铁律（违反任何一条，结论作废）
-
 1. **通道分层**：`crip_call` / `crip_scan` 只负责**带登录态的平台业务接口**；
    宿主机 / 容器 / 端口 / 临时接收端诊断走 `exec` / `ssh_exec` / `tcp_probe`。
    禁止的是"用 `curl` / `http_request` 绕过登录态直打平台业务接口"，
@@ -24,7 +30,6 @@ description: /crip CRIP 平台操作：登录客户平台、摸清全站路由�
    不把路径和字段复制到别的文件，也不从记忆里拼 body。
 
 ## 工具边界：两条通道，不许混用
-
 | 通道 | 动作 | 用途 | 禁忌 |
 |---|---|---|---|
 | **平台通道** | `ljb_call` → `crip_call` / `crip_scan` | 一切**带登录态的平台业务 HTTP** | 不许用 `http_request` / `curl` 直打平台 8081 业务接口，绕过去没有会话 |
@@ -36,7 +41,6 @@ description: /crip CRIP 平台操作：登录客户平台、摸清全站路由�
 > 工具名、action 与跨域边界的唯一权威清单：[`_shared/tool-contract.md`](../_shared/tool-contract.md)。
 
 ## 三种操作档位
-
 | 档 | 什么算 | 本版本现实 |
 |---|---|---|
 | **R0** | `GET`，以及**只读 POST 查询**（`/search`、`/list`、`/query`、`/check`、`/test` 结尾） | 只读 POST 仍可能要求 `confirmed=true`，照带即可，别当参数错误 |
@@ -47,20 +51,10 @@ description: /crip CRIP 平台操作：登录客户平台、摸清全站路由�
 改错只能删（R2）后重加。新增前务必先 `GET /usm/camera/list` 确认不存在。
 
 `POST` / `PUT` / `PATCH` / `DELETE` 必须显式 `target=edge` 或 `target=client`，缺 `target` 返回 `E_INVALID_PARAMS`。
-
-## 被拒时的判读（全复用 `E_INVALID_PARAMS`，看 message）
-
-| message 含 | 含义 | 怎么办 |
-|---|---|---|
-| 「R1 需要确认」 | 缺 `confirmed=true` | 加上重试 |
-| 「R2 需要确认」 | 缺 `confirm_token` | 先取 plan |
-| 「确认无效」 | token 与参数不符 / 签名不符 | 重新取 plan |
-| 「确认已过期」 | 超过 5 分钟 | 重新取 plan |
-| 「确认已使用」 | 同一 token 用了第二次 | 重新取 plan |
-| 「未验证字段」 | 缺 `acknowledge_unverified` | 先说明，再带上重试 |
+确认类拒绝都复用 `E_INVALID_PARAMS`，完整对照见
+[`references/troubleshooting.md`](references/troubleshooting.md#确认与拒绝)。
 
 ## 读操作
-
 - `--op login`：换取登录态（默认不回传 token）
 - `--op call --method GET`：转发一次业务 GET
 - `crip_scan`：扫全站路由与接口清单（慢，10–20 秒），未登录直接 `E_AUTH_UNAUTHORIZED`

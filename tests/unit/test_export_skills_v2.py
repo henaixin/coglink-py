@@ -29,6 +29,41 @@ MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAwDQYJKoZIhvcNAQEL
 """
 CLIENT_SKILL_SOURCE = ROOT / "ops" / "packaging" / "skills"
 ADMIN_SKILL_SOURCE = ROOT / "ops" / "packaging" / "admin-skill"
+EXPECTED_CLIENT_SKILL_FILES = frozenset(
+    {
+        "_shared/knowledge-flow.md",
+        "_shared/remote-flow.md",
+        "_shared/sync-flow.md",
+        "_shared/tool-contract.md",
+        "ask/SKILL.md",
+        "ask/references/errors.md",
+        "ask/references/tools.md",
+        "coglink/SKILL.md",
+        "coglink/references/errors.md",
+        "coglink/references/flow.md",
+        "crip/SKILL.md",
+        "crip/flows/README.md",
+        "crip/flows/_template.json",
+        "crip/flows/camera-add.json",
+        "crip/flows/camera-job-configure.json",
+        "crip/flows/job-enable.json",
+        "crip/flows/threshold-adjust.json",
+        "crip/references/endpoints.md",
+        "crip/references/fields.md",
+        "crip/references/flows.md",
+        "crip/references/index.md",
+        "crip/references/playbooks.md",
+        "crip/references/scenarios.md",
+        "crip/references/troubleshooting.md",
+        "remote/SKILL.md",
+        "remote/references/actions.md",
+        "remote/references/errors.md",
+        "remote/references/serial.md",
+        "sync-data/SKILL.md",
+        "sync-data/references/errors.md",
+        "sync-data/references/tools.md",
+    }
+)
 
 
 def _load_exporter() -> ModuleType:
@@ -144,8 +179,9 @@ def test_client_skill_exact_zip_tree(
 
     prefix = f"{client.stem}/"
     expected = {f"{prefix}manifest.json", f"{prefix}SHA256SUMS"}
+    assert _source_files(CLIENT_SKILL_SOURCE) == EXPECTED_CLIENT_SKILL_FILES
     expected.update(
-        f"{prefix}skills/{relative}" for relative in _source_files(CLIENT_SKILL_SOURCE)
+        f"{prefix}skills/{relative}" for relative in EXPECTED_CLIENT_SKILL_FILES
     )
     assert _zip_entries(client) == expected
     assert f"{prefix}skills/_shared/tool-contract.md" in expected
