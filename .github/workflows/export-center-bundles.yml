@@ -1,0 +1,677 @@
+name: Export center bundles
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Bundle version (for example 1.4.0); must match center-info.yaml"
+        required: true
+        type: string
+      center_id:
+        description: "26-character ULID of the center"
+        required: true
+        type: string
+      site:
+        description: "Site name used in release naming"
+        required: true
+        type: string
+      platforms:
+        description: "Bundle platforms to export"
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - linux
+          - windows
+      environment:
+        description: "GitHub Environment that holds CENTER_INFO_B64"
+        required: true
+        default: center-delivery
+        type: string
+      release_tag:
+        description: "Optional release tag; defaults to center-<site>-<center_id>-<version>"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  linux-export:
+    name: Export Linux bundles
+    if: ${{ inputs.platforms != 'windows' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ inputs.version }}
+      SITE: ${{ inputs.site }}
+      PLATFORMS: ${{ inputs.platforms }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require private repository
+        if: ${{ !github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          echo "::error title=Private repository required::Per-center bundles contain embedded credentials and must not be exported from a public repository." >&2
+          exit 1
+
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Sync dependencies
+        run: uv sync --frozen --all-extras
+
+      - name: Validate inputs and decode center info
+        env:
+          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+          CENTER_ID_INPUT: ${{ inputs.center_id }}
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CENTER_INFO_B64:-}" ]]; then
+            echo "::error title=CENTER_INFO_B64 missing::GitHub Environment '${ENVIRONMENT_NAME}' does not provide the CENTER_INFO_B64 secret." >&2
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$VERSION" == *..* ]]; then
+            echo "::error title=Invalid version::version must match [A-Za-z0-9][A-Za-z0-9._+-]* and must not contain '..'." >&2
+            exit 1
+          fi
+          case "$SITE" in
+            *$'\n'*|*$'\r'*)
+              echo "::error title=Invalid site::site must not contain newlines." >&2
+              exit 1
+              ;;
+          esac
+          center_id="$(printf '%s' "$CENTER_ID_INPUT" | tr '[:lower:]' '[:upper:]')"
+          if [[ ! "$center_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]]; then
+            echo "::error title=Invalid center_id::center_id must be a 26-character ULID." >&2
+            exit 1
+          fi
+
+          export_dir="${RUNNER_TEMP//\\//}/coglink-center-export"
+          rm -rf "$export_dir"
+          mkdir -p "$export_dir/packages" "$export_dir/edge-config-only"
+          chmod 700 "$export_dir"
+          info="$export_dir/center-info.yaml"
+          umask 077
+          uv run --frozen --no-sync python - "$info" "$center_id" "$VERSION" <<'PY'
+          import base64
+          import os
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          raw = os.environ.get("CENTER_INFO_B64", "")
+          compact = "".join(raw.split())
+          if not compact:
+              raise SystemExit("CENTER_INFO_B64 is empty")
+          try:
+              payload = base64.b64decode(compact, validate=True)
+          except Exception:
+              raise SystemExit("CENTER_INFO_B64 is not valid base64") from None
+          if not payload:
+              raise SystemExit("CENTER_INFO_B64 decoded to an empty file")
+
+          target = Path(sys.argv[1])
+          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "wb") as handle:
+              handle.write(payload)
+
+          try:
+              data = yaml.safe_load(payload.decode("utf-8"))
+          except Exception:
+              raise SystemExit("CENTER_INFO_B64 does not decode to UTF-8 YAML") from None
+          if not isinstance(data, dict):
+              raise SystemExit("center-info.yaml must be a YAML mapping")
+          expected_center_id = sys.argv[2].upper()
+          center_id = data.get("center_id")
+          if not isinstance(center_id, str) or center_id.upper() != expected_center_id:
+              raise SystemExit("center-info center_id does not match the center_id input")
+          if data.get("version") != sys.argv[3]:
+              raise SystemExit("center-info version does not match the version input")
+          PY
+          chmod 600 "$info"
+          test -s "$info"
+          printf 'EXPORT_DIR=%s\n' "$export_dir" >> "$GITHUB_ENV"
+          printf 'CENTER_ID=%s\n' "$center_id" >> "$GITHUB_ENV"
+
+      - name: Build Linux client
+        run: uv run --frozen --all-extras python tools/build.py --only client
+
+      - name: Render Linux edge config
+        run: |
+          set -euo pipefail
+          uv run --frozen --all-extras python tools/export_edge_v2.py \
+            --center-info "$EXPORT_DIR/center-info.yaml" \
+            --version "$VERSION" \
+            --platform linux-x86_64 \
+            --binary dist/coglink-client \
+            --edge-config-out "$EXPORT_DIR/edge.yaml" \
+            --out "$EXPORT_DIR/edge-config-only" \
+            --edge-name "$SITE"
+
+      - name: Build Linux edge
+        run: |
+          set -euo pipefail
+          uv run --frozen --all-extras python tools/build.py \
+            --only edge \
+            --edge-config "$EXPORT_DIR/edge.yaml"
+
+      - name: Export Linux packages
+        run: |
+          set -euo pipefail
+          uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
+            --center-info "$EXPORT_DIR/center-info.yaml" \
+            --version "$VERSION" \
+            --platform linux-x86_64 \
+            --binary dist/coglink-client \
+            --out "$EXPORT_DIR/packages" \
+            --client-name "$SITE"
+          uv run --frozen --all-extras python tools/export_skills_v2.py \
+            --center-info "$EXPORT_DIR/center-info.yaml" \
+            --version "$VERSION" \
+            --out "$EXPORT_DIR/packages"
+          uv run --frozen --all-extras python tools/export_edge_v2.py \
+            --center-info "$EXPORT_DIR/center-info.yaml" \
+            --version "$VERSION" \
+            --platform linux-x86_64 \
+            --binary dist/coglink-edge \
+            --out "$EXPORT_DIR/packages" \
+            --edge-name "$SITE"
+
+      - name: Verify Linux package subset
+        run: |
+          set -euo pipefail
+          uv run --frozen --all-extras python - "$EXPORT_DIR/linux-release.yaml" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          source = Path("release.yaml")
+          payload = yaml.safe_load(source.read_text(encoding="utf-8"))
+          if not isinstance(payload, dict):
+              raise SystemExit("release.yaml must be a mapping")
+          components = payload.get("components")
+          if not isinstance(components, dict):
+              raise SystemExit("release.yaml components must be a mapping")
+          keep = ("client-mcp-linux", "client-skill", "admin", "edge-linux")
+          missing = [key for key in keep if key not in components]
+          if missing:
+              raise SystemExit(f"release.yaml is missing components: {', '.join(missing)}")
+          payload["version"] = os.environ["VERSION"]
+          payload["components"] = {key: components[key] for key in keep}
+          Path(sys.argv[1]).write_text(
+              yaml.safe_dump(payload, sort_keys=False),
+              encoding="utf-8",
+          )
+          PY
+          uv run --frozen --all-extras python tools/verify_v2_packages.py \
+            --release "$EXPORT_DIR/linux-release.yaml" \
+            --packages "$EXPORT_DIR/packages" \
+            --expect-center-id "$CENTER_ID"
+
+      - name: Write Linux build report and checksums
+        run: |
+          set -euo pipefail
+          out="$EXPORT_DIR/packages"
+          cat > "$out/BUILD-REPORT.md" <<EOF
+          # CogLink per-center Linux bundle export
+
+          - version: \`$VERSION\`
+          - center_id: \`$CENTER_ID\`
+          - site: \`$SITE\`
+          - platforms: \`$PLATFORMS\`
+          - commit: \`$GITHUB_SHA\`
+          - bundle_platform: \`linux-x86_64\`
+          - components: \`client-mcp, client-skill, admin, edge\`
+
+          This report intentionally contains no tokens or CA material.
+          EOF
+          (
+            cd "$out"
+            sha256sum \
+              "CogLink-Client-MCP-${VERSION}-linux-x86_64.zip" \
+              "CogLink-Client-Skill-${VERSION}.zip" \
+              "CogLink-Admin-${VERSION}.zip" \
+              "CogLink-Edge-${VERSION}-linux-x86_64.zip" \
+              BUILD-REPORT.md > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Upload Linux bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: center-bundles-linux
+          path: |
+            ${{ env.EXPORT_DIR }}/packages/*.zip
+            ${{ env.EXPORT_DIR }}/packages/BUILD-REPORT.md
+            ${{ env.EXPORT_DIR }}/packages/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+  windows-export:
+    name: Export Windows bundles
+    if: ${{ inputs.platforms != 'linux' }}
+    runs-on: windows-2022
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ inputs.version }}
+      SITE: ${{ inputs.site }}
+      PLATFORMS: ${{ inputs.platforms }}
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require private repository
+        if: ${{ !github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          echo "::error title=Private repository required::Per-center bundles contain embedded credentials and must not be exported from a public repository." >&2
+          exit 1
+
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Sync dependencies
+        run: uv sync --frozen --all-extras
+
+      - name: Ensure PySide6 in the Windows venv
+        run: |
+          set -euo pipefail
+          py=".venv/Scripts/python.exe"
+          test -f "$py"
+          if ! "$py" -c "import PySide6" >/dev/null 2>&1; then
+            uv pip install --python "$py" "PySide6>=6.6"
+          fi
+          "$py" -c "import PySide6; print('PySide6 available')"
+
+      - name: Validate inputs and decode center info
+        env:
+          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+          CENTER_ID_INPUT: ${{ inputs.center_id }}
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CENTER_INFO_B64:-}" ]]; then
+            echo "::error title=CENTER_INFO_B64 missing::GitHub Environment '${ENVIRONMENT_NAME}' does not provide the CENTER_INFO_B64 secret." >&2
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$VERSION" == *..* ]]; then
+            echo "::error title=Invalid version::version must match [A-Za-z0-9][A-Za-z0-9._+-]* and must not contain '..'." >&2
+            exit 1
+          fi
+          case "$SITE" in
+            *$'\n'*|*$'\r'*)
+              echo "::error title=Invalid site::site must not contain newlines." >&2
+              exit 1
+              ;;
+          esac
+          center_id="$(printf '%s' "$CENTER_ID_INPUT" | tr '[:lower:]' '[:upper:]')"
+          if [[ ! "$center_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]]; then
+            echo "::error title=Invalid center_id::center_id must be a 26-character ULID." >&2
+            exit 1
+          fi
+
+          export_dir="${RUNNER_TEMP//\\//}/coglink-center-export"
+          rm -rf "$export_dir"
+          mkdir -p "$export_dir/packages" "$export_dir/edge-config-only"
+          chmod 700 "$export_dir"
+          info="$export_dir/center-info.yaml"
+          umask 077
+          uv run --frozen --no-sync python - "$info" "$center_id" "$VERSION" <<'PY'
+          import base64
+          import os
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          raw = os.environ.get("CENTER_INFO_B64", "")
+          compact = "".join(raw.split())
+          if not compact:
+              raise SystemExit("CENTER_INFO_B64 is empty")
+          try:
+              payload = base64.b64decode(compact, validate=True)
+          except Exception:
+              raise SystemExit("CENTER_INFO_B64 is not valid base64") from None
+          if not payload:
+              raise SystemExit("CENTER_INFO_B64 decoded to an empty file")
+
+          target = Path(sys.argv[1])
+          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "wb") as handle:
+              handle.write(payload)
+
+          try:
+              data = yaml.safe_load(payload.decode("utf-8"))
+          except Exception:
+              raise SystemExit("CENTER_INFO_B64 does not decode to UTF-8 YAML") from None
+          if not isinstance(data, dict):
+              raise SystemExit("center-info.yaml must be a YAML mapping")
+          expected_center_id = sys.argv[2].upper()
+          center_id = data.get("center_id")
+          if not isinstance(center_id, str) or center_id.upper() != expected_center_id:
+              raise SystemExit("center-info center_id does not match the center_id input")
+          if data.get("version") != sys.argv[3]:
+              raise SystemExit("center-info version does not match the version input")
+          PY
+          chmod 600 "$info"
+          test -s "$info"
+          printf 'EXPORT_DIR=%s\n' "$export_dir" >> "$GITHUB_ENV"
+          printf 'CENTER_ID=%s\n' "$center_id" >> "$GITHUB_ENV"
+
+      - name: Build Windows client
+        run: uv run --frozen --no-sync python tools/build.py --only client
+
+      - name: Render Windows edge config
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --center-info "$EXPORT_DIR/center-info.yaml" \
+            --version "$VERSION" \
+            --platform windows-x86_64 \
+            --binary dist/coglink-client.exe \
+            --edge-config-out "$EXPORT_DIR/edge.yaml" \
+            --out "$EXPORT_DIR/edge-config-only" \
+            --edge-name "$SITE"
+
+      - name: Build Windows edge
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync python tools/build.py \
+            --only edge \
+            --edge-config "$EXPORT_DIR/edge.yaml"
+
+      - name: Export Windows packages
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
+            --center-info "$EXPORT_DIR/center-info.yaml" \
+            --version "$VERSION" \
+            --platform windows-x86_64 \
+            --binary dist/coglink-client.exe \
+            --out "$EXPORT_DIR/packages" \
+            --client-name "$SITE"
+          uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --center-info "$EXPORT_DIR/center-info.yaml" \
+            --version "$VERSION" \
+            --platform windows-x86_64 \
+            --binary dist/coglink-edge.exe \
+            --out "$EXPORT_DIR/packages" \
+            --edge-name "$SITE"
+
+      - name: Verify Windows package subset
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync python - "$EXPORT_DIR/windows-release.yaml" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          source = Path("release.yaml")
+          payload = yaml.safe_load(source.read_text(encoding="utf-8"))
+          if not isinstance(payload, dict):
+              raise SystemExit("release.yaml must be a mapping")
+          components = payload.get("components")
+          if not isinstance(components, dict):
+              raise SystemExit("release.yaml components must be a mapping")
+          keep = ("client-mcp-windows", "edge-windows")
+          missing = [key for key in keep if key not in components]
+          if missing:
+              raise SystemExit(f"release.yaml is missing components: {', '.join(missing)}")
+          payload["version"] = os.environ["VERSION"]
+          payload["components"] = {key: components[key] for key in keep}
+          Path(sys.argv[1]).write_text(
+              yaml.safe_dump(payload, sort_keys=False),
+              encoding="utf-8",
+          )
+          PY
+          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+            --release "$EXPORT_DIR/windows-release.yaml" \
+            --packages "$EXPORT_DIR/packages" \
+            --expect-center-id "$CENTER_ID"
+
+      - name: Write Windows build report and checksums
+        run: |
+          set -euo pipefail
+          out="$EXPORT_DIR/packages"
+          cat > "$out/BUILD-REPORT.md" <<EOF
+          # CogLink per-center Windows bundle export
+
+          - version: \`$VERSION\`
+          - center_id: \`$CENTER_ID\`
+          - site: \`$SITE\`
+          - platforms: \`$PLATFORMS\`
+          - commit: \`$GITHUB_SHA\`
+          - bundle_platform: \`windows-x86_64\`
+          - components: \`client-mcp, edge\`
+
+          This report intentionally contains no tokens or CA material.
+          EOF
+          (
+            cd "$out"
+            sha256sum \
+              "CogLink-Client-MCP-${VERSION}-windows-x86_64.zip" \
+              "CogLink-Edge-${VERSION}-windows-x86_64.zip" \
+              BUILD-REPORT.md > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Upload Windows bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: center-bundles-windows
+          path: |
+            ${{ env.EXPORT_DIR }}/packages/*.zip
+            ${{ env.EXPORT_DIR }}/packages/BUILD-REPORT.md
+            ${{ env.EXPORT_DIR }}/packages/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish private center release
+    needs:
+      - linux-export
+      - windows-export
+    if: |
+      always() &&
+      (needs.linux-export.result == 'success' || needs.linux-export.result == 'skipped') &&
+      (needs.windows-export.result == 'success' || needs.windows-export.result == 'skipped') &&
+      (needs.linux-export.result == 'success' || needs.windows-export.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      CENTER_ID: ${{ inputs.center_id }}
+      SITE: ${{ inputs.site }}
+      PLATFORMS: ${{ inputs.platforms }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download all bundle artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/downloaded-center-bundles
+
+      - name: Resolve release tag
+        id: release-tag
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          DEFAULT_RELEASE_TAG: center-${{ inputs.site }}-${{ inputs.center_id }}-${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_RELEASE_TAG:-$DEFAULT_RELEASE_TAG}"
+          case "$tag" in
+            *$'\n'*|*$'\r'*)
+              echo "::error title=Invalid release_tag::release_tag must not contain newlines." >&2
+              exit 1
+              ;;
+          esac
+          if ! git check-ref-format "refs/tags/$tag"; then
+            echo "::error title=Invalid release_tag::release_tag is not a valid git tag; pass an explicit release_tag if site contains tag-unsafe characters." >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Collect and validate release archives
+        env:
+          DOWNLOADS: ${{ runner.temp }}/downloaded-center-bundles
+        run: |
+          set -euo pipefail
+          rm -rf release
+          mkdir -p release
+          find "$DOWNLOADS" -type f -name '*.zip' -exec cp -f {} release/ \;
+
+          expected=()
+          case "$PLATFORMS" in
+            all)
+              expected+=(
+                "CogLink-Client-MCP-${VERSION}-linux-x86_64.zip"
+                "CogLink-Client-Skill-${VERSION}.zip"
+                "CogLink-Admin-${VERSION}.zip"
+                "CogLink-Edge-${VERSION}-linux-x86_64.zip"
+                "CogLink-Client-MCP-${VERSION}-windows-x86_64.zip"
+                "CogLink-Edge-${VERSION}-windows-x86_64.zip"
+              )
+              ;;
+            linux)
+              expected+=(
+                "CogLink-Client-MCP-${VERSION}-linux-x86_64.zip"
+                "CogLink-Client-Skill-${VERSION}.zip"
+                "CogLink-Admin-${VERSION}.zip"
+                "CogLink-Edge-${VERSION}-linux-x86_64.zip"
+              )
+              ;;
+            windows)
+              expected+=(
+                "CogLink-Client-MCP-${VERSION}-windows-x86_64.zip"
+                "CogLink-Edge-${VERSION}-windows-x86_64.zip"
+              )
+              ;;
+            *)
+              echo "::error title=Invalid platforms::platforms must be all, linux, or windows." >&2
+              exit 1
+              ;;
+          esac
+
+          for name in "${expected[@]}"; do
+            if [[ ! -s "release/$name" ]]; then
+              echo "::error title=Missing release asset::release/$name was not produced." >&2
+              exit 1
+            fi
+          done
+          actual="$(find release -maxdepth 1 -type f -name '*.zip' | wc -l | tr -d ' ')"
+          if [[ "$actual" != "${#expected[@]}" ]]; then
+            echo "::error title=Unexpected release assets::expected ${#expected[@]} zips, found $actual." >&2
+            exit 1
+          fi
+
+      - name: Write aggregate report and checksums
+        env:
+          RELEASE_TAG_VALUE: ${{ steps.release-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cat > release/BUILD-REPORT.md <<EOF
+          # CogLink center bundle release
+
+          - version: \`$VERSION\`
+          - center_id: \`$CENTER_ID\`
+          - site: \`$SITE\`
+          - platforms: \`$PLATFORMS\`
+          - release_tag: \`$RELEASE_TAG_VALUE\`
+          - commit: \`$GITHUB_SHA\`
+          - workflow_run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          This is a private per-center release. The bundles may contain embedded
+          client, edge, and admin credentials plus CA material. This report
+          intentionally contains no tokens or CA material.
+          EOF
+          (
+            cd release
+            case "$PLATFORMS" in
+              all)
+                names=(
+                  "CogLink-Client-MCP-${VERSION}-linux-x86_64.zip"
+                  "CogLink-Client-Skill-${VERSION}.zip"
+                  "CogLink-Admin-${VERSION}.zip"
+                  "CogLink-Edge-${VERSION}-linux-x86_64.zip"
+                  "CogLink-Client-MCP-${VERSION}-windows-x86_64.zip"
+                  "CogLink-Edge-${VERSION}-windows-x86_64.zip"
+                )
+                ;;
+              linux)
+                names=(
+                  "CogLink-Client-MCP-${VERSION}-linux-x86_64.zip"
+                  "CogLink-Client-Skill-${VERSION}.zip"
+                  "CogLink-Admin-${VERSION}.zip"
+                  "CogLink-Edge-${VERSION}-linux-x86_64.zip"
+                )
+                ;;
+              windows)
+                names=(
+                  "CogLink-Client-MCP-${VERSION}-windows-x86_64.zip"
+                  "CogLink-Edge-${VERSION}-windows-x86_64.zip"
+                )
+                ;;
+            esac
+            sha256sum "${names[@]}" BUILD-REPORT.md > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Publish private GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ steps.release-tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: CogLink center ${{ inputs.site }} ${{ inputs.version }}
+          body: |
+            Per-center CogLink v2 bundle export.
+
+            - version: `${{ inputs.version }}`
+            - center_id: `${{ inputs.center_id }}`
+            - site: `${{ inputs.site }}`
+            - platforms: `${{ inputs.platforms }}`
+            - commit: `${{ github.sha }}`
+
+            This release is private to the repository. The bundles may contain
+            embedded credentials and CA material; distribute them only through
+            approved private channels.
+          files: |
+            release/*.zip
+            release/SHA256SUMS
+            release/BUILD-REPORT.md
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+          overwrite_files: true
