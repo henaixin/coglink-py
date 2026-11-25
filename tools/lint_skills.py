@@ -57,6 +57,10 @@ SKILL_NAMES: Final[tuple[str, ...]] = (
     "crip",
     "sync-data",
 )
+COGLINK_SKILL: Final = Path("coglink") / "SKILL.md"
+COGLINK_CRIP_HANDOFF: Final = Path("coglink") / "references" / "crip-handoff.md"
+CRIP_ACTIONS: Final[frozenset[str]] = frozenset({"crip_scan", "crip_call"})
+CRIP_ENDPOINT_MARKERS: Final[tuple[str, ...]] = ("/usm/", "/vam/")
 
 _FRONTMATTER_RE: Final = re.compile(r"\A---\r?\n(?P<body>.*?)\r?\n---\r?\n", re.DOTALL)
 _BACKTICK_RE: Final = re.compile(r"`([^`\n]+)`")
@@ -310,6 +314,46 @@ def _check_routing_actions(label: str, text: str, errors: list[str]) -> None:
             )
 
 
+def _check_coglink_crip_gate(label: str, text: str, errors: list[str]) -> None:
+    if "按需加载" not in text or "crip" not in text.lower():
+        errors.append(
+            f"{label}:1: coglink SKILL.md must mention on-demand CRIP loading "
+            "('按需加载')"
+        )
+    for action in sorted(CRIP_ACTIONS):
+        if re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(action)}(?![A-Za-z0-9_])", text
+        ) is None:
+            errors.append(
+                f"{label}:1: coglink SKILL.md must mention both crip actions "
+                f"('{action}' missing)"
+            )
+
+
+def _check_crip_handoff(label: str, text: str, errors: list[str]) -> None:
+    if "../crip/SKILL.md" not in text:
+        errors.append(f"{label}:1: crip handoff must reference ../crip/SKILL.md")
+    if "fields.md" not in text:
+        errors.append(f"{label}:1: crip handoff must reference fields.md")
+    for marker in CRIP_ENDPOINT_MARKERS:
+        offset = text.find(marker)
+        if offset < 0:
+            continue
+        errors.append(
+            f"{label}:{_line_of(text, offset)}: crip handoff must not copy "
+            f"platform field tables (found {marker})"
+        )
+
+
+def _check_routing_crip_on_demand(label: str, text: str, errors: list[str]) -> None:
+    lowered = text.lower()
+    if "按需加载" not in text or "coglink" not in lowered or "crip" not in lowered:
+        errors.append(
+            f"{label}:1: routing guide must mention on-demand CRIP loading "
+            "for coglink + CRIP"
+        )
+
+
 def _read_markdown(path: Path, label: str, errors: list[str]) -> str | None:
     try:
         return path.read_text(encoding="utf-8")
@@ -351,6 +395,28 @@ def lint(skills_root: Path = DEFAULT_SKILLS_ROOT, contract: Path | None = None) 
         _check_action_counts(label, text, errors)
         _check_sync_download_policy(label, text, errors)
 
+    coglink_skill_path = skills_root / COGLINK_SKILL
+    coglink_skill_label = _label(coglink_skill_path, skills_root.parent)
+    if not coglink_skill_path.is_file():
+        errors.append(f"{coglink_skill_label}:1: coglink SKILL.md is missing")
+    else:
+        coglink_skill_text = _read_markdown(
+            coglink_skill_path, coglink_skill_label, errors
+        )
+        if coglink_skill_text is not None:
+            _check_coglink_crip_gate(
+                coglink_skill_label, coglink_skill_text, errors
+            )
+
+    handoff_path = skills_root / COGLINK_CRIP_HANDOFF
+    handoff_label = _label(handoff_path, skills_root.parent)
+    if not handoff_path.is_file():
+        errors.append(f"{handoff_label}:1: coglink crip handoff reference is missing")
+    else:
+        handoff_text = _read_markdown(handoff_path, handoff_label, errors)
+        if handoff_text is not None:
+            _check_crip_handoff(handoff_label, handoff_text, errors)
+
     contract_label = _label(contract_path, skills_root.parent)
     contract_text: str | None
     if not contract_path.is_file():
@@ -377,6 +443,7 @@ def lint(skills_root: Path = DEFAULT_SKILLS_ROOT, contract: Path | None = None) 
         if routing_text is not None:
             _check_routing(routing_label, routing_text, errors)
             _check_routing_actions(routing_label, routing_text, errors)
+            _check_routing_crip_on_demand(routing_label, routing_text, errors)
             if routing_path.resolve() not in {path.resolve() for path in markdown_files}:
                 _check_tool_names(routing_label, routing_text, errors)
                 _check_actions(routing_label, routing_text, errors)
