@@ -33,6 +33,8 @@ description: /crip CRIP 平台操作：登录客户平台、摸清全站路由�
 判据：**动的是平台库里的业务对象 → 平台通道；看的是机器本身的状态 → 宿主通道。**
 设备/会话类工具仍是 `ljb_devices` / `ljb_connect` / `ljb_session` / `ljb_disconnect`。
 
+> 工具名、action 与跨域边界的唯一权威清单：[`_shared/tool-contract.md`](../_shared/tool-contract.md)。
+
 ## 三种操作档位
 
 | 档 | 什么算 | 本版本现实 |

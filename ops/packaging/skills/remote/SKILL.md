@@ -23,6 +23,8 @@ description: /remote 远程运维入口：发现设备、建立会话、选择�
 - 串口是一次性语义（发一条、看回什么、立即关闭）：白名单默认拒绝、`write` 非空必须 `confirmed=true`、
   必须显式 `target`。完整用法与排障见 `references/serial.md`。
 
+> 工具名、action 与跨域边界的唯一权威清单：[`_shared/tool-contract.md`](../_shared/tool-contract.md)。
+
 ## 五个工具
 
 | 工具 | 必填 | 可选 | 行为 |
@@ -96,6 +98,7 @@ ljb_connect(device_id="dev-01JXXXX", password="483920", purpose="排查 CRIP 报
 ```
 命令在哪台机器上跑？被控端 → exec；内网第三台 → ssh_exec
 只是问端口通不通 → tcp_probe；只是访问 HTTP(S) → http_request
+平台业务接口 → crip_scan / crip_call；一次性串口读写 → serial_exec
 ```
 
 ### `crip_scan` 与 `crip_call` 的分界
@@ -151,7 +154,7 @@ ljb_connect(device_id="dev-01JXXXX", password="483920", purpose="排查 CRIP 报
 只答三次握手与耗时；不建 TLS、不发应用层数据、不判断对端服务——"22 端口通"不代表
 "SSH 能登录"，"443 通"不代表"HTTP 200"。也不做扫描与批量探测：一次只答一个 `host:port`。
 
-## 六个 action 的参数速查
+## 七个 action 的参数速查
 
 **`tcp_probe`**
 
@@ -213,6 +216,7 @@ ljb_call(action="http_request", args={
 - 失败给 `E_TASK_FAILED`，`details` 带 `reachable=false`/`error_type`（如 `connect_error`、
   `connect_timeout`）/脱敏 `url`（query 敏感值与 `user:pass@` 掩码成 `******`）。
 `crip_scan` / `crip_call` 的 `args` 形状见 `/crip` Skill。
+`serial_exec` 的 `args` 形状、白名单与排障见 `references/serial.md`。
 
 ## 输出与编码
 
@@ -259,7 +263,7 @@ ljb_call(action="http_request", args={
 
 | 错误码 | 原因 | 动作 |
 |---|---|---|
-| `E_INVALID_PARAMS` | action 名不在六项内，或 `args` 形状/范围不对 | 按 `hint` 改 |
+| `E_INVALID_PARAMS` | action 名不在七项内，或 `args` 形状/范围不对 | 按 `hint` 改 |
 | `E_TASK_NOT_STARTED` | 无活跃会话、控制端连接已断、edge 不支持该 action | 重新 `ljb_connect`；确认 edge 版本 |
 | `E_SESSION_EXPIRED` / `E_SESSION_PEER_GONE` | 会话失效 / 对端或控制端连接已断 | 重新 `ljb_connect`，别复用旧 `conn_id` |
 | `E_SESSION_FOREIGN` | `conn_id` 不属于当前客户端 | 用 `ljb_session` 看真实列表 |

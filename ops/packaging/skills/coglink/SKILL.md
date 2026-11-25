@@ -30,7 +30,7 @@ description: CogLink 控制端唯一可跨域编排的 Skill，强制「先查�
    │ kb_read / kb_outline │      │ 第 2 步  仅零命中才对齐版本   │
    │ 基于已有经验回答/执行│      │ kb_status + sync_status      │
    └──────────┬───────────┘      │ 本地落后 → sync_download     │
-              │                  │ → kb_reindex → 重试一次      │
+              │                  │ （内部重建索引）→ 重试一次   │
               │                  └──────────────┬───────────────┘
               │                                 │
               │                    ┌────────────┴────────────┐
@@ -69,6 +69,8 @@ description: CogLink 控制端唯一可跨域编排的 Skill，强制「先查�
 三组分别负责本地知识库、远端设备会话与动作、与 center 的版本同步。
 
 工具名、参数名不得改写。尤其 `ljb_call` 的实参名是 **`args`**，不是 `params`。
+
+> 工具名、action 与跨域边界的唯一权威清单：[`_shared/tool-contract.md`](../_shared/tool-contract.md)。
 
 ## 第 1 步：先查库（强制）
 **目的**：在动手之前，先确认知识库里是否已有答案、流程或同类故障记录，避免重复劳动和凭空猜测。
@@ -129,14 +131,10 @@ sync_status()    → center_latest（中心端最新版本）
 
    ```text
    sync_download()          → 拉取最新受管镜像（有镜像走增量，没有走全量）
-   kb_reindex()             → 从 workspace 与受管镜像重建索引
    kb_search(query="与第 1 步完全相同的 query")
    ```
 
-   `kb_reindex` **要求 workspace 目录存在**；目录不存在时先向用户确认路径或修复配置，
-   不要自己另建一个空目录糊弄过去。
-   下载成功后客户端内部也会重建索引；这里再显式 `kb_reindex` 一次，是为了把 workspace
-   下的本地正文一并纳入索引。
+   `sync_download` 成功后会由客户端内部重建索引，无需再手动重建；直接重试同一 query 即可。
 
 4. 同一 query 重试一次：
    - 命中 → 回到第 1 步的读全文分支，按已有经验回答或执行。
@@ -159,7 +157,7 @@ sync_status()    → center_latest（中心端最新版本）
 
 | 选择 | 调用 | 说明 |
 |---|---|---|
-| 先推送再拉取 | `sync_submit(message=...)` 成功后重试 `sync_download` | 本地改动进入提交队列，由中心端审核；**推荐** |
+| 先推送再拉取 | `sync_submit(summary=...)` 成功后重试 `sync_download` | 本地改动进入提交队列，由中心端审核；**推荐** |
 | 显式丢弃再拉取 | `sync_download(discard_uncommitted=true, discard_reason="...")` | 丢弃不可恢复，`discard_reason` 必填 1~200 字；**必须用户明确同意** |
 
 禁止事项：
@@ -195,14 +193,17 @@ ljb_call(action="...", args={...})
 ljb_disconnect(conn_id="conn-...")
 ```
 
-`ljb_call` 的 `action` 只有四个，按现场目标选择：
+`ljb_call` 的 `action` 只有七个（通用远程 4 + CRIP 2 + 串口 1），按现场目标选择：
 
-| 目标 | action | 说明 |
-|---|---|---|
-| 在 edge 被控端本机执行 | `exec` | 命令就在被控端跑 |
-| 经 edge 跳 SSH 到第三台主机 | `ssh_exec` | 目标不是被控端本机时使用 |
-| 打 HTTP / HTTPS 接口 | `http_request` | 探接口、取 JSON、查健康页 |
-| 只探端口通不通 | `tcp_probe` | 只做 TCP 连通性探测 |
+| 分组 | 目标 | action | 说明 |
+|---|---|---|---|
+| 通用远程 | 在 edge 被控端本机执行 | `exec` | 命令就在被控端跑 |
+| 通用远程 | 经 edge 跳 SSH 到第三台主机 | `ssh_exec` | 目标不是被控端本机时使用 |
+| 通用远程 | 打 HTTP / HTTPS 接口 | `http_request` | 探接口、取 JSON、查健康页 |
+| 通用远程 | 只探端口通不通 | `tcp_probe` | 只做 TCP 连通性探测 |
+| CRIP | 扫平台全站路由与接口 | `crip_scan` | 带登录态的平台扫描，参数见 `/crip` |
+| CRIP | 调单个平台接口 | `crip_call` | 带登录态的平台业务请求，参数见 `/crip` |
+| 串口 | 一次性串口读写 | `serial_exec` | 发一条、看回显、立即关闭 |
 
 示例：
 
@@ -211,6 +212,9 @@ ljb_call(action="exec", args={"command": "systemctl status crip", "timeout_ms": 
 ljb_call(action="tcp_probe", args={"host": "10.0.0.20", "port": 8080, "timeout_ms": 3000})
 ljb_call(action="ssh_exec", args={"host": "10.0.0.30", "user": "ops", "command": "df -h"})
 ljb_call(action="http_request", args={"url": "http://127.0.0.1:8080/health", "method": "GET"})
+ljb_call(action="crip_scan", args={...})
+ljb_call(action="crip_call", args={...})
+ljb_call(action="serial_exec", args={"op": "list", "target": "edge"})
 ```
 
 **判据**：
@@ -292,7 +296,7 @@ ljb_call(action="http_request", args={"url": "http://127.0.0.1:8080/health", "me
 |---|---|---|
 | “知识库里有没有 X” / “查一下 X 怎么处理” | 第 1 步；命中即止 | `kb_search` → `kb_read` / `kb_outline` |
 | “知识库是不是最新” / “中心有没有新版本” | 第 1、2 步 | `kb_search` → `kb_status` → `sync_status` |
-| “同步 / 拉一下最新知识库” | 第 1、2 步 | `kb_search` → `sync_status` → `sync_download` → `kb_reindex` |
+| “同步 / 拉一下最新知识库” | 第 1、2 步 | `kb_search` → `sync_status` → `sync_download`（内部重建索引） |
 | “连上那台设备看看” / 客户内网 | 第 1 → 2 → 3 步 | `kb_search` → `kb_status` → `ljb_devices` → `ljb_connect` → `ljb_call` |
 | “直接连设备，不用查库” | 跳过 1、2，直接第 3 步 | `ljb_devices` → `ljb_connect` → `ljb_call`，并注明跳过查库 |
 | “帮我排查这个故障”（可能跨域） | 第 1 → 2 → 3 → 4 步 | 全流程编排 |
@@ -335,8 +339,8 @@ ljb_call(action="http_request", args={"url": "http://127.0.0.1:8080/health", "me
    说明原因，值得才写文件并 `sync_submit`。不得把一次性查询、已有文档或没有结论的排查
    塞进知识库。
 4. **不允许把 `ljb_call` 的实参名写成 `params`。** 正确参数名是 **`args`**；`action` 只有
-   `exec` / `ssh_exec` / `http_request` / `tcp_probe` 四个。写错参数名会直接报
-   `E_INVALID_PARAMS`。
+   `tcp_probe` / `exec` / `ssh_exec` / `http_request` / `crip_scan` / `crip_call` / `serial_exec`
+   七个。写错参数名或 action 名会直接报 `E_INVALID_PARAMS`。
 5. **不允许静默丢弃未提交改动**，也不允许在 `E_TASK_UNKNOWN` 后自动重放任务。
 6. **不允许把“查不到”说成“没有”**；读不到的内容不猜，输出截断、编码错误、OCR 失败
    都要说明。
