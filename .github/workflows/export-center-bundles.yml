@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       site:
-        description: "Site name used in release naming"
+        description: "Site name used in release tag/title; not part of package filenames"
         required: true
         type: string
       platforms:
@@ -30,7 +30,7 @@ on:
         default: center-delivery
         type: string
       release_tag:
-        description: "Optional release tag; defaults to center-<site>-<center_id>-<version>"
+        description: "Optional clients release tag; defaults to site-<site>-clients-v<version>-<center_id>"
         required: false
         type: string
 
@@ -493,7 +493,7 @@ jobs:
           retention-days: 30
 
   publish:
-    name: Publish private center release
+    name: Publish private clients release
     needs:
       - linux-export
       - windows-export
@@ -527,7 +527,7 @@ jobs:
         id: release-tag
         env:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-          DEFAULT_RELEASE_TAG: center-${{ inputs.site }}-${{ inputs.center_id }}-${{ inputs.version }}
+          DEFAULT_RELEASE_TAG: site-${{ inputs.site }}-clients-v${{ inputs.version }}-${{ inputs.center_id }}
         run: |
           set -euo pipefail
           tag="${INPUT_RELEASE_TAG:-$DEFAULT_RELEASE_TAG}"
@@ -602,7 +602,7 @@ jobs:
         run: |
           set -euo pipefail
           cat > release/BUILD-REPORT.md <<EOF
-          # CogLink center bundle release
+          # CogLink clients bundle release
 
           - version: \`$VERSION\`
           - center_id: \`$CENTER_ID\`
@@ -612,7 +612,7 @@ jobs:
           - commit: \`$GITHUB_SHA\`
           - workflow_run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
 
-          This is a private per-center release. The bundles may contain embedded
+          This is a private per-center clients release. The bundles may contain embedded
           client, edge, and admin credentials plus CA material. This report
           intentionally contains no tokens or CA material.
           EOF
@@ -654,9 +654,9 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ steps.release-tag.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: CogLink center ${{ inputs.site }} ${{ inputs.version }}
+          name: CogLink Clients v${{ inputs.version }} — ${{ inputs.site }} — ${{ inputs.center_id }}
           body: |
-            Per-center CogLink v2 bundle export.
+            Per-center CogLink v2 clients bundle export.
 
             - version: `${{ inputs.version }}`
             - center_id: `${{ inputs.center_id }}`

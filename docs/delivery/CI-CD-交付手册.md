@@ -1,4 +1,4 @@
-# CogLink CI/CD 交付手册（双站点统一 Runbook）
+# CogLink CI/CD 交付手册（site-first 双站点统一 Runbook）
 
 > 适用范围：center 基础包发布、center 部署、按 center 导出 client MCP / client skill /
 > admin / edge，以及两个公网站点（site-a / site-b）的交付与排障。
@@ -6,6 +6,8 @@
 > 事实来源：`.github/workflows/release-center.yml`、
 > `.github/workflows/export-center-bundles.yml`、`ops/docker/center/install.sh`、
 > `ops/docker/center/gen-center-info.sh`、`docs/delivery/package-contract-v2.md`。
+>
+> 发布命名：`docs/delivery/发布命名规范.md`。
 >
 > 最后更新：2026-11-26。本文只描述交付流程，不改变任何运行时行为。
 
@@ -39,8 +41,8 @@ A、B、C 三个阶段。阶段边界不能交换：
 
 | site | center_id | public_url | arch | CA 来源 | release tag | owner |
 |---|---|---|---|---|---|---|
-| site-a | `<site-a-center-id>`（26 位 ULID） | `https://8.160.112.188:10083` | `amd64`（按实际主机确认） | 仓库默认 `ops/packaging/certs/coglink-center-ca.crt`（EdgeNginx 公开证书，`CN=172.19.21.110`，SAN 含 `8.160.112.188`） | `v1.4.0-site-a` | site-a 运维 |
-| site-b | `<site-b-center-id>`（26 位 ULID） | `<https://site-b-host:port>` | `<amd64/arm64>` | `<site-b 独立 Nginx 公开证书 PEM>` | `v1.4.0-site-b` | `<site-b-owner>` |
+| site-a | `<site-a-center-id>`（26 位 ULID） | `https://8.160.112.188:10083` | `amd64`（按实际主机确认） | 仓库默认 `ops/packaging/certs/coglink-center-ca.crt`（EdgeNginx 公开证书，`CN=172.19.21.110`，SAN 含 `8.160.112.188`） | `site-a-center-v1.4.0` / `site-a-clients-v1.4.0-<center-id>` | site-a 运维 |
+| site-b | `<site-b-center-id>`（26 位 ULID） | `<https://site-b-host:port>` | `<amd64/arm64>` | `<site-b 独立 Nginx 公开证书 PEM>` | `site-b-center-v1.4.0` / `site-b-clients-v1.4.0-<center-id>` | `<site-b-owner>` |
 
 两站点必须独立：
 
@@ -48,6 +50,10 @@ A、B、C 三个阶段。阶段边界不能交换：
 - site-a 的 center 包、`center-info.yaml`、per-center 包不得用于 site-b，反之亦然。
 - 即使版本号相同，也必须使用不同 release tag，并分别构建、部署、导出。
 - 不同 Nginx 证书不得混用；CA 私钥只留在 Nginx 主机，不进入 CI、Release 或仓库。
+
+测试/预发布包统一使用 `test-v<version>-<arch>`，标题为
+`CogLink Test Center v<version> — linux-<arch>`（例如
+`test-v1.4.0-amd64`）；它只用于验证，不作为站点正式交付。
 
 当前环境的已知限制：两个站点的 IP 从 CI runner/本工作区不可达。CI 只负责构建、
 校验和发布；`/admin/login`、端到端连通性和业务冒烟由部署主机或站点运维执行。
@@ -65,7 +71,7 @@ A、B、C 三个阶段。阶段边界不能交换：
 | `arch` | 是 | `amd64` | choice：`amd64` / `arm64` |
 | `public_url` | 是 | `https://8.160.112.188:10083` | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息 |
 | `ca_cert_b64` | 否 | `<base64 单行公开 PEM>` | 仅公开 CA/服务器证书 PEM；省略时使用仓库默认 CA |
-| `release_tag` | 否 | `v1.4.0-site-a` | 默认 `v<version>`；双站点必须显式设置且每站唯一 |
+| `release_tag` | 否 | `site-a-center-v1.4.0` | 新发版必须显式传入 `site-<site>-center-v<version>`；双站点每站唯一 |
 
 `ca_cert_b64` 只能包含 `CERTIFICATE` 块，不能包含 `PRIVATE KEY`。生成 base64 时不要
 把私钥或中间文件放进仓库：
@@ -95,7 +101,7 @@ gh workflow run release-center.yml \
   -f version=1.4.0 \
   -f arch=amd64 \
   -f public_url=https://8.160.112.188:10083 \
-  -f release_tag=v1.4.0-site-a
+  -f release_tag=site-a-center-v1.4.0
 ```
 
 site-a 如需 arm64，使用同一 tag 再跑一次；不要为 arm64 换新 tag：
@@ -106,7 +112,7 @@ gh workflow run release-center.yml \
   -f version=1.4.0 \
   -f arch=arm64 \
   -f public_url=https://8.160.112.188:10083 \
-  -f release_tag=v1.4.0-site-a
+  -f release_tag=site-a-center-v1.4.0
 ```
 
 site-b（独立公开证书；下方为占位符，不包含真实证书内容）：
@@ -121,12 +127,14 @@ gh workflow run release-center.yml \
   -f arch=<amd64-or-arm64> \
   -f public_url="$SITE_B_PUBLIC_URL" \
   -f ca_cert_b64="$SITE_B_CA_B64" \
-  -f release_tag=v1.4.0-site-b
+  -f release_tag=site-b-center-v1.4.0
 ```
 
-`release_tag` 必须在站点间唯一。不能用默认 `v1.4.0` 同时发布 site-a 和 site-b，
-否则两个站点会写进同一个 Release。center zip 文件名本身不含站点，站点隔离依赖
-release tag 和私有 Release 的归属；不要跨站点下载或分发。
+`release_tag` 必须在站点间唯一。site-a 和 site-b 必须分别使用
+`site-a-center-v1.4.0` / `site-b-center-v1.4.0`，不能共用不带站点和类型的裸版本
+tag，否则两个站点会写进同一个 Release。center zip 文件名本身不含站点，站点隔离
+依赖 release tag 和私有 Release 的归属；不要跨站点下载或分发。Release 标题格式为
+`CogLink Center v<version> — <site> — <platforms>`。
 
 查看运行结果：
 
@@ -144,7 +152,7 @@ gh run watch <run-id>
 ```bash
 gh auth login
 REPO='<owner>/<repo>'
-tag=v1.4.0-site-a
+tag=site-a-center-v1.4.0
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
@@ -239,7 +247,7 @@ site-b 使用同样的步骤，只替换为 site-b 的包、公网地址、CA �
 | `site` | 是 | `site-a` | 站点名，用于 Release 名称与默认 tag |
 | `platforms` | 是 | `all` | choice：`all` / `linux` / `windows` |
 | `environment` | 是 | `center-site-a` | GitHub Environment，保存该站点的 `CENTER_INFO_B64` |
-| `release_tag` | 否 | `center-site-a-<center-id>-1.4.0` | 默认 `center-<site>-<center_id>-<version>` |
+| `release_tag` | 否 | `site-a-clients-v1.4.0-<center-id>` | 留空时默认 `site-<site>-clients-v<version>-<center_id>` |
 
 GitHub Environment 固定使用：
 
@@ -277,7 +285,7 @@ gh workflow run export-center-bundles.yml \
   -f site=site-a \
   -f platforms=all \
   -f environment=center-site-a \
-  -f release_tag="center-site-a-${SITE_A_CENTER_ID}-1.4.0"
+  -f release_tag="site-a-clients-v1.4.0-${SITE_A_CENTER_ID}"
 ```
 
 site-b：
@@ -291,12 +299,12 @@ gh workflow run export-center-bundles.yml \
   -f site=site-b \
   -f platforms=all \
   -f environment=center-site-b \
-  -f release_tag="center-site-b-${SITE_B_CENTER_ID}-1.4.0"
+  -f release_tag="site-b-clients-v1.4.0-${SITE_B_CENTER_ID}"
 ```
 
-默认 Release tag 为 `center-<site>-<center_id>-<version>`；Release 名称为
-`CogLink center <site> <version>`。`site`、`center_id` 或版本变化时必须使用新的
-release tag；已分发过的包不要覆盖原 tag。
+默认 Release tag 为 `site-<site>-clients-v<version>-<center_id>`；Release 名称为
+`CogLink Clients v<version> — <site> — <center_id>`。`site`、`center_id` 或版本
+变化时必须使用新的 release tag；已分发过的包不要覆盖原 tag。
 
 `platforms=all` 时 Release assets：
 
@@ -328,7 +336,7 @@ gh run watch <run-id>
 
 ```bash
 REPO='<owner>/<repo>'
-tag=v1.4.0-site-a
+tag=site-a-center-v1.4.0
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
@@ -348,7 +356,7 @@ gh release download "$tag" \
 
 ```bash
 REPO='<owner>/<repo>'
-tag=center-site-a-<center-id>-1.4.0
+tag=site-a-clients-v1.4.0-<center-id>
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
@@ -434,7 +442,8 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 - [ ] `/admin/login` 返回 200
 - [ ] `data/center-info.yaml` 权限为 `0600`
 - [ ] `CENTER_INFO_B64` 写入 `center-site-a`
-- [ ] 使用独立 `center_id` 与 `v1.4.0-site-a` / `center-site-a-<center-id>-1.4.0`
+- [ ] 使用独立 `center_id` 与 `site-a-center-v1.4.0` /
+  `site-a-clients-v1.4.0-<center-id>`
 - [ ] per-center Release 校验通过，旧 Release 已撤销或标记失效
 
 ### site-b
@@ -446,7 +455,8 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 - [ ] `/admin/login` 返回 200
 - [ ] `data/center-info.yaml` 权限为 `0600`
 - [ ] `CENTER_INFO_B64` 写入 `center-site-b`
-- [ ] 使用独立 `center_id` 与 `v1.4.0-site-b` / `center-site-b-<center-id>-1.4.0`
+- [ ] 使用独立 `center_id` 与 `site-b-center-v1.4.0` /
+  `site-b-clients-v1.4.0-<center-id>`
 - [ ] 未复用 site-a 的任何 token、CA、package 或 Release
 
 ### per-center 导出

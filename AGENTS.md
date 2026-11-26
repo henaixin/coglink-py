@@ -20,6 +20,7 @@ Python 3.12 + uv；测试 `pytest`；打包 PyInstaller onefile。
 8. 当前轮规格 `specs/R<n>-*.md`
 9. 需要背景时再读 `docs/refactor/`（只读主规格，**不要改**）
 10. `docs/delivery/CI-CD-交付手册.md` —— 双站点 CI/CD 交付 Runbook
+11. `docs/delivery/发布命名规范.md` —— GitHub Release 的 site-first tag/标题/私有规则
 
 ## 三、硬约束（违反即返工）
 
@@ -55,6 +56,7 @@ GUI 测试需宿主机（容器缺 libGL）：`QT_QPA_PLATFORM=offscreen`。
 | `specs/R<n>-*.md` | 每轮规格与验收判据 |
 | `docs/refactor/` | 只读主规格（09/12/08 最常查） |
 | `docs/delivery/` | 交付手册、测试流程、改造清单 |
+| `docs/delivery/发布命名规范.md` | Release tag、标题、下载命令与私有发布边界 |
 | `docs/workflow/` | 本工作流与项目状态 |
 | `docs/workflow/架构与Agent导航.md` | 模块/状态机/安全边界/测试入口 |
 | `docs/workflow/审计台账.md` | 审计发现、修复证据与延期项 |

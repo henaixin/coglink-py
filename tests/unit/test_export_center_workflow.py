@@ -11,6 +11,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "export-center-bundles.yml"
 DOC = ROOT / "docs" / "delivery" / "CI-CD-per-center.md"
+NAMING_DOC = ROOT / "docs" / "delivery" / "发布命名规范.md"
 
 
 def _load_workflow() -> dict[str, Any]:
@@ -79,7 +80,7 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
     }
     assert inputs["release_tag"]["required"] is False
     assert inputs["release_tag"]["type"] == "string"
-    assert "center-<site>-<center_id>-<version>" in inputs["release_tag"]["description"]
+    assert "site-<site>-clients-v<version>-<center_id>" in inputs["release_tag"]["description"]
 
     assert workflow["permissions"] == {"contents": "read"}
 
@@ -203,6 +204,10 @@ def test_publish_requires_selected_success_and_creates_private_release() -> None
     with_ = release["with"]
     assert with_["token"] == "${{ secrets.GITHUB_TOKEN }}"
     assert with_["tag_name"] == "${{ steps.release-tag.outputs.tag }}"
+    assert with_["name"] == (
+        "CogLink Clients v${{ inputs.version }} — "
+        "${{ inputs.site }} — ${{ inputs.center_id }}"
+    )
     assert with_["draft"] is False
     assert with_["prerelease"] is False
     assert with_["fail_on_unmatched_files"] is True
@@ -214,7 +219,7 @@ def test_publish_requires_selected_success_and_creates_private_release() -> None
     tag_steps = [step for step in _steps(publish) if step.get("id") == "release-tag"]
     assert len(tag_steps) == 1
     assert tag_steps[0]["env"]["DEFAULT_RELEASE_TAG"] == (
-        "center-${{ inputs.site }}-${{ inputs.center_id }}-${{ inputs.version }}"
+        "site-${{ inputs.site }}-clients-v${{ inputs.version }}-${{ inputs.center_id }}"
     )
     runs = _run_text(publish)
     assert "git check-ref-format" in runs
@@ -258,5 +263,20 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
         "client-skill",
         "windows-2022",
         "--no-sync",
+        "site-<site>-clients-v<version>-<center_id>",
+    ):
+        assert needle in text
+
+
+def test_release_naming_doc_defines_site_first_scheme() -> None:
+    text = NAMING_DOC.read_text(encoding="utf-8")
+    for needle in (
+        "site-<site>-center-v<version>",
+        "site-<site>-clients-v<version>-<center_id>",
+        "test-v<version>-<arch>",
+        "CogLink Test Center v<version> — linux-<arch>",
+        "站点隔离边界",
+        "私有 Release 规则",
+        "迁移说明",
     ):
         assert needle in text
