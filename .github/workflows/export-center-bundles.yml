@@ -177,7 +177,7 @@ jobs:
             --platform linux-x86_64 \
             --binary dist/coglink-client \
             --out "$EXPORT_DIR/packages" \
-            --client-name "$SITE"
+            --enrollment-template
           uv run --frozen --all-extras python tools/export_skills_v2.py \
             --center-info "$EXPORT_DIR/center-info.yaml" \
             --version "$VERSION" \
@@ -413,7 +413,7 @@ jobs:
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
             --out "$EXPORT_DIR/packages" \
-            --client-name "$SITE"
+            --enrollment-template
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --center-info "$EXPORT_DIR/center-info.yaml" \
             --version "$VERSION" \

@@ -1,7 +1,7 @@
 # CogLink CI/CD 交付手册（site-first 双站点统一 Runbook）
 
-> 适用范围：center 基础包发布、center 部署、按 center 导出 client MCP / client skill /
-> admin / edge，以及两个公网站点（site-a / site-b）的交付与排障。
+> 适用范围：center 基础包发布、center 部署、按 center 导出通用 client MCP /
+> client skill / admin / edge，以及两个公网站点（site-a / site-b）的交付与排障。
 >
 > 事实来源：`.github/workflows/release-center.yml`、
 > `.github/workflows/export-center-bundles.yml`、`ops/docker/center/install.sh`、
@@ -20,7 +20,7 @@ A、B、C 三个阶段。阶段边界不能交换：
 |---|---|---|---|---|
 | A | 构建 center 基础包 | `release-center.yml` | `CogLink-Center-<version>-linux-<arch>.zip`、`SHA256SUMS`、`BUILD-REPORT.md` | 包内不含 token、admin 密码或 CA 私钥 |
 | B | 部署 center | 包内 `install.sh` | 运行中的 center、`data/center-info.yaml` | 部署时生成 token、admin、`center_id`；`center-info.yaml` 权限 `0600` |
-| C | 按 center 导出下游包 | `export-center-bundles.yml` | client MCP、client skill、admin、edge 的私有 Release | 只使用目标 center 的 `center-info.yaml`，不得跨 center 复用 |
+| C | 按 center 导出下游包 | `export-center-bundles.yml` | 通用 client MCP、client skill、admin、edge 的私有 Release | 只使用目标 center 的 `center-info.yaml`，不得跨 center 复用 |
 
 **构建期禁止预定义**：
 
@@ -33,6 +33,14 @@ A、B、C 三个阶段。阶段边界不能交换：
 这些值由 center 首次部署时的 `install.sh` / `gen-secrets.sh` 生成，随后由
 `gen-center-info.sh` 汇总到 `data/center-info.yaml`。构建工作流只接收公开证书，
 不接收任何令牌或私钥。
+
+**client MCP 已是通用包**：CI 用 `--enrollment-template` 导出，包内
+`config/client.yaml` 的身份是 `__enroll__`、token 为空；同一个 center 的终端共用
+这个包。每台终端由管理员执行 `coglink-center create-client-enrollment --json`
+签发独立 code，再运行 `coglink-client init --enrollment-code-file code.txt` 兑换
+自己的 `node_id` 与 `client_token`。一个 code 只兑换一次，过期或重复使用返回 401。
+终端操作见 `docs/delivery/client-使用说明.md`。edge/admin 仍是按 center 导出、
+含各自凭据的包。
 
 旧的分工说明见 `docs/delivery/CI-CD-center.md` 与
 `docs/delivery/CI-CD-per-center.md`；本文是双站点统一操作入口。
@@ -356,7 +364,7 @@ gh release download "$tag" \
 
 ```bash
 REPO='<owner>/<repo>'
-tag=site-a-clients-v1.4.0-<center-id>
+tag=site-a-clients-v1.4.1-<center-id>
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
@@ -378,9 +386,9 @@ gh release download "$tag" \
 - 解压后还必须校验包内清单：
 
 ```bash
-unzip -q "CogLink-Client-MCP-1.4.0-linux-x86_64.zip" -d unpacked
+unzip -q "CogLink-Client-MCP-1.4.1-linux-x86_64.zip" -d unpacked
 (
-  cd "unpacked/CogLink-Client-MCP-1.4.0-linux-x86_64"
+  cd "unpacked/CogLink-Client-MCP-1.4.1-linux-x86_64"
   sha256sum -c SHA256SUMS
 )
 ```
@@ -389,6 +397,29 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c SHA256SUMS`；没有 Git B
 `Get-FileHash -Algorithm SHA256` 与清单逐项比对。校验和不证明来源可信，只证明内容
 未损坏，传输仍需受控渠道。
 
+通用 client MCP 包解压后 `config/client.yaml` 的 `client.id`、`client.name` 与
+`knowledge.node_id` 都是 `__enroll__`，`credentials.token` 为空，这是预期值。
+不要把 token 手工写进包后再分发；每台终端应先领取 code：
+
+```bash
+coglink-center create-client-enrollment \
+  --config /etc/coglink/center.yaml \
+  --name "门店 A-收银机" \
+  --ttl-hours 24 \
+  --json
+```
+
+终端拿到 code 后执行：
+
+```bash
+coglink-client init \
+  --config config/client.yaml \
+  --enrollment-code-file code.txt
+coglink-client doctor --config config/client.yaml
+```
+
+成功后会写入该终端专属的 `node_id` 与 `client_token`（`0600`），并删除 code 文件。
+
 ## 7. 安全规则
 
 | 规则 | 要求 |
@@ -396,9 +427,9 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c SHA256SUMS`；没有 Git B
 | 证书边界 | 构建输入只允许公开证书 PEM；CA/Nginx 私钥只留在 Nginx 主机 |
 | 凭据边界 | client token、edge enroll token、admin token、admin password 一律不在构建期提供 |
 | Secret 边界 | `CENTER_INFO_B64` 只放在对应站点的 GitHub Environment |
-| 产物边界 | per-center 包含令牌与 CA；只发布到 private GitHub Release，不得上传公共渠道 |
+| 产物边界 | 通用 client MCP 含 center 地址/CA 但不含固定 client token；edge/admin 仍含各自凭据。整个 Release 只发布到 private GitHub Release |
 | 站点边界 | 不共享 center、`center_id`、token、CA、Release 或 per-center 包 |
-| 轮换边界 | 令牌/CA/URL 变化后，旧包整体失效；发布新 tag，撤销旧 token，并删除或明确标记旧 Release |
+| 轮换边界 | edge/admin 令牌、CA、URL 或版本变化后，对应旧包失效并重新导出；单个终端重置身份用新 code，不再重发 client 包 |
 | admin TTL | admin token 默认 90 天；记录签发/过期时间，在到期前重新签发并重新导出 |
 | 仓库边界 | 不提交 `center-info.yaml`、真实 `client.yaml`、`admin.yaml`、`credentials.txt` 或任何私钥 |
 
@@ -421,6 +452,8 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 | `private repository required` | 仓库被设为 public | 恢复 private；public 仓库不得导出含凭据的 per-center 包 |
 | Release 404 / 下载失败 | private 仓库未认证、tag 拼写错误或 Release 未创建 | 执行 `gh auth login`，检查 `gh release list` 与 release tag |
 | `sha256sum -c` 缺文件 | 只下载了部分架构或部分 assets | 重新下载该 Release 全部 zip、`SHA256SUMS` 与 `BUILD-REPORT.md` 后再校验 |
+| 终端 `init` 返回 401 | 登记码已使用、过期，或被复制到第二台终端 | 为每台终端单独签发 code；必要时加 `--force` 重置该终端身份 |
+| 终端 `init` 返回 400 | client 包与 center 版本不匹配 | 下载该 center 对应版本的通用 client MCP 包后重试 |
 | 站点 IP 不可达 / CI 冒烟失败 | 站点 IP 从 CI 网络不可路由 | 不把公网 `curl` 当作 CI 门禁；在部署主机本地验证 `/admin/login`，由站点 owner 做最终连通性验收 |
 
 ## 9. 交付检查清单
@@ -465,6 +498,8 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 - [ ] `environment` 与站点匹配
 - [ ] admin token 未过期，剩余有效期满足交付窗口
 - [ ] Release 为 private，并含对应平台的全部预期 assets
+- [ ] client MCP 包内身份为 `__enroll__`、token 为空，manifest 为
+  `secrets.embedded=false` / `secrets.rotation=enrollment`
 - [ ] 下载后 `sha256sum -c SHA256SUMS` 与包内 `SHA256SUMS` 均通过
 - [ ] 已记录 release tag、center_id、版本、admin token 到期日与交付去向
 

@@ -12,8 +12,12 @@ import zipfile
 from pathlib import Path
 from types import ModuleType
 
+import httpx
 import pytest
 import yaml
+
+from coglink.client import __main__ as client_entry
+from coglink.client import enroll as enroll_module
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "9.9.9"
@@ -30,6 +34,9 @@ MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAwDQYJKoZIhvcNAQEL
 -----END CERTIFICATE-----
 """
 PRIVATE_KEY = "-----BEGIN PRIVATE KEY-----"
+REPO_CA_PEM = (
+    ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
+).read_text(encoding="utf-8")
 
 PLATFORM_PATHS = {
     "linux-x86_64": {
@@ -265,6 +272,159 @@ def test_client_yaml_values_and_platform_paths(
         "logging": {"level": "info", "file": paths["log"]},
     }
     assert config["knowledge"]["node_id"] == config["client"]["id"]
+
+
+@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+def test_enrollment_template_contains_no_client_identity_or_token(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+    platform: str,
+    elf_binary: Path,
+    pe_binary: Path,
+) -> None:
+    binary = _binary_for(platform, elf_binary, pe_binary)
+    archive = _export(
+        exporter,
+        center_info,
+        tmp_path / "out",
+        platform=platform,
+        binary=binary,
+        enrollment_template=True,
+        client_name="ignored-for-template",
+    )
+    _assert_zip_shape(archive)
+    prefix = f"{archive.stem}/"
+    config_text = _zip_read(archive, f"{prefix}config/client.yaml").decode("utf-8")
+    config = yaml.safe_load(config_text)
+
+    assert config["client"] == {"id": "__enroll__", "name": "__enroll__"}
+    assert config["knowledge"]["node_id"] == "__enroll__"
+    assert config["credentials"] == {"token_store": "inline", "token": ""}
+    assert CLIENT_ID not in config_text
+    assert CLIENT_TOKEN not in config_text
+
+    manifest = json.loads(_zip_read(archive, f"{prefix}manifest.json").decode("utf-8"))
+    assert manifest["secrets"] == {"embedded": False, "rotation": "enrollment"}
+    for name in _zip_entries(archive):
+        if name.endswith((".yaml", ".json", ".txt", ".crt")):
+            text = _zip_read(archive, name).decode("utf-8", errors="replace")
+            assert CLIENT_ID not in text
+            assert CLIENT_TOKEN not in text
+    checksum_lines = _zip_read(archive, f"{prefix}SHA256SUMS").decode("utf-8").splitlines()
+    covered = set()
+    for line in checksum_lines:
+        digest, relative = line.split("  ", 1)
+        data = _zip_read(archive, f"{prefix}{relative}")
+        assert digest == hashlib.sha256(data).hexdigest()
+        covered.add(relative)
+    assert covered == {
+        name.removeprefix(prefix)
+        for name in _zip_entries(archive)
+        if not name.endswith("/SHA256SUMS")
+    }
+
+
+def test_cli_enrollment_template_flag(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+    elf_binary: Path,
+) -> None:
+    out = tmp_path / "template-cli-out"
+    code = exporter.main(
+        [
+            "--center-info",
+            str(center_info),
+            "--version",
+            VERSION,
+            "--platform",
+            "linux-x86_64",
+            "--binary",
+            str(elf_binary),
+            "--out",
+            str(out),
+            "--enrollment-template",
+        ]
+    )
+
+    archive = out / f"CogLink-Client-MCP-{VERSION}-linux-x86_64.zip"
+    assert code == 0
+    config = yaml.safe_load(
+        _zip_read(archive, f"{archive.stem}/config/client.yaml").decode("utf-8")
+    )
+    assert config["client"]["id"] == "__enroll__"
+    assert config["credentials"]["token"] == ""
+
+
+def test_exported_enrollment_template_can_be_consumed_by_init(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+    elf_binary: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _center_info_payload()
+    tls = payload["tls"]
+    assert isinstance(tls, dict)
+    tls["ca_pem"] = REPO_CA_PEM
+    info = _write_center_info(tmp_path / "valid-center-info.yaml", payload)
+    archive = _export(
+        exporter,
+        info,
+        tmp_path / "out",
+        platform="linux-x86_64",
+        binary=elf_binary,
+        enrollment_template=True,
+    )
+    prefix = f"{archive.stem}/"
+    config = tmp_path / "client.yaml"
+    config.write_bytes(_zip_read(archive, f"{prefix}config/client.yaml"))
+    code_file = tmp_path / "code.txt"
+    code = "client_enroll-" + "d" * 32
+    code_file.write_text(code + "\n", encoding="utf-8")
+    node_id = "01ARZ3NDEKTSV4RRFFQ69G5FAX"
+    token = "client-" + "e" * 32
+    captured: dict[str, object] = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
+            captured["url"] = url
+            captured["json"] = json
+            return httpx.Response(
+                201,
+                json={"node_id": node_id, "client_token": token, "name": "门店 B"},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(enroll_module.httpx, "Client", FakeClient)
+
+    rc = client_entry.main(
+        [
+            "init",
+            "--config",
+            str(config),
+            "--enrollment-code-file",
+            str(code_file),
+        ]
+    )
+
+    assert rc == 0
+    assert captured["url"] == "https://center.example:10083/api/v1/client/enroll"
+    raw = yaml.safe_load(config.read_text(encoding="utf-8"))
+    assert raw["client"] == {"id": node_id, "name": "门店 B"}
+    assert raw["knowledge"]["node_id"] == node_id
+    assert raw["credentials"]["token"] == token
+    assert not code_file.exists()
 
 
 @pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])

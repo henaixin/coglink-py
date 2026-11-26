@@ -49,11 +49,11 @@ _COMPONENT_PLATFORMS: Final = {
 }
 
 _SECRETS: Final = {
-    "center": (False, "none"),
-    "client-mcp": (True, "edit-yaml"),
-    "client-skill": (False, "none"),
-    "admin": (True, "edit-yaml"),
-    "edge": (True, "rebuild"),
+    "center": frozenset({(False, "none")}),
+    "client-mcp": frozenset({(True, "edit-yaml"), (False, "enrollment")}),
+    "client-skill": frozenset({(False, "none")}),
+    "admin": frozenset({(True, "edit-yaml")}),
+    "edge": frozenset({(True, "rebuild")}),
 }
 
 _BINARY_PATHS: Final = {
@@ -444,8 +444,7 @@ def _validate_manifest_identity(
     secrets = manifest.get("secrets")
     if not isinstance(secrets, dict):
         raise VerifyError("manifest.secrets 必须是对象")
-    embedded, rotation = _SECRETS[spec.component]
-    if secrets.get("embedded") is not embedded or secrets.get("rotation") != rotation:
+    if (secrets.get("embedded"), secrets.get("rotation")) not in _SECRETS[spec.component]:
         raise VerifyError("manifest.secrets 与组件不匹配")
 
     if "center_id" not in manifest:

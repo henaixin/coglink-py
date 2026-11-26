@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 OTHER_CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 
@@ -326,6 +326,44 @@ def test_valid_all_eight_components_pass(
     assert code == 0
     assert "FAIL" not in output
     assert output.count("OK   CogLink-") == 8
+
+
+def test_enrollment_template_client_manifest_passes(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, output, _release, _packages = _one_component(
+        verifier,
+        tmp_path,
+        capsys,
+        "client-mcp-linux",
+        manifest_overrides={
+            "secrets": {"embedded": False, "rotation": "enrollment"},
+        },
+    )
+
+    assert code == 0
+    assert "OK   CogLink-Client-MCP-" in output
+
+
+def test_client_manifest_secret_mode_must_be_documented(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, output, _release, _packages = _one_component(
+        verifier,
+        tmp_path,
+        capsys,
+        "client-mcp-linux",
+        manifest_overrides={
+            "secrets": {"embedded": False, "rotation": "edit-yaml"},
+        },
+    )
+
+    assert code == 1
+    assert "manifest.secrets" in output
 
 
 def test_missing_artifact_fails(
