@@ -87,6 +87,7 @@ Agent
 | 7 | `docs/delivery/交付与部署手册.md` | 交付物、CI 流程、amd64/arm64 部署 |
 | 8 | `docs/delivery/测试流程.md` | 发布验收门禁、ARM 测试、真实平台回归 |
 | 9 | `specs/R18-B1/B2/B3.md` | 最近一轮的判据与不做什么 |
+| 10 | `docs/delivery/CI-CD-交付手册.md` | 双站点 center / per-center CI/CD 交付与排障 |
 
 需要背景再看 `docs/refactor/`（只读）。
 
