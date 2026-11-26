@@ -5,8 +5,23 @@
 - `CogLink-Client-MCP-1.4.1-<platform>.zip`
 - `CogLink-Client-Skill-1.4.1.zip`
 - `agent-client-install.md`、`agent-client-usage.md`
-- `SHA256SUMS`
+- `KIT-SHA256SUMS`（只覆盖本次发送的两个 zip）
 - `KIT-INFO.txt`（只含 `site`、`center_id`、`public_url`、`version`）
+
+`KIT-INFO.txt` 示例（不要写 token/code）：
+
+```text
+site=site-a
+center_id=01M8AV2MB4JZNQM862ZEAX04A1
+public_url=https://8.160.112.188:10083
+version=1.4.1
+```
+
+发送方生成 kit 校验清单时只列两个 zip：
+
+```bash
+sha256sum CogLink-Client-MCP-1.4.1-<platform>.zip CogLink-Client-Skill-1.4.1.zip > KIT-SHA256SUMS
+```
 
 一次性登记码由发送方另行安全传递，**不得**出现在 zip、KIT-INFO、本文、命令行历史、
 日志或回执中。
@@ -37,15 +52,16 @@ KIT_DIR="$PWD"
 die() { echo "$1" >&2; exit 1; }
 check_sums() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -c SHA256SUMS
+    sha256sum -c KIT-SHA256SUMS
   else
-    shasum -a 256 -c SHA256SUMS
+    shasum -a 256 -c KIT-SHA256SUMS
   fi
 }
 cd "$KIT_DIR" && check_sums
 ```
 
-`SHA256SUMS` 中列出的每个文件都必须通过；任一缺失或哈希不符即停止。
+`KIT-SHA256SUMS` 只列本次发送的 MCP/Skill 两个 zip；任一缺失或哈希不符即停止。
+不要直接使用 GitHub Release 的 `SHA256SUMS`：它覆盖 admin/edge 等全部资产，只带两个 zip 时会报缺文件。
 
 ### Windows PowerShell
 
@@ -54,7 +70,7 @@ $KitDir = $PWD
 function Assert-Sha256Manifest([string]$Root) {
   Push-Location -LiteralPath $Root
   try {
-    Get-Content -LiteralPath "SHA256SUMS" | ForEach-Object {
+    Get-Content -LiteralPath "KIT-SHA256SUMS" | ForEach-Object {
       $line = $_.Trim()
       if (-not $line) { return }
       if ($line -notmatch '^([0-9A-Fa-f]{64})\s+\*?(.+)$') {
@@ -314,7 +330,7 @@ if (-not (Test-Path (Join-Path (Join-Path $HostSkillRoot "_shared") "tool-contra
 
 全部满足才算完成：
 
-- [ ] 发送方 `SHA256SUMS`、MCP 包内 `SHA256SUMS`、Skill 包内 `SHA256SUMS` 全部通过。
+- [ ] 发送方 `KIT-SHA256SUMS`、MCP 包内 `SHA256SUMS`、Skill 包内 `SHA256SUMS` 全部通过。
 - [ ] 两个 `manifest.json` 的 `center_id` 与 KIT-INFO 一致，版本都是 1.4.1。
 - [ ] `init` 成功；`node_id` 唯一且不是 `__enroll__`。
 - [ ] `doctor` 退出 0，结论 `ok`，工具面为 17 个。
