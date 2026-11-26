@@ -5,10 +5,11 @@
 
 ## 1. 管理员签发登记码
 
-在 center 主机执行：
+在 center 主机执行（在 center 部署目录下）：
 
 ```bash
-coglink-center create-client-enrollment \
+docker compose exec -T center \
+  coglink-center create-client-enrollment \
   --config /etc/coglink/center.yaml \
   --name "门店 A-收银机" \
   --ttl-hours 24 \

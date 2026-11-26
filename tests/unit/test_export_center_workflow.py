@@ -80,7 +80,7 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
     }
     assert inputs["release_tag"]["required"] is False
     assert inputs["release_tag"]["type"] == "string"
-    assert "site-<site>-clients-v<version>-<center_id>" in inputs["release_tag"]["description"]
+    assert "<site>-clients-v<version>-<center_id>" in inputs["release_tag"]["description"]
 
     assert workflow["permissions"] == {"contents": "read"}
 
@@ -223,7 +223,7 @@ def test_publish_requires_selected_success_and_creates_private_release() -> None
     tag_steps = [step for step in _steps(publish) if step.get("id") == "release-tag"]
     assert len(tag_steps) == 1
     assert tag_steps[0]["env"]["DEFAULT_RELEASE_TAG"] == (
-        "site-${{ inputs.site }}-clients-v${{ inputs.version }}-${{ inputs.center_id }}"
+        "${{ inputs.site }}-clients-v${{ inputs.version }}-${{ inputs.center_id }}"
     )
     runs = _run_text(publish)
     assert "git check-ref-format" in runs
@@ -270,7 +270,7 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
         "--enrollment-template",
         "create-client-enrollment",
         "通用",
-        "site-<site>-clients-v<version>-<center_id>",
+        "<site>-clients-v<version>-<center_id>",
     ):
         assert needle in text
 
@@ -278,8 +278,8 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
 def test_release_naming_doc_defines_site_first_scheme() -> None:
     text = NAMING_DOC.read_text(encoding="utf-8")
     for needle in (
-        "site-<site>-center-v<version>",
-        "site-<site>-clients-v<version>-<center_id>",
+        "<site>-center-v<version>",
+        "<site>-clients-v<version>-<center_id>",
         "test-v<version>-<arch>",
         "CogLink Test Center v<version> — linux-<arch>",
         "站点隔离边界",
