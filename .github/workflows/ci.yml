@@ -92,7 +92,7 @@ jobs:
             --public-url https://center.example.com \
             --ca-file ops/packaging/certs/coglink-center-ca.crt \
             --admin-token-file "$tmp/admin.token" \
-            --version 1.4.0 \
+            --version 1.4.1 \
             --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
             --out "$tmp/center-info.yaml"
 
@@ -101,7 +101,7 @@ jobs:
           mkdir -p "$tmp/edge-config-only"
           uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.0 \
+            --version 1.4.1 \
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
             --edge-config-out "$tmp/edge.yaml" \
@@ -112,18 +112,18 @@ jobs:
           mkdir -p "$tmp/packages"
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.0 \
+            --version 1.4.1 \
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
             --out "$tmp/packages" \
             --client-name ci-windows-client
           uv run --frozen --all-extras python tools/export_skills_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.0 \
+            --version 1.4.1 \
             --out "$tmp/packages"
           uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.0 \
+            --version 1.4.1 \
             --platform windows-x86_64 \
             --binary dist/coglink-edge.exe \
             --out "$tmp/packages" \
