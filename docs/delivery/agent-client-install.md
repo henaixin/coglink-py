@@ -1,15 +1,18 @@
 # CogLink 1.4.1 Agent 客户端安装（AGENT-INSTALL）
 
-本文件给“自己安装”的宿主 Agent 使用。发送方应提供：
+本文件给“自己安装”的宿主 Agent 使用。**读者：安装 Agent，不是最终用户。**
+用户侧的架构与快速使用见 `client-使用说明.md`。
+
+发送方应提供：
 
 - `CogLink-Client-MCP-1.4.1-<platform>.zip`
 - `CogLink-Client-Skill-1.4.1.zip`
 - `agent-client-install.md`
+- `KIT-SHA256SUMS`（只覆盖本次发送的两个 zip）
+- `KIT-INFO.txt`（只含 `site`、`center_id`、`public_url`、`version`）
 
 安装完成后，agent 的使用细节以已安装的 `skills/coglink/SKILL.md`、
 `skills/_shared/tool-contract.md` 为准；不再单独维护一份 agent usage 文档。
-- `KIT-SHA256SUMS`（只覆盖本次发送的两个 zip）
-- `KIT-INFO.txt`（只含 `site`、`center_id`、`public_url`、`version`）
 
 `KIT-INFO.txt` 示例（不要写 token/code）：
 
