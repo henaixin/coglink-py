@@ -1,9 +1,11 @@
-# Per-center v2 出包 CI/CD
+# Per-center v2 出包 CI/CD（site-<site>-clients-v<version>-<center_id>）
 
 > 范围：`export-center-bundles.yml` 按具体 center 导出 v2 交付包，并发布到仓库内的
 > **私有** GitHub Release。
 > 边界：不构建 center 基础包，不修改仓库内容，不向公共渠道上传；`admin` 与
 > `client-skill` 只由 Linux job 产出，Windows 只在本机 runner 原生构建 `.exe`。
+>
+> 命名规范见 `docs/delivery/发布命名规范.md`。
 
 ## 1. 输入
 
@@ -13,14 +15,15 @@
 |---|---|---|---|
 | `version` | 是 | string | 交付版本；必须与 `center-info.yaml` 的 `version` 一致。 |
 | `center_id` | 是 | string | 26 字符 ULID；必须与 center-info 的 `center_id` 一致。 |
-| `site` | 是 | string | 用于 Release 名称与默认 tag 的站点名；不参与包内文件名。 |
+| `site` | 是 | string | 用于 Release 标题与默认 tag 的站点名；不参与包内文件名。 |
 | `platforms` | 是 | choice：`all` / `linux` / `windows`，默认 `all` | 选择要构建的平台。 |
 | `environment` | 是 | string，默认 `center-delivery` | 保存 `CENTER_INFO_B64` 的 GitHub Environment。 |
-| `release_tag` | 否 | string | 留空时默认 `center-<site>-<center_id>-<version>`。 |
+| `release_tag` | 否 | string | 留空时默认 `site-<site>-clients-v<version>-<center_id>`。 |
 
 `site` 是自由文本，但默认 release tag 会直接包含它；其中含空格、`:`、`~` 等
 git ref 不允许的字符时，必须显式提供合法的 `release_tag`。`center_id` 会转为大写后
-写入产物与报告。
+写入产物与报告。Release 标题格式为
+`CogLink Clients v<version> — <site> — <center_id>`。
 
 平台矩阵：
 
@@ -66,22 +69,22 @@ gh workflow run export-center-bundles.yml \
   --ref master \
   -f version=1.4.0 \
   -f center_id=01ARZ3NDEKTSV4RRFFQ69G5FAV \
-  -f site=acme \
+  -f site=site-a \
   -f platforms=all \
   -f environment=center-delivery
 ```
 
-可选显式 tag：
+site-b 可显式传入新规范 tag：
 
 ```bash
 gh workflow run export-center-bundles.yml \
   --ref master \
   -f version=1.4.0 \
-  -f center_id=01ARZ3NDEKTSV4RRFFQ69G5FAV \
-  -f site="Acme 上海" \
+  -f center_id=01M8BRG6CXZ1GEE5CCFVXZQ3V8 \
+  -f site=site-b \
   -f platforms=linux \
   -f environment=center-delivery \
-  -f release_tag=center-acme-shanghai-01ARZ3NDEKTSV4RRFFQ69G5FAV-1.4.0
+  -f release_tag=site-b-clients-v1.4.0-01M8BRG6CXZ1GEE5CCFVXZQ3V8
 ```
 
 查看运行：
@@ -133,7 +136,7 @@ BUILD-REPORT.md
 下载并校验聚合清单：
 
 ```bash
-tag=center-acme-01ARZ3NDEKTSV4RRFFQ69G5FAV-1.4.0
+tag=site-a-clients-v1.4.0-01ARZ3NDEKTSV4RRFFQ69G5FAV
 gh release download "$tag" --dir "release-$tag"
 (
   cd "release-$tag"

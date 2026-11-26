@@ -21,6 +21,8 @@
 7. docs/delivery/交付与部署手册.md
 8. docs/delivery/测试流程.md
 9. 最近一轮 specs/R18-B1.md、R18-B2.md、R18-B3.md
+10. docs/delivery/CI-CD-交付手册.md
+11. docs/delivery/发布命名规范.md
 
 读完用 ≤10 行复述：
 - 三层架构与 client 的工具分发链路
@@ -88,6 +90,7 @@ Agent
 | 8 | `docs/delivery/测试流程.md` | 发布验收门禁、ARM 测试、真实平台回归 |
 | 9 | `specs/R18-B1/B2/B3.md` | 最近一轮的判据与不做什么 |
 | 10 | `docs/delivery/CI-CD-交付手册.md` | 双站点 center / per-center CI/CD 交付与排障 |
+| 11 | `docs/delivery/发布命名规范.md` | site-first Release tag、标题、下载命令与私有发布规则 |
 
 需要背景再看 `docs/refactor/`（只读）。
 
@@ -275,6 +278,8 @@ bash tools/deploy_center.sh $V
 - `install.sh` 按 `uname -m` 选镜像 tar；ARM 包和 amd64 包不要混用。
 - `install.sh` 在 `docker load` 前强制校验包根 `manifest.json` 与 `SHA256SUMS`；缺文件或哈希不符直接失败。
 - compose 命令两种都支持；脚本自动探测，v1 不支持。
+- GitHub Release 使用 site-first 命名；center / clients / test 的 tag 与标题见
+  `docs/delivery/发布命名规范.md`，不要凭 zip 文件名判断站点归属。
 - 默认管理员密码仍是固定值（见未收口登记 #5）；`edge_enroll` 由部署期脚本生成，部署后不要把它改回样例值。
 
 ---
