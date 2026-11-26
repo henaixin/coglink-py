@@ -211,8 +211,9 @@ test "$(stat -c '%a' data/center-info.yaml)" = 600
 
 `data/center-info.yaml` 由 `install.sh` 在首次安装成功后调用 `gen-center-info.sh`
 生成，内含 client、edge enroll、admin token 与 CA。不要手工伪造、改写或提交该文件。
-安装脚本还会生成 `center.yaml`、`client.yaml`、`edge.yaml` 与
-`data/credentials.txt`（均为敏感文件，权限 `0600`）。
+安装脚本还会生成 `center.yaml` 与 `data/credentials.txt`。v2 不再生成
+`client.yaml` / `edge.yaml`；client、admin、edge 的配置由 `center-info.yaml`
+通过导出器生成。以上文件均为敏感文件，权限 `0600`。
 
 升级时：
 
