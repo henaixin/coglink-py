@@ -236,6 +236,9 @@ CogLink-Admin-<version>/
 `tokens.admin_token` 由容器内 `coglink-center create-admin-token` 写入数据库后捕获到
 `0600` 临时文件再写入本文件，stdout / 日志均不得出现令牌或 CA。`SKIP_SECRETS=1` 且文件
 不存在时跳过并提示，不伪造凭据。
+若存量 `center.yaml` 只有 `tokens.client` / `tokens.edge_enroll`、没有
+`tokens.client_id`，生成时按 `tokens_sync` 的旧行为回退为 `config-client` 并告警；
+安装脚本不自动修改 `center.yaml`，也不生成或轮换任何令牌。
 
 `server.public_url` 必须是 `https://`（v2 的 client/edge URL 由它派生为 `https`/`wss`）。
 若安装时仍是 `http://`：首次安装只告警并跳过 center-info，基础服务照常可用；配置 HTTPS

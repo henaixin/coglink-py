@@ -33,11 +33,11 @@ REFRESH_VERSION=0
 
 usage() {
   cat <<'EOF'
-用法：gen-center-info.sh --center-yaml <f> --ca-file <f> --out <f> [选项]
+用法：gen-center-info.sh --center-yaml <f> --ca-file <f> [--out <f>] [选项]
 
   --center-yaml <f>       center.yaml（必填）：只读取 tokens.* 与 server.public_url
   --ca-file <f>           center CA 证书 PEM（必填）
-  --out <f>               center-info.yaml 输出路径（必填）
+  --out <f>               center-info.yaml 输出路径（生成 / --verify 必填；--validate 可省略）
   --version <v>           本次 center 发布版本（生成 / --validate 必填）
   --center-id <ulid>      指定 26 位 ULID；省略时生成新值
   --public-url <url>      覆盖 center.yaml 的 server.public_url（必须是 https）
@@ -69,10 +69,14 @@ while [ $# -gt 0 ]; do
 done
 
 fail() { printf 'xx %s\n' "$*" >&2; exit 1; }
+warn() { printf '!! %s\n' "$*" >&2; }
 
 [ -n "$CENTER_YAML" ] || { echo "缺少 --center-yaml" >&2; exit 2; }
 [ -n "$CA_FILE" ] || { echo "缺少 --ca-file" >&2; exit 2; }
-[ -n "$OUT" ] || { echo "缺少 --out" >&2; exit 2; }
+if [ -z "$OUT" ] && { [ "$VALIDATE" -eq 0 ] || [ "$VERIFY" -eq 1 ]; }; then
+  echo "缺少 --out" >&2
+  exit 2
+fi
 [ -f "$CENTER_YAML" ] || fail "center 配置不存在：$CENTER_YAML"
 [ -f "$CA_FILE" ] || fail "CA 文件不存在：$CA_FILE"
 [ "$VERIFY" -eq 1 ] || [ -n "$VERSION" ] || fail "缺少 --version"
@@ -197,6 +201,10 @@ CLIENT_ID="$(yaml_get "$CENTER_YAML" tokens client_id)"
 CLIENT_TOKEN="$(yaml_get "$CENTER_YAML" tokens client)"
 EDGE_TOKEN="$(yaml_get "$CENTER_YAML" tokens edge_enroll)"
 
+if [ -z "$CLIENT_ID" ]; then
+  CLIENT_ID="config-client"
+  warn "center.yaml 未设置 tokens.client_id，使用兼容身份 config-client（与 tokens_sync 一致；不修改 center.yaml，不打印任何令牌）"
+fi
 valid_client_id "$CLIENT_ID" || fail "center.yaml 缺少合法的 tokens.client_id"
 valid_secret "$CLIENT_TOKEN" || fail "center.yaml 缺少合法的 tokens.client"
 valid_secret "$EDGE_TOKEN" || fail "center.yaml 缺少合法的 tokens.edge_enroll"
