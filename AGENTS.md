@@ -19,6 +19,7 @@ Python 3.12 + uv；测试 `pytest`；打包 PyInstaller onefile。
 7. `docs/workflow/审计台账.md` —— pre-production 审计项的 fixed/deferred/design
 8. 当前轮规格 `specs/R<n>-*.md`
 9. 需要背景时再读 `docs/refactor/`（只读主规格，**不要改**）
+10. `docs/delivery/CI-CD-交付手册.md` —— 双站点 CI/CD 交付 Runbook
 
 ## 三、硬约束（违反即返工）
 
