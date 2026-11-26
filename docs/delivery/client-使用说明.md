@@ -3,6 +3,11 @@
 适用版本：**1.4.1** 起。通用 MCP 包不再内含某个终端固定的 `client_token`；
 每台终端用 center 管理员签发的一次性登记码换取自己的身份与令牌。
 
+Agent 自助安装与使用：
+
+- [Agent 客户端安装说明](agent-client-install.md)
+- [Agent 客户端使用说明](agent-client-usage.md)
+
 ## 1. 管理员签发登记码
 
 在 center 主机执行（在 center 部署目录下）：
