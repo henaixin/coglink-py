@@ -45,15 +45,22 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _write_center_yaml(path: Path, *, client_token: str = CLIENT_TOKEN) -> None:
+def _write_center_yaml(
+    path: Path,
+    *,
+    client_token: str = CLIENT_TOKEN,
+    client_id: str | None = CLIENT_ID,
+) -> None:
+    tokens = {
+        "client": client_token,
+        "edge_enroll": EDGE_TOKEN,
+    }
+    if client_id is not None:
+        tokens = {"client_id": client_id, **tokens}
     payload = {
         "version": 1,
         "server": {"public_url": PUBLIC_URL},
-        "tokens": {
-            "client_id": CLIENT_ID,
-            "client": client_token,
-            "edge_enroll": EDGE_TOKEN,
-        },
+        "tokens": tokens,
     }
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
 
@@ -123,12 +130,25 @@ def _write_package_metadata(pkg: Path, *, arch: str) -> None:
     (pkg / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _fake_install_package(tmp_path: Path) -> tuple[Path, Path]:
+def _fake_install_package(
+    tmp_path: Path,
+    *,
+    public_url: str | None = None,
+) -> tuple[Path, Path]:
     """构造一个最小发布包，并用 PATH stub 跑通 install.sh（不碰 Docker/网络）。"""
     pkg = tmp_path / "center"
     pkg.mkdir()
     for name in ("install.sh", "gen-secrets.sh", "gen-center-info.sh", "center.yaml.example"):
         shutil.copy2(ROOT / "ops" / "docker" / "center" / name, pkg / name)
+    if public_url is not None:
+        example = pkg / "center.yaml.example"
+        text = example.read_text(encoding="utf-8")
+        text = text.replace(
+            'public_url: "http://127.0.0.1:8080"',
+            f'public_url: "{public_url}"',
+            1,
+        )
+        example.write_text(text, encoding="utf-8")
     (pkg / "compose.yaml").write_text(
         "services:\n"
         "  center:\n"
@@ -145,6 +165,9 @@ def _fake_install_package(tmp_path: Path) -> tuple[Path, Path]:
     machine = platform.machine().lower()
     arch = "arm64" if machine in {"aarch64", "arm64"} else "amd64"
     (images / f"coglink-center-{arch}.tar").write_bytes(b"fake-image")
+    certs = pkg / "certs"
+    certs.mkdir()
+    (certs / "coglink-center-ca.crt").write_text(CA_PEM, encoding="utf-8")
     _write_package_metadata(pkg, arch=arch)
 
     bin_dir = tmp_path / "bin"
@@ -162,7 +185,19 @@ def _fake_install_package(tmp_path: Path) -> tuple[Path, Path]:
         '    case "$1" in\n'
         "      -f) shift 2 ;;\n"
         "      version) printf 'Docker Compose version v2.24.0\\n'; exit 0 ;;\n"
-        "      exec) printf '管理员已创建\\n'; exit 0 ;;\n"
+        "      exec)\n"
+        "        shift\n"
+        '        case "$*" in\n'
+        "          *create-admin-token*)\n"
+        f"            printf '%s\\n' '{{\"token\":\"{ADMIN_TOKEN}\"}}'\n"
+        "            exit 0\n"
+        "            ;;\n"
+        "          *)\n"
+        "            printf '管理员已创建\\n'\n"
+        "            exit 0\n"
+        "            ;;\n"
+        "        esac\n"
+        "        ;;\n"
         "      ps) exit 0 ;;\n"
         "      up|down|restart|logs) exit 0 ;;\n"
         "      *) shift ;;\n"
@@ -186,13 +221,20 @@ def _fake_install_package(tmp_path: Path) -> tuple[Path, Path]:
     return pkg, bin_dir
 
 
-def _run_install(pkg: Path, bin_dir: Path) -> subprocess.CompletedProcess[str]:
+def _run_install(
+    pkg: Path,
+    bin_dir: Path,
+    *,
+    skip_secrets: bool = True,
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.pop("ADMIN_TOKEN_FILE", None)
     env.pop("CENTER_CA_FILE", None)
     env.pop("ROTATE_CREDENTIALS", None)
+    env.pop("SKIP_SECRETS", None)
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
-    env["SKIP_SECRETS"] = "1"
+    if skip_secrets:
+        env["SKIP_SECRETS"] = "1"
     env["WAIT_SECONDS"] = "5"
     env["COGLINK_DOCKER_LOG"] = str(bin_dir / "docker.log")
     return subprocess.run(
@@ -388,6 +430,46 @@ def test_validate_needs_no_admin_token_and_writes_nothing(tmp_path: Path) -> Non
     assert not out.exists()
 
 
+def test_validate_without_out_writes_nothing(tmp_path: Path) -> None:
+    center_yaml, ca_file, _admin_file = _stage(tmp_path)
+    result = _run(
+        "--validate",
+        "--center-yaml",
+        center_yaml,
+        "--ca-file",
+        ca_file,
+        "--version",
+        VERSION,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "center-info 输入校验通过" in result.stdout
+    assert not (tmp_path / "data" / "center-info.yaml").exists()
+
+
+def test_legacy_center_yaml_without_client_id_uses_config_client(tmp_path: Path) -> None:
+    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    _write_center_yaml(center_yaml, client_id=None)
+    before = center_yaml.read_bytes()
+
+    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+
+    assert result.returncode == 0, result.stderr
+    assert "config-client" in result.stderr
+    assert "不打印任何令牌" in result.stderr
+    data = yaml.safe_load(out.read_text(encoding="utf-8"))
+    assert data["tokens"] == {
+        "client_id": "config-client",
+        "client_token": CLIENT_TOKEN,
+        "edge_enroll_token": EDGE_TOKEN,
+        "admin_token": ADMIN_TOKEN,
+    }
+    assert center_yaml.read_bytes() == before
+    for secret in (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN):
+        assert secret not in result.stdout
+        assert secret not in result.stderr
+
+
 def test_rejects_http_public_url(tmp_path: Path) -> None:
     center_yaml, ca_file, admin_file = _stage(tmp_path)
     result, _out = _generate(
@@ -429,6 +511,37 @@ def test_http_public_url_skips_center_info_without_failing_install(tmp_path: Pat
     # SKIP_SECRETS 仍然生效：没有签发凭据文件。
     assert not (pkg / "data" / "credentials.txt").exists()
     assert "== [9/9] 完成" in result.stdout
+
+
+def test_fresh_https_install_reaches_center_info_generation(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
+
+    result = _run_install(pkg, bin_dir, skip_secrets=False)
+
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "center-info 输入校验通过" in result.stdout
+    assert "已生成 data/center-info.yaml" in result.stdout
+
+    info = pkg / "data" / "center-info.yaml"
+    assert info.exists()
+    center_yaml = yaml.safe_load((pkg / "center.yaml").read_text(encoding="utf-8"))
+    data = yaml.safe_load(info.read_text(encoding="utf-8"))
+    assert data["tokens"] == {
+        "client_id": center_yaml["tokens"]["client_id"],
+        "client_token": center_yaml["tokens"]["client"],
+        "edge_enroll_token": center_yaml["tokens"]["edge_enroll"],
+        "admin_token": ADMIN_TOKEN,
+    }
+    for secret in (
+        center_yaml["tokens"]["client"],
+        center_yaml["tokens"]["edge_enroll"],
+        ADMIN_TOKEN,
+    ):
+        assert secret not in result.stdout
+        assert secret not in result.stderr
+
+    calls = (bin_dir / "docker.log").read_text(encoding="utf-8").splitlines()
+    assert sum("create-admin-token" in line for line in calls) == 1
 
 
 def test_http_public_url_with_existing_center_info_fails_and_preserves_file(
