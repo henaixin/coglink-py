@@ -44,8 +44,15 @@ SHA256SUMS
 BUILD-REPORT.md
 ```
 
-`SHA256SUMS` 覆盖 zip 与 `BUILD-REPORT.md`。zip 内另有 center 包自己的
-`manifest.json` 和 `SHA256SUMS`，并保持 `package-contract-v2.md` §3.1 的精确文件树：
+同一 `release_tag` 下，每次运行只上传本次架构的 zip，然后从该 Release 下载当前
+全部 `CogLink-Center-*.zip`，重新生成聚合 `SHA256SUMS` 与 `BUILD-REPORT.md`，
+并通过 `gh release upload --clobber` 只替换这两个清单文件。因此先跑 amd64、
+再跑 arm64（顺序反过来也可以）后，最终清单覆盖两个 zip；只跑一个架构时也仍然
+生成可用的单包清单。聚合清单按文件名排序，报告包含版本、release tag、public URL、
+commit、全部 platform 以及每个 zip 的 SHA-256，不包含 CA 或 token 内容。
+
+zip 内另有 center 包自己的 `manifest.json` 和 `SHA256SUMS`，并保持
+`package-contract-v2.md` §3.1 的精确文件树：
 
 ```text
 CogLink-Center-<version>-linux-<arch>/
@@ -70,17 +77,37 @@ Release 位于当前 GitHub 仓库内；仓库为 private 时，Release 也仅�
 先完成 `gh auth login`，再执行：
 
 ```bash
-gh release download v1.4.0 \
-  --pattern 'CogLink-Center-1.4.0-linux-amd64.zip' \
+tag=v1.4.0
+release_dir="release-$tag"
+mkdir -p "$release_dir"
+gh release download "$tag" --dir "$release_dir" \
+  --pattern 'CogLink-Center-*.zip' \
   --pattern 'SHA256SUMS' \
   --pattern 'BUILD-REPORT.md'
-sha256sum -c SHA256SUMS
+(
+  cd "$release_dir"
+  sha256sum -c SHA256SUMS
+)
 ```
 
-ARM64 只需把下载模式中的 `amd64` 换成 `arm64`。解压后的包按 center 交付手册安装。
+聚合清单可能同时列出 amd64 与 arm64，因此校验前必须下载清单中列出的全部 zip；
+只下载单个架构时 `sha256sum -c SHA256SUMS` 会报告缺少文件。随后可按架构逐包校验
+包内清单：
+
+```bash
+unzip -q "$release_dir/CogLink-Center-1.4.0-linux-amd64.zip" \
+  -d "$release_dir/unpacked-amd64"
+(
+  cd "$release_dir/unpacked-amd64/CogLink-Center-1.4.0-linux-amd64"
+  sha256sum -c SHA256SUMS
+)
+```
+
+ARM64 只需把上面的 `amd64` 换成 `arm64`。解压后的包按 center 交付手册安装。
 
 ## 阶段边界
 
 - 阶段 1 只发布 center；工作流不构建 client、admin 或 edge。
 - Windows client/edge 的构建、签名/打包与发布放到阶段 2。
-- 同一 `release_tag` 重跑会更新该 Release 的对应 assets；发布前应先确认版本与 tag。
+- 同一 `release_tag` 重跑会替换同名架构 zip，并重算两个聚合清单；不会删除或替换
+  其它架构 zip 或其它 assets。发布前仍应先确认版本与 tag。

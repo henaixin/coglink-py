@@ -142,47 +142,10 @@ jobs:
             --release "$RUNNER_TEMP/center-release.yaml" \
             --packages "dist/$VERSION"
 
-      - name: Write build report and release checksums
-        env:
-          VERSION: ${{ inputs.version }}
-          ARCH: ${{ inputs.arch }}
-          PUBLIC_URL: ${{ inputs.public_url }}
-          RELEASE_TAG_VALUE: ${{ steps.release-tag.outputs.tag }}
-        run: |
-          set -euo pipefail
-          out="dist/$VERSION"
-          zip="$out/CogLink-Center-${VERSION}-linux-${ARCH}.zip"
-          zip_sha="$(sha256sum "$zip" | cut -d' ' -f1)"
-          if [[ -n "${CA_FILE:-}" ]]; then
-            ca_source="custom ca_cert_b64"
-          else
-            ca_source="repository default"
-          fi
-          cat > "$out/BUILD-REPORT.md" <<EOF
-          # CogLink Center Release Build Report
-
-          - version: \`$VERSION\`
-          - arch: \`$ARCH\`
-          - platform: \`linux-$ARCH\`
-          - public_url: \`$PUBLIC_URL\`
-          - release_tag: \`$RELEASE_TAG_VALUE\`
-          - commit: \`$GITHUB_SHA\`
-          - workflow_run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
-          - package: \`$(basename "$zip")\`
-          - package_sha256: \`$zip_sha\`
-          - ca_source: $ca_source
-
-          The CA certificate and all token material are intentionally omitted.
-          EOF
-          (
-            cd "$out"
-            sha256sum "$(basename "$zip")" BUILD-REPORT.md > SHA256SUMS
-            sha256sum -c SHA256SUMS
-          )
-
       - name: Publish private GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ steps.release-tag.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: CogLink Center ${{ inputs.version }} (${{ inputs.arch }})
@@ -190,11 +153,94 @@ jobs:
             CogLink center package for version `${{ inputs.version }}` (`${{ inputs.arch }}`).
 
             This release lives in the private repository. Additional component packages are
-            delivered by the phase 2 workflow.
+            delivered by the phase 2 workflow. `SHA256SUMS` and `BUILD-REPORT.md` are
+            regenerated from all center packages attached to this tag after each run.
           files: |
             dist/${{ inputs.version }}/CogLink-Center-${{ inputs.version }}-linux-${{ inputs.arch }}.zip
-            dist/${{ inputs.version }}/SHA256SUMS
-            dist/${{ inputs.version }}/BUILD-REPORT.md
           fail_on_unmatched_files: true
           draft: false
           prerelease: false
+          overwrite_files: true
+
+      - name: Aggregate release checksums and build report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ inputs.arch }}
+          PUBLIC_URL: ${{ inputs.public_url }}
+          RELEASE_TAG_VALUE: ${{ steps.release-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          release_dir="$(mktemp -d "$RUNNER_TEMP/coglink-center-release.XXXXXX")"
+          trap 'rm -rf "$release_dir"' EXIT
+
+          gh release download "$RELEASE_TAG_VALUE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'CogLink-Center-*.zip' \
+            --dir "$release_dir"
+
+          mapfile -d '' -t zips < <(
+            find "$release_dir" -maxdepth 1 -type f -name 'CogLink-Center-*.zip' -printf '%f\0' |
+              LC_ALL=C sort -z
+          )
+          if (( ${#zips[@]} == 0 )); then
+            echo "::error title=Missing center packages::no CogLink-Center-*.zip assets found for $RELEASE_TAG_VALUE." >&2
+            exit 1
+          fi
+          current_zip="CogLink-Center-${VERSION}-linux-${ARCH}.zip"
+          if [[ ! -f "$release_dir/$current_zip" ]]; then
+            echo "::error title=Missing uploaded package::$current_zip was not found on $RELEASE_TAG_VALUE." >&2
+            exit 1
+          fi
+
+          platforms=()
+          for name in "${zips[@]}"; do
+            if [[ "$name" =~ ^CogLink-Center-(.+)-(linux-[^.]+)\.zip$ ]]; then
+              platforms+=("${BASH_REMATCH[2]}")
+            else
+              platforms+=("unknown")
+            fi
+          done
+          platform_list="$(printf '%s\n' "${platforms[@]}" | LC_ALL=C sort -u | paste -sd ',' -)"
+          platform_list="${platform_list//,/, }"
+
+          cat > "$release_dir/BUILD-REPORT.md" <<EOF
+          # CogLink Center Release Build Report
+
+          - version: \`$VERSION\`
+          - release_tag: \`$RELEASE_TAG_VALUE\`
+          - public_url: \`$PUBLIC_URL\`
+          - commit: \`$GITHUB_SHA\`
+          - platforms: \`$platform_list\`
+          - workflow_run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          ## Packages
+
+          | Platform | Package | SHA-256 |
+          |---|---|---|
+          EOF
+          for name in "${zips[@]}"; do
+            platform="unknown"
+            if [[ "$name" =~ ^CogLink-Center-(.+)-(linux-[^.]+)\.zip$ ]]; then
+              platform="${BASH_REMATCH[2]}"
+            fi
+            sha="$(sha256sum "$release_dir/$name" | cut -d' ' -f1)"
+            printf '| `%s` | `%s` | `%s` |\n' "$platform" "$name" "$sha" >> "$release_dir/BUILD-REPORT.md"
+          done
+          cat >> "$release_dir/BUILD-REPORT.md" <<'EOF'
+
+          This report covers every center package currently attached to the release.
+          The CA certificate and all token material are intentionally omitted.
+          EOF
+
+          (
+            cd "$release_dir"
+            sha256sum "${zips[@]}" BUILD-REPORT.md | LC_ALL=C sort -k2,2 > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          gh release upload "$RELEASE_TAG_VALUE" \
+            "$release_dir/SHA256SUMS" \
+            "$release_dir/BUILD-REPORT.md" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
