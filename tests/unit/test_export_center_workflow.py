@@ -141,6 +141,8 @@ def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
     assert '--only edge' in runs
     assert '--edge-config "$EXPORT_DIR/edge.yaml"' in runs
     assert "tools/export_client_mcp_v2.py" in runs
+    assert "--enrollment-template" in runs
+    assert '--client-name "$SITE"' not in runs
     assert "tools/export_skills_v2.py" in runs
     assert "tools/verify_v2_packages.py" in runs
     assert '--expect-center-id "$CENTER_ID"' in runs
@@ -171,6 +173,8 @@ def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
     assert '--edge-config "$EXPORT_DIR/edge.yaml"' in runs
     assert "dist/coglink-edge.exe" in runs
     assert "tools/export_client_mcp_v2.py" in runs
+    assert "--enrollment-template" in runs
+    assert '--client-name "$SITE"' not in runs
     assert "tools/export_edge_v2.py" in runs
     assert 'keep = ("client-mcp-windows", "edge-windows")' in runs
     assert "tools/export_skills_v2.py" not in runs
@@ -263,6 +267,9 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
         "client-skill",
         "windows-2022",
         "--no-sync",
+        "--enrollment-template",
+        "create-client-enrollment",
+        "通用",
         "site-<site>-clients-v<version>-<center_id>",
     ):
         assert needle in text

@@ -43,6 +43,7 @@ CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
 PLATFORM_WINDOWS: Final = "windows-x86_64"
 PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_WINDOWS)
+ENROLL_PLACEHOLDER: Final = "__enroll__"
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
@@ -245,11 +246,25 @@ def _validate_binary(binary: Path, platform: str) -> None:
         raise ExportError("windows-x86_64 包需要 PE/MZ 二进制")
 
 
-def _render_client_yaml(info: CenterInfo, *, client_name: str, platform: str) -> str:
+def _render_client_yaml(
+    info: CenterInfo,
+    *,
+    client_name: str,
+    platform: str,
+    enrollment_template: bool,
+) -> str:
     paths = _PLATFORM_PATHS[platform]
+    if enrollment_template:
+        client = {"id": ENROLL_PLACEHOLDER, "name": ENROLL_PLACEHOLDER}
+        node_id = ENROLL_PLACEHOLDER
+        credentials = {"token_store": "inline", "token": ""}
+    else:
+        client = {"id": info.client_id, "name": client_name}
+        node_id = info.client_id
+        credentials = {"token_store": "inline", "token": info.client_token}
     payload: dict[str, object] = {
         "version": 1,
-        "client": {"id": info.client_id, "name": client_name},
+        "client": client,
         "center": {
             "ws_url": info.client_ws_url,
             "api_url": info.api_url,
@@ -259,9 +274,9 @@ def _render_client_yaml(info: CenterInfo, *, client_name: str, platform: str) ->
             "reconnect_min_ms": 1000,
             "reconnect_max_ms": 60000,
         },
-        "credentials": {"token_store": "inline", "token": info.client_token},
+        "credentials": credentials,
         "knowledge": {
-            "node_id": info.client_id,
+            "node_id": node_id,
             "workspace": paths["workspace"],
             "state_dir": paths["state_dir"],
             "ignore_file": ".coglinkignore",
@@ -362,7 +377,9 @@ def _manifest_files(package: Path, platform: str) -> list[dict[str, object]]:
     return entries
 
 
-def _write_manifest(package: Path, *, info: CenterInfo, platform: str) -> None:
+def _write_manifest(
+    package: Path, *, info: CenterInfo, platform: str, enrollment_template: bool
+) -> None:
     payload = {
         "schema": PACKAGE_SCHEMA,
         "component": "client-mcp",
@@ -373,7 +390,11 @@ def _write_manifest(package: Path, *, info: CenterInfo, platform: str) -> None:
         "built_at": utc_now_rfc3339(),
         "commit": _commit(),
         "reproducible": False,
-        "secrets": {"embedded": True, "rotation": "edit-yaml"},
+        "secrets": (
+            {"embedded": False, "rotation": "enrollment"}
+            if enrollment_template
+            else {"embedded": True, "rotation": "edit-yaml"}
+        ),
         "files": _manifest_files(package, platform),
     }
     _write_text(
@@ -418,6 +439,7 @@ def _build_package(
     platform: str,
     binary: Path,
     client_name: str,
+    enrollment_template: bool,
 ) -> None:
     paths = _PLATFORM_PATHS[platform]
     binary_relative = paths["binary"]
@@ -430,7 +452,12 @@ def _build_package(
     config_target.parent.mkdir(parents=True)
     _write_private(
         config_target,
-        _render_client_yaml(info, client_name=client_name, platform=platform),
+        _render_client_yaml(
+            info,
+            client_name=client_name,
+            platform=platform,
+            enrollment_template=enrollment_template,
+        ),
     )
 
     cert_target = package / "certs" / "coglink-center-ca.crt"
@@ -438,7 +465,12 @@ def _build_package(
     _write_text(cert_target, info.ca_pem, 0o644)
 
     _assert_no_private_keys(package)
-    _write_manifest(package, info=info, platform=platform)
+    _write_manifest(
+        package,
+        info=info,
+        platform=platform,
+        enrollment_template=enrollment_template,
+    )
     _write_checksums(package)
     _assert_exact_tree(
         package,
@@ -502,6 +534,7 @@ def export_client_mcp(
     out: Path,
     client_name: str = "client",
     force: bool = False,
+    enrollment_template: bool = False,
 ) -> Path:
     """Build one client MCP zip archive and return its path."""
     version = _validate_version(version)
@@ -529,6 +562,7 @@ def export_client_mcp(
             platform=platform,
             binary=binary,
             client_name=name,
+            enrollment_template=enrollment_template,
         )
         archive = _zip_package(package, staging / final.name, platform)
         if final.exists() or final.is_symlink():
@@ -546,6 +580,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--client-name", default="client")
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出文件")
+    parser.add_argument(
+        "--enrollment-template",
+        action="store_true",
+        help="生成一次性登记码模板包（不嵌入 client_id/client_token）",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -557,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
             out=args.out,
             client_name=args.client_name,
             force=args.force,
+            enrollment_template=args.enrollment_template,
         )
     except ExportError as exc:
         print(f"xx {exc}", file=sys.stderr)

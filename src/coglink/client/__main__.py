@@ -29,6 +29,11 @@ import yaml
 from pydantic import ValidationError
 
 from coglink import __version__
+from coglink.client.enroll import (
+    ENROLL_PLACEHOLDER,
+    EnrollmentError,
+    request_client_enrollment,
+)
 from coglink.client.kb_tools import KbTools
 from coglink.client.mcp_install import (
     InstallResult,
@@ -121,12 +126,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=CONFIG_HELP,
     )
-    init = sub.add_parser("init", help="把 client_token 写入配置（安装器收尾）", allow_abbrev=False)
-    init.add_argument(
+    init = sub.add_parser(
+        "init", help="用 client_token 或一次性登记码初始化客户端身份", allow_abbrev=False
+    )
+    source = init.add_mutually_exclusive_group(required=True)
+    source.add_argument(
         "--token-file",
         type=Path,
-        required=True,
         help="含 client_token 的临时文件；写入成功后删除（不接受命令行明文）",
+    )
+    source.add_argument(
+        "--enrollment-code-file",
+        type=Path,
+        help="含一次性客户端登记码的临时文件；兑换成功后删除",
+    )
+    init.add_argument(
+        "--force",
+        action="store_true",
+        help="允许覆盖已有非占位的 client.id / knowledge.node_id",
     )
     init.add_argument(
         "--config",
@@ -263,6 +280,44 @@ def _client_sample(config: Path) -> Path | None:
     return None
 
 
+def _load_init_config(config_path: Path) -> dict[str, object] | None:
+    """Load config or sample as raw YAML, without `ClientConfig` validation.
+
+    Enrollment templates intentionally contain `__enroll__` placeholders and an
+    empty token, so validation must wait until after the exchange succeeds.
+    """
+
+    source: Path
+    if config_path.is_file():
+        source = config_path
+    else:
+        sample = _client_sample(config_path)
+        if sample is None:
+            print("找不到配置样例；请先安装 client 包或手动创建 client.yaml", file=sys.stderr)
+            return None
+        source = sample
+    try:
+        loaded = cast(object, yaml.safe_load(source.read_text(encoding="utf-8")))
+    except (OSError, yaml.YAMLError) as exc:
+        print(f"无法读取配置：{source}（{exc}）", file=sys.stderr)
+        return None
+    if not isinstance(loaded, dict):
+        print(f"配置顶层必须是对象：{source}", file=sys.stderr)
+        return None
+    return {str(key): value for key, value in loaded.items()}
+
+
+def _is_placeholder_identity(raw: dict[str, object]) -> bool:
+    client = raw.get("client")
+    knowledge = raw.get("knowledge")
+    return (
+        isinstance(client, dict)
+        and isinstance(knowledge, dict)
+        and client.get("id") == ENROLL_PLACEHOLDER
+        and knowledge.get("node_id") == ENROLL_PLACEHOLDER
+    )
+
+
 def _write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
@@ -276,7 +331,7 @@ def _write_private(path: Path, text: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _init(args: argparse.Namespace) -> int:
+def _init_with_token(args: argparse.Namespace) -> int:
     """`coglink-client init --token-file`：唯一写 `client_token` 的入口。"""
     token_path = args.token_file.expanduser()
     config_path = resolve_config_path(args.config, _default_config_path)
@@ -342,6 +397,127 @@ def _init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _init_with_enrollment(args: argparse.Namespace) -> int:
+    """Exchange an enrollment code and write the returned identity/token."""
+
+    code_path = args.enrollment_code_file.expanduser()
+    config_path = resolve_config_path(args.config, _default_config_path)
+    try:
+        code = code_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        print(f"无法读取登记码文件：{code_path}（{exc}）", file=sys.stderr)
+        return 2
+    if not code:
+        print(f"登记码文件为空：{code_path}", file=sys.stderr)
+        return 2
+
+    raw = _load_init_config(config_path)
+    if raw is None:
+        return 2
+    if config_path.is_file() and not args.force and not _is_placeholder_identity(raw):
+        print(
+            f"配置已有非占位客户端身份：{config_path}；如需覆盖请加 --force",
+            file=sys.stderr,
+        )
+        return 2
+
+    center = raw.get("center")
+    if not isinstance(center, dict):
+        print(f"配置缺少 center 段：{config_path}", file=sys.stderr)
+        return 2
+    api_url = center.get("api_url")
+    if not isinstance(api_url, str) or not api_url.strip():
+        print(f"配置缺少 center.api_url：{config_path}", file=sys.stderr)
+        return 2
+    ca_pem = center.get("ca_pem")
+    if ca_pem is not None and not isinstance(ca_pem, str):
+        print(f"配置中的 center.ca_pem 必须是字符串：{config_path}", file=sys.stderr)
+        return 2
+    timeout_ms = center.get("connect_timeout_ms", 10000)
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
+        print(f"配置中的 center.connect_timeout_ms 必须是正整数：{config_path}", file=sys.stderr)
+        return 2
+
+    try:
+        grant = request_client_enrollment(
+            code=code,
+            api_url=api_url,
+            ca_pem=ca_pem,
+            connect_timeout_ms=timeout_ms,
+            client_version=__version__,
+        )
+    except EnrollmentError as exc:
+        print(f"登记失败：{exc}", file=sys.stderr)
+        return 2
+
+    client = raw.get("client")
+    if not isinstance(client, dict):
+        client = {}
+    else:
+        client = {str(key): value for key, value in client.items()}
+    client["id"] = grant.node_id
+    client["name"] = grant.name
+    raw["client"] = client
+
+    knowledge = raw.get("knowledge")
+    if not isinstance(knowledge, dict):
+        knowledge = {}
+    else:
+        knowledge = {str(key): value for key, value in knowledge.items()}
+    knowledge["node_id"] = grant.node_id
+    raw["knowledge"] = knowledge
+
+    credentials = raw.get("credentials")
+    if not isinstance(credentials, dict):
+        credentials = {}
+    else:
+        credentials = {str(key): value for key, value in credentials.items()}
+    credentials["token_store"] = "inline"
+    credentials["token"] = grant.client_token.get_secret_value()
+    credentials.pop("client_token_ref", None)
+    credentials.pop("token_ref", None)
+    raw["credentials"] = credentials
+
+    try:
+        ClientConfig.model_validate(raw)
+    except ValidationError as exc:
+        print(f"配置校验失败：{config_path}", file=sys.stderr)
+        for error in exc.errors():
+            print(
+                f"  {'.'.join(str(part) for part in error['loc'])}: {error['msg']}",
+                file=sys.stderr,
+            )
+        return 2
+
+    text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False)
+    try:
+        _write_private(config_path, text)
+    except OSError as exc:
+        print(f"无法写入配置：{config_path}（{exc}）", file=sys.stderr)
+        return 2
+    try:
+        code_path.unlink()
+    except OSError as exc:
+        print(
+            f"配置已写入，但无法删除登记码文件：{code_path}（{exc}）；请手动删除",
+            file=sys.stderr,
+        )
+        return 2
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "config": str(config_path),
+                "node_id": grant.node_id,
+                "name": grant.name,
+                "token_store": "inline",
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
 def _install_mcp(args: argparse.Namespace) -> int:
     home = (args.home or Path(os.environ.get("HOME", "~"))).expanduser()
     result: InstallResult = install_mcp(
@@ -374,7 +550,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "licenses":
         return print_licenses("client", as_json=args.as_json)
     if args.command == "init":
-        return _init(args)
+        if args.enrollment_code_file is not None:
+            return _init_with_enrollment(args)
+        return _init_with_token(args)
     if args.command == "install-mcp":
         return _install_mcp(args)
 

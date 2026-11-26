@@ -54,8 +54,8 @@
 | `CogLink-Center-<version>-linux-arm64.zip` | `center` | `linux-arm64` | 否 | 否 | zip |
 | `CogLink-Edge-<version>-linux-x86_64.zip` | `edge` | `linux-x86_64` | 是 | 是，内嵌二进制 | zip |
 | `CogLink-Edge-<version>-windows-x86_64.zip` | `edge` | `windows-x86_64` | 是 | 是，内嵌二进制 | zip |
-| `CogLink-Client-MCP-<version>-linux-x86_64.zip` | `client-mcp` | `linux-x86_64` | 是 | 是，`client.yaml` | zip |
-| `CogLink-Client-MCP-<version>-windows-x86_64.zip` | `client-mcp` | `windows-x86_64` | 是 | 是，`client.yaml` | zip |
+| `CogLink-Client-MCP-<version>-linux-x86_64.zip` | `client-mcp` | `linux-x86_64` | 是 | 否，登记模板 | zip |
+| `CogLink-Client-MCP-<version>-windows-x86_64.zip` | `client-mcp` | `windows-x86_64` | 是 | 否，登记模板 | zip |
 | `CogLink-Client-Skill-<version>.zip` | `client-skill` | `any` | 是（带 `center_id`） | 否 | zip |
 | `CogLink-Admin-<version>.zip` | `admin` | `any` | 是 | 是，`admin.yaml` | zip |
 
@@ -175,6 +175,12 @@ CogLink-Client-MCP-<version>-windows-x86_64/
   `mcpServers` 模板、环境变量配置或第二份 `client.yaml`。
 - 不得包含 Skill、`skills/`、安装器、源码或额外的令牌文件；Windows client MCP 包
   同样不得包含 skills。
+- 带 `--enrollment-template` 导出的通用包中，`client.id`、`client.name` 与
+  `knowledge.node_id` 固定为 `__enroll__`，`credentials.token_store` 为 `inline`、
+  `credentials.token` 为空。不得出现固定 `client_id` 或 `client_token`。
+- 终端运行 `coglink-client init --enrollment-code-file code.txt`，从
+  `POST /api/v1/client/enroll` 兑换一次性身份；成功后写回 `client.yaml`（`0600`）
+  并删除 code 文件。每台终端使用独立 code，不得复制已初始化的配置。
 - Windows `coglink-client.exe` 必须在 Windows runner/主机上用 PyInstaller 构建；不得
   用 Linux 交叉编译或伪造 Windows 产物。
 
@@ -505,8 +511,8 @@ python tools/export_packages.py \
   "commit": "<git commit>",
   "reproducible": false,
   "secrets": {
-    "embedded": true,
-    "rotation": "edit-yaml"
+    "embedded": false,
+    "rotation": "enrollment"
   },
   "files": [
     {
@@ -530,8 +536,8 @@ python tools/export_packages.py \
 | `built_at` | 是 | RFC 3339 |
 | `commit` | 是 | 构建源 commit；无法取得时写 `"unknown"` |
 | `reproducible` | 是 | PyInstaller 产物固定 `false`，不得伪装可复现 |
-| `secrets.embedded` | 是 | client-mcp/admin/edge 为 `true`；center/client-skill 为 `false` |
-| `secrets.rotation` | 是 | `edit-yaml` / `rebuild` / `none` |
+| `secrets.embedded` | 是 | client-mcp 登记模板为 `false`；旧版固定身份 client-mcp、admin、edge 为 `true`；center/client-skill 为 `false` |
+| `secrets.rotation` | 是 | client-mcp 登记模板为 `enrollment`；固定身份 client-mcp/admin 为 `edit-yaml`；edge 为 `rebuild`；center/client-skill 为 `none` |
 | `files[]` | 是 | 每项含 `path`、`size`、`sha256`、`mode` |
 
 Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[].path`
@@ -597,7 +603,7 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 | V9 | admin 配置 | 仅有 `admin.yaml`；无顶层 `connect/`、`openapi/`、`prompts/`、`install.sh`、MCP | 任一命中 |
 | V10 | edge 单文件 | 包内只有 `coglink-edge`（Linux）或 `coglink-edge.exe`（Windows）+ manifest/checksums；无 YAML/CA/install/skill | 任一命中 |
 | V11 | edge 内嵌可用 | 用导出时的 center 执行 `enroll`/`status`；不得依赖外部配置 | 需要外部 YAML 才可启动 |
-| V12 | 秘密落点 | `client.yaml`/`admin.yaml` 含对应令牌；client-skill/center 不含令牌 | 令牌越界 |
+| V12 | 秘密落点 | 通用 `client-mcp` 的 `client.yaml` 不含 client token；`admin.yaml` 含 admin token；client-skill/center 不含令牌 | 令牌越界 |
 | V13 | CA 一致 | `center-info.tls.ca_pem` == 各包内 CA/内嵌 CA；`openssl x509` 可解析 | 任意不一致 |
 | V14 | 权限 | Linux 包内 `center-info.yaml`/`client.yaml`/`admin.yaml` 为 `0600`，二进制为 `0755`；Windows 包内 `.exe` 的 manifest `mode` 为 `0755` | 任一不符 |
 | V15 | `center_id` 绑定 | 同一批导出包的 `manifest.center_id` 相同，且与 center-info 一致 | 混包 |
@@ -625,7 +631,7 @@ v1 四包流水线改读 `release-v1.yaml`，两份清单互不覆盖。v1 工�
 
 ```yaml
 schema: coglink.release/v2
-version: "1.4.0"
+version: "1.4.1"
 api_version: v1
 components:
   center-amd64:          { component: center,       platform: linux-amd64 }
