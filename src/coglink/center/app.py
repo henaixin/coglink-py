@@ -32,6 +32,7 @@ from coglink.center.admin.sessions import SessionSigner, SessionStore
 from coglink.center.admin.tasks import TaskAudit
 from coglink.center.admin.tasks_api import build_tasks_router
 from coglink.center.admin.tokens import AdminTokenService
+from coglink.center.client_enroll import ClientEnrollmentService, build_client_enroll_router
 from coglink.center.forward.auth import Authenticator
 from coglink.center.forward.enroll import EnrollService, QuotaPolicy, build_enroll_router
 from coglink.center.forward.hub import ForwardHub
@@ -121,6 +122,10 @@ def create_app(config: CenterConfig) -> FastAPI:
     )
     # R20：登记令牌批次（`04` §7.3/§7.5 的冻结路由，本轮补齐实现）。
     enroll_tokens = EnrollTokenService(runtime.forward_writer, audit=audit)
+    client_enroll = ClientEnrollmentService(
+        forward=runtime.forward_writer,
+        knowledge=runtime.knowledge_writer,
+    )
     admin_authenticator = AdminAuthenticator(runtime.admin_writer, signer=signer)
     admin_gate = AdminGate(
         authenticator=admin_authenticator,
@@ -234,6 +239,7 @@ def create_app(config: CenterConfig) -> FastAPI:
         build_router(Authenticator(runtime.forward_writer), runtime.registry, forward_hub)
     )
     app.include_router(build_enroll_router(enroll))
+    app.include_router(build_client_enroll_router(client_enroll))
     # P4-01：登录 / 注销 / 当前会话 / token 管理。
     app.include_router(
         build_auth_router(

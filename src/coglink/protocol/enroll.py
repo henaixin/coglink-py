@@ -10,13 +10,21 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-__all__ = ["EnrollRequest", "EnrollResponse", "EnrollStatus"]
+__all__ = [
+    "ClientEnrollRequest",
+    "ClientEnrollResponse",
+    "EnrollRequest",
+    "EnrollResponse",
+    "EnrollStatus",
+]
 
 #: `05` §3.1.1：`install_id` 是 32 位 UUID 文本；这里只限长度，不强制 UUID 格式——
 #: 客户端换一种合法生成方式不该被 center 判死（`09` §九.2 最简实现）。
 INSTALL_ID_MAX_LENGTH = 64
 #: `05` §3.2 的 `client_version` 是自报字段，只用于排障展示。
 CLIENT_VERSION_MAX_LENGTH = 64
+#: R21：管理员签发的一次性客户端登记码。
+CLIENT_ENROLL_CODE_PATTERN = r"^client_enroll-[0-9a-f]{32}$"
 
 
 class EnrollStatus(StrEnum):
@@ -56,4 +64,30 @@ class EnrollResponse(BaseModel):
             "device_code": self.device_code,
             "device_secret": self.device_secret.get_secret_value(),
             "center_time": self.center_time,
+        }
+
+
+class ClientEnrollRequest(BaseModel):
+    """R21 客户端登记码兑换请求。`code` 是 bearer secret，不写日志与错误。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    code: str = Field(pattern=CLIENT_ENROLL_CODE_PATTERN)
+    client_version: str | None = Field(default=None, max_length=CLIENT_VERSION_MAX_LENGTH)
+
+
+class ClientEnrollResponse(BaseModel):
+    """R21 成功兑换结果；`client_token` 只在这个响应里出现一次。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    node_id: str
+    client_token: SecretStr
+    name: str
+
+    def to_wire(self) -> dict[str, str]:
+        return {
+            "node_id": self.node_id,
+            "client_token": self.client_token.get_secret_value(),
+            "name": self.name,
         }

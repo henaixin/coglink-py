@@ -51,6 +51,10 @@ _KB_ROUTES: tuple[Route, ...] = (
 ENROLL_PATH = "/api/v1/edge/enroll"
 _EDGE_ROUTES: tuple[Route, ...] = (Route(HttpMethod.POST, ENROLL_PATH),)
 
+#: R21：控制端一次性登记。登记码本身是 bearer secret，不经过 MCP。
+CLIENT_ENROLL_PATH = "/api/v1/client/enroll"
+_CLIENT_ENROLL_ROUTES: tuple[Route, ...] = (Route(HttpMethod.POST, CLIENT_ENROLL_PATH),)
+
 #: `04` §7.1 认证与令牌（签发链路属 R4，这里只有路径常量）
 ADMIN_SESSION_PATH = "/api/v1/admin/session"
 ADMIN_ME_PATH = "/api/v1/admin/me"
@@ -152,6 +156,7 @@ _ADMIN_AUDIT_ROUTES: tuple[Route, ...] = (Route(HttpMethod.GET, ADMIN_AUDIT_PATH
 HTTP_ROUTES: tuple[Route, ...] = (
     _KB_ROUTES
     + _EDGE_ROUTES
+    + _CLIENT_ENROLL_ROUTES
     + _ADMIN_AUTH_ROUTES
     + _ADMIN_TASK_ROUTES
     + _ADMIN_KB_ROUTES
