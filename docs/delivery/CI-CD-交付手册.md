@@ -79,7 +79,7 @@ A、B、C 三个阶段。阶段边界不能交换：
 | `arch` | 是 | `amd64` | choice：`amd64` / `arm64` |
 | `public_url` | 是 | `https://8.160.112.188:10083` | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息 |
 | `ca_cert_b64` | 否 | `<base64 单行公开 PEM>` | 仅公开 CA/服务器证书 PEM；省略时使用仓库默认 CA |
-| `release_tag` | 否 | `site-a-center-v1.4.0` | 新发版必须显式传入 `site-<site>-center-v<version>`；双站点每站唯一 |
+| `release_tag` | 否 | `site-a-center-v1.4.0` | 新发版必须显式传入 `<site>-center-v<version>`；双站点每站唯一 |
 
 `ca_cert_b64` 只能包含 `CERTIFICATE` 块，不能包含 `PRIVATE KEY`。生成 base64 时不要
 把私钥或中间文件放进仓库：
@@ -255,7 +255,7 @@ site-b 使用同样的步骤，只替换为 site-b 的包、公网地址、CA �
 | `site` | 是 | `site-a` | 站点名，用于 Release 名称与默认 tag |
 | `platforms` | 是 | `all` | choice：`all` / `linux` / `windows` |
 | `environment` | 是 | `center-site-a` | GitHub Environment，保存该站点的 `CENTER_INFO_B64` |
-| `release_tag` | 否 | `site-a-clients-v1.4.0-<center-id>` | 留空时默认 `site-<site>-clients-v<version>-<center_id>` |
+| `release_tag` | 否 | `site-a-clients-v1.4.0-<center-id>` | 留空时默认 `<site>-clients-v<version>-<center_id>` |
 
 GitHub Environment 固定使用：
 
@@ -310,7 +310,7 @@ gh workflow run export-center-bundles.yml \
   -f release_tag="site-b-clients-v1.4.0-${SITE_B_CENTER_ID}"
 ```
 
-默认 Release tag 为 `site-<site>-clients-v<version>-<center_id>`；Release 名称为
+默认 Release tag 为 `<site>-clients-v<version>-<center_id>`；Release 名称为
 `CogLink Clients v<version> — <site> — <center_id>`。`site`、`center_id` 或版本
 变化时必须使用新的 release tag；已分发过的包不要覆盖原 tag。
 

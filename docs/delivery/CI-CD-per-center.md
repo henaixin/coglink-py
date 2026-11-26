@@ -1,4 +1,4 @@
-# Per-center v2 出包 CI/CD（site-<site>-clients-v<version>-<center_id>）
+# Per-center v2 出包 CI/CD（<site>-clients-v<version>-<center_id>）
 
 > 范围：`export-center-bundles.yml` 按具体 center 导出 v2 交付包，并发布到仓库内的
 > **私有** GitHub Release。
@@ -20,7 +20,7 @@
 | `site` | 是 | string | 用于 Release 标题与默认 tag 的站点名；不参与包内文件名。 |
 | `platforms` | 是 | choice：`all` / `linux` / `windows`，默认 `all` | 选择要构建的平台。 |
 | `environment` | 是 | string，默认 `center-delivery` | 保存 `CENTER_INFO_B64` 的 GitHub Environment。 |
-| `release_tag` | 否 | string | 留空时默认 `site-<site>-clients-v<version>-<center_id>`。 |
+| `release_tag` | 否 | string | 留空时默认 `<site>-clients-v<version>-<center_id>`。 |
 
 `site` 是自由文本，但默认 release tag 会直接包含它；其中含空格、`:`、`~` 等
 git ref 不允许的字符时，必须显式提供合法的 `release_tag`。`center_id` 会转为大写后
