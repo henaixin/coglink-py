@@ -1,7 +1,32 @@
 # CogLink 用户快速上手：Skill 与 MCP
 
-适用版本：**1.4.1 起**。本文给最终用户，不要求你会安装或签发令牌。
-安装由宿主 Agent 按 [agent-client-install.md](agent-client-install.md) 完成。
+适用版本：**1.4.1 起**。**读者：最终用户**，不要求你会安装或签发令牌；安装文档
+[agent-client-install.md](agent-client-install.md) 是给 Agent 看的，不是给你手装的。
+
+## 0. 拿到包后：先把安装交给 Agent
+
+你不需要自己解压、写 code、改 MCP 配置。把下面这些文件放在同一目录，
+整包发给你的 Agent：
+
+```text
+CogLink-Client-MCP-1.4.1-<platform>.zip
+CogLink-Client-Skill-1.4.1.zip
+agent-client-install.md
+KIT-INFO.txt
+KIT-SHA256SUMS
+```
+
+一次性登记 code **不要**放进这个包或群聊，单独安全发给 Agent；
+一个终端一个 code。
+
+可以直接对 Agent 说：
+
+> 请按 `agent-client-install.md` 安装这两个包。安装完成后回报：
+> `node_id`、doctor 结果（必须是 17 tools）、MCP 写入目标和 Skill 安装路径。
+> 不要输出登记 code、client_token、admin token 或密码。
+
+Agent 安装并验收完成后，你再从下面的第 1 节开始使用。如果 Agent 说没有权限
+修改 MCP 配置或重启宿主，找管理员处理，不要自己猜路径。
 
 ## 1. 先理解四个角色
 
