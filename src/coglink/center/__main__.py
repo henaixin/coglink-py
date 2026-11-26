@@ -65,6 +65,8 @@ BACKUP_COMMANDS: Final = frozenset({"backup", "restore"})
 ENROLL_TOKEN_COMMANDS: Final = frozenset({"create-enroll-token"})
 #: P5-R15：签发控制端 client_token（`08` §四）。
 CLIENT_TOKEN_COMMANDS: Final = frozenset({"create-client-token"})
+#: R21：签发一次性客户端登记码。
+CLIENT_ENROLLMENT_COMMANDS: Final = frozenset({"create-client-enrollment"})
 #: P5-R17：签发管理端 Bearer token，供 admin 安装包内置（安装即用）。
 ADMIN_TOKEN_COMMANDS: Final = frozenset({"create-admin-token"})
 #: 内置 `edge_token` 与 `device_secret` 同口径：32 字节随机数（`05` §3.1）。
@@ -216,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
         return _restore_command(args_list[1:])
     if args_list and args_list[0] in CLIENT_TOKEN_COMMANDS:
         return _create_client_token(args_list[1:])
+    if args_list and args_list[0] in CLIENT_ENROLLMENT_COMMANDS:
+        return _create_client_enrollment(args_list[1:])
     if args_list and args_list[0] in ADMIN_TOKEN_COMMANDS:
         return _create_admin_token(args_list[1:])
     if args_list and args_list[0] in ENROLL_TOKEN_COMMANDS:
@@ -659,6 +663,72 @@ def _create_client_token(argv: list[str]) -> int:
     print(f"node_id: {node_id}")
     print(f"client_token: {token}")
     print("注意：明文只显示这一次，库里只保存哈希。", file=sys.stderr)
+    return 0
+
+
+def _create_client_enrollment(argv: list[str]) -> int:
+    """`coglink-center create-client-enrollment`：签发一次性客户端登记码。"""
+    parser = argparse.ArgumentParser(
+        prog="coglink-center create-client-enrollment",
+        description="签发一次性客户端登记码：明文只显示一次，库里只存 argon2id 哈希。",
+    )
+    parser.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
+    parser.add_argument("--name", required=True, help="登记后的客户端/节点显示名")
+    parser.add_argument(
+        "--ttl-hours",
+        type=int,
+        default=24,
+        help="登记码有效期（小时，1..168，默认 24）",
+    )
+    parser.add_argument("--json", action="store_true", help="只输出 JSON")
+    args = parser.parse_args(argv)
+
+    if not 1 <= args.ttl_hours <= 168:
+        parser.error("--ttl-hours 必须在 1..168 之间")
+    name = args.name.strip()
+    if not name:
+        parser.error("--name 不能为空")
+
+    config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
+    if config is None:
+        return 2
+
+    code = f"client_enroll-{secrets.token_hex(16)}"
+    enroll_id = new_ulid()
+    created_at = utc_now_rfc3339()
+    expires_at = to_rfc3339(utc_now() + timedelta(hours=args.ttl_hours))
+    database = Database(
+        path=Path(config.storage.forward_db),
+        migrations_dir=default_migrations_dir("center_forward"),
+    )
+    database.migrate()
+    conn = database.connect()
+    try:
+        conn.execute(
+            "INSERT INTO client_enroll_token"
+            " (enroll_id, name, token_hash, created_at, expires_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (enroll_id, name, hash_secret(code), created_at, expires_at),
+        )
+        conn.commit()
+    except sqlite3.Error:
+        print("签发失败：数据库写入失败", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+    if args.json:
+        print(
+            json.dumps(
+                {"code": code, "name": name, "expires_at": expires_at},
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    print(f"name: {name}")
+    print(f"expires_at: {expires_at}")
+    print(f"code: {code}")
+    print("注意：登记码明文只显示这一次，库里只保存哈希，且只能兑换一次。", file=sys.stderr)
     return 0
 
 
