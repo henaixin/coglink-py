@@ -156,7 +156,6 @@ Agent：写文件 → 给你看 → `sync_submit`。
 ## 8. 安装、签发和深入使用
 
 - Agent 自安装：[agent-client-install.md](agent-client-install.md)
-- Agent 使用细节：[agent-client-usage.md](agent-client-usage.md)
 - 管理员签发一次性登记码：见 Agent 安装文档的 center 命令部分
 
 你只需要记住一句话：

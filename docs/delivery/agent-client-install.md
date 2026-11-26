@@ -4,7 +4,10 @@
 
 - `CogLink-Client-MCP-1.4.1-<platform>.zip`
 - `CogLink-Client-Skill-1.4.1.zip`
-- `agent-client-install.md`、`agent-client-usage.md`
+- `agent-client-install.md`
+
+安装完成后，agent 的使用细节以已安装的 `skills/coglink/SKILL.md`、
+`skills/_shared/tool-contract.md` 为准；不再单独维护一份 agent usage 文档。
 - `KIT-SHA256SUMS`（只覆盖本次发送的两个 zip）
 - `KIT-INFO.txt`（只含 `site`、`center_id`、`public_url`、`version`）
 
