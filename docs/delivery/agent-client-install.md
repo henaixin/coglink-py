@@ -1,7 +1,8 @@
 # CogLink 1.4.1 Agent 客户端安装（AGENT-INSTALL）
 
 本文件给“自己安装”的宿主 Agent 使用。**读者：安装 Agent，不是最终用户。**
-用户侧的架构与快速使用见 `client-使用说明.md`。
+用户侧的架构与快速使用见 `client-使用说明.md`；登记码签发/使用见
+`client-登记码-使用教程.md`。
 
 发送方应提供：
 

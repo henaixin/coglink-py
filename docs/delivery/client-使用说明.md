@@ -184,8 +184,8 @@ Agent：写文件 → 给你看 → `sync_submit`。
 ## 8. 安装、签发和深入使用
 
 - Agent 自安装：[agent-client-install.md](agent-client-install.md)
+- 登记码签发与使用：[client-登记码-使用教程.md](client-登记码-使用教程.md)
 - 发送方生成 kit：[agent-kit.md](agent-kit.md)
-- 管理员签发一次性登记码：见 Agent 安装文档的 center 命令部分
 
 你只需要记住一句话：
 
