@@ -1,57 +1,27 @@
 # CogLink 1.4.1 Agent 客户端安装（AGENT-INSTALL）
 
 本文件给“自己安装”的宿主 Agent 使用。**读者：安装 Agent，不是最终用户。**
-用户侧的架构与快速使用见 `client-使用说明.md`。
+用户侧的架构与快速使用见 `client-使用说明.md`；登记码签发/使用见
+`client-登记码-使用教程.md`。
 
-发送方应提供：
+默认最小模式（当前）：
 
-- `CogLink-Client-MCP-1.4.1-<platform>.zip`
-- `CogLink-Client-Skill-1.4.1.zip`
-- `agent-client-install.md`
-- `KIT-SHA256SUMS`（只覆盖本次发送的两个 zip）
-- `KIT-INFO.txt`（只含 `site`、`center_id`、`public_url`、`version`）
+- CogLink-Client-MCP-1.4.1-<platform>.zip
+- CogLink-Client-Skill-1.4.1.zip
+- 本文 agent-client-install.md
+- 发送方在消息中给出 expected site / center_id / version（不含 token/code）
+- 一次性登记 code 单独安全传递
 
-发送方优先用仓库工具生成整个 kit；布局与校验规则见
-[agent-kit.md](agent-kit.md)。一条命令同时校验两个包的 manifest 并生成
-`KIT-INFO.txt`、`KIT-SHA256SUMS`：
+不要求 KIT-INFO.txt 或 KIT-SHA256SUMS。kit 是可选的发送方防错层，见
+agent-kit.md；只有发送方明确提供了 kit 文件时，才执行第 2、3 节的 KIT 校验。
 
-```bash
-.venv/bin/python tools/make_client_kit.py \
-  --mcp /secure/dist/CogLink-Client-MCP-1.4.1-linux-x86_64.zip \
-  --skill /secure/dist/CogLink-Client-Skill-1.4.1.zip \
-  --site site-a \
-  --center-id 01M8AV2MB4JZNQM862ZEAX04A1 \
-  --public-url https://8.160.112.188:10083 \
-  --version 1.4.1 \
-  --out /secure/kit/site-a
-```
+没有 KIT 文件时：
 
-`--out` 已存在且非空时工具会拒绝；确认要替换同一 kit 时才加 `--force`。
-工具只复制两个 zip，不会解压或重写包内二进制。
+- 跳过第 2、3 节的 KIT-SHA/KIT-INFO 校验；
+- 在第 4 节 init 之前，用发送方消息里的 center_id、version 与两个包内
+  manifest.json 对照；不一致就停止。
 
-安装完成后，agent 的使用细节以已安装的 `skills/coglink/SKILL.md`、
-`skills/_shared/tool-contract.md` 为准；不再单独维护一份 agent usage 文档。
-
-`KIT-INFO.txt` 示例（不要写 token/code）：
-
-```text
-site=site-a
-center_id=01M8AV2MB4JZNQM862ZEAX04A1
-public_url=https://8.160.112.188:10083
-version=1.4.1
-```
-
-手工兜底（仅当发送方无法运行工具时）：生成 kit 校验清单时只列两个 zip：
-
-```bash
-sha256sum CogLink-Client-MCP-1.4.1-<platform>.zip CogLink-Client-Skill-1.4.1.zip > KIT-SHA256SUMS
-```
-
-这里的 `KIT-SHA256SUMS` 不是 GitHub Release 的 `SHA256SUMS`：前者只覆盖本次发送的
-两个 zip，后者覆盖 release 中的全部资产。不要把两者混用。
-
-一次性登记码由发送方另行安全传递，**不得**出现在 zip、KIT-INFO、本文、命令行历史、
-日志或回执中。
+发送方仍可用 tools/make_client_kit.py 生成可选 kit；使用 kit 时按第 2、3 节执行。
 
 ## 1. 开工前检查
 
@@ -357,7 +327,7 @@ if (-not (Test-Path (Join-Path (Join-Path $HostSkillRoot "_shared") "tool-contra
 
 全部满足才算完成：
 
-- [ ] 发送方 `KIT-SHA256SUMS`、MCP 包内 `SHA256SUMS`、Skill 包内 `SHA256SUMS` 全部通过。
+- [ ] 如果发送方提供 `KIT-SHA256SUMS`：它、MCP 包内 `SHA256SUMS`、Skill 包内 `SHA256SUMS` 全部通过；否则记录两个 zip 的 sha256，包内 `SHA256SUMS` 仍须通过。
 - [ ] 两个 `manifest.json` 的 `center_id` 与 KIT-INFO 一致，版本都是 1.4.1。
 - [ ] `init` 成功；`node_id` 唯一且不是 `__enroll__`。
 - [ ] `doctor` 退出 0，结论 `ok`，工具面为 17 个。

@@ -1,5 +1,7 @@
 # Agent 客户端 Kit（发送方）
 
+> **可选**：当前默认交付不使用 kit 校验；只有发送方希望做防错层时才生成 kit。
+
 本文件给**发送方**使用。接收端的安装步骤见
 [agent-client-install.md](agent-client-install.md)；用户侧说明见
 [client-使用说明.md](client-使用说明.md)。
@@ -77,3 +79,20 @@ Windows 包把 `--mcp` 换成 `CogLink-Client-MCP-1.4.1-windows-x86_64.zip`；�
 
 接收端校验命令见
 [agent-client-install.md](agent-client-install.md) 第 2 节。
+
+## 4. 它和 site-a/site-b 构建是什么关系
+
+site-a/site-b 构建决定包里的 **center_id、public_url、CA**，这是包的“身份”。
+kit 不改变包内容，只是把某一站、某一平台的包 + 安装文档 + 校验清单装进一个交付目录。
+
+所以：
+
+- **center、admin、edge 必须区分站点**；它们的配置和凭据不同。
+- **client 目前也必须按站点构建**，因为 `config/client.yaml` 内嵌了站点 URL、CA 和
+  `center_id`。
+- **kit 不能替代 site 构建**，也不能靠一个通用包让 kit 在部署时凭空区分站点。
+- 只有一种未来方案可以做到“通用 client 二进制 + kit 只带站点配置”：把 client 拆成
+  “二进制包”和“站点配置包”。那是另一项构建改造，不是当前 kit 的职责。
+
+如果你的实际流程只有一两台可信终端，kit 是可选的交付防错层；
+如果多站点、多平台、多个终端，建议保留 kit。

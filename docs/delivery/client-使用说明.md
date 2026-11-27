@@ -12,12 +12,10 @@
 CogLink-Client-MCP-1.4.1-<platform>.zip
 CogLink-Client-Skill-1.4.1.zip
 agent-client-install.md
-KIT-INFO.txt
-KIT-SHA256SUMS
 ```
 
-发送方用 `tools/make_client_kit.py` 生成上述 kit；布局、命令和校验规则见
-[agent-kit.md](agent-kit.md)。
+当前默认不使用 kit 校验；发送方只需在消息里给出 site、center_id、version。
+KIT-INFO/KIT-SHA256SUMS 是可选的防错层，见 [agent-kit.md](agent-kit.md)。
 
 一次性登记 code **不要**放进这个包或群聊，单独安全发给 Agent；
 一个终端一个 code。
@@ -184,8 +182,8 @@ Agent：写文件 → 给你看 → `sync_submit`。
 ## 8. 安装、签发和深入使用
 
 - Agent 自安装：[agent-client-install.md](agent-client-install.md)
+- 登记码签发与使用：[client-登记码-使用教程.md](client-登记码-使用教程.md)
 - 发送方生成 kit：[agent-kit.md](agent-kit.md)
-- 管理员签发一次性登记码：见 Agent 安装文档的 center 命令部分
 
 你只需要记住一句话：
 
