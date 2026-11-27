@@ -1,5 +1,7 @@
 # Agent 客户端 Kit（发送方）
 
+> **可选**：当前默认交付不使用 kit 校验；只有发送方希望做防错层时才生成 kit。
+
 本文件给**发送方**使用。接收端的安装步骤见
 [agent-client-install.md](agent-client-install.md)；用户侧说明见
 [client-使用说明.md](client-使用说明.md)。
