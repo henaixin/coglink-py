@@ -131,7 +131,7 @@ ssh 宿主 "cd <repo> && QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest te
 
 ## 八、交付与发版（摘要）
 
-完整流程见 `docs/delivery/交付与部署手册.md`；验证见 `docs/delivery/测试流程.md`。
+完整流程见 `docs/deployment/交付与部署手册.md`；验证见 `docs/delivery/测试流程.md`。
 
 ```bash
 # 出包 → 部署 → 验证

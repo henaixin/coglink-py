@@ -25,7 +25,7 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 ROOT: Final = Path(__file__).resolve().parents[1]
-DEFAULT_INSTALL_DOC: Final = ROOT / "docs" / "delivery" / "agent-client-install.md"
+DEFAULT_INSTALL_DOC: Final = ROOT / "docs" / "deployment" / "agent-client-install.md"
 
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
 MCP_PLATFORMS: Final = frozenset({"linux-x86_64", "windows-x86_64"})
@@ -441,7 +441,7 @@ def _parser() -> argparse.ArgumentParser:
         "--install-doc",
         type=Path,
         default=DEFAULT_INSTALL_DOC,
-        help="安装文档（默认 docs/delivery/agent-client-install.md）",
+        help="安装文档（默认 docs/deployment/agent-client-install.md）",
     )
     parser.add_argument("--force", action="store_true", help="允许替换已有非空输出目录")
     return parser

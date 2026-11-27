@@ -10,7 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "export-center-bundles.yml"
-DOC = ROOT / "docs" / "delivery" / "CI-CD-per-center.md"
+DOC = ROOT / "docs" / "deployment" / "CI-CD-per-center.md"
 NAMING_DOC = ROOT / "docs" / "delivery" / "发布命名规范.md"
 
 
