@@ -14,7 +14,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "release-center.yml"
-DOC = ROOT / "docs" / "delivery" / "CI-CD-center.md"
+DOC = ROOT / "docs" / "deployment" / "CI-CD-center.md"
 
 
 def _load_workflow() -> dict[str, Any]:

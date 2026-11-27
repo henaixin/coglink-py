@@ -168,7 +168,7 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 通用 client MCP 包内 `config/client.yaml` 的身份字段是 `__enroll__`，token 为空，
 `manifest.json` 写 `secrets.embedded=false` / `secrets.rotation=enrollment`；
 包内不得出现固定 `client_id` 或 `client_token`。终端侧安装流程见
-`docs/delivery/agent-client-install.md`：
+`docs/deployment/agent-client-install.md`：
 
 1. 管理员执行 `coglink-center create-client-enrollment --json` 签发 code；
 2. 终端解压唯一一份通用包；

@@ -68,7 +68,7 @@ python -m coglink.center --config ./center.yaml --host 127.0.0.1 --port 8181
 启动时会建齐三个库（`admin` / `forward` / `knowledge`）并执行 schema v1 迁移。
 配置有误时会逐条打印哪个字段错在哪，退出码 `2`。
 
-> Docker 部署（amd64 / arm64）、升级与回滚见 `docs/delivery/交付与部署手册.md`；
+> Docker 部署（amd64 / arm64）、升级与回滚见 `docs/deployment/交付与部署手册.md`；
 > 发布包内 `install.sh` / `uninstall.sh` 与 `tools/deploy_center.sh` 同时兼容
 > `docker compose`（插件）与 `docker-compose`（独立 v2 二进制），v1 不支持。
 

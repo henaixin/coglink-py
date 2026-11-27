@@ -18,10 +18,10 @@
 4. docs/workflow/未收口登记.md
 5. docs/workflow/架构与Agent导航.md
 6. docs/workflow/审计台账.md
-7. docs/delivery/交付与部署手册.md
+7. docs/deployment/交付与部署手册.md
 8. docs/delivery/测试流程.md
 9. 最近一轮 specs/R18-B1.md、R18-B2.md、R18-B3.md
-10. docs/delivery/CI-CD-交付手册.md
+10. docs/deployment/CI-CD-交付手册.md
 11. docs/delivery/发布命名规范.md
 
 读完用 ≤10 行复述：
@@ -86,10 +86,10 @@ Agent
 | 4 | `docs/workflow/未收口登记.md` | 暂不做事项，避免重复捡/误报已修 |
 | 5 | `docs/workflow/架构与Agent导航.md` | 模块地图、状态机、安全边界、测试入口 |
 | 6 | `docs/workflow/审计台账.md` | 审计项 fixed/deferred/design 与证据 |
-| 7 | `docs/delivery/交付与部署手册.md` | 交付物、CI 流程、amd64/arm64 部署 |
+| 7 | `docs/deployment/交付与部署手册.md` | 交付物、CI 流程、amd64/arm64 部署 |
 | 8 | `docs/delivery/测试流程.md` | 发布验收门禁、ARM 测试、真实平台回归 |
 | 9 | `specs/R18-B1/B2/B3.md` | 最近一轮的判据与不做什么 |
-| 10 | `docs/delivery/CI-CD-交付手册.md` | 双站点 center / per-center CI/CD 交付与排障 |
+| 10 | `docs/deployment/CI-CD-交付手册.md` | 双站点 center / per-center CI/CD 交付与排障 |
 | 11 | `docs/delivery/发布命名规范.md` | site-first Release tag、标题、下载命令与私有发布规则 |
 
 需要背景再看 `docs/refactor/`（只读）。

@@ -39,11 +39,11 @@ A、B、C 三个阶段。阶段边界不能交换：
 这个包。每台终端由管理员执行 `coglink-center create-client-enrollment --json`
 签发独立 code，再运行 `coglink-client init --enrollment-code-file code.txt` 兑换
 自己的 `node_id` 与 `client_token`。一个 code 只兑换一次，过期或重复使用返回 401。
-终端安装见 `docs/delivery/agent-client-install.md`，用户使用见 `docs/delivery/client-使用说明.md`。edge/admin 仍是按 center 导出、
+终端安装见 `docs/deployment/agent-client-install.md`，用户使用见 `docs/deployment/client-使用说明.md`。edge/admin 仍是按 center 导出、
 含各自凭据的包。
 
-旧的分工说明见 `docs/delivery/CI-CD-center.md` 与
-`docs/delivery/CI-CD-per-center.md`；本文是双站点统一操作入口。
+旧的分工说明见 `docs/deployment/CI-CD-center.md` 与
+`docs/deployment/CI-CD-per-center.md`；本文是双站点统一操作入口。
 
 ## 2. 两站点拓扑与身份边界
 

@@ -66,7 +66,7 @@ Windows 包把 `--mcp` 换成 `CogLink-Client-MCP-1.4.1-windows-x86_64.zip`；�
 - 生成 `KIT-INFO.txt` 和只含两个 zip 的 `KIT-SHA256SUMS`；
 - 先在临时目录组装并校验，成功后整体替换 `--out`，失败不留下半成品。
 
-`--install-doc` 默认是 `docs/delivery/agent-client-install.md`。`--out` 已存在且非空时
+`--install-doc` 默认是 `docs/deployment/agent-client-install.md`。`--out` 已存在且非空时
 必须显式加 `--force`；相同输入重复生成会得到相同元数据。
 
 ## 3. 发送前检查
