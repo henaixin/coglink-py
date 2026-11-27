@@ -11,6 +11,24 @@
 - `KIT-SHA256SUMS`（只覆盖本次发送的两个 zip）
 - `KIT-INFO.txt`（只含 `site`、`center_id`、`public_url`、`version`）
 
+发送方优先用仓库工具生成整个 kit；布局与校验规则见
+[agent-kit.md](agent-kit.md)。一条命令同时校验两个包的 manifest 并生成
+`KIT-INFO.txt`、`KIT-SHA256SUMS`：
+
+```bash
+.venv/bin/python tools/make_client_kit.py \
+  --mcp /secure/dist/CogLink-Client-MCP-1.4.1-linux-x86_64.zip \
+  --skill /secure/dist/CogLink-Client-Skill-1.4.1.zip \
+  --site site-a \
+  --center-id 01M8AV2MB4JZNQM862ZEAX04A1 \
+  --public-url https://8.160.112.188:10083 \
+  --version 1.4.1 \
+  --out /secure/kit/site-a
+```
+
+`--out` 已存在且非空时工具会拒绝；确认要替换同一 kit 时才加 `--force`。
+工具只复制两个 zip，不会解压或重写包内二进制。
+
 安装完成后，agent 的使用细节以已安装的 `skills/coglink/SKILL.md`、
 `skills/_shared/tool-contract.md` 为准；不再单独维护一份 agent usage 文档。
 
@@ -23,11 +41,14 @@ public_url=https://8.160.112.188:10083
 version=1.4.1
 ```
 
-发送方生成 kit 校验清单时只列两个 zip：
+手工兜底（仅当发送方无法运行工具时）：生成 kit 校验清单时只列两个 zip：
 
 ```bash
 sha256sum CogLink-Client-MCP-1.4.1-<platform>.zip CogLink-Client-Skill-1.4.1.zip > KIT-SHA256SUMS
 ```
+
+这里的 `KIT-SHA256SUMS` 不是 GitHub Release 的 `SHA256SUMS`：前者只覆盖本次发送的
+两个 zip，后者覆盖 release 中的全部资产。不要把两者混用。
 
 一次性登记码由发送方另行安全传递，**不得**出现在 zip、KIT-INFO、本文、命令行历史、
 日志或回执中。

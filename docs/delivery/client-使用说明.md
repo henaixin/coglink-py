@@ -16,6 +16,9 @@ KIT-INFO.txt
 KIT-SHA256SUMS
 ```
 
+发送方用 `tools/make_client_kit.py` 生成上述 kit；布局、命令和校验规则见
+[agent-kit.md](agent-kit.md)。
+
 一次性登记 code **不要**放进这个包或群聊，单独安全发给 Agent；
 一个终端一个 code。
 
@@ -181,6 +184,7 @@ Agent：写文件 → 给你看 → `sync_submit`。
 ## 8. 安装、签发和深入使用
 
 - Agent 自安装：[agent-client-install.md](agent-client-install.md)
+- 发送方生成 kit：[agent-kit.md](agent-kit.md)
 - 管理员签发一次性登记码：见 Agent 安装文档的 center 命令部分
 
 你只需要记住一句话：
