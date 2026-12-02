@@ -366,7 +366,10 @@ def test_p3_06_admin_nodes_http_face(center: TestClient, admin_headers: dict[str
     node = created.json()
     node_id = str(node["node_id"])
     token = str(node["client_token"])
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-CogLink-Node-Id": node_id,
+    }
 
     current = center.get("/api/v1/kb/releases/current", headers=headers)
     assert current.status_code == 200, current.text

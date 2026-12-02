@@ -1,6 +1,6 @@
 ---
 name: coglink-admin
-description: 通过 CogLink center 的 /api/v1/admin 接口审核知识库提交、维护草稿、发布版本、查询审计与查看被控端设备。只走 HTTP，不提供 MCP。查看分发与 enroll-tokens 当前无可用接口，禁止自行拼路径。
+description: 通过 CogLink center 的 /api/v1/admin 接口审核知识库提交、维护待发布草稿、发布版本、管理客户端与被控端设备、查询审计。只走 HTTP，不提供 MCP。客户端列表已合并连接状态与知识库分发状态。
 ---
 
 # CogLink 中心端管理
@@ -12,15 +12,21 @@ description: 通过 CogLink center 的 /api/v1/admin 接口审核知识库提交
 - 列出 / 查看知识库提交并提交审核结论：`/admin/kb/submissions`
 - 读取与修改草稿（必须带 `expected_revision`）：`/admin/kb/draft`（单数）
 - 发布新版本（版本号由 center 在事务里分配，不自选）：`/admin/kb/releases`
+- 审核通过时直接加入待发布草稿：`POST /admin/kb/submissions/{id}/review` body 加 `"stage": true`
+- 客户端增删改查：`GET/POST /admin/clients`、`GET/PUT/DELETE /admin/clients/{node_id}`；
+  列表同时给出 `online`、`last_seen_at`、`applied_version`、`latest_version`、`last_status`
+- 创建客户端返回一次性 `client_enroll-*` 激活码；**不要**把 `client_token` 写进对话或日志
 - 查询审计日志：`/admin/audit`（不是 `/admin/audit/logs`）
 - 查看被控端设备：`GET /admin/devices`（**不是** `/admin/edge/devices`）
 - 重置 / 恢复设备、按天数批量清理（先 `dry_run`）：`/admin/edge/devices/{device_id}/reset|restore`、`POST /admin/edge/devices/purge`
 - 查看任务与在线连接：`/admin/tasks`、`/admin/connections`
 
-## 当前不可用（禁止猜路径）
+## 路径口径（禁止猜）
 
-- **查看分发**：当前 center 没有独立的分布查询接口。`/admin/kb/distribution`、`/admin/kb/distributions`、`/admin/distribute` 均实测 404；`GET /admin/kb/nodes` 只提供节点状态，不等同于分发明细。需要分发明细时明确告知用户「接口未实现」，不要尝试其它路径。
-- **enroll-tokens**：`/admin/edge/enroll-tokens`、`/admin/edge/enroll-events` 实测 404。入网令牌请走管理页，不要用 agent 调接口。
+- **客户端/分发状态**：用 `GET /admin/clients`；`GET /admin/kb/nodes` 是旧的节点视角，
+  仍可用但不含在线连接字段。不要拼 `/admin/kb/distribution`、`/admin/distribute`。
+- **enroll-tokens**：`/admin/edge/enroll-tokens`、`/admin/edge/enroll-events` 在旧包上可能 404；
+  以 `GET /openapi.json` 为准。
 - 设备列表不在 `/admin/edge/devices`（404）；唯一可用路径是 `/admin/devices`。
 
 ## 不能做

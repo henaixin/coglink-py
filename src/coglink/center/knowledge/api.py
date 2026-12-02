@@ -44,6 +44,7 @@ from coglink.common.time import utc_now
 from coglink.kb.version import parse_version
 from coglink.protocol.errors import ErrorCode
 from coglink.protocol.routes import (
+    CLIENT_NODE_HEADER,
     KB_BUNDLE_PATH,
     KB_CURRENT_PATH,
     KB_MANIFEST_PATH,
@@ -79,14 +80,20 @@ def build_kb_router(
         max_bundle_mb=knowledge.max_bundle_mb,
         max_files=knowledge.max_files,
     )
-    authenticator = ClientTokenAuthenticator(forward_writer)
+    authenticator = ClientTokenAuthenticator(
+        forward_writer,
+        knowledge=writer,
+        compat_scan=knowledge.compat_client_scan,
+    )
     router = APIRouter()
 
     @router.get(KB_CURRENT_PATH)
     async def get_current(request: Request) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            await authenticator.authenticate(request.headers.get("authorization"))
+            await authenticator.authenticate(
+                request.headers.get("authorization"), node_id=_header_node_id(request)
+            )
             latest = await release.latest()
             if latest is None:
                 raise CogLinkError(
@@ -106,7 +113,9 @@ def build_kb_router(
     ) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            await authenticator.authenticate(request.headers.get("authorization"))
+            await authenticator.authenticate(
+                request.headers.get("authorization"), node_id=_header_node_id(request)
+            )
             plan = await bundle.plan(version, from_version)
             if plan.mode == "full":
                 payload = _full_manifest_wire(plan.manifest)
@@ -137,7 +146,9 @@ def build_kb_router(
     ) -> Response:
         request_id = request_id_of(request)
         try:
-            identity = await authenticator.authenticate(request.headers.get("authorization"))
+            identity = await authenticator.authenticate(
+                request.headers.get("authorization"), node_id=_header_node_id(request)
+            )
             started = utc_now()
             built = await bundle.build(version, from_version)
             duration_ms = max(0, int((utc_now() - started).total_seconds() * 1000))
@@ -170,6 +181,7 @@ def build_kb_router(
         try:
             body = await read_json_object(request)
             node_id = _required_text(body, "node_id")
+            _reject_header_mismatch(request, node_id)
             identity = await authenticator.authenticate(
                 request.headers.get("authorization"), node_id=node_id
             )
@@ -192,7 +204,9 @@ def build_kb_router(
     ) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            identity = await authenticator.authenticate(request.headers.get("authorization"))
+            identity = await authenticator.authenticate(
+                request.headers.get("authorization"), node_id=_header_node_id(request)
+            )
             page = await submissions.list_submissions(
                 node_id=identity.node_id,
                 status=status,
@@ -207,7 +221,9 @@ def build_kb_router(
     async def get_submission(id: str, request: Request) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            identity = await authenticator.authenticate(request.headers.get("authorization"))
+            identity = await authenticator.authenticate(
+                request.headers.get("authorization"), node_id=_header_node_id(request)
+            )
             submission = await submissions.get(id, scope_node_id=identity.node_id)
             return json_response(submission.to_wire(), status_code=200, request_id=request_id)
         except CogLinkError as exc:
@@ -217,6 +233,7 @@ def build_kb_router(
     async def get_node_status(node_id: str, request: Request) -> JSONResponse:
         request_id = request_id_of(request)
         try:
+            _reject_header_mismatch(request, node_id)
             identity = await authenticator.authenticate(
                 request.headers.get("authorization"), node_id=node_id
             )
@@ -229,6 +246,7 @@ def build_kb_router(
     async def report_applied(node_id: str, request: Request) -> JSONResponse:
         request_id = request_id_of(request)
         try:
+            _reject_header_mismatch(request, node_id)
             identity = await authenticator.authenticate(
                 request.headers.get("authorization"), node_id=node_id
             )
@@ -252,6 +270,29 @@ def build_kb_router(
             return error_response(exc, request_id=request_id)
 
     return router
+
+
+# ---------------------------------------------------------------- 鉴权辅助
+
+
+def _header_node_id(request: Request) -> str | None:
+    """取 `X-CogLink-Node-Id`；空白头按缺失处理。"""
+    value = request.headers.get(CLIENT_NODE_HEADER)
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _reject_header_mismatch(request: Request, node_id: str) -> None:
+    """头里的 node_id 必须与路径/请求体一致，禁止拿 A 的 token 操作 B。"""
+    header = _header_node_id(request)
+    if header is not None and header != node_id:
+        raise CogLinkError(
+            ErrorCode.E_AUTH_UNAUTHORIZED,
+            "控制端凭据无效",
+            hint="`X-CogLink-Node-Id` 必须与请求里的 node_id 一致",
+        )
 
 
 # ---------------------------------------------------------------- 响应投影

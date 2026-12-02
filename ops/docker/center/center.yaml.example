@@ -79,6 +79,10 @@ knowledge:
   max_submission_files: 200
   # 是否只接受 Markdown
   allow_markdown_only: true
+  # 过渡兼容（R22）：旧客户端不带 X-CogLink-Node-Id 时，是否逐个比对所有启用 client。
+  # 默认 false。多 client 现场升级客户端之前可临时打开；失败请求最多 64 次 argon2，
+  # 全部客户端升级到 1.4.2+ 后必须改回 false。
+  compat_client_scan: false
 
 # 日志
 logging:

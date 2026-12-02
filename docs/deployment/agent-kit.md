@@ -12,8 +12,8 @@
 
 ```text
 site-a-kit/
-├── CogLink-Client-MCP-1.4.1-linux-x86_64.zip
-├── CogLink-Client-Skill-1.4.1.zip
+├── CogLink-Client-MCP-1.4.2-linux-x86_64.zip
+├── CogLink-Client-Skill-1.4.2.zip
 ├── agent-client-install.md
 ├── KIT-INFO.txt
 └── KIT-SHA256SUMS
@@ -25,14 +25,14 @@ site-a-kit/
 site=site-a
 center_id=01M8AV2MB4JZNQM862ZEAX04A1
 public_url=https://8.160.112.188:10083
-version=1.4.1
+version=1.4.2
 ```
 
 `KIT-SHA256SUMS` 只覆盖两个 zip，按文件名排序，格式为小写 SHA-256 加两个空格：
 
 ```text
-<sha256>  CogLink-Client-MCP-1.4.1-linux-x86_64.zip
-<sha256>  CogLink-Client-Skill-1.4.1.zip
+<sha256>  CogLink-Client-MCP-1.4.2-linux-x86_64.zip
+<sha256>  CogLink-Client-Skill-1.4.2.zip
 ```
 
 它不是 GitHub Release 的 `SHA256SUMS`。Release 校验文件覆盖 admin/edge 等全部资产，
@@ -44,16 +44,16 @@ version=1.4.1
 
 ```bash
 .venv/bin/python tools/make_client_kit.py \
-  --mcp /secure/dist/CogLink-Client-MCP-1.4.1-linux-x86_64.zip \
-  --skill /secure/dist/CogLink-Client-Skill-1.4.1.zip \
+  --mcp /secure/dist/CogLink-Client-MCP-1.4.2-linux-x86_64.zip \
+  --skill /secure/dist/CogLink-Client-Skill-1.4.2.zip \
   --site site-a \
   --center-id 01M8AV2MB4JZNQM862ZEAX04A1 \
   --public-url https://8.160.112.188:10083 \
-  --version 1.4.1 \
+  --version 1.4.2 \
   --out /secure/kit/site-a
 ```
 
-Windows 包把 `--mcp` 换成 `CogLink-Client-MCP-1.4.1-windows-x86_64.zip`；一个 kit
+Windows 包把 `--mcp` 换成 `CogLink-Client-MCP-1.4.2-windows-x86_64.zip`；一个 kit
 只放一个平台的 MCP 包。
 
 工具会：

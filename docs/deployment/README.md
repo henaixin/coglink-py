@@ -6,8 +6,7 @@
 
 ## 按任务找文档
 
-1. **中心部署 / 升级**：[交付与部署手册](交付与部署手册.md)（现场操作）、
-   [CI-CD-center](CI-CD-center.md)（center Release 流水线）
+1. **中心部署 / 升级**：[交付与部署手册](交付与部署手册.md)（现场操作；§四之六 为 1.4.x v2 包升级，§五之二 为客户端管理/待发布）、[CI-CD-center](CI-CD-center.md)（center Release 流水线）
 2. **双站点总 Runbook**：[CI-CD-交付手册](CI-CD-交付手册.md)
 3. **per-center 客户端 / Edge 包导出**：[CI-CD-per-center](CI-CD-per-center.md)
 4. **Agent 自安装**：[agent-client-install](agent-client-install.md)

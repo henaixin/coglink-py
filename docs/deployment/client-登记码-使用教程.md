@@ -1,6 +1,6 @@
 # CogLink Client 一次性登记码：签发与使用
 
-适用版本：**1.4.1 起**。读者：center 管理员、终端用户、安装 Agent。
+适用版本：**1.4.2 起**。读者：center 管理员、终端用户、安装 Agent。
 
 ## 0. 先分清三个东西
 
@@ -28,15 +28,47 @@
 - **center 不用 code 长期区分节点**；兑换后看 `node_id`。
 - **一个终端一个 code**；同一个 code 不能给两台终端。
 - `client_enroll-...` 是 client 的；`edge_enroll-...` 是 edge 的，不要混用。
+- 兑换后的所有 HTTP 请求都带 **`Authorization: Bearer <client_token>` +
+  `X-CogLink-Node-Id: <node_id>`**；1.4.2+ 的 client 已自动带，不需要手工加。
+
+> **多 client 现场（R22）**：旧 client（1.3.x/1.4.0/1.4.1，**历史版本**）不带
+> `X-CogLink-Node-Id`，center 只能按旧逻辑认出字典序第一个启用 client，其余终端 KB HTTP 401
+> （WS 仍能注册成功）。升级客户端之前，可在 center.yaml 的 `knowledge:` 段临时加
+> `compat_client_scan: true` 并重启（逐个比对最多 64 个启用 client，失败请求最多 64 次
+> argon2，并发上限 2），升级完必须改回 `false`（默认值）并重启。1.4.2+ client 不依赖该开关。
 
 ## 1. 管理员签发 code
 
-在 center 部署目录执行。
+有两种方式，效果相同（都生成一次性 `client_enroll-*` code，明文只显示一次）。
 
-### site-a
+### 方式 A：管理页 / API（1.4.2+）
+
+管理页 `/admin/clients` →“新建客户端”，填名称与有效期（`ttl_hours` 1–168），页面只在
+创建当时显示一次激活码，关闭后无法找回。API 等价：
 
 ```bash
-cd /home/corerain/software/coglink-py-server/1.4.1
+# ADMIN_TOKEN 取自目标机 data/center-info.yaml 的 tokens.admin_token（带双引号的 YAML 字符串，
+# 提取后要去掉引号）；不要把它打印到终端或写进工单
+BASE=http://127.0.0.1:<宿主机端口>      # 以目标机 compose.yaml 的 ports 为准
+curl -fsS -X POST "$BASE/api/v1/admin/clients" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"张三-笔记本","ttl_hours":24}'
+```
+
+响应里的 `code` 就是激活码（响应带 `Cache-Control: no-store`）。该终端兑换后，
+同一页面会出现该 client 的在线状态与知识库版本；可改名、停用/启用、删除（见
+[交付与部署手册](交付与部署手册.md) 的“客户端管理”一节）。`config-client`
+（来自 `center.yaml` 的 `tokens.client`）不能在页面/API 删除，会返回 `E_CONFLICT`。
+
+### 方式 B：命令行（在 center 部署目录执行）
+
+下面的目录是**目标机实际部署目录**（含 `compose.yaml` 与 `center.yaml` 的那一层），
+版本号与路径以你机器为准；v2 包解压后是 `.../CogLink-Center-<版本>-linux-<arch>/`。
+
+#### site-a
+
+```bash
+cd <site-a 目标机实际部署目录>     # 例：/home/corerain/software/coglink-py-server/<版本>
 
 docker compose exec -T center \
   coglink-center create-client-enrollment \
@@ -46,12 +78,14 @@ docker compose exec -T center \
   --json
 ```
 
-### site-b
+#### site-b
 
-site-b 的 Docker 是 23，使用 `docker-compose`：
+site-b 的 Docker 是 23，使用 `docker-compose`（独立 v2 二进制，没有 `docker compose` 插件；
+42.4.50.11 现场为 `/usr/local/bin/docker-compose` v2.17.3）：
 
 ```bash
-cd /home/corerain/naixin/coglink-py-server-1.4.1
+cd <site-b 目标机实际部署目录>
+# 42.4.50.11 当前为：/home/corerain/naixin/coglink-py-server-1.4.2/CogLink-Center-1.4.2-linux-arm64
 
 docker-compose exec -T center \
   coglink-center create-client-enrollment \
@@ -155,7 +189,8 @@ MCP 工具面：17 个工具
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | HTTP 401 / 登记码无效、已使用或已过期 | code 被用过、过期或输错 | 重新签发新 code；不要重试旧 code |
-| HTTP 400 / E_INVALID_PARAMS | 包版本或请求不匹配 | 确认使用对应 center 的 1.4.1 通用包 |
+| HTTP 400 / E_INVALID_PARAMS | 包版本或请求不匹配 | 确认使用对应 center 的 1.4.2 通用包 |
+| 兑换成功但 `sync_status` / KB HTTP 401，WS 正常 | center 有多个 client，本机 client 低于 1.4.2 不带 `X-CogLink-Node-Id`；或该 client 已被管理员停用/删除 | 升级到 1.4.2 包；过渡期由管理员临时开 `compat_client_scan`；确认 `/admin/clients` 里该节点为启用 |
 | TLS / 无法连接 | 包内 CA 与站点不匹配，或网络不通 | 重新拿对应站点的包，检查网络和 public_url |
 | 已有非占位身份 | 配置里已有另一台终端的身份 | 不要覆盖；确认要替换时才加 `--force` |
 | 17 tools 不出现 | MCP 未写入或宿主未重启 | 看 `install-result`，重启/重载宿主 |

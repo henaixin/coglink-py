@@ -79,7 +79,7 @@
 |---|---|---|
 | PUT | `/admin/kb/draft/files/{path}` | `content` 或 `content_base64` 二选一；`expected_revision` 必填（≥1） |
 | DELETE | `/admin/kb/draft/files/{path}` | `expected_revision` 必填（≥1）；可放 JSON body 或 query |
-| POST | `/admin/kb/submissions/{id}/review` | `{"status":"accepted"}` / `{"status":"rejected"}`；`comment` 可选且 ≤2000 字符 |
+| POST | `/admin/kb/submissions/{id}/review` | `{"status":"accepted","stage":true}` 可同时加入待发布；`comment` 可选且 ≤2000 字符 |
 
 草稿写文件最小示例：
 
@@ -92,6 +92,18 @@
 ```json
 {"status":"accepted","comment":"内容已核对"}
 ```
+
+## 客户端
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/clients` | 列表：在线/离线、最近连接、客户端版本、知识库已应用/最新版本、同步状态 |
+| POST | `/admin/clients` | 签发一次性激活码：`{"name":"张三-笔记本","ttl_hours":24}` |
+| GET | `/admin/clients/{node_id}` | 详情 + 最近同步事件 |
+| PUT | `/admin/clients/{node_id}` | `{"name":"..."}` 或 `{"enabled":false}`；至少一个 |
+| DELETE | `/admin/clients/{node_id}` | 删除身份并断开在线 WS；提交/审计历史保留 |
+
+激活码明文只在 `POST` 响应出现一次；客户端兑换后才得到 `node_id` + `client_token`。
 
 ## 登记令牌
 

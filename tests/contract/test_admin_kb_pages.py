@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import pytest
 from starlette.testclient import TestClient
@@ -40,7 +40,7 @@ PAGES_MODULE = (
     Path(__file__).resolve().parents[2] / "src" / "coglink" / "center" / "admin" / "pages.py"
 )
 
-_LABEL_ACCEPT = "接受提交"
+_LABEL_ACCEPT = "接受并加入待发布"
 _LABEL_REJECT = "拒绝提交"
 _LABEL_SAVE = "保存文件"
 _LABEL_DELETE = "删除文件"
@@ -571,3 +571,68 @@ def test_admin_010_kb_pages_only_hit_admin_api(
             paths.append(str(fields["path"]))
     assert paths
     assert all(path.startswith("/api/v1/admin/") for path in paths), paths
+
+
+def test_batch_accept_stages_submissions_and_draft_shows_them(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """R22：批量接受两个提交 → 都进入待发布页，不自动发布。"""
+    _bootstrap(center, admin_headers)
+    node = _create_node(center, admin_headers, name="node-batch")
+    node_id = str(node["node_id"])
+    token = str(node["client_token"])
+    first = _submit(center, node_id=node_id, token=token, path="docs/one.md", content="# one\n")
+    second = _submit(center, node_id=node_id, token=token, path="docs/two.md", content="# two\n")
+
+    batch = center.post(
+        "/admin/kb/submissions/batch",
+        headers={
+            **admin_headers,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        content=urlencode(
+            [
+                ("submission_id", str(first["submission_id"])),
+                ("submission_id", str(second["submission_id"])),
+            ]
+        ),
+    )
+    assert batch.status_code == 200, batch.text
+    assert "接受并加入待发布：2" in batch.text
+
+    draft = center.get(PAGE_DRAFT, headers=admin_headers)
+    assert draft.status_code == 200, draft.text
+    assert "已纳入待发布的提交" in draft.text
+    assert str(first["submission_id"]) in draft.text
+    assert str(second["submission_id"]) in draft.text
+    assert "docs/one.md" in draft.text and "docs/two.md" in draft.text
+    assert _LABEL_PUBLISH in draft.text
+
+
+def test_review_page_shows_warning_when_staging_fails(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """R22：审核已接受但加入待发布失败时，页面不能只报“成功 N 个”。"""
+    _bootstrap(center, admin_headers)
+    node = _create_node(center, admin_headers, name="node-page-stage")
+    node_id = str(node["node_id"])
+    token = str(node["client_token"])
+    first = _submit(center, node_id=node_id, token=token, path="docs/page-first.md")
+    staged = center.post(
+        f"{KB}/submissions/{first['submission_id']}/review",
+        headers=admin_headers,
+        json={"status": "accepted", "stage": True},
+    )
+    assert staged.status_code == 200, staged.text
+    published = _publish(center, admin_headers, summary="V1.1")
+    assert published.status_code == 201, published.text
+
+    stale = _submit(center, node_id=node_id, token=token, path="docs/page-stale.md")
+    page = center.post(
+        f"{PAGE_SUBMISSIONS}/{stale['submission_id']}/review",
+        headers=admin_headers,
+        data={"status": "accepted", "stage": "true"},
+    )
+    assert page.status_code == 200, page.text
+    assert "提交已接受，但没有加入待发布草稿" in page.text
+    assert "E_KB_BASE_VERSION_CONFLICT" not in page.text  # 只展示可读 message/hint

@@ -171,8 +171,13 @@ class DraftService:
         expected_base_version: str | None,
         updated_by: str,
         before_commit: Callable[[Draft], Awaitable[None]] | None = None,
+        after_apply: Callable[[sqlite3.Connection, int], None] | None = None,
     ) -> Draft:
-        """把一组变化原子地写入草稿；`expected_base_version` 用于 apply-to-draft 的基线检查。"""
+        """把一组变化原子地写入草稿；`expected_base_version` 用于 apply-to-draft 的基线检查。
+
+        `after_apply` 在草稿行与 revision 更新之后、事务提交之前执行，供审核流程把
+        `kb_submission.staged_revision` 与草稿 revision 绑定；抛错则整笔回滚。
+        """
 
         def work(conn: sqlite3.Connection) -> Draft:
             base_version, revision = self._read_meta(conn)
@@ -232,6 +237,8 @@ class DraftService:
                 " WHERE draft_id = 1",
                 (revision + 1, updated_by, now),
             )
+            if after_apply is not None:
+                after_apply(conn, revision + 1)
             return self._read_draft(conn)
 
         return cast(Draft, await self._writer.transaction(work, before_commit=before_commit))

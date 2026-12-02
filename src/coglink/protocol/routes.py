@@ -25,6 +25,10 @@ class Route:
     path: str
 
 
+#: 客户端 HTTP 鉴权的第二个因子：`client_token` 只证明“持有令牌”，
+#: `node_id` 才说明“是哪一台终端”。所有 `/api/v1/kb/*` 请求都应带这个头。
+CLIENT_NODE_HEADER = "X-CogLink-Node-Id"
+
 #: `04` §五 local-client 同步 HTTP API（7 条）
 #: P3-04 实现 7 条；`nodes/{node_id}/status` 的读取面留给 P3-06，因此这里保留常量但
 #: 本批不注册 handler。`GET submissions` 是提交列表（P3-12 的只读工具复用同一形状）。
@@ -125,6 +129,18 @@ _ADMIN_KB_ROUTES: tuple[Route, ...] = (
     Route(HttpMethod.DELETE, ADMIN_KB_NODE_DETAIL_PATH),
 )
 
+#: R22：客户端（控制端）管理。一个 client 对应一个 `node_id`，同时有 forward 身份与
+#: knowledge 节点；管理页把连接状态与知识库分发状态合并展示。
+ADMIN_CLIENTS_PATH = "/api/v1/admin/clients"
+ADMIN_CLIENT_DETAIL_PATH = "/api/v1/admin/clients/{node_id}"
+_ADMIN_CLIENT_ROUTES: tuple[Route, ...] = (
+    Route(HttpMethod.GET, ADMIN_CLIENTS_PATH),
+    Route(HttpMethod.POST, ADMIN_CLIENTS_PATH),
+    Route(HttpMethod.GET, ADMIN_CLIENT_DETAIL_PATH),
+    Route(HttpMethod.PUT, ADMIN_CLIENT_DETAIL_PATH),
+    Route(HttpMethod.DELETE, ADMIN_CLIENT_DETAIL_PATH),
+)
+
 #: `04` §7.3 / §7.5 被控端设备与登记令牌批次
 #: 三个身份写端点的路径单独命名：实现里引用常量，避免「路由表」与「路由注册」两份字面量漂移。
 ADMIN_DEVICE_RESET_PATH = "/api/v1/admin/edge/devices/{device_id}/reset"
@@ -160,6 +176,7 @@ HTTP_ROUTES: tuple[Route, ...] = (
     + _ADMIN_AUTH_ROUTES
     + _ADMIN_TASK_ROUTES
     + _ADMIN_KB_ROUTES
+    + _ADMIN_CLIENT_ROUTES
     + _ADMIN_EDGE_ROUTES
     + _ADMIN_AUDIT_ROUTES
 )

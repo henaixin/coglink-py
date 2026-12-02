@@ -361,6 +361,14 @@ class ReleaseService:
             "INSERT INTO kb_release_file(release_id, path, blob_md5, size) VALUES (?, ?, ?, ?)",
             [(release_id, item.path, item.md5, item.size) for item in ordered],
         )
+        # R22：本次发布包含“已暂存且草稿 revision <= 发布快照”的提交；
+        # 审核通过但还没加入待发布的（staged_at IS NULL）不标记，仍可后续加入下一版。
+        conn.execute(
+            "UPDATE kb_submission SET published_version = ?"
+            " WHERE staged_at IS NOT NULL AND published_version IS NULL"
+            " AND staged_revision IS NOT NULL AND staged_revision <= ?",
+            (version, snapshot.revision),
+        )
         self._clear_published_draft(conn, snapshot.files, version, created_by, created_at)
 
         return ReleaseRecord(

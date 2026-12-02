@@ -18,6 +18,8 @@ __all__ = [
     "AdminLoginRequest",
     "AdminRole",
     "AdminTokenCreateRequest",
+    "ClientCreateRequest",
+    "ClientUpdateRequest",
     "DeviceResetRequest",
     "DeviceResetResponse",
     "DeviceRestoreResponse",
@@ -206,10 +208,42 @@ class DraftFileDeleteRequest(BaseModel):
     expected_revision: int = Field(ge=1)
 
 
+class ClientCreateRequest(BaseModel):
+    """`POST /api/v1/admin/clients`：签发一次性客户端激活码。
+
+    这里**不直接生成 token**：管理员只发 code，终端兑换后才拿到 `node_id` + `client_token`。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(min_length=1, max_length=128)
+    ttl_hours: int = Field(default=24, ge=1, le=168)
+
+
+class ClientUpdateRequest(BaseModel):
+    """`PUT /api/v1/admin/clients/{node_id}`：改名或启停，至少给一个字段。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    enabled: bool | None = None
+
+    @model_validator(mode="after")
+    def _at_least_one(self) -> ClientUpdateRequest:
+        if self.name is None and self.enabled is None:
+            raise ValueError("name 与 enabled 至少给一个")
+        return self
+
+
 class SubmissionReviewRequest(BaseModel):
-    """`POST /admin/kb/submissions/{id}/review` 的请求体。"""
+    """`POST /admin/kb/submissions/{id}/review` 的请求体。
+
+    `stage=true` 且 `status=accepted` 时，审核通过后立即把内容并入当前待发布草稿；
+    页面上的“接受并加入待发布”就走这个分支。默认 false 保持既有 API 语义。
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     status: Literal["accepted", "rejected"]
     comment: str | None = Field(default=None, max_length=2000)
+    stage: bool = False

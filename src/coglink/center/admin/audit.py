@@ -31,6 +31,9 @@ logger = get_logger(__name__)
 
 __all__ = [
     "ACTION_AUDIT_QUERY",
+    "ACTION_CLIENT_CREATE",
+    "ACTION_CLIENT_DELETE",
+    "ACTION_CLIENT_UPDATE",
     "ACTION_CONNECTION_CLOSE",
     "ACTION_ENROLL_TOKEN_CREATE",
     "ACTION_ENROLL_TOKEN_REVOKE",
@@ -59,6 +62,7 @@ __all__ = [
     "RESOURCE_ADMIN_SESSION",
     "RESOURCE_ADMIN_TASK",
     "RESOURCE_ADMIN_TOKEN",
+    "RESOURCE_CLIENT",
     "RESOURCE_EDGE_DEVICE",
     "RESOURCE_ENROLL_TOKEN",
     "RESOURCE_KB_DRAFT",
@@ -96,6 +100,11 @@ ACTION_KB_APPLY = "admin.kb.submission.apply"
 ACTION_KB_NODE_CREATE = "admin.kb.node.create"
 ACTION_KB_NODE_DISABLE = "admin.kb.node.disable"
 
+#: R22：客户端身份与节点管理。创建=签发一次性激活码；更新=改名/启停；删除=移除身份。
+ACTION_CLIENT_CREATE = "admin.client.create"
+ACTION_CLIENT_UPDATE = "admin.client.update"
+ACTION_CLIENT_DELETE = "admin.client.delete"
+
 #: R20：登记令牌批次的签发与吊销（`04` §7.3/§7.5）。两者都只允许 admin。
 ACTION_ENROLL_TOKEN_CREATE = "edge.enroll_token.create"
 ACTION_ENROLL_TOKEN_REVOKE = "edge.enroll_token.revoke"
@@ -110,6 +119,7 @@ RESOURCE_KB_DRAFT = "kb_draft"
 RESOURCE_KB_RELEASE = "kb_release"
 RESOURCE_KB_SUBMISSION = "kb_submission"
 RESOURCE_KB_NODE = "kb_node"
+RESOURCE_CLIENT = "client"
 RESOURCE_ADMIN_AUDIT = "admin_audit"
 
 #: `04` §7.5 写接口支持 `Idempotency-Key`（头名按 RFC 惯例，文档只给了名字没给大小写变体）。

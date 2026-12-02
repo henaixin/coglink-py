@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import secrets
 import sqlite3
 from collections.abc import Mapping
+from datetime import timedelta
 from typing import cast
 
 from fastapi import APIRouter, Query, Request
@@ -28,6 +30,9 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from coglink.center.admin.audit import (
+    ACTION_CLIENT_CREATE,
+    ACTION_CLIENT_DELETE,
+    ACTION_CLIENT_UPDATE,
     ACTION_KB_APPLY,
     ACTION_KB_DRAFT_DELETE,
     ACTION_KB_DRAFT_PUT,
@@ -35,6 +40,7 @@ from coglink.center.admin.audit import (
     ACTION_KB_NODE_DISABLE,
     ACTION_KB_RELEASE,
     ACTION_KB_REVIEW,
+    RESOURCE_CLIENT,
     RESOURCE_KB_DRAFT,
     RESOURCE_KB_NODE,
     RESOURCE_KB_RELEASE,
@@ -70,15 +76,20 @@ from coglink.common.credentials import generate_secret, hash_secret
 from coglink.common.db import SingleWriter
 from coglink.common.errors import CogLinkError
 from coglink.common.ids import new_ulid
-from coglink.common.time import utc_now_rfc3339
+from coglink.common.log import get_logger
+from coglink.common.time import to_rfc3339, utc_now, utc_now_rfc3339
 from coglink.kb.version import version_key
 from coglink.protocol.admin import (
+    ClientCreateRequest,
+    ClientUpdateRequest,
     DraftFileDeleteRequest,
     DraftFilePutRequest,
     SubmissionReviewRequest,
 )
 from coglink.protocol.errors import ErrorCode
 from coglink.protocol.routes import (
+    ADMIN_CLIENT_DETAIL_PATH,
+    ADMIN_CLIENTS_PATH,
     ADMIN_KB_DOCUMENT_DETAIL_PATH,
     ADMIN_KB_DOCUMENTS_PATH,
     ADMIN_KB_DRAFT_FILE_PATH,
@@ -94,8 +105,11 @@ from coglink.protocol.routes import (
     ADMIN_KB_SUBMISSION_REVIEW_PATH,
     ADMIN_KB_SUBMISSIONS_PATH,
 )
+from coglink.protocol.ws import WsRole
 
 __all__ = ["AdminKbService", "build_admin_kb_router"]
+
+logger = get_logger(__name__)
 
 SCOPE_KB_RELEASE = "admin.kb.release"
 
@@ -435,6 +449,7 @@ class AdminKbService:
         self,
         *,
         status: str | None = "pending",
+        staged: bool | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> dict[str, object]:
@@ -452,6 +467,10 @@ class AdminKbService:
             if status is not None:
                 clauses.append("status = ?")
                 params.append(status)
+            if staged is True:
+                clauses.append("staged_at IS NOT NULL AND published_version IS NULL")
+            elif staged is False:
+                clauses.append("staged_at IS NULL")
             if cursor is not None:
                 anchor = conn.execute(
                     "SELECT created_at FROM kb_submission WHERE submission_id = ?", (cursor,)
@@ -664,6 +683,7 @@ class AdminKbService:
         *,
         status: str,
         comment: str | None,
+        stage: bool = False,
         actor: AdminPrincipal,
         request_id: str,
         ip: str | None,
@@ -677,7 +697,11 @@ class AdminKbService:
                 result="ok",
                 resource_id=submission.submission_id,
                 resource_type=RESOURCE_KB_SUBMISSION,
-                detail={"reason": "submission_review", "status": status},
+                detail={
+                    "reason": "submission_review",
+                    "status": status,
+                    "stage": stage,
+                },
             )
 
         try:
@@ -699,7 +723,78 @@ class AdminKbService:
                 exc,
             )
             raise
-        return submission.to_wire()
+
+        payload = submission.to_wire()
+        if not (stage and status == "accepted"):
+            return payload
+
+        async def stage_audit(draft: Draft) -> None:
+            await self._audit.record(
+                action=ACTION_KB_APPLY,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=submission_id,
+                resource_type=RESOURCE_KB_SUBMISSION,
+                detail={"reason": "review_stage", "revision": draft.revision},
+            )
+
+        # 审核与“并入待发布”是两笔事务：审核成功后即使 apply 失败，提交仍是 accepted；
+        # 这里把失败作为**回执字段**返回（HTTP 200），不再追加一条 review error 审计，
+        # 避免同一次操作出现 review ok + review error 两条互相矛盾。
+        try:
+            draft = await self._submissions.apply_to_draft(
+                submission_id,
+                expected_revision=None,
+                updated_by=_actor_id(actor),
+                before_commit=stage_audit,
+            )
+        except CogLinkError as exc:
+            await self._audit_error(
+                ACTION_KB_APPLY,
+                actor,
+                request_id,
+                ip,
+                submission_id,
+                RESOURCE_KB_SUBMISSION,
+                exc,
+            )
+            payload["staged"] = False
+            payload["stage_error"] = {
+                "code": str(exc.code),
+                "message": exc.message,
+                "hint": exc.hint,
+            }
+            return payload
+        except Exception:
+            internal = CogLinkError(
+                ErrorCode.E_INTERNAL,
+                "审核已通过，但加入待发布时发生内部错误",
+                hint="稍后在提交详情重试“加入待发布”；若持续失败请查 center 日志",
+            )
+            await self._audit_error(
+                ACTION_KB_APPLY,
+                actor,
+                request_id,
+                ip,
+                submission_id,
+                RESOURCE_KB_SUBMISSION,
+                internal,
+            )
+            payload["staged"] = False
+            payload["stage_error"] = {
+                "code": str(internal.code),
+                "message": internal.message,
+                "hint": internal.hint,
+            }
+            return payload
+
+        refreshed = await self._submissions.get(submission_id)
+        payload.update(refreshed.to_wire())
+        payload["staged"] = True
+        payload["draft_revision"] = draft.revision
+        return payload
 
     async def apply_to_draft(
         self,
@@ -923,6 +1018,396 @@ class AdminKbService:
             "ws_disconnected": disconnected,
         }
 
+    # ---------------------------------------------------------- R22 客户端管理
+
+    async def list_clients(self) -> dict[str, object]:
+        """合并 forward 身份、knowledge 节点、分发状态与在线连接。
+
+        以 `principal(role='client')` 为主表排序；只有 `kb_node` 没有 principal 的
+        孤儿节点也列出来（`has_principal=false`），方便管理员发现历史遗留。
+        """
+        latest = await self._latest_version()
+        principals = await self._forward.fetch_all(
+            "SELECT entity_id, name, enabled, client_version, created_at, last_seen_at"
+            " FROM principal WHERE role = 'client'"
+            " ORDER BY created_at DESC, entity_id"
+        )
+        nodes = await self._knowledge.fetch_all(
+            "SELECT node_id, name, enabled, created_at FROM kb_node"
+        )
+        applied = await self._knowledge.fetch_all(
+            "SELECT node_id, applied_version, last_status, last_check_at, last_sync_at,"
+            " last_error_code FROM kb_node_applied"
+        )
+        principal_map = {str(row["entity_id"]): row for row in principals}
+        node_map = {str(row["node_id"]): row for row in nodes}
+        applied_map = {str(row["node_id"]): row for row in applied}
+
+        # 列表以 principal 为“客户端”的唯一来源；只有 kb_node 没有 principal 的历史行
+        # 不是可登录的客户端，不在这里展示（旧“分发状态”页仍可看到它）。
+        ordered: list[str] = [str(row["entity_id"]) for row in principals]
+
+        clients: list[dict[str, object]] = []
+        for node_id in ordered:
+            principal = principal_map.get(node_id)
+            node = node_map.get(node_id)
+            status = applied_map.get(node_id)
+            principal_enabled = principal is not None and int(principal["enabled"]) == 1
+            node_enabled = node is not None and int(node["enabled"]) == 1
+            if principal is not None and node is not None:
+                enabled = principal_enabled and node_enabled
+            elif principal is not None:
+                enabled = principal_enabled
+            elif node is not None:
+                enabled = node_enabled
+            else:  # pragma: no cover - ordered 来自两张表
+                enabled = False
+
+            applied_version = (
+                None if status is None else cast(str | None, status["applied_version"])
+            )
+            update_available = latest is not None and (
+                applied_version is None or version_key(latest) > version_key(applied_version)
+            )
+            clients.append(
+                {
+                    "node_id": node_id,
+                    "name": (
+                        str(node["name"])
+                        if node is not None
+                        else (None if principal is None else principal["name"])
+                    ),
+                    "enabled": enabled,
+                    "principal_enabled": principal_enabled,
+                    "node_enabled": node_enabled,
+                    "has_principal": principal is not None,
+                    "has_node": node is not None,
+                    "online": self._registry.has_role_connection(
+                        node_id, role=WsRole.CLIENT
+                    ),
+                    "client_version": (
+                        None if principal is None else principal["client_version"]
+                    ),
+                    "last_seen_at": (
+                        None if principal is None else principal["last_seen_at"]
+                    ),
+                    "created_at": (
+                        str(principal["created_at"])
+                        if principal is not None
+                        else str(node["created_at"])  # type: ignore[index]
+                    ),
+                    "applied_version": applied_version,
+                    "latest_version": latest,
+                    "update_available": update_available,
+                    "last_status": None if status is None else status["last_status"],
+                    "last_check_at": (
+                        None if status is None else status["last_check_at"]
+                    ),
+                    "last_sync_at": None if status is None else status["last_sync_at"],
+                    "last_error_code": (
+                        None if status is None else status["last_error_code"]
+                    ),
+                }
+            )
+        return {"clients": clients, "total": len(clients), "latest_version": latest}
+
+    async def get_client(self, node_id: str) -> dict[str, object]:
+        listing = await self.list_clients()
+        item = next(
+            (
+                entry
+                for entry in cast(list[dict[str, object]], listing["clients"])
+                if entry["node_id"] == node_id
+            ),
+            None,
+        )
+        if item is None:
+            raise CogLinkError(
+                ErrorCode.E_NOT_FOUND,
+                "客户端不存在",
+                details={"node_id": node_id},
+            )
+        status = await self._sync.status(node_id)
+        events = await self._knowledge.fetch_all(
+            "SELECT event_id, kind, from_version, to_version, mode, status, error_code,"
+            " bytes, duration_ms, request_id, created_at FROM kb_sync_event"
+            " WHERE node_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 50",
+            (node_id,),
+        )
+        return {
+            "client": item,
+            "status": status.to_wire(),
+            "events": [
+                {
+                    "event_id": str(event["event_id"]),
+                    "kind": str(event["kind"]),
+                    "from_version": event["from_version"],
+                    "to_version": event["to_version"],
+                    "mode": event["mode"],
+                    "status": str(event["status"]),
+                    "error_code": event["error_code"],
+                    "bytes": event["bytes"],
+                    "duration_ms": event["duration_ms"],
+                    "request_id": str(event["request_id"]),
+                    "created_at": str(event["created_at"]),
+                }
+                for event in events
+            ],
+        }
+
+    async def create_client(
+        self,
+        *,
+        name: str,
+        ttl_hours: int,
+        actor: AdminPrincipal,
+        request_id: str,
+        ip: str | None,
+    ) -> dict[str, object]:
+        """签发一次性激活码；不直接生成 token，终端兑换后才得到 node_id + token。"""
+        normalized = name.strip()
+        if not normalized:
+            raise CogLinkError(
+                ErrorCode.E_INVALID_PARAMS, "name 不能为空", details={"field": "name"}
+            )
+        code = f"client_enroll-{secrets.token_hex(16)}"
+        enroll_id = new_ulid()
+        created_at = utc_now_rfc3339()
+        expires_at = to_rfc3339(utc_now() + timedelta(hours=ttl_hours))
+
+        def write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT INTO client_enroll_token"
+                " (enroll_id, name, token_hash, created_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (enroll_id, normalized, hash_secret(code), created_at, expires_at),
+            )
+
+        async def audit(_: None) -> None:
+            await self._audit.record(
+                action=ACTION_CLIENT_CREATE,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=enroll_id,
+                resource_type=RESOURCE_CLIENT,
+                detail={
+                    "reason": "client_enroll_create",
+                    "name": normalized,
+                    "expires_at": expires_at,
+                    "ttl_hours": ttl_hours,
+                },
+            )
+
+        await self._forward.transaction(write, before_commit=audit)
+        return {
+            "code": code,
+            "name": normalized,
+            "expires_at": expires_at,
+            "ttl_hours": ttl_hours,
+        }
+
+    async def update_client(
+        self,
+        node_id: str,
+        *,
+        name: str | None,
+        enabled: bool | None,
+        actor: AdminPrincipal,
+        request_id: str,
+        ip: str | None,
+    ) -> dict[str, object]:
+        principal = await self._forward.fetch_one(
+            "SELECT entity_id, name, enabled FROM principal"
+            " WHERE role = 'client' AND entity_id = ?",
+            (node_id,),
+        )
+        node = await self._knowledge.fetch_one(
+            "SELECT node_id, name, enabled FROM kb_node WHERE node_id = ?", (node_id,)
+        )
+        if principal is None:
+            raise CogLinkError(
+                ErrorCode.E_NOT_FOUND,
+                "客户端身份不存在",
+                hint="只有 kb_node 没有 principal 的孤儿节点请用删除清理",
+                details={"node_id": node_id, "has_node": node is not None},
+            )
+
+        new_name = None if name is None else name.strip()
+        if new_name is not None and not new_name:
+            raise CogLinkError(
+                ErrorCode.E_INVALID_PARAMS, "name 不能为空", details={"field": "name"}
+            )
+        old_principal_name = principal["name"]
+        old_principal_enabled = int(principal["enabled"])
+        old_node_name = None if node is None else str(node["name"])
+        old_node_enabled = None if node is None else int(node["enabled"])
+
+        def update_principal(conn: sqlite3.Connection) -> None:
+            if new_name is not None:
+                conn.execute(
+                    "UPDATE principal SET name = ? WHERE role = 'client' AND entity_id = ?",
+                    (new_name, node_id),
+                )
+            if enabled is not None:
+                conn.execute(
+                    "UPDATE principal SET enabled = ?"
+                    " WHERE role = 'client' AND entity_id = ?",
+                    (1 if enabled else 0, node_id),
+                )
+
+        def update_node(conn: sqlite3.Connection) -> None:
+            if new_name is not None:
+                conn.execute("UPDATE kb_node SET name = ? WHERE node_id = ?", (new_name, node_id))
+            if enabled is not None:
+                conn.execute(
+                    "UPDATE kb_node SET enabled = ? WHERE node_id = ?",
+                    (1 if enabled else 0, node_id),
+                )
+
+        async def audit(_: None) -> None:
+            await self._audit.record(
+                action=ACTION_CLIENT_UPDATE,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=node_id,
+                resource_type=RESOURCE_CLIENT,
+                detail={
+                    "reason": "client_update",
+                    "name": new_name,
+                    "enabled": enabled,
+                },
+            )
+
+        try:
+            if node is None:
+                # 半残状态：只有 principal，没有 kb_node；仍然允许改名/启停。
+                await self._forward.transaction(update_principal, before_commit=audit)
+            else:
+                await self._forward.transaction(update_principal)
+                try:
+                    await self._knowledge.transaction(update_node, before_commit=audit)
+                except Exception:
+                    # 第二个库失败：把 forward 侧恢复到旧值。
+                    await self._forward.execute(
+                        "UPDATE principal SET name = ?, enabled = ?"
+                        " WHERE role = 'client' AND entity_id = ?",
+                        (old_principal_name, old_principal_enabled, node_id),
+                    )
+                    raise
+        except Exception as exc:
+            await self._audit_error(
+                ACTION_CLIENT_UPDATE,
+                actor,
+                request_id,
+                ip,
+                node_id,
+                RESOURCE_CLIENT,
+                CogLinkError(ErrorCode.E_INTERNAL, "更新客户端失败"),
+            )
+            raise exc
+
+        disconnected = False
+        if enabled is False:
+            disconnected = await self._registry.disconnect(
+                node_id, reason="client_disabled"
+            )
+        payload = await self.get_client(node_id)
+        payload["ws_disconnected"] = disconnected
+        # 保留旧值供审计/调用方比对，至少让“改了什么”可回溯。
+        payload["previous"] = {
+            "name": old_node_name if old_node_name is not None else old_principal_name,
+            "enabled": bool(
+                old_node_enabled if old_node_enabled is not None else old_principal_enabled
+            ),
+        }
+        return payload
+
+    async def delete_client(
+        self,
+        node_id: str,
+        *,
+        actor: AdminPrincipal,
+        request_id: str,
+        ip: str | None,
+    ) -> dict[str, object]:
+        """删除 client 身份与知识库节点：撤销 token、断 WS、从列表移除。
+
+        `kb_submission` / `kb_sync_event` 是历史记录，不删；删 `principal` 与
+        `kb_node`（`kb_node_applied` 级联清掉）。`config-client` 由 center.yaml
+        管理，拒绝删除并提示改配置。
+        """
+        principal = await self._forward.fetch_one(
+            "SELECT principal_id, entity_id FROM principal"
+            " WHERE role = 'client' AND entity_id = ?",
+            (node_id,),
+        )
+        node = await self._knowledge.fetch_one(
+            "SELECT node_id FROM kb_node WHERE node_id = ?", (node_id,)
+        )
+        if principal is None and node is None:
+            raise CogLinkError(
+                ErrorCode.E_NOT_FOUND, "客户端不存在", details={"node_id": node_id}
+            )
+
+        async def audit(_: None) -> None:
+            await self._audit.record(
+                action=ACTION_CLIENT_DELETE,
+                actor=actor,
+                request_id=request_id,
+                ip=ip,
+                result="ok",
+                resource_id=node_id,
+                resource_type=RESOURCE_CLIENT,
+                detail={
+                    "reason": "client_delete",
+                    "had_principal": principal is not None,
+                    "had_node": node is not None,
+                },
+            )
+
+        if principal is not None:
+            if str(principal["principal_id"]) == "config-client":
+                raise CogLinkError(
+                    ErrorCode.E_CONFLICT,
+                    "config-client 由 center.yaml 的 tokens.client 管理，不能删除",
+                    hint="从 center.yaml 删除 tokens.client 后重启，或改用登记码创建的 client",
+                    details={"node_id": node_id, "principal_id": "config-client"},
+                )
+
+            def drop_principal(conn: sqlite3.Connection) -> None:
+                conn.execute(
+                    "DELETE FROM principal WHERE role = 'client' AND entity_id = ?",
+                    (node_id,),
+                )
+
+            await self._forward.transaction(drop_principal, before_commit=audit)
+        else:
+
+            def drop_orphan_node(conn: sqlite3.Connection) -> None:
+                conn.execute("DELETE FROM kb_node WHERE node_id = ?", (node_id,))
+
+            await self._knowledge.transaction(drop_orphan_node, before_commit=audit)
+
+        if node is not None and principal is not None:
+            try:
+                # 真正的删除：kb_node_applied 由外键级联清理；提交/同步事件历史保留。
+                await self._knowledge.execute(
+                    "DELETE FROM kb_node WHERE node_id = ?", (node_id,)
+                )
+            except Exception:  # noqa: BLE001 - 身份已删；节点删除失败只影响旧页面展示
+                logger.warning("删除客户端后删除 kb_node 失败", node_id=node_id)
+
+        disconnected = await self._registry.disconnect(node_id, reason="client_deleted")
+        return {
+            "node_id": node_id,
+            "deleted": True,
+            "ws_disconnected": disconnected,
+        }
+
     # -------------------------------------------------------------- 内部
 
     async def _latest_version(self) -> str | None:
@@ -1110,13 +1595,16 @@ def build_admin_kb_router(
     async def list_submissions(
         request: Request,
         status: str | None = "pending",
+        staged: bool | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> JSONResponse:
         request_id = request_id_of(request)
         try:
             await gate.require(request, ALL_ADMIN_ROLES, action="admin.kb.submissions.list")
-            payload = await service.list_submissions(status=status, limit=limit, cursor=cursor)
+            payload = await service.list_submissions(
+                status=status, staged=staged, limit=limit, cursor=cursor
+            )
             return json_response(payload, status_code=200, request_id=request_id)
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)
@@ -1249,6 +1737,7 @@ def build_admin_kb_router(
                 id,
                 status=parsed.status,
                 comment=parsed.comment,
+                stage=parsed.stage,
                 actor=actor,
                 request_id=request_id,
                 ip=client_ip(request),
@@ -1305,6 +1794,87 @@ def build_admin_kb_router(
                 request, ADMIN_ROLES, action=ACTION_KB_NODE_DISABLE, resource_id=node_id
             )
             payload = await service.delete_node(
+                node_id, actor=actor, request_id=request_id, ip=client_ip(request)
+            )
+            return json_response(payload, status_code=200, request_id=request_id)
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
+    # ---------------------------------------------------------- R22 客户端管理
+
+    @router.get(ADMIN_CLIENTS_PATH)
+    async def list_clients(request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            await gate.require(request, ALL_ADMIN_ROLES, action="admin.clients.list")
+            payload = await service.list_clients()
+            return json_response(payload, status_code=200, request_id=request_id)
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
+    @router.get(ADMIN_CLIENT_DETAIL_PATH)
+    async def get_client(node_id: str, request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            await gate.require(
+                request, ALL_ADMIN_ROLES, action="admin.client.view", resource_id=node_id
+            )
+            payload = await service.get_client(node_id)
+            return json_response(payload, status_code=200, request_id=request_id)
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
+    @router.post(ADMIN_CLIENTS_PATH)
+    async def create_client(request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            actor = await gate.require(request, ADMIN_ROLES, action=ACTION_CLIENT_CREATE)
+            body = await read_json_object(request)
+            parsed = ClientCreateRequest.model_validate(body)
+            payload = await service.create_client(
+                name=parsed.name,
+                ttl_hours=parsed.ttl_hours,
+                actor=actor,
+                request_id=request_id,
+                ip=client_ip(request),
+            )
+            return json_response(payload, status_code=201, request_id=request_id)
+        except ValidationError as exc:
+            return error_response(params_error(exc), request_id=request_id)
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
+    @router.put(ADMIN_CLIENT_DETAIL_PATH)
+    async def update_client(node_id: str, request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            actor = await gate.require(
+                request, ADMIN_ROLES, action=ACTION_CLIENT_UPDATE, resource_id=node_id
+            )
+            body = await read_json_object(request)
+            parsed = ClientUpdateRequest.model_validate(body)
+            payload = await service.update_client(
+                node_id,
+                name=parsed.name,
+                enabled=parsed.enabled,
+                actor=actor,
+                request_id=request_id,
+                ip=client_ip(request),
+            )
+            return json_response(payload, status_code=200, request_id=request_id)
+        except ValidationError as exc:
+            return error_response(params_error(exc), request_id=request_id)
+        except CogLinkError as exc:
+            return error_response(exc, request_id=request_id)
+
+    @router.delete(ADMIN_CLIENT_DETAIL_PATH)
+    async def delete_client(node_id: str, request: Request) -> JSONResponse:
+        request_id = request_id_of(request)
+        try:
+            actor = await gate.require(
+                request, ADMIN_ROLES, action=ACTION_CLIENT_DELETE, resource_id=node_id
+            )
+            payload = await service.delete_client(
                 node_id, actor=actor, request_id=request_id, ip=client_ip(request)
             )
             return json_response(payload, status_code=200, request_id=request_id)

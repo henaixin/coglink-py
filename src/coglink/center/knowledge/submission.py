@@ -90,6 +90,10 @@ class Submission:
     reviewed_by: str | None
     review_comment: str | None
     files: tuple[SubmissionFile, ...]
+    #: R22：审核通过后并入草稿（待发布）的时间与草稿 revision；发布后写 published_version。
+    staged_at: str | None = None
+    staged_revision: int | None = None
+    published_version: str | None = None
 
     def to_wire(self) -> dict[str, object]:
         return {
@@ -104,6 +108,9 @@ class Submission:
             "reviewed_at": self.reviewed_at,
             "reviewed_by": self.reviewed_by,
             "review_comment": self.review_comment,
+            "staged_at": self.staged_at,
+            "staged_revision": self.staged_revision,
+            "published_version": self.published_version,
         }
 
 
@@ -390,6 +397,19 @@ class SubmissionService:
         submission = await self.get(submission_id)
         if submission.status != "accepted":
             raise self._state_error(submission_id, submission.status)
+        if submission.published_version is not None:
+            raise CogLinkError(
+                ErrorCode.E_KB_SUBMISSION_STATE,
+                "提交已随版本发布，不能再次加入待发布",
+                hint="选择一份尚未发布的新提交；已发布内容不会也不应被重新回灌",
+                details={
+                    "submission_id": submission_id,
+                    "published_version": submission.published_version,
+                },
+            )
+        if submission.staged_at is not None:
+            # 幂等：已经加入当前草稿的提交不再重复写文件/递增 revision。
+            return await self._draft.get_draft()
 
         changes = [
             DraftChange(
@@ -400,12 +420,30 @@ class SubmissionService:
             )
             for item in submission.files
         ]
+        staged_at = utc_now_rfc3339()
+
+        def after_apply(conn: sqlite3.Connection, new_revision: int) -> None:
+            updated = conn.execute(
+                "UPDATE kb_submission SET staged_at = ?, staged_revision = ?"
+                " WHERE submission_id = ? AND status = 'accepted'"
+                " AND staged_at IS NULL AND published_version IS NULL",
+                (staged_at, new_revision, submission_id),
+            ).rowcount
+            if updated != 1:
+                # 并发第二次 apply / 刚好被发布：整笔草稿事务回滚，不重复 bump revision。
+                raise CogLinkError(
+                    ErrorCode.E_KB_SUBMISSION_STATE,
+                    "提交状态在加入待发布时发生变化，请刷新后重试",
+                    details={"submission_id": submission_id},
+                )
+
         return await self._draft.apply_changes(
             changes,
             expected_revision=expected_revision,
             expected_base_version=submission.base_version,
             updated_by=updated_by,
             before_commit=before_commit,
+            after_apply=after_apply,
         )
 
     # -------------------------------------------------------------- 内部实现
@@ -538,7 +576,8 @@ class SubmissionService:
     ) -> Submission:
         row = conn.execute(
             "SELECT submission_id, node_id, base_version, status, summary, created_at,"
-            " reviewed_at, reviewed_by, review_comment FROM kb_submission"
+            " reviewed_at, reviewed_by, review_comment, staged_at, staged_revision,"
+            " published_version FROM kb_submission"
             " WHERE submission_id = ?",
             (submission_id,),
         ).fetchone()
@@ -566,6 +605,9 @@ class SubmissionService:
             reviewed_at=cast(str | None, row["reviewed_at"]),
             reviewed_by=cast(str | None, row["reviewed_by"]),
             review_comment=cast(str | None, row["review_comment"]),
+            staged_at=cast(str | None, row["staged_at"]),
+            staged_revision=cast(int | None, row["staged_revision"]),
+            published_version=cast(str | None, row["published_version"]),
             files=tuple(
                 SubmissionFile(
                     path=cast(str, item["path"]),

@@ -11,6 +11,7 @@ import base64
 import hashlib
 import io
 import json
+import sqlite3
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -22,7 +23,9 @@ from coglink.center.app import create_app
 from coglink.center.knowledge.draft import DraftService
 from coglink.center.knowledge.release import ReleaseService
 from coglink.common.config import CenterConfig, load_client_config
+from coglink.common.credentials import hash_secret
 from coglink.common.db import Database, SingleWriter, default_migrations_dir
+from coglink.common.time import utc_now_rfc3339
 
 
 async def _seed_knowledge(path: Path) -> None:
@@ -50,7 +53,7 @@ async def _seed_knowledge(path: Path) -> None:
         await writer.close()
 
 
-def _center_config(tmp_path: Path) -> CenterConfig:
+def _center_config(tmp_path: Path, *, compat_scan: bool = False) -> CenterConfig:
     secret_key = tmp_path / "etc" / "secret_key"
     secret_key.parent.mkdir(parents=True, exist_ok=True)
     secret_key.write_text("test-secret-key\n", encoding="utf-8")
@@ -65,6 +68,7 @@ def _center_config(tmp_path: Path) -> CenterConfig:
                 "blob_dir": (tmp_path / "blobs").as_posix(),
             },
             "security": {"secret_key_file": secret_key.as_posix()},
+            "knowledge": {"compat_client_scan": compat_scan},
             "logging": {"dir": (tmp_path / "log").as_posix()},
         }
     )
@@ -95,6 +99,15 @@ def kb_center(
 @pytest.fixture
 def empty_kb_center(forward_db: Path, admin_db: Path, tmp_path: Path) -> Iterator[TestClient]:
     with TestClient(create_app(_center_config(tmp_path))) as client:
+        yield client
+
+
+@pytest.fixture
+def compat_kb_center(
+    seeded_knowledge: Path, forward_db: Path, admin_db: Path, tmp_path: Path
+) -> Iterator[TestClient]:
+    assert seeded_knowledge.exists()
+    with TestClient(create_app(_center_config(tmp_path, compat_scan=True))) as client:
         yield client
 
 
@@ -603,3 +616,94 @@ def test_exactly_eight_kb_routes_are_registered(kb_center: TestClient) -> None:
         ("GET", "/api/v1/kb/nodes/{node_id}/status"),
         ("POST", "/api/v1/kb/nodes/{node_id}/applied"),
     }
+
+
+def test_multi_client_requires_node_header(
+    kb_center: TestClient,
+    forward_db: Path,
+    creds: dict[str, str],
+    client_headers: dict[str, str],
+) -> None:
+    """R22：新客户端带 node_id 才能在多 client 下定位自己；旧客户端保留兼容路径。"""
+    second_token = "client-token-second-4f2c"
+    conn = sqlite3.connect(forward_db, isolation_level=None)
+    try:
+        conn.execute(
+            "INSERT INTO principal (principal_id, role, entity_id, name, secret_hash,"
+            " enabled, created_at) VALUES (?, 'client', ?, ?, ?, 1, ?)",
+            (
+                "01SECONDCLIENT0000000000000",
+                "client-second",
+                "第二台",
+                hash_secret(second_token),
+                utc_now_rfc3339(),
+            ),
+        )
+    finally:
+        conn.close()
+
+    # 旧路径仍然只认字典序第一个启用 client；这里恰好就是夹具里的 client-lab。
+    legacy_first = kb_center.get("/api/v1/kb/releases/current", headers=client_headers)
+    assert legacy_first.status_code == 200, legacy_first.text
+
+    # 第二个 client 不带 node_id 时无法被旧路径定位，仍会 401。
+    legacy_second = kb_center.get(
+        "/api/v1/kb/releases/current",
+        headers={"Authorization": f"Bearer {second_token}"},
+    )
+    assert legacy_second.status_code == 401
+    assert "X-CogLink-Node-Id" in legacy_second.json()["error"]["hint"]
+
+    accepted = kb_center.get(
+        "/api/v1/kb/releases/current",
+        headers={
+            "Authorization": f"Bearer {second_token}",
+            "X-CogLink-Node-Id": "client-second",
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["version"] == "V1.0"
+
+    wrong_pair = kb_center.get(
+        "/api/v1/kb/releases/current",
+        headers={
+            "Authorization": f"Bearer {creds['client_token']}",
+            "X-CogLink-Node-Id": "client-second",
+        },
+    )
+    assert wrong_pair.status_code == 401
+
+
+def test_compat_scan_accepts_old_client_without_header(
+    compat_kb_center: TestClient, forward_db: Path, creds: dict[str, str]
+) -> None:
+    second_token = "client-token-compat-8a1b"
+    conn = sqlite3.connect(forward_db, isolation_level=None)
+    try:
+        conn.execute(
+            "INSERT INTO principal (principal_id, role, entity_id, name, secret_hash,"
+            " enabled, created_at) VALUES (?, 'client', ?, ?, ?, 1, ?)",
+            (
+                "01COMPATCLIENT00000000000000",
+                "client-compat",
+                "兼容终端",
+                hash_secret(second_token),
+                utc_now_rfc3339(),
+            ),
+        )
+    finally:
+        conn.close()
+
+    # 过渡开关打开：旧客户端不带 node_id 也能被逐个比对命中。
+    accepted = compat_kb_center.get(
+        "/api/v1/kb/releases/current",
+        headers={"Authorization": f"Bearer {second_token}"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["version"] == "V1.0"
+
+    wrong = compat_kb_center.get(
+        "/api/v1/kb/releases/current",
+        headers={"Authorization": "Bearer wrong-token"},
+    )
+    assert wrong.status_code == 401

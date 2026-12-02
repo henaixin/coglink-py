@@ -1,6 +1,6 @@
 # CogLink 用户快速上手：Skill 与 MCP
 
-适用版本：**1.4.1 起**。**读者：最终用户**，不要求你会安装或签发令牌；安装文档
+适用版本：**1.4.2 起**。**读者：最终用户**，不要求你会安装或签发令牌；安装文档
 [agent-client-install.md](agent-client-install.md) 是给 Agent 看的，不是给你手装的。
 
 ## 0. 拿到包后：先把安装交给 Agent
@@ -9,8 +9,8 @@
 整包发给你的 Agent：
 
 ```text
-CogLink-Client-MCP-1.4.1-<platform>.zip
-CogLink-Client-Skill-1.4.1.zip
+CogLink-Client-MCP-1.4.2-<platform>.zip
+CogLink-Client-Skill-1.4.2.zip
 agent-client-install.md
 ```
 
@@ -178,6 +178,8 @@ Agent：写文件 → 给你看 → `sync_submit`。
 | `E_SESSION_EXPIRED` / 没有活跃会话 | 让 Agent 重新 `ljb_connect`，确认设备后再调用 |
 | `E_TASK_UNKNOWN` | 任务可能已下发；不要自动重试，先 `ljb_session` 查状态并确认现场 |
 | `E_INVALID_PARAMS` | 检查 action 名、`args` 结构、写操作是否给了明确 target；不要原样重试 |
+| `sync_status` 报 401 / 控制端凭据无效 | center 有多个 client 且本机 client 低于 1.4.2：升级 client，或让管理员临时打开 `knowledge.compat_client_scan` |
+| 管理页看不到客户端/在线状态 | 用 1.4.2+ 的管理页 `/admin/clients`；旧“分发状态”页不含在线字段 |
 
 ## 8. 安装、签发和深入使用
 

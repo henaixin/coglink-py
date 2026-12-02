@@ -287,3 +287,40 @@ def test_client_id_rotation_updates_in_place(tmp_path: Path) -> None:
         await _with_writers(tmp_path, work)
 
     asyncio.run(run())
+
+
+def test_restart_preserves_admin_name_and_disabled_state(tmp_path: Path) -> None:
+    """R22：页面上改名/停用后，center 重启的 tokens_sync 不能把它们改回去。"""
+    config = _config(tmp_path, client=CLIENT_TOKEN, edge_enroll=None)
+
+    async def run() -> None:
+        async def work(forward: SingleWriter, knowledge: SingleWriter) -> None:
+            await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
+            await forward.execute(
+                "UPDATE principal SET name = '管理员改的名字', enabled = 0"
+                " WHERE principal_id = 'config-client'"
+            )
+            await knowledge.execute(
+                "UPDATE kb_node SET name = '管理员改的名字', enabled = 0"
+                " WHERE node_id = 'config-client'"
+            )
+
+            await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
+
+            row = await forward.fetch_one(
+                "SELECT name, enabled FROM principal WHERE principal_id = 'config-client'"
+            )
+            assert row is not None
+            assert row["name"] == "管理员改的名字"
+            assert row["enabled"] == 0
+
+            node = await knowledge.fetch_one(
+                "SELECT name, enabled FROM kb_node WHERE node_id = 'config-client'"
+            )
+            assert node is not None
+            assert node["name"] == "管理员改的名字"
+            assert node["enabled"] == 0
+
+        await _with_writers(tmp_path, work)
+
+    asyncio.run(run())

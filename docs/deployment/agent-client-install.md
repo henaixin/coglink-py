@@ -1,4 +1,4 @@
-# CogLink 1.4.1 Agent 客户端安装（AGENT-INSTALL）
+# CogLink 1.4.2 Agent 客户端安装（AGENT-INSTALL）
 
 本文件给“自己安装”的宿主 Agent 使用。**读者：安装 Agent，不是最终用户。**
 用户侧的架构与快速使用见 `client-使用说明.md`；登记码签发/使用见
@@ -6,8 +6,8 @@
 
 默认最小模式（当前）：
 
-- CogLink-Client-MCP-1.4.1-<platform>.zip
-- CogLink-Client-Skill-1.4.1.zip
+- CogLink-Client-MCP-1.4.2-<platform>.zip
+- CogLink-Client-Skill-1.4.2.zip
 - 本文 agent-client-install.md
 - 发送方在消息中给出 expected site / center_id / version（不含 token/code）
 - 一次性登记 code 单独安全传递
@@ -27,7 +27,7 @@ agent-kit.md；只有发送方明确提供了 kit 文件时，才执行第 2、3
 
 任一条件不满足就停止并报告，不要猜、不要改造安装方式：
 
-- 已确认主机 OS/arch；包平台必须匹配主机。1.4.1 交付包支持 `linux-x86_64` 和
+- 已确认主机 OS/arch；包平台必须匹配主机。1.4.2 交付包支持 `linux-x86_64` 和
   `windows-x86_64`；macOS 只有在发送方明确提供兼容包时才继续。
 - 已确认可用的解压命令：Linux/macOS 用 `unzip`，Windows PowerShell 用
   `Expand-Archive`。
@@ -92,7 +92,7 @@ Assert-Sha256Manifest $KitDir
 ### Linux / macOS
 
 ```bash
-VERSION="1.4.1"
+VERSION="1.4.2"
 PLATFORM="linux-x86_64"
 MCP_ZIP="CogLink-Client-MCP-${VERSION}-${PLATFORM}.zip"
 SKILL_ZIP="CogLink-Client-Skill-${VERSION}.zip"
@@ -118,7 +118,7 @@ chmod 600 "$INSTALL_DIR/config/client.yaml"
 ### Windows PowerShell
 
 ```powershell
-$Version = "1.4.1"
+$Version = "1.4.2"
 $Platform = "windows-x86_64"
 $McpZip = Join-Path $KitDir "CogLink-Client-MCP-$Version-$Platform.zip"
 $SkillZip = Join-Path $KitDir "CogLink-Client-Skill-$Version.zip"
@@ -154,8 +154,8 @@ SKILL_CENTER_ID="$(json_string center_id "$SKILL_PKG/manifest.json")"
 test -n "$CENTER_ID"
 test "$MCP_CENTER_ID" = "$CENTER_ID" || die "MCP center_id 不匹配"
 test "$SKILL_CENTER_ID" = "$CENTER_ID" || die "Skill center_id 不匹配"
-test "$(json_string version "$INSTALL_DIR/manifest.json")" = "1.4.1" || die "MCP 版本不匹配"
-test "$(json_string version "$SKILL_PKG/manifest.json")" = "1.4.1" || die "Skill 版本不匹配"
+test "$(json_string version "$INSTALL_DIR/manifest.json")" = "1.4.2" || die "MCP 版本不匹配"
+test "$(json_string version "$SKILL_PKG/manifest.json")" = "1.4.2" || die "Skill 版本不匹配"
 ```
 
 Windows PowerShell：
@@ -166,8 +166,8 @@ $McpManifest = Get-Content (Join-Path $InstallDir "manifest.json") -Raw | Conver
 $SkillManifest = Get-Content (Join-Path $SkillPkg "manifest.json") -Raw | ConvertFrom-Json
 if ($McpManifest.center_id -ne $ExpectedCenterId) { throw "MCP 包 center_id 不匹配" }
 if ($SkillManifest.center_id -ne $ExpectedCenterId) { throw "Skill 包 center_id 不匹配" }
-if ($McpManifest.version -ne "1.4.1") { throw "MCP 包版本不匹配" }
-if ($SkillManifest.version -ne "1.4.1") { throw "Skill 包版本不匹配" }
+if ($McpManifest.version -ne "1.4.2") { throw "MCP 包版本不匹配" }
+if ($SkillManifest.version -ne "1.4.2") { throw "Skill 包版本不匹配" }
 ```
 
 不匹配就是拿错了站点包：停止，向发送方索取对应 `center_id` 的包。
@@ -328,7 +328,7 @@ if (-not (Test-Path (Join-Path (Join-Path $HostSkillRoot "_shared") "tool-contra
 全部满足才算完成：
 
 - [ ] 如果发送方提供 `KIT-SHA256SUMS`：它、MCP 包内 `SHA256SUMS`、Skill 包内 `SHA256SUMS` 全部通过；否则记录两个 zip 的 sha256，包内 `SHA256SUMS` 仍须通过。
-- [ ] 两个 `manifest.json` 的 `center_id` 与 KIT-INFO 一致，版本都是 1.4.1。
+- [ ] 两个 `manifest.json` 的 `center_id` 与 KIT-INFO 一致，版本都是 1.4.2。
 - [ ] `init` 成功；`node_id` 唯一且不是 `__enroll__`。
 - [ ] `doctor` 退出 0，结论 `ok`，工具面为 17 个。
 - [ ] MCP 目标已写入且宿主重载后能看到 `coglink` 的 17 个工具。
@@ -341,6 +341,10 @@ if (-not (Test-Path (Join-Path (Join-Path $HostSkillRoot "_shared") "tool-contra
 - `center_id` 不匹配：停止，这是错误站点的包。
 - MCP 配置不可写，或宿主无法重启/重载：停止并报告。
 - 宿主看不到 17 个工具：报告 doctor 原文和宿主实际工具列表，不要继续猜测。
+- 安装后 `sync_status` 返回 401 / 控制端凭据无效，而 doctor 正常：1.4.2 client 的所有 KB HTTP
+  都会自动带 `Authorization: Bearer <client_token>` 与 `X-CogLink-Node-Id: <node_id>`，无需手工
+  处理。此时多半是该节点被管理员停用/删除，或 center 不是 1.4.2+；**不要重试同一 code、不要手改
+  `client.yaml`**，把现象（不含任何 token）报告给管理员，由其在 `/admin/clients` 核对该 `node_id`。
 
 ## 9. 最终回执
 

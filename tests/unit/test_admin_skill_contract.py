@@ -9,6 +9,8 @@ from pydantic import ValidationError
 
 from coglink.center.admin.enroll_tokens import EnrollTokenCreateRequest
 from coglink.protocol.admin import (
+    ClientCreateRequest,
+    ClientUpdateRequest,
     DeviceResetRequest,
     DraftFileDeleteRequest,
     DraftFilePutRequest,
@@ -64,6 +66,22 @@ def test_review_rejects_unknown_status_or_overlong_comment() -> None:
         SubmissionReviewRequest.model_validate({"status": "approved"})
     with pytest.raises(ValidationError):
         SubmissionReviewRequest.model_validate({"status": "accepted", "comment": "x" * 2001})
+
+
+def test_minimal_client_bodies_validate() -> None:
+    created = ClientCreateRequest.model_validate({"name": "张三-笔记本"})
+    assert created.ttl_hours == 24
+    assert ClientCreateRequest.model_validate({"name": "x", "ttl_hours": 1}).ttl_hours == 1
+
+    with pytest.raises(ValidationError):
+        ClientCreateRequest.model_validate({"name": "x", "ttl_hours": 0})
+    with pytest.raises(ValidationError):
+        ClientCreateRequest.model_validate({"name": ""})
+
+    assert ClientUpdateRequest.model_validate({"enabled": False}).enabled is False
+    assert ClientUpdateRequest.model_validate({"name": "new"}).name == "new"
+    with pytest.raises(ValidationError):
+        ClientUpdateRequest.model_validate({})
 
 
 def test_minimal_device_bodies_validate() -> None:

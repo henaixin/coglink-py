@@ -364,7 +364,7 @@ gh release download "$tag" \
 
 ```bash
 REPO='<owner>/<repo>'
-tag=site-a-clients-v1.4.1-<center-id>
+tag=site-a-clients-v1.4.2-<center-id>
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
@@ -386,9 +386,9 @@ gh release download "$tag" \
 - 解压后还必须校验包内清单：
 
 ```bash
-unzip -q "CogLink-Client-MCP-1.4.1-linux-x86_64.zip" -d unpacked
+unzip -q "CogLink-Client-MCP-1.4.2-linux-x86_64.zip" -d unpacked
 (
-  cd "unpacked/CogLink-Client-MCP-1.4.1-linux-x86_64"
+  cd "unpacked/CogLink-Client-MCP-1.4.2-linux-x86_64"
   sha256sum -c SHA256SUMS
 )
 ```

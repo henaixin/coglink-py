@@ -56,18 +56,25 @@ async def _sync_client(
             " VALUES (?, 'client', ?, ?, ?, 1, ?)",
             (CLIENT_ID, entity_id, entity_id, digest, utc_now_rfc3339()),
         )
-    elif (
-        row["role"] != "client"
-        or row["entity_id"] != entity_id
-        or row["name"] != entity_id
-        or row["secret_hash"] != digest
-        or row["enabled"] != 1
-    ):
-        await forward_db.execute(
-            "UPDATE principal SET role = 'client', entity_id = ?, name = ?,"
-            " secret_hash = ?, enabled = 1 WHERE principal_id = ?",
-            (entity_id, entity_id, digest, CLIENT_ID),
-        )
+    else:
+        previous_entity = str(row["entity_id"])
+        # 名字是管理员可改的展示字段：只有“自动名”（等于旧 entity_id/principal_id）
+        # 才跟着身份轮换走，管理员改过的名字在重启后保留。
+        name = row["name"]
+        if name is None or name in (previous_entity, CLIENT_ID):
+            name = entity_id
+        if (
+            row["role"] != "client"
+            or previous_entity != entity_id
+            or row["secret_hash"] != digest
+            or name != row["name"]
+        ):
+            # 不写 enabled：管理员在页面上停用的 client 不能因为重启被重新启用。
+            await forward_db.execute(
+                "UPDATE principal SET role = 'client', entity_id = ?, name = ?,"
+                " secret_hash = ? WHERE principal_id = ?",
+                (entity_id, name, digest, CLIENT_ID),
+            )
 
     node = await knowledge_db.fetch_one(
         "SELECT name, enabled FROM kb_node WHERE node_id = ?", (entity_id,)
@@ -77,11 +84,16 @@ async def _sync_client(
             "INSERT INTO kb_node (node_id, name, enabled, created_at) VALUES (?, ?, 1, ?)",
             (entity_id, entity_id, utc_now_rfc3339()),
         )
-    elif node["name"] != entity_id or node["enabled"] != 1:
-        await knowledge_db.execute(
-            "UPDATE kb_node SET name = ?, enabled = 1 WHERE node_id = ?",
-            (entity_id, entity_id),
-        )
+    else:
+        # 同上：保留管理员改过的显示名与启停状态。
+        previous_name = node["name"]
+        name = previous_name
+        if name is None or name in (entity_id, CLIENT_ID):
+            name = entity_id
+        if name != previous_name:
+            await knowledge_db.execute(
+                "UPDATE kb_node SET name = ? WHERE node_id = ?", (name, entity_id)
+            )
 
 
 async def _sync_edge_enroll(forward_db: SingleWriter, token: str) -> None:

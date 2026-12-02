@@ -334,7 +334,10 @@ def test_admin_012_review_draft_publish_closed_loop(
 
     current = center.get(
         "/api/v1/kb/releases/current",
-        headers={"Authorization": f"Bearer {node['client_token']}"},
+        headers={
+            "Authorization": f"Bearer {node['client_token']}",
+            "X-CogLink-Node-Id": str(node["node_id"]),
+        },
     )
     assert current.status_code == 200, current.text
     assert current.json()["version"] == "V1.1"
@@ -561,3 +564,150 @@ def test_draft_file_roundtrip_and_publish_idempotency(
     )
     assert deleted.status_code == 404
     assert deleted.json()["error"]["code"] == "E_KB_PATH_MISSING"
+
+
+def test_review_two_submissions_stage_then_publish_once(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """R22：审核多个提交进同一份待发布草稿，只有手动发布才产生新版本。"""
+    _bootstrap(center, admin_headers)
+    node = _create_node(center, admin_headers, name="node-stage")
+    node_id = str(node["node_id"])
+    token = str(node["client_token"])
+
+    first = _submit(center, node_id=node_id, token=token, path="docs/a.md", content="# a\n")
+    second = _submit(center, node_id=node_id, token=token, path="docs/b.md", content="# b\n")
+
+    for submission in (first, second):
+        reviewed = center.post(
+            f"{KB}/submissions/{submission['submission_id']}/review",
+            headers=admin_headers,
+            json={"status": "accepted", "stage": True},
+        )
+        assert reviewed.status_code == 200, reviewed.text
+        assert reviewed.json()["status"] == "accepted"
+        assert reviewed.json()["staged_at"]
+        assert reviewed.json()["published_version"] is None
+
+    # 还没手动发布：最新版本仍是 V1.0，但待发布草稿里已经有两篇。
+    current = center.get(f"{KB}/releases", headers=admin_headers)
+    assert current.status_code == 200, current.text
+    assert current.json()["latest_version"] == "V1.0"
+    draft = center.get(f"{KB}/draft", headers=admin_headers)
+    assert draft.status_code == 200, draft.text
+    paths = {item["path"] for item in draft.json()["files"]}
+    assert {"docs/a.md", "docs/b.md"} <= paths
+
+    staged_list = center.get(
+        f"{KB}/submissions", headers=admin_headers, params={"status": "accepted"}
+    )
+    assert staged_list.status_code == 200, staged_list.text
+    staged = [
+        item
+        for item in staged_list.json()["submissions"]
+        if item["submission_id"] in {first["submission_id"], second["submission_id"]}
+    ]
+    assert len(staged) == 2
+    assert all(item["staged_at"] and item["published_version"] is None for item in staged)
+
+    published = _publish(center, admin_headers, summary="一次发布两个提交")
+    assert published.status_code == 201, published.text
+    assert published.json()["version"] == "V1.1"
+
+    for submission in (first, second):
+        detail = center.get(
+            f"{KB}/submissions/{submission['submission_id']}", headers=admin_headers
+        )
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["published_version"] == "V1.1"
+
+    # 草稿已清空；再点发布不会产生 V1.2。
+    empty = _publish(center, admin_headers, summary="重复发布")
+    assert empty.status_code == 400, empty.text
+
+
+def test_repeat_apply_is_idempotent_and_published_apply_rejected(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    """R22：已暂存不重复回灌；已发布提交不能再次 apply。"""
+    _bootstrap(center, admin_headers)
+    node = _create_node(center, admin_headers, name="node-idempotent")
+    submission = _submit(
+        center,
+        node_id=str(node["node_id"]),
+        token=str(node["client_token"]),
+        path="docs/idem.md",
+        content="# idem\n",
+    )
+    submission_id = str(submission["submission_id"])
+    first = center.post(
+        f"{KB}/submissions/{submission_id}/review",
+        headers=admin_headers,
+        json={"status": "accepted", "stage": True},
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["staged"] is True
+    revision = first.json()["draft_revision"]
+
+    again = center.post(
+        f"{KB}/submissions/{submission_id}/apply-to-draft",
+        headers=admin_headers,
+        json={},
+    )
+    assert again.status_code == 200, again.text
+    assert again.json()["revision"] == revision
+
+    published = _publish(center, admin_headers, summary="发布 idem")
+    assert published.status_code == 201, published.text
+
+    after_publish = center.post(
+        f"{KB}/submissions/{submission_id}/apply-to-draft",
+        headers=admin_headers,
+        json={},
+    )
+    assert after_publish.status_code == 409, after_publish.text
+    assert after_publish.json()["error"]["code"] == "E_KB_SUBMISSION_STATE"
+
+
+def test_stage_review_base_conflict_returns_200_with_stage_error(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    admin_db: Path,
+    query_db: Callable[..., list[tuple[object, ...]]],
+) -> None:
+    """R22：审核已接受但并入待发布失败时，HTTP 200 + staged=false + apply error 审计。"""
+    _bootstrap(center, admin_headers)
+    node = _create_node(center, admin_headers, name="node-stage-conflict")
+    node_id = str(node["node_id"])
+    token = str(node["client_token"])
+
+    first = _submit(center, node_id=node_id, token=token, path="docs/first.md", content="# 1\n")
+    staged = center.post(
+        f"{KB}/submissions/{first['submission_id']}/review",
+        headers=admin_headers,
+        json={"status": "accepted", "stage": True},
+    )
+    assert staged.status_code == 200, staged.text
+    assert staged.json()["staged"] is True
+    assert _publish(center, admin_headers, summary="V1.1").status_code == 201
+
+    # 这个提交仍以 V1.0 为基线；当前草稿基线已是 V1.1，apply 必然冲突。
+    stale = _submit(center, node_id=node_id, token=token, path="docs/stale.md", content="# 2\n")
+    stale_id = str(stale["submission_id"])
+    reviewed = center.post(
+        f"{KB}/submissions/{stale_id}/review",
+        headers=admin_headers,
+        json={"status": "accepted", "stage": True},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    body = reviewed.json()
+    assert body["status"] == "accepted"
+    assert body["staged"] is False
+    assert body["stage_error"]["code"] == "E_KB_BASE_VERSION_CONFLICT"
+
+    review_rows = _audit_rows(
+        query_db, admin_db, action="admin.kb.submission.review"
+    )
+    assert all(row[7] == "ok" for row in review_rows if row[4] == stale_id)
+    apply_rows = _audit_rows(query_db, admin_db, action="admin.kb.submission.apply")
+    assert any(row[4] == stale_id and row[7] == "error" for row in apply_rows)

@@ -33,6 +33,8 @@ from coglink.center.knowledge.paths import validate_relative_path
 from coglink.common.errors import CogLinkError, http_status
 from coglink.common.log import get_logger
 from coglink.protocol.routes import (
+    ADMIN_CLIENT_DETAIL_PATH,
+    ADMIN_CLIENTS_PATH,
     ADMIN_DEVICE_PURGE_PATH,
     ADMIN_DEVICE_RESET_PATH,
     ADMIN_DEVICES_PATH,
@@ -43,6 +45,7 @@ from coglink.protocol.routes import (
     ADMIN_KB_RELEASE_DETAIL_PATH,
     ADMIN_KB_RELEASE_DIFF_PATH,
     ADMIN_KB_RELEASES_PATH,
+    ADMIN_KB_SUBMISSION_APPLY_PATH,
     ADMIN_KB_SUBMISSION_DETAIL_PATH,
     ADMIN_KB_SUBMISSION_REVIEW_PATH,
     ADMIN_KB_SUBMISSIONS_PATH,
@@ -57,6 +60,10 @@ logger = get_logger(__name__)
 
 __all__ = [
     "PAGE_DEVICE_PURGE_PATH",
+    "PAGE_CLIENT_DELETE_ACTION_PATH",
+    "PAGE_CLIENT_DETAIL_PATH",
+    "PAGE_CLIENT_UPDATE_ACTION_PATH",
+    "PAGE_CLIENTS_PATH",
     "PAGE_DEVICE_RESET_PATH",
     "PAGE_DEVICES_PATH",
     "PAGE_DRAFT_CREATE_PATH",
@@ -80,6 +87,11 @@ PAGE_TASKS_PATH = "/admin/tasks"
 PAGE_TASK_DETAIL_PATH = "/admin/tasks/{task_id}"
 
 PAGE_DEVICES_PATH = "/admin/devices"
+
+PAGE_CLIENTS_PATH = "/admin/clients"
+PAGE_CLIENT_DETAIL_PATH = "/admin/clients/{node_id}"
+PAGE_CLIENT_UPDATE_ACTION_PATH = "/admin/clients/{node_id}"
+PAGE_CLIENT_DELETE_ACTION_PATH = "/admin/clients/{node_id}/delete"
 PAGE_DEVICE_RESET_PATH = "/admin/devices/{device_id}/reset"
 PAGE_DEVICE_PURGE_PATH = "/admin/devices/purge"
 
@@ -98,6 +110,8 @@ PAGE_KB_REVIEW_ACTION_PATH = "/admin/kb/submissions/{submission_id}/review"
 PAGE_DRAFT_FILE_SAVE_PATH = "/admin/kb/draft/files/{path:path}"
 PAGE_DRAFT_FILE_DELETE_PATH = "/admin/kb/draft/delete/{path:path}"
 PAGE_KB_PUBLISH_ACTION_PATH = "/admin/kb/releases"
+PAGE_KB_APPLY_ACTION_PATH = "/admin/kb/submissions/{submission_id}/apply"
+PAGE_KB_BATCH_ACTION_PATH = "/admin/kb/submissions/batch"
 
 #: 转发给 Admin API 的凭据头。Host 不转发：进程内请求有自己的 base_url。
 _FORWARDED_HEADERS = ("authorization", "cookie", "x-request-id", "x-csrf-token")
@@ -242,13 +256,13 @@ def _page(title: str, body: str, *, role: str | None = None, body_class: str = "
     if role is not None:
         links = [
             ("任务", PAGE_TASKS_PATH),
+            ("客户端", PAGE_CLIENTS_PATH),
             ("设备", PAGE_DEVICES_PATH),
             ("知识库版本", PAGE_KB_RELEASES_PATH),
             ("提交审核", PAGE_KB_SUBMISSIONS_PATH),
         ]
         if role != _ROLE_VIEWER:
-            links.append(("草稿", PAGE_DRAFT_PATH))
-        links.append(("分发状态", PAGE_KB_NODES_PATH))
+            links.append(("待发布", PAGE_DRAFT_PATH))
         navigation = (
             "<nav>"
             + "".join(_link(href, label) for label, href in links)
@@ -474,6 +488,16 @@ async def _form(request: Request) -> dict[str, str]:
     return {key: values[0] for key, values in parsed.items() if values}
 
 
+async def _form_values(request: Request) -> dict[str, list[str]]:
+    """解析表单并保留多值字段（批量勾选 `submission_id` 用）。"""
+    raw = await request.body()
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {}
+    return parse_qs(decoded, keep_blank_values=True)
+
+
 def _json_payload(response: httpx.Response) -> object:
     try:
         payload: object = response.json()
@@ -678,9 +702,10 @@ def _render_release_detail(
     return _page("版本详情", body, role=role)
 
 
-def _render_submissions(payload: object, *, role: str) -> str:
+def _render_submissions(payload: object, *, role: str, csrf: str = "") -> str:
     data = _as_mapping(payload)
     rows: list[str] = []
+    can_review = role in (_ROLE_ADMIN, _ROLE_OPERATOR)
     for item in _items(data, "submissions"):
         submission = _as_mapping(item)
         submission_id = _text(submission.get("submission_id"))
@@ -688,20 +713,50 @@ def _render_submissions(payload: object, *, role: str) -> str:
             f"{PAGE_KB_SUBMISSIONS_PATH}/{_quote_segment(submission_id)}",
             submission_id,
         )
+        status = _text(submission.get("status"))
+        published = _text(submission.get("published_version"))
+        staged = _text(submission.get("staged_at"))
+        selectable = can_review and (
+            status == "pending" or (status == "accepted" and not published)
+        )
+        checkbox = (
+            f'<input type="checkbox" name="submission_id" value="{_e(submission_id)}">'
+            if selectable
+            else ""
+        )
+        if published:
+            stage_text = f"已发布 {published}"
+        elif staged:
+            stage_text = "待发布"
+        else:
+            stage_text = ""
         rows.append(
             "<tr>"
+            f"<td>{checkbox}</td>"
             f"<td>{link}</td>"
             f"<td>{_e(submission.get('node_id'))}</td>"
             f"<td>{_e(submission.get('base_version'))}</td>"
-            f"<td>{_e(submission.get('status'))}</td>"
+            f"<td>{_e(status)}</td>"
+            f"<td>{_e(stage_text)}</td>"
+            f"<td>{_e(submission.get('published_version'))}</td>"
             f"<td>{_e(submission.get('file_count'))}</td>"
             f"<td>{_e(submission.get('summary'))}</td>"
             f"<td>{_e(submission.get('created_at'))}</td>"
             "</tr>"
         )
     if not rows:
-        rows.append('<tr><td colspan="7" class="muted">暂无提交</td></tr>')
+        rows.append('<tr><td colspan="10" class="muted">暂无提交</td></tr>')
 
+    batch = ""
+    if can_review:
+        batch = (
+            f'<form method="post" action="{PAGE_KB_BATCH_ACTION_PATH}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            '<p><button type="submit">批量接受并加入待发布</button> '
+            '<span class="muted">勾选“待审核”或“已接受未发布”的提交；'
+            '只审核不发布，发布动作仍在“待发布”页手动完成。</span></p>'
+            "</form>"
+        )
     body = (
         "<p>"
         f"{_link(f'{PAGE_KB_SUBMISSIONS_PATH}?status=pending', '待审核')} "
@@ -709,14 +764,16 @@ def _render_submissions(payload: object, *, role: str) -> str:
         f"{_link(f'{PAGE_KB_SUBMISSIONS_PATH}?status=rejected', '已拒绝')} "
         f"{_link(PAGE_KB_SUBMISSIONS_PATH, '全部')}"
         "</p>"
-        "<table><thead><tr><th>submission_id</th><th>node_id</th><th>base_version</th>"
-        "<th>status</th><th>file_count</th><th>summary</th><th>created_at</th>"
+        f"{batch}"
+        "<table><thead><tr><th></th><th>submission_id</th><th>node_id</th>"
+        "<th>base_version</th><th>status</th><th>待发布</th><th>published_version</th>"
+        "<th>file_count</th><th>summary</th><th>created_at</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
     )
-    if role == _ROLE_ADMIN:
+    if can_review:
         body += (
-            '<p class="muted">接受提交后内容进入「草稿」；'
-            f'<a href="{PAGE_DRAFT_PATH}">去草稿页发布</a>。</p>'
+            '<p class="muted">接受提交后可继续审核其他提交；全部进入同一份“待发布”草稿后，'
+            f'到 <a href="{PAGE_DRAFT_PATH}">待发布</a> 页一次性发布。</p>'
         )
     return _page("提交审核", body, role=role)
 
@@ -724,6 +781,8 @@ def _render_submissions(payload: object, *, role: str) -> str:
 def _render_submission_detail(payload: object, *, role: str, csrf: str) -> str:
     submission = _as_mapping(payload)
     submission_id = _text(submission.get("submission_id"))
+    staged_at = _text(submission.get("staged_at"))
+    published = _text(submission.get("published_version"))
     overview = _field_rows(
         (
             ("submission_id", submission.get("submission_id")),
@@ -735,6 +794,9 @@ def _render_submission_detail(payload: object, *, role: str, csrf: str) -> str:
             ("reviewed_at", submission.get("reviewed_at")),
             ("reviewed_by", submission.get("reviewed_by")),
             ("review_comment", submission.get("review_comment")),
+            ("staged_at", submission.get("staged_at")),
+            ("staged_revision", submission.get("staged_revision")),
+            ("published_version", submission.get("published_version")),
         )
     )
 
@@ -754,27 +816,52 @@ def _render_submission_detail(payload: object, *, role: str, csrf: str) -> str:
 
     actions = ""
     status = _text(submission.get("status"))
+    review_action = f"{PAGE_KB_SUBMISSIONS_PATH}/{_quote_segment(submission_id)}/review"
+    apply_action = f"{PAGE_KB_SUBMISSIONS_PATH}/{_quote_segment(submission_id)}/apply"
     if role in (_ROLE_ADMIN, _ROLE_OPERATOR) and status == "pending":
-        action = f"{PAGE_KB_SUBMISSIONS_PATH}/{_quote_segment(submission_id)}/review"
         actions = (
             "<h2>审核</h2>"
-            f'<form class="inline" method="post" action="{_e(action)}">'
+            f'<form method="post" action="{_e(review_action)}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            '<p><input name="comment" placeholder="审核意见（可选）" size="60"></p>'
+            '<input type="hidden" name="status" value="accepted">'
+            '<input type="hidden" name="stage" value="true">'
+            '<p><button type="submit">接受并加入待发布</button></p>'
+            "</form>"
+            f'<form class="inline" method="post" action="{_e(review_action)}">'
             f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
             '<input type="hidden" name="status" value="accepted">'
-            '<button type="submit">接受提交</button>'
+            '<input type="hidden" name="stage" value="false">'
+            '<button type="submit">仅接受，稍后加入待发布</button>'
             "</form>"
-            f'<form class="inline" method="post" action="{_e(action)}">'
+            f'<form class="inline" method="post" action="{_e(review_action)}">'
             f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
             '<input type="hidden" name="status" value="rejected">'
             '<button type="submit">拒绝提交</button>'
             "</form>"
-            f'<form method="post" action="{_e(action)}">'
-            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
-            '<p><input name="comment" placeholder="审核意见" size="60"></p>'
-            '<input type="hidden" name="status" value="accepted">'
-            '<button type="submit">接受提交</button>'
-            "</form>"
         )
+    elif role in (_ROLE_ADMIN, _ROLE_OPERATOR) and status == "accepted":
+        if published:
+            actions = (
+                "<h2>发布状态</h2>"
+                f"<p>该提交已随 <code>{_e(published)}</code> 发布。</p>"
+            )
+        elif staged_at:
+            actions = (
+                "<h2>发布状态</h2>"
+                f"<p>已加入待发布草稿（revision {_e(submission.get('staged_revision'))}），"
+                f"等待管理员发布。{_link(PAGE_DRAFT_PATH, '去待发布页发布')}</p>"
+            )
+        else:
+            actions = (
+                "<h2>加入待发布</h2>"
+                f'<form method="post" action="{_e(apply_action)}">'
+                f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+                '<p><button type="submit">加入待发布草稿</button></p>'
+                "</form>"
+            )
+    elif status == "rejected":
+        actions = "<h2>发布状态</h2><p>该提交已被拒绝，不会进入发布。</p>"
 
     body = (
         f"<p>{_link(PAGE_KB_SUBMISSIONS_PATH, '返回提交列表')}</p>"
@@ -787,7 +874,13 @@ def _render_submission_detail(payload: object, *, role: str, csrf: str) -> str:
     return _page("提交详情", body, role=role)
 
 
-def _render_draft(payload: object, *, role: str, csrf: str) -> str:
+def _render_draft(
+    payload: object,
+    *,
+    role: str,
+    csrf: str,
+    staged_submissions: list[object] | None = None,
+) -> str:
     draft = _as_mapping(payload)
     revision = _text(draft.get("revision"))
     overview = _field_rows(
@@ -836,15 +929,44 @@ def _render_draft(payload: object, *, role: str, csrf: str) -> str:
         '<p><button type="submit">新建文件</button></p>'
         "</form>"
     )
+    staged_rows: list[str] = []
+    for item in staged_submissions or []:
+        submission = _as_mapping(item)
+        submission_id = _text(submission.get("submission_id"))
+        submission_link = _link(
+            f"{PAGE_KB_SUBMISSIONS_PATH}/{_quote_segment(submission_id)}", submission_id
+        )
+        staged_rows.append(
+            "<tr>"
+            f"<td>{submission_link}</td>"
+            f"<td>{_e(submission.get('node_id'))}</td>"
+            f"<td>{_e(submission.get('file_count'))}</td>"
+            f"<td>{_e(submission.get('staged_revision'))}</td>"
+            f"<td>{_e(submission.get('summary'))}</td>"
+            "</tr>"
+        )
+    if not staged_rows:
+        staged_rows.append(
+            '<tr><td colspan="5" class="muted">还没有提交加入待发布；'
+            f'去{_link(PAGE_KB_SUBMISSIONS_PATH, "提交审核")}接受提交。</td></tr>'
+        )
+
     body = (
+        "<p>这里就是“待发布”版本：可以连续审核多个提交，全部并入同一份草稿；"
+        "确认无误后再点发布。</p>"
         '<p><a href="/admin/kb/draft">刷新草稿</a></p>'
         f"{overview}"
+        "<h2>已纳入待发布的提交</h2>"
+        "<table><thead><tr><th>submission_id</th><th>node_id</th><th>file_count</th>"
+        "<th>staged_revision</th><th>summary</th>"
+        f"</tr></thead><tbody>{''.join(staged_rows)}</tbody></table>"
         f"{publish}"
         f"{create}"
+        "<h2>草稿文件</h2>"
         "<table><thead><tr><th>path</th><th>action</th><th>size</th><th>updated_at</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
     )
-    return _page("草稿", body, role=role)
+    return _page("待发布", body, role=role)
 
 
 def _render_draft_file(payload: object, *, role: str, revision: object, csrf: str) -> str:
@@ -965,6 +1087,176 @@ def _render_node_detail(payload: object, *, role: str) -> str:
         f"</tr></thead><tbody>{''.join(events)}</tbody></table>"
     )
     return _page("节点分发详情", body, role=role)
+
+
+# --------------------------------------------------------------- 客户端管理页
+
+
+def _client_state_text(client: Mapping[str, object]) -> str:
+    if client.get("enabled") is not True:
+        return "已停用"
+    return "在线" if client.get("online") is True else "离线"
+
+
+def _render_clients(
+    payload: object,
+    *,
+    role: str,
+    csrf: str,
+    code: str | None = None,
+    created_name: str | None = None,
+) -> str:
+    data = _as_mapping(payload)
+    rows: list[str] = []
+    for item in _items(data, "clients"):
+        client = _as_mapping(item)
+        node_id = _text(client.get("node_id"))
+        name = _text(client.get("name")) or "（未命名）"
+        detail = _link(f"{PAGE_CLIENTS_PATH}/{_quote_segment(node_id)}", name)
+        toggle = ""
+        if role == _ROLE_ADMIN:
+            enabled = client.get("enabled") is True
+            action = f"{PAGE_CLIENTS_PATH}/{_quote_segment(node_id)}"
+            toggle = (
+                f'<form class="inline" method="post" action="{_e(action)}">'
+                f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+                f'<input type="hidden" name="enabled" value="{_e("false" if enabled else "true")}">'
+                f'<button type="submit">{"停用" if enabled else "启用"}</button>'
+                "</form>"
+            )
+        rows.append(
+            "<tr>"
+            f"<td>{_e(_client_state_text(client))}</td>"
+            f"<td>{detail}</td>"
+            f"<td>{_e(node_id)}</td>"
+            f"<td>{_e('启用' if client.get('enabled') is True else '停用')}</td>"
+            f"<td>{_e(client.get('client_version'))}</td>"
+            f"<td>{_e(client.get('last_seen_at'))}</td>"
+            f"<td>{_e(client.get('applied_version'))}</td>"
+            f"<td>{_e(client.get('latest_version'))}</td>"
+            f"<td>{_e(client.get('last_status'))}</td>"
+            f"<td>{toggle}</td>"
+            "</tr>"
+        )
+    if not rows:
+        rows.append('<tr><td colspan="10" class="muted">暂无客户端</td></tr>')
+
+    create = ""
+    if role == _ROLE_ADMIN:
+        create = (
+            "<h2>新建客户端</h2>"
+            f'<form method="post" action="{PAGE_CLIENTS_PATH}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            '<p><input name="name" placeholder="例如：张三-笔记本" size="40" required> '
+            '<input name="ttl_hours" type="number" min="1" max="168" value="24"'
+            ' style="width:6rem"> 小时</p>'
+            '<p><button type="submit">签发激活码</button></p>'
+            "</form>"
+            '<p class="muted">激活码只显示一次；终端用 '
+            "`coglink-client init --enrollment-code-file` 兑换后，"
+            "才得到 node_id 与 client_token。</p>"
+        )
+
+    code_block = ""
+    if code:
+        code_block = (
+            "<h2>激活码（只显示一次）</h2>"
+            f"<p>客户端：{_e(created_name or '')}</p>"
+            f"<pre>{_e(code)}</pre>"
+            '<p class="muted">把激活码安全发给终端用户；不要放进群聊、仓库或普通邮件。</p>'
+        )
+
+    body = (
+        f"{code_block}"
+        f"{create}"
+        "<h2>客户端列表</h2>"
+        "<table><thead><tr><th>状态</th><th>名称</th><th>node_id</th><th>启用</th>"
+        "<th>客户端版本</th><th>最近连接</th><th>知识库版本</th><th>中心最新</th>"
+        "<th>最近同步</th><th>操作</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    )
+    return _page("客户端", body, role=role)
+
+
+def _render_client_detail(payload: object, *, role: str, csrf: str) -> str:
+    data = _as_mapping(payload)
+    client = _as_mapping(data.get("client"))
+    status = _as_mapping(data.get("status"))
+    node_id = _text(client.get("node_id"))
+    overview = _field_rows(
+        (
+            ("node_id", node_id),
+            ("名称", client.get("name")),
+            ("状态", _client_state_text(client)),
+            ("启用", "是" if client.get("enabled") is True else "否"),
+            ("在线", "是" if client.get("online") is True else "否"),
+            ("客户端版本", client.get("client_version")),
+            ("最近连接", client.get("last_seen_at")),
+            ("创建时间", client.get("created_at")),
+            ("知识库已应用版本", status.get("applied_version")),
+            ("中心最新版本", status.get("latest_version")),
+            ("可更新", "是" if status.get("update_available") is True else "否"),
+            ("最近同步状态", status.get("last_status")),
+            ("最近检查", status.get("last_check_at")),
+            ("最近同步", status.get("last_sync_at")),
+            ("最近错误码", status.get("last_error_code")),
+        )
+    )
+
+    events: list[str] = []
+    for item in _items(data, "events"):
+        event = _as_mapping(item)
+        events.append(
+            "<tr>"
+            f"<td>{_e(event.get('created_at'))}</td>"
+            f"<td>{_e(event.get('kind'))}</td>"
+            f"<td>{_e(event.get('from_version'))}</td>"
+            f"<td>{_e(event.get('to_version'))}</td>"
+            f"<td>{_e(event.get('status'))}</td>"
+            f"<td>{_e(event.get('error_code'))}</td>"
+            "</tr>"
+        )
+    if not events:
+        events.append('<tr><td colspan="6" class="muted">暂无同步事件</td></tr>')
+
+    actions = ""
+    if role == _ROLE_ADMIN:
+        update_action = f"{PAGE_CLIENTS_PATH}/{_quote_segment(node_id)}"
+        delete_action = f"{PAGE_CLIENTS_PATH}/{_quote_segment(node_id)}/delete"
+        currently_enabled = client.get("enabled") is True
+        toggle_value = "false" if currently_enabled else "true"
+        toggle_label = "停用该客户端" if currently_enabled else "启用该客户端"
+        actions = (
+            "<h2>改名</h2>"
+            f'<form method="post" action="{_e(update_action)}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            f'<p><input name="name" value="{_e(client.get("name"))}" size="40" required></p>'
+            '<p><button type="submit">保存名称</button></p>'
+            "</form>"
+            "<h2>启用 / 停用</h2>"
+            f'<form class="inline" method="post" action="{_e(update_action)}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            f'<input type="hidden" name="enabled" value="{_e(toggle_value)}">'
+            f'<button type="submit">{_e(toggle_label)}</button>'
+            "</form>"
+            "<h2>删除</h2>"
+            f'<form method="post" action="{_e(delete_action)}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            '<p class="muted">删除后 token 立即失效、在线连接断开；提交与审计历史保留。</p>'
+            '<p><button type="submit">确认删除客户端</button></p>'
+            "</form>"
+        )
+
+    body = (
+        f"<p>{_link(PAGE_CLIENTS_PATH, '返回客户端列表')}</p>"
+        f"{overview}"
+        f"{actions}"
+        "<h2>最近同步事件</h2>"
+        "<table><thead><tr><th>created_at</th><th>kind</th><th>from_version</th>"
+        "<th>to_version</th><th>status</th><th>error_code</th>"
+        f"</tr></thead><tbody>{''.join(events)}</tbody></table>"
+    )
+    return _page("客户端详情", body, role=role)
 
 
 # --------------------------------------------------------------- 设备管理页
@@ -1687,7 +1979,7 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_KB_SUBMISSIONS_PATH,
                 back_label="返回提交列表",
             )
-        return HTMLResponse(_render_submissions(data, role=role))
+        return HTMLResponse(_render_submissions(data, role=role, csrf=_csrf_token(request)))
 
     @router.get(PAGE_KB_SUBMISSION_DETAIL_PATH, response_class=HTMLResponse)
     async def submission_detail(submission_id: str, request: Request) -> Response:
@@ -1721,11 +2013,115 @@ def build_pages_router() -> APIRouter:
         body: dict[str, object] = {"status": form.get("status", "")}
         if "comment" in form:
             body["comment"] = form["comment"]
+        if "stage" in form:
+            body["stage"] = form["stage"].strip().lower() in ("1", "true", "on", "yes")
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        status, payload = await client.request(
+            "POST",
+            ADMIN_KB_SUBMISSION_REVIEW_PATH.format(id=_quote_segment(submission_id)),
+            headers=_forward_headers(request),
+            json_body=body,
+        )
+        detail_href = f"{PAGE_KB_SUBMISSIONS_PATH}/{_quote_segment(submission_id)}"
+        if not 200 <= status < 300:
+            return _error_page(
+                status,
+                payload,
+                back_href=PAGE_KB_SUBMISSIONS_PATH,
+                back_label="返回提交列表",
+            )
+        result = _as_mapping(payload)
+        if result.get("staged") is False:
+            error = _as_mapping(result.get("stage_error"))
+            message = _text(error.get("message")) or "已接受，但未加入待发布"
+            hint = _text(error.get("hint"))
+            role, _, _ = await _current_role(client, request)
+            warning = (
+                '<p class="warn">提交已接受，但没有加入待发布草稿。</p>'
+                f"<p>{_e(message)}</p>"
+                + (f"<p>{_e(hint)}</p>" if hint else "")
+                + f'<p>{_link(detail_href, "返回提交详情，稍后重试加入待发布")}</p>'
+            )
+            return HTMLResponse(_page("审核结果", warning, role=role))
+        return RedirectResponse(detail_href, status_code=303)
+
+    @router.post(PAGE_KB_BATCH_ACTION_PATH)
+    async def batch_action(request: Request) -> Response:
+        values = await _form_values(request)
+        submission_ids = values.get("submission_id", [])
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        headers = _forward_headers(request)
+        accepted: list[str] = []
+        staged: list[str] = []
+        failed: list[tuple[str, str]] = []
+        for submission_id in submission_ids:
+            detail_status, detail = await client.get(
+                ADMIN_KB_SUBMISSION_DETAIL_PATH.format(id=_quote_segment(submission_id)),
+                headers=headers,
+            )
+            if detail_status != 200:
+                failed.append((submission_id, "读取提交失败"))
+                continue
+            current = _text(_as_mapping(detail).get("status"))
+            if current == "pending":
+                status, payload = await client.request(
+                    "POST",
+                    ADMIN_KB_SUBMISSION_REVIEW_PATH.format(id=_quote_segment(submission_id)),
+                    headers=headers,
+                    json_body={"status": "accepted", "stage": True},
+                )
+            elif current == "accepted":
+                status, payload = await client.request(
+                    "POST",
+                    ADMIN_KB_SUBMISSION_APPLY_PATH.format(id=_quote_segment(submission_id)),
+                    headers=headers,
+                    json_body={},
+                )
+            else:
+                failed.append((submission_id, f"状态 {current} 不能加入待发布"))
+                continue
+            if 200 <= status < 300:
+                result = _as_mapping(payload)
+                if result.get("staged") is False:
+                    error = _as_mapping(result.get("stage_error"))
+                    message = _text(error.get("message")) or "已接受，但未加入待发布"
+                    failed.append((submission_id, f"已接受但未加入待发布：{message}"))
+                elif current == "pending":
+                    accepted.append(submission_id)
+                else:
+                    staged.append(submission_id)
+            else:
+                error = _as_mapping(_as_mapping(payload).get("error"))
+                failed.append(
+                    (submission_id, _text(error.get("message")) or f"HTTP {status}")
+                )
+
+        parts = ["<h2>批量结果</h2>"]
+        parts.append(
+            f"<p>接受并加入待发布：{len(accepted)} 个；"
+            f"直接加入待发布：{len(staged)} 个。</p>"
+        )
+        if failed:
+            items = "".join(
+                f"<li><code>{_e(item)}</code>：{_e(reason)}</li>" for item, reason in failed
+            )
+            parts.append(f"<h3>未处理</h3><ul>{items}</ul>")
+        parts.append(
+            f'<p>{_link(PAGE_KB_SUBMISSIONS_PATH, "返回提交列表")} '
+            f'{_link(PAGE_DRAFT_PATH, "去待发布页")}</p>'
+        )
+        role, _, _ = await _current_role(client, request)
+        return HTMLResponse(_page("批量审核", "".join(parts), role=role))
+
+    @router.post(PAGE_KB_APPLY_ACTION_PATH)
+    async def apply_action(submission_id: str, request: Request) -> Response:
         return await _write_action(
             request,
             method="POST",
-            api_path=ADMIN_KB_SUBMISSION_REVIEW_PATH.format(id=_quote_segment(submission_id)),
-            body=body,
+            api_path=ADMIN_KB_SUBMISSION_APPLY_PATH.format(
+                id=_quote_segment(submission_id)
+            ),
+            body={},
             success_path=f"{PAGE_KB_SUBMISSIONS_PATH}/{_quote_segment(submission_id)}",
             back_href=PAGE_KB_SUBMISSIONS_PATH,
             back_label="返回提交列表",
@@ -1762,7 +2158,27 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_KB_RELEASES_PATH,
                 back_label="返回版本列表",
             )
-        return HTMLResponse(_render_draft(data, role=role, csrf=_csrf_token(request)))
+        staged: list[object] = []
+        submissions_status, submissions = await client.get(
+            ADMIN_KB_SUBMISSIONS_PATH,
+            headers=_forward_headers(request),
+            params={"status": "accepted", "staged": "true", "limit": "200"},
+        )
+        if submissions_status == 200:
+            staged = [
+                item
+                for item in _items(_as_mapping(submissions), "submissions")
+                if _text(_as_mapping(item).get("staged_at"))
+                and not _text(_as_mapping(item).get("published_version"))
+            ]
+        return HTMLResponse(
+            _render_draft(
+                data,
+                role=role,
+                csrf=_csrf_token(request),
+                staged_submissions=staged,
+            )
+        )
 
     @router.get(PAGE_DRAFT_FILE_PATH, response_class=HTMLResponse)
     async def draft_file_page(path: str, request: Request) -> Response:
@@ -1944,6 +2360,142 @@ def build_pages_router() -> APIRouter:
             success_path=f"{PAGE_DRAFT_PATH}/files/{_quote_path(path)}",
             back_href=PAGE_DRAFT_PATH,
             back_label="返回草稿",
+        )
+
+    # ------------------------------------------------------------ 客户端页面
+
+    @router.get(PAGE_CLIENTS_PATH, response_class=HTMLResponse)
+    async def clients_page(request: Request) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, status, payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_CLIENTS_PATH,
+                back_label="返回客户端列表",
+            )
+        data_status, data = await client.get(ADMIN_CLIENTS_PATH, headers=_forward_headers(request))
+        if data_status != 200:
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_CLIENTS_PATH,
+                back_label="返回客户端列表",
+            )
+        return HTMLResponse(
+            _render_clients(data, role=role, csrf=_csrf_token(request))
+        )
+
+    @router.post(PAGE_CLIENTS_PATH)
+    async def clients_create(request: Request) -> Response:
+        form = await _form(request)
+        name = form.get("name", "").strip()
+        ttl_raw = form.get("ttl_hours", "24")
+        try:
+            ttl = int(ttl_raw)
+        except ValueError:
+            ttl = 0
+        if not name or not 1 <= ttl <= 168:
+            return _error_page(
+                400,
+                _synthetic_error(
+                    "E_INVALID_PARAMS", "name 必填，ttl_hours 必须在 1..168 之间"
+                ),
+                back_href=PAGE_CLIENTS_PATH,
+                back_label="返回客户端列表",
+            )
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        status, payload = await client.request(
+            "POST",
+            ADMIN_CLIENTS_PATH,
+            headers=_forward_headers(request),
+            json_body={"name": name, "ttl_hours": ttl},
+        )
+        if not 200 <= status < 300:
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_CLIENTS_PATH,
+                back_label="返回客户端列表",
+            )
+        code = _text(_as_mapping(payload).get("code"))
+        list_status, listing = await client.get(
+            ADMIN_CLIENTS_PATH, headers=_forward_headers(request)
+        )
+        role, _, _ = await _current_role(client, request)
+        if list_status != 200:
+            listing = {"clients": []}
+        return HTMLResponse(
+            _render_clients(
+                listing,
+                role=role or _ROLE_ADMIN,
+                csrf=_csrf_token(request),
+                code=code,
+                created_name=name,
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get(PAGE_CLIENT_DETAIL_PATH, response_class=HTMLResponse)
+    async def client_detail(node_id: str, request: Request) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, status, payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_CLIENTS_PATH,
+                back_label="返回客户端列表",
+            )
+        data_status, data = await client.get(
+            ADMIN_CLIENT_DETAIL_PATH.format(node_id=_quote_segment(node_id)),
+            headers=_forward_headers(request),
+        )
+        if data_status != 200:
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_CLIENTS_PATH,
+                back_label="返回客户端列表",
+            )
+        return HTMLResponse(
+            _render_client_detail(data, role=role, csrf=_csrf_token(request))
+        )
+
+    @router.post(PAGE_CLIENT_UPDATE_ACTION_PATH)
+    async def client_update(node_id: str, request: Request) -> Response:
+        form = await _form(request)
+        body: dict[str, object] = {}
+        if "name" in form:
+            body["name"] = form["name"]
+        if "enabled" in form:
+            body["enabled"] = form["enabled"].strip().lower() in ("1", "true", "on", "yes")
+        return await _write_action(
+            request,
+            method="PUT",
+            api_path=ADMIN_CLIENT_DETAIL_PATH.format(node_id=_quote_segment(node_id)),
+            body=body,
+            success_path=f"{PAGE_CLIENTS_PATH}/{_quote_segment(node_id)}",
+            back_href=PAGE_CLIENTS_PATH,
+            back_label="返回客户端列表",
+        )
+
+    @router.post(PAGE_CLIENT_DELETE_ACTION_PATH)
+    async def client_delete(node_id: str, request: Request) -> Response:
+        return await _write_action(
+            request,
+            method="DELETE",
+            api_path=ADMIN_CLIENT_DETAIL_PATH.format(node_id=_quote_segment(node_id)),
+            body={},
+            success_path=PAGE_CLIENTS_PATH,
+            back_href=PAGE_CLIENTS_PATH,
+            back_label="返回客户端列表",
         )
 
     # ---------------------------------------------------------- 分发状态页面

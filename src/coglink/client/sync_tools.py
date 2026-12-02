@@ -52,6 +52,7 @@ from coglink.kb.sync_state import read_sync_state, write_sync_state
 from coglink.kb.version import version_key
 from coglink.protocol.errors import ErrorCode
 from coglink.protocol.routes import (
+    CLIENT_NODE_HEADER,
     KB_BUNDLE_PATH,
     KB_CURRENT_PATH,
     KB_NODE_APPLIED_PATH,
@@ -421,7 +422,7 @@ class SyncTools:
 
         from_version = None if mode == "full" else local_version
         params = {"from": from_version} if from_version is not None else None
-        headers: dict[str, str] = {}
+        headers = {CLIENT_NODE_HEADER: self.node_id}
         if self.client_token:
             headers["Authorization"] = f"Bearer {self.client_token}"
         bundle_url = f"{self._api_base}{KB_BUNDLE_PATH.format(version=target_version)}"
@@ -608,10 +609,12 @@ class SyncTools:
         **kwargs: object,
     ) -> httpx.Response:
         headers = kwargs.pop("headers", None)
+        merged: dict[str, object] = dict(headers) if isinstance(headers, dict) else {}
+        # token 证明“有凭据”，node_id 证明“是哪台终端”；两者必须一起带。
+        merged.setdefault(CLIENT_NODE_HEADER, self.node_id)
         if self.client_token:
-            merged: dict[str, object] = dict(headers) if isinstance(headers, dict) else {}
             merged.setdefault("Authorization", f"Bearer {self.client_token}")
-            kwargs["headers"] = merged
+        kwargs["headers"] = merged
         # 传绝对 URL：冻结路由常量已含 `/api/v1`，不能再让注入的 client 用 base_url
         # 的路径前缀拼一次，否则会得到 `/api/v1/api/v1/...`。
         target = f"{self._api_base}{path}"

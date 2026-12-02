@@ -354,6 +354,10 @@ class CenterKnowledge(_Section):
     max_bundle_mb: int = Field(default=200, gt=0)
     max_submission_files: int = Field(default=200, gt=0)
     allow_markdown_only: bool = True
+    #: 过渡开关：旧客户端（1.3.x/1.4.0/1.4.1）不带 `X-CogLink-Node-Id`。
+    #: 打开后按 token 逐个比对所有启用 client（最多 64 个），让多 client 现场在
+    #: 升级客户端之前继续可用；代价是失败请求最多 64 次 argon2，**升级完应关闭**。
+    compat_client_scan: bool = False
 
 
 class CenterLogging(_Section):
