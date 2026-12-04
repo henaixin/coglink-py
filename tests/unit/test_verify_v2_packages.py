@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "1.4.2"
+VERSION = "1.4.2.1"
 CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 OTHER_CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 
