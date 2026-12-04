@@ -45,7 +45,7 @@ _COMPONENT_PLATFORMS: Final = {
     "client-mcp": frozenset({"linux-x86_64", "windows-x86_64"}),
     "client-skill": frozenset({"any"}),
     "admin": frozenset({"any"}),
-    "edge": frozenset({"linux-x86_64", "windows-x86_64"}),
+    "edge": frozenset({"linux-x86_64", "linux-arm64", "windows-x86_64"}),
 }
 
 _SECRETS: Final = {
@@ -63,6 +63,7 @@ _BINARY_PATHS: Final = {
 
 _EDGE_BINARIES: Final = {
     "linux-x86_64": {"coglink-edge"},
+    "linux-arm64": {"coglink-edge"},
     "windows-x86_64": {"coglink-edge.exe", "coglink-edge-console.exe"},
 }
 
