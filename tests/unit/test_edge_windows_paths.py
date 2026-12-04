@@ -307,6 +307,8 @@ def test_edge_entry_points_share_portable_paths(
     monkeypatch.setenv("COGLINK_CONFIG", str(config_path))
 
     if entry == "gui":
+        # `main()` 会在进窗口前探测 Qt；本用例只验证路径一致性，直接放行探测。
+        monkeypatch.setattr(edge, "_qt_available", lambda: True)
         monkeypatch.setattr(edge, "_run_gui", dispatch)
         monkeypatch.setattr(sys, "argv", [sys.executable])
         assert edge.main() == 0
