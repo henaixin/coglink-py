@@ -19,6 +19,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import os
 import platform
 import sys
 from collections.abc import Awaitable, Callable, Mapping
@@ -52,7 +53,7 @@ from coglink.edge.http_request import http_request_action
 from coglink.edge.runner import ActionHandler, ActionRegistry, ProgressSink
 from coglink.edge.runner import Runner as EdgeRunner
 from coglink.edge.ssh_exec import ssh_exec_action
-from coglink.edge.state import StateError, read_device, read_runtime, write_runtime
+from coglink.edge.state import DEVICE_FILENAME, StateError, read_device, read_runtime, write_runtime
 from coglink.edge.ws import EdgeConnectionError, EdgeWs
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ConnectRequestMessage, ProgressMessage, ResultMessage, TaskMessage
@@ -71,6 +72,61 @@ CLIENT_VERSION: Final = __version__
 
 #: 注册超时兜底；配置里 `center.register_timeout_seconds` 有意覆盖它。
 DEFAULT_REGISTER_TIMEOUT_S: Final = 60
+
+
+def program_dir() -> Path | None:
+    """返回可执行文件解析软链后的目录。"""
+    try:
+        if sys.executable:
+            return Path(sys.executable).resolve().parent
+        if sys.argv and os.path.dirname(sys.argv[0]):
+            executable = Path(sys.argv[0]).resolve()
+            if executable.is_file():
+                return executable.parent
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
+def _has_device(state_dir: Path) -> bool:
+    # 非特权用户可能无法访问加载配置中的旧系统目录。
+    with contextlib.suppress(OSError):
+        return (state_dir / DEVICE_FILENAME).is_file()
+    return False
+
+
+def apply_portable_defaults(config: EdgeConfig) -> EdgeConfig:
+    """为冻结产物选择状态和日志目录，仅检查身份文件是否存在。"""
+    if not getattr(sys, "frozen", False):
+        return config
+    directory = program_dir()
+    if directory is None:
+        return config
+
+    state_overridden = "COGLINK__AGENT__STATE_DIR" in os.environ
+    logs_overridden = "COGLINK__LOGGING__DIR" in os.environ
+    portable_state = directory / "state"
+    loaded_state = Path(config.agent.state_dir)
+    if (
+        not state_overridden
+        and loaded_state != portable_state
+        and _has_device(loaded_state)
+        and not _has_device(portable_state)
+    ):
+        logger.warning(
+            f"沿用已有设备的状态目录 {loaded_state} 和日志目录 {config.logging.dir}"
+            f"（便携状态目录 {portable_state}）"
+        )
+        return config
+
+    # 配置文件里显式指定的非默认目录如果没有 device.json，也会采用便携目录。
+    # 回退到旧版本时，旧版读取原有配置路径，读不到新版写在 <exe>/state 的数据。
+    updates: dict[str, object] = {}
+    if not state_overridden:
+        updates["agent"] = config.agent.model_copy(update={"state_dir": str(portable_state)})
+    if not logs_overridden:
+        updates["logging"] = config.logging.model_copy(update={"dir": str(directory / "logs")})
+    return config.model_copy(update=updates) if updates else config
 
 
 def embedded_config_path() -> Path:
@@ -478,7 +534,6 @@ def _run_gui(config: EdgeConfig) -> int:
             "如需界面请用带 GUI 的安装包。",
             file=sys.stderr,
         )
-        configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
         try:
             asyncio.run(run_forever(config))
         except KeyboardInterrupt:
@@ -583,19 +638,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {field}: {reason}", file=sys.stderr)
         return 2
 
+    config = apply_portable_defaults(config)
+
     if args.command == "enroll":
         return enroll_command(config, token=args.token, center=args.center, as_json=args.as_json)
     if args.command == "doctor":
         return doctor_command(config, as_json=args.as_json)
     if args.command == "status":
         return status_command(config, as_json=args.as_json)
+    configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
     if args.command == "run":
         from coglink.edge.gui import has_display
 
         if has_display() and not args.no_gui:
             return _run_gui(config)
 
-    configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
     try:
         asyncio.run(run_forever(config))
     except KeyboardInterrupt:
