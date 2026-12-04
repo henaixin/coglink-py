@@ -1,0 +1,7 @@
+{
+  "commands": {
+    "test": "/home/corerain/env/DevForge/products/coglink-py/.venv/bin/python -m pytest tests/unit -q --ignore=tests/unit/test_edge_gui_style.py",
+    "lint": "/home/corerain/env/DevForge/products/coglink-py/.venv/bin/ruff check .",
+    "timeout_ms": 1800000
+  }
+}
