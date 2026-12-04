@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import platform
 import sys
 import time
@@ -62,8 +63,16 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
     已有 `device.json` 时不发请求（`12` §4.2「已有 device.json 时不发请求」）。
     """
     state_dir = Path(config.agent.state_dir)
-    existing = _existing_device(state_dir)
-    if existing is not None:
+    if os.path.lexists(state_dir / DEVICE_FILENAME):
+        try:
+            existing = read_device(state_dir)
+        except StateError:
+            return _fail(
+                as_json,
+                "无法读取现有 device.json：请先重命名为 .bak 备份，再重新 enroll",
+                code=None,
+                next_action=None,
+            )
         _print(
             as_json,
             {
@@ -453,13 +462,6 @@ def _fail(as_json: bool, message: str, *, code: str | None, next_action: str | N
         if next_action is not None:
             print(f"next_action: {next_action}", file=sys.stderr)
     return 1
-
-
-def _existing_device(state_dir: Path) -> DeviceIdentity | None:
-    try:
-        return read_device(state_dir)
-    except StateError:
-        return None
 
 
 def _existing_password_line(device: DeviceIdentity) -> str:

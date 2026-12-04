@@ -10,6 +10,7 @@ import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -23,6 +24,8 @@ if TYPE_CHECKING:
     )
 
 __all__ = ["GuiState", "build_window", "has_display", "mask_center_url", "run_gui"]
+
+NO_GUI_ENV: Final = "COGLINK_EDGE_NO_GUI"
 
 _LIGHT: Final[dict[str, str]] = {
     "bg": "#f6f8fa",
@@ -63,11 +66,35 @@ class GuiState:
     last_error: str = ""
 
 
+def gui_disabled_by_env() -> bool:
+    return os.environ.get(NO_GUI_ENV, "").strip().lower() in {"1", "true", "yes"}
+
+
 def has_display() -> bool:
-    """Linux 看 `DISPLAY` / `WAYLAND_DISPLAY`；Windows/macOS 恒为 True。"""
+    """允许窗口时，Linux 检查显示变量，Windows/macOS 默认有显示环境。"""
+    if gui_disabled_by_env():
+        return False
     if sys.platform.startswith("win") or sys.platform == "darwin":
         return True
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def xcb_available() -> bool:
+    """在 Qt 创建 QApplication 前检查 Linux X11 平台插件的本机依赖。"""
+    if not sys.platform.startswith("linux"):
+        return True
+    platform = os.environ.get("QT_QPA_PLATFORM", "").partition(":")[0]
+    if not platform and os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        platform = "xcb"
+    if platform != "xcb":
+        return True
+
+    from PySide6.QtCore import QCoreApplication, QPluginLoader
+
+    folders = [Path(path) / "platforms" for path in QCoreApplication.libraryPaths()]
+    if extra := os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH"):
+        folders.extend(Path(path) for path in extra.split(os.pathsep) if path)
+    return any(QPluginLoader(str(folder / "libqxcb.so")).load() for folder in folders)
 
 
 def mask_center_url(url: str) -> str:
