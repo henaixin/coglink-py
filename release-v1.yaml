@@ -69,7 +69,7 @@ packs:
       - "**/test_*.py"
 
   coglink-edge:
-    platforms: [linux-x86_64]
+    platforms: [linux-x86_64, linux-arm64]
     sources:
       - from: "dist/coglink-edge"
         to: "bin/coglink-edge"

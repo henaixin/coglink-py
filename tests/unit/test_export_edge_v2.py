@@ -71,6 +71,7 @@ PLATFORM = {
         "magic": b"MZ" + b"\x00" * 66,
     },
 }
+PLATFORM["linux-arm64"] = PLATFORM["linux-x86_64"]
 
 
 def _load_exporter() -> ModuleType:
@@ -204,13 +205,15 @@ def _assert_text_absent(text: str, values: tuple[str, ...]) -> None:
         assert text.count(value) == 0, "secret value leaked"
 
 
-@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+@pytest.mark.parametrize("platform", PLATFORM)
 def test_zip_name_and_exact_tree(
     exporter: ModuleType,
     center_info: Path,
     tmp_path: Path,
     platform: str,
 ) -> None:
+    assert platform in exporter.PLATFORMS
+    assert exporter._PLATFORM_SETTINGS[platform]["binary"] == PLATFORM[platform]["binary"]
     binary = _binary(tmp_path, platform)
     archive = _export(
         exporter, center_info, tmp_path / "out", platform=platform, binary=binary
@@ -319,7 +322,7 @@ def test_no_forbidden_files(
     assert executable_entries == {f"{prefix}{name}" for name in binaries}
 
 
-@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+@pytest.mark.parametrize("platform", PLATFORM)
 def test_edge_config_out_renders_platform_paths(
     exporter: ModuleType,
     center_info: Path,
@@ -406,7 +409,7 @@ def test_config_out_is_not_written_on_invalid_binary(
 
 @pytest.mark.parametrize(
     ("platform", "magic"),
-    [("linux-x86_64", b"MZ" + b"\x00" * 16), ("windows-x86_64", b"\x7fELF" + b"\x00" * 16)],
+    [("linux-x86_64", b"MZ"), ("linux-arm64", b"MZ"), ("windows-x86_64", b"\x7fELF")],
 )
 def test_wrong_binary_magic_fails(
     exporter: ModuleType,
@@ -444,6 +447,20 @@ def test_windows_export_requires_console_sibling(
 
     with pytest.raises(exporter.ExportError, match=WINDOWS_CONSOLE):
         _export(exporter, center_info, tmp_path / "out", platform="windows-x86_64", binary=binary)
+
+
+def test_arm_config_bootstrap_without_binaries(
+    exporter: ModuleType, center_info: Path, tmp_path: Path
+) -> None:
+    config = tmp_path / "edge.yaml"
+    assert exporter.main([
+        "--center-info", str(center_info), "--version", VERSION, "--platform", "linux-arm64",
+        "--edge-config-out", str(config),
+    ]) == 0
+    assert yaml.safe_load(config.read_text(encoding="utf-8"))["agent"]["state_dir"] == (
+        PLATFORM["linux-arm64"]["state_dir"]
+    )
+    assert not list(tmp_path.glob("*.zip"))
 
 
 def test_windows_config_bootstrap_writes_config_before_edge_is_built(

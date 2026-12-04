@@ -124,7 +124,10 @@ def test_release_v1_yaml_is_the_single_source_of_four_packs(release_common: Modu
     assert release.version == __version__
     assert tuple(release.packs) == PACK_NAMES
     for name, spec in release.packs.items():
-        assert spec.platforms == ("linux-x86_64",), name
+        expected_platforms = (
+            ("linux-x86_64", "linux-arm64") if name == "coglink-edge" else ("linux-x86_64",)
+        )
+        assert spec.platforms == expected_platforms, name
         assert spec.include, name
         assert spec.exclude, name
         assert spec.sources, f"{name} 没有声明包内容来源"

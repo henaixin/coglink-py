@@ -62,6 +62,12 @@ SPECS = {
         "artifact": "CogLink-Edge-<version>-linux-x86_64.zip",
         "center_bound": True,
     },
+    "edge-linux-arm64": {
+        "component": "edge",
+        "platform": "linux-arm64",
+        "artifact": "CogLink-Edge-<version>-linux-arm64.zip",
+        "center_bound": True,
+    },
     "edge-windows": {
         "component": "edge",
         "platform": "windows-x86_64",
@@ -133,7 +139,7 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
             "skills/coglink-admin/scripts/helper.sh": (b"#!/bin/sh\n", 0o755),
         }
     if component == "edge":
-        if platform == "linux-x86_64":
+        if platform in {"linux-x86_64", "linux-arm64"}:
             return {"coglink-edge": (b"\x7fELF", 0o755)}
         return {
             "coglink-edge.exe": (b"MZwindowed", 0o755),
@@ -309,13 +315,18 @@ def test_repo_release_v2_manifest_is_valid(verifier: ModuleType) -> None:
 
     assert release.version == VERSION
     assert release.api_version == "v1"
-    assert len(release.components) == 8
-    assert {component.artifact for component in release.components} == {
-        spec["artifact"] for spec in SPECS.values()
-    }
+    assert {
+        component.key: {
+            "component": component.component,
+            "platform": component.platform,
+            "artifact": component.artifact,
+            "center_bound": component.center_bound,
+        }
+        for component in release.components
+    } == SPECS
 
 
-def test_valid_all_eight_components_pass(
+def test_valid_all_components_pass(
     verifier: ModuleType,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -329,7 +340,7 @@ def test_valid_all_eight_components_pass(
 
     assert code == 0
     assert "FAIL" not in output
-    assert output.count("OK   CogLink-") == 8
+    assert output.count("OK   CogLink-") == len(SPECS)
 
 
 def test_enrollment_template_client_manifest_passes(

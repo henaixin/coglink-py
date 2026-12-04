@@ -42,8 +42,9 @@ ROOT: Final = Path(__file__).resolve().parents[1]
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
 CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
+PLATFORM_LINUX_ARM: Final = "linux-arm64"
 PLATFORM_WINDOWS: Final = "windows-x86_64"
-PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_WINDOWS)
+PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_LINUX_ARM, PLATFORM_WINDOWS)
 WINDOWS_CONSOLE_BINARY: Final = "coglink-edge-console.exe"
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
@@ -59,16 +60,19 @@ _PRIVATE_KEY_MARKERS: Final = (
     "-----BEGIN EC PRIVATE KEY-----",
 )
 
+_LINUX_SETTINGS: Final = {
+    "binary": "coglink-edge",
+    "state_dir": "/var/lib/coglink-edge",
+    "releases_dir": "/opt/coglink-edge/releases",
+    "current_link": "/opt/coglink-edge/current",
+    "previous_link": "/opt/coglink-edge/previous",
+    "logs_dir": "/var/log/coglink-edge",
+    "serial_allow": ["/dev/ttyUSB*", "/dev/ttyACM*"],
+}
+
 _PLATFORM_SETTINGS: Final = {
-    PLATFORM_LINUX: {
-        "binary": "coglink-edge",
-        "state_dir": "/var/lib/coglink-edge",
-        "releases_dir": "/opt/coglink-edge/releases",
-        "current_link": "/opt/coglink-edge/current",
-        "previous_link": "/opt/coglink-edge/previous",
-        "logs_dir": "/var/log/coglink-edge",
-        "serial_allow": ["/dev/ttyUSB*", "/dev/ttyACM*"],
-    },
+    PLATFORM_LINUX: _LINUX_SETTINGS,
+    PLATFORM_LINUX_ARM: _LINUX_SETTINGS,
     PLATFORM_WINDOWS: {
         "binary": "coglink-edge.exe",
         "state_dir": r"C:\ProgramData\CogLink\Edge\state",
@@ -249,8 +253,8 @@ def _validate_binary(binary: Path, platform: str) -> None:
             magic = handle.read(4)
     except OSError as exc:
         raise ExportError(f"无法读取 Edge 二进制：{path}（{exc.strerror or exc}）") from None
-    if platform == PLATFORM_LINUX and magic[:4] != b"\x7fELF":
-        raise ExportError("linux-x86_64 包需要 ELF 二进制")
+    if platform in (PLATFORM_LINUX, PLATFORM_LINUX_ARM) and magic != b"\x7fELF":
+        raise ExportError(f"{platform} 包需要 ELF 二进制")
     if platform == PLATFORM_WINDOWS and magic[:2] != b"MZ":
         raise ExportError("windows-x86_64 包需要 PE/MZ 二进制")
 
@@ -549,21 +553,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--center-info", type=Path, required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--platform", choices=PLATFORMS, required=True)
-    parser.add_argument("--binary", type=Path, required=True, help="预编译的 edge 可执行文件")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--binary", type=Path, help="预编译的 edge 可执行文件")
+    parser.add_argument("--out", type=Path, help="zip 输出目录")
     parser.add_argument("--edge-name", default="edge")
     parser.add_argument(
         "--edge-config-out",
         type=Path,
         default=None,
-        help="可选：把渲染后的内嵌配置另存为 0600 文件（不会进入 zip）",
+        help="将内嵌配置写入 0600 文件；省略 --binary 和 --out 时只渲染配置",
     )
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出文件")
     args = parser.parse_args(argv)
 
+    config_only = args.edge_config_out is not None and args.binary is None and args.out is None
+    if not config_only and (args.binary is None or args.out is None):
+        parser.error("导出 zip 需要同时提供 --binary 和 --out")
+
     try:
         # Windows 发布流程在编译 edge 前用 client 占位，只取渲染后的配置。
-        if (
+        if config_only or (
             args.platform == PLATFORM_WINDOWS
             and args.edge_config_out is not None
             and args.binary.name == "coglink-client.exe"
@@ -572,7 +580,8 @@ def main(argv: list[str] | None = None) -> int:
             name = args.edge_name.strip()
             if not name:
                 raise ExportError("--edge-name 必须是非空字符串")
-            _validate_binary(args.binary, args.platform)
+            if args.binary is not None:
+                _validate_binary(args.binary, args.platform)
             _write_export_config(
                 args.edge_config_out,
                 _render_edge_config(info, edge_name=name, platform=args.platform),
