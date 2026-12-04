@@ -90,9 +90,7 @@ def program_dir() -> Path | None:
 
 def _has_device(state_dir: Path) -> bool:
     # 非特权用户可能无法访问加载配置中的旧系统目录。
-    with contextlib.suppress(OSError):
-        return (state_dir / DEVICE_FILENAME).is_file()
-    return False
+    return os.path.lexists(state_dir / DEVICE_FILENAME)
 
 
 def apply_portable_defaults(config: EdgeConfig) -> EdgeConfig:
@@ -518,6 +516,27 @@ def _gui_state(config: EdgeConfig) -> GuiState:
     )
 
 
+def _qt_available() -> bool:
+    """在启动服务线程之前确认 Qt 的 Python 扩展和本机依赖可加载。"""
+    try:
+        import PySide6.QtCore  # noqa: F401
+        import PySide6.QtGui  # noqa: F401
+        import PySide6.QtWidgets  # noqa: F401
+    except (ImportError, OSError):
+        return False
+    return True
+
+
+def _run_headless(config: EdgeConfig, *, qt_unavailable: bool = False) -> int:
+    if qt_unavailable:
+        print("[edge] Qt 或其系统依赖不可用，转为无界面模式运行。", file=sys.stderr)
+    try:
+        asyncio.run(run_forever(config))
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
 def _run_gui(config: EdgeConfig) -> int:
     """有显示环境：先开设备信息窗口，再让服务在后台运行。
 
@@ -527,18 +546,13 @@ def _run_gui(config: EdgeConfig) -> int:
     import threading
 
     try:
-        from coglink.edge.gui import GuiState, run_gui
-    except ModuleNotFoundError as exc:
-        print(
-            f"[edge] 界面不可用（{exc.name} 缺失），转为无界面模式运行；"
-            "如需界面请用带 GUI 的安装包。",
-            file=sys.stderr,
-        )
-        try:
-            asyncio.run(run_forever(config))
-        except KeyboardInterrupt:
-            return 0
-        return 0
+        from coglink.edge.gui import GuiState, run_gui, xcb_available
+
+        platform_available = xcb_available()
+    except (ImportError, OSError):
+        platform_available = False
+    if not platform_available:
+        return _run_headless(config, qt_unavailable=True)
 
     state_dir = Path(config.agent.state_dir)
     try:
@@ -650,14 +664,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         from coglink.edge.gui import has_display
 
-        if has_display() and not args.no_gui:
+        if not args.no_gui and has_display():
+            if not _qt_available():
+                return _run_headless(config, qt_unavailable=True)
             return _run_gui(config)
 
-    try:
-        asyncio.run(run_forever(config))
-    except KeyboardInterrupt:
-        return 0
-    return 0
+    return _run_headless(config)
 
 
 if __name__ == "__main__":

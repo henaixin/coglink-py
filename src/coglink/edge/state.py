@@ -152,7 +152,7 @@ def load_or_create_install_id(state_dir: Path) -> str:
     if path.is_file():
         value = path.read_text(encoding="utf-8").strip()
         if not value:
-            raise StateError(f"{path} 为空：删除后重新 enroll 会生成新的 install_id")
+            raise StateError(f"{path} 为空：先重命名为 .bak 备份，再重新 enroll")
         return value
     value = str(uuid.uuid4())
     state_dir.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
@@ -193,6 +193,8 @@ def _read_object(path: Path, *, label: str) -> dict[str, object]:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise StateError(f"{path} 不存在") from exc
+    except UnicodeDecodeError as exc:
+        raise StateError(f"{label} 不是合法 UTF-8") from exc
     except OSError as exc:
         raise StateError(f"{label} 不可读：{exc}") from exc
     try:
