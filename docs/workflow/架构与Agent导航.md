@@ -2,6 +2,8 @@
 
 > 目标：让新 Agent 在改代码前知道**东西在哪、状态怎么流、哪些边界不能碰**。
 > 深规格仍以 `docs/refactor/`（只读）和 `specs/` 为准；本页只做导航。
+>
+> 总览图：`docs/workflow/diagrams/coglink-architecture.svg`（同名 PNG，构建见同目录 `README.md`）。
 
 ## 1. 模块地图
 
@@ -74,7 +76,7 @@ enroll → active(enabled=1)
 | client WS | `/ws/v1/client` | `client_token` → `principal(role=client)` |
 | edge WS | `/ws/v1/edge` | `device_secret` → `principal(role=edge)` + 生命周期状态 |
 | edge enroll | `POST /api/v1/edge/enroll` | enroll token 指纹、批次限额/时效/吊销、IP 限流 |
-| KB HTTP | `/api/v1/kb/*` | node-scoped 优先；无 scope 的旧查询仍逐 client 校验（A14） |
+| KB HTTP | `/api/v1/kb/*` | `client_token` + `X-CogLink-Node-Id`；旧客户端无头时保留“第一个启用 client”兼容路径（A14/R22） |
 | admin API/page | `/api/v1/admin/*`、`/admin/*` | Bearer/cookie 会话 + 角色门 + CSRF |
 | 本机秘密 | `data/`、`~/.config`、token 文件 | 目录/文件权限、原子写、不打印 |
 | TLS | 部署层反向代理 | compose 内仍是 HTTP；生产必须由 nginx/证书终结 |
