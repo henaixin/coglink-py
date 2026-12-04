@@ -38,3 +38,4 @@ state/
 .r20v2/
 *.bak
 specs/.review-*.md
+.aider*
