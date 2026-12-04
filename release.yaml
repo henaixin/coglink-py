@@ -3,7 +3,7 @@
 # Artifact names intentionally keep the literal `<version>` placeholder; the v2
 # verifier substitutes `version` when resolving files in a release directory.
 schema: coglink.release/v2
-version: "1.4.2.2"
+version: "1.4.2.3"
 api_version: v1
 
 components:
