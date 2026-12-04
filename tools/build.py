@@ -1,7 +1,7 @@
 """构建 `coglink-client` / `coglink-edge` 的 PyInstaller onefile 产物，并编排四包流水线。
 
-`release-v1.yaml` 是包内容的单一事实源（`12` §9.3）：本脚本只从它取「有哪些包」，
-PyInstaller 的入口模块仍是构建层的信息（`ENTRYPOINTS`），不在 `release-v1.yaml` 里。
+`release-v1.yaml` 定义要构建的包。入口模块（`ENTRYPOINTS`）和 Windows edge 的
+窗口版、控制台版都由构建层定义。
 
 编排顺序与 `12` §9.2 对齐：
 
@@ -32,6 +32,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Final
 
@@ -94,6 +95,7 @@ ENTRYPOINTS: Final[dict[str, str]] = {
 #: 内部 console script 仍是 `coglink-agent`——两者都只是同一个 `main()` 的壳。
 BINARY_NAMES: Final[dict[str, str]] = {
     "edge": "coglink-edge",
+    "edge-console": assemble_mod.EDGE_CONSOLE_NAME,
     "client": "coglink-client",
 }
 
@@ -144,9 +146,12 @@ def _resolve_edge_config(path: Path) -> Path:
     return candidate
 
 
-def build_one(target: str, *, edge_config: Path | None = None) -> Path:
+def build_one(
+    target: str, *, edge_config: Path | None = None, console: bool = False
+) -> Path:
     """跑一次 PyInstaller，返回产物路径。构建日志留在 `build/<name>.log`。
 
+    Windows edge 默认构建窗口版，额外调用时可用 `console=True` 构建控制台版。
     `edge` 的配置来自 `--edge-config`（默认 `ops/packaging/edge.yaml`）：
     用 `--add-data` 内嵌进 onefile，
     源码目录那份不进入装配包，包内也没有可编辑的 `config/edge.yaml`。
@@ -154,7 +159,9 @@ def build_one(target: str, *, edge_config: Path | None = None) -> Path:
     """
     if target not in ENTRYPOINTS:
         raise SystemExit(f"{target} 没有 PyInstaller 入口")
-    name = BINARY_NAMES[target]
+    if console and (target != "edge" or sys.platform != "win32"):
+        raise SystemExit("控制台版仅作为 Windows edge 的附加产物构建")
+    name = BINARY_NAMES["edge-console" if console else target]
     entry = ROOT / ENTRYPOINTS[target]
     if not entry.is_file():
         raise SystemExit(f"入口不存在：{entry}")
@@ -193,9 +200,7 @@ def build_one(target: str, *, edge_config: Path | None = None) -> Path:
         "--add-data",
         f"{MIGRATIONS}{os.pathsep}migrations",
     ]
-    if target == "edge" and sys.platform == "win32":
-        # R15：Windows 只出窗口版（无控制台黑框）；GUI 内部自己完成注册。
-        # Linux/macOS 保持控制台版，便于 enroll/status 排障。
+    if target == "edge" and sys.platform == "win32" and not console:
         command.append("--windowed")
 
     if target == "edge":
@@ -349,6 +354,35 @@ def build_parser(kinds: list[str]) -> argparse.ArgumentParser:
     return parser
 
 
+def _check_edge_console_version(report: verify_mod.Report, package: Path) -> None:
+    # 旧版门禁对主二进制捕获 stdout，Windows edge 改用控制台版验证版本。
+    check = next((item for item in report.packages.get("edge", []) if item.id == "version"), None)
+    if check is None:
+        return
+    binary = package / "bin" / f"{BINARY_NAMES['edge-console']}{EXE_SUFFIX}"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COGLINK_")}
+    try:
+        result = subprocess.run(
+            [str(binary), "--version"],
+            cwd=package,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        check.status = "failed"
+        check.detail = f"{binary.name} --version 执行失败"
+        return
+    matches = result.returncode == 0 and result.stdout.strip() == report.version
+    check.status = "passed" if matches else "failed"
+    check.detail = (
+        f"{binary.name} --version={report.version}"
+        if matches
+        else f"{binary.name} 版本检查失败（退出码 {result.returncode}，期望版本 {report.version}）"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     release = rc.load_release()
     parser = build_parser(list(release.kinds))
@@ -372,14 +406,19 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
-    for target in targets:
-        if target not in ENTRYPOINTS:
+    windows_edge = "edge" in targets and sys.platform == "win32"
+    build_targets = (*targets, "edge-console") if windows_edge else targets
+    for target in build_targets:
+        if target not in BINARY_NAMES:
             print(f"[build] {target} 无二进制，跳过 PyInstaller", flush=True)
             continue
+        console = target == "edge-console"
         path = (
-            DIST / BINARY_NAMES[target]
+            DIST / f"{BINARY_NAMES[target]}{EXE_SUFFIX}"
             if args.assemble_only
-            else build_one(target, edge_config=args.edge_config)
+            else build_one(
+                "edge" if console else target, edge_config=args.edge_config, console=console
+            )
         )
         if not path.is_file():
             raise SystemExit(f"找不到已有产物：{path}（先跑一次完整构建）")
@@ -407,7 +446,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # 编译期不再持有 token，`edge_token` 检查由 verify_pack 自行跳过；
     # 需要核对「二进制里是哪枚令牌」时用 `coglink-edge status` 的配置指纹。
+    if windows_edge:
+        spec = assemble_mod.windows_edge_spec(release.spec("edge"))
+        release = replace(release, packs={**release.packs, spec.name: spec})
     report = verify_mod.verify(PACKS, kinds=targets, release=release)
+    if windows_edge:
+        _check_edge_console_version(report, PACKS / rc.pack_dir_name(spec, release.version))
     for check in report.checks:
         if not check.ok:
             print(f"[verify] FAIL {check.id}: {check.detail}", file=sys.stderr, flush=True)
@@ -434,9 +478,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[build] manifest: {_relative(manifest_path)}", flush=True)
 
     if not args.assemble_only:
-        for target in targets:
-            if target not in ENTRYPOINTS:
-                continue
+        for target in binaries:
             warn_file, warnings = _warnings_for(target)
             label = BINARY_NAMES[target]
             if warnings:

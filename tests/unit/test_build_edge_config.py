@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -29,10 +29,11 @@ def build_module() -> ModuleType:
     return _load_build_module()
 
 
-def _fake_run(commands: list[list[str]], dist: Path) -> object:
+def _fake_run(commands: list[list[str]], dist: Path, suffix: str = "") -> object:
     def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(list(command))
-        artifact = dist / "coglink-edge"
+        name = command[command.index("--name") + 1]
+        artifact = dist / f"{name}{suffix}"
         artifact.write_bytes(b"\x7fELF" + b"\x00" * 16)
         artifact.chmod(0o755)
         return subprocess.CompletedProcess(command, 0, "", "")
@@ -102,7 +103,7 @@ def test_build_one_omitted_uses_default_edge_config(
     assert f"{default.resolve()}{os.pathsep}." in _add_data_args(commands[0])
 
 
-def test_build_one_skips_strip_on_windows(
+def test_build_windows_edge_variants(
     build_module: ModuleType,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -114,15 +115,73 @@ def test_build_one_skips_strip_on_windows(
     monkeypatch.setattr(build_module, "DIST", dist)
     monkeypatch.setattr(build_module, "BUILD", build)
     monkeypatch.setattr(build_module.sys, "platform", "win32")
+    monkeypatch.setattr(build_module, "EXE_SUFFIX", ".exe")
     commands: list[list[str]] = []
-    monkeypatch.setattr(build_module.subprocess, "run", _fake_run(commands, dist))
+    monkeypatch.setattr(build_module.subprocess, "run", _fake_run(commands, dist, ".exe"))
 
-    build_module.build_one("edge", edge_config=custom)
+    windowed = build_module.build_one("edge", edge_config=custom)
+    console = build_module.build_one("edge", edge_config=custom, console=True)
 
-    assert commands
-    assert "--windowed" in commands[0]
-    assert "--strip" not in commands[0]
-    assert "PySide6.QtWebEngineCore" in commands[0]
+    assert windowed == dist / "coglink-edge.exe"
+    assert console == dist / "coglink-edge-console.exe"
+    windowed_command, console_command = commands
+    assert "--windowed" in windowed_command
+    assert "--windowed" not in console_command
+    for command in commands:
+        assert "--onefile" in command
+        assert "--strip" not in command
+        assert "PySide6.QtWebEngineCore" in command
+        assert command[-1] == str(ROOT / "src/coglink/edge/__main__.py")
+        assert f"{custom.resolve()}{os.pathsep}." in _add_data_args(command)
+
+
+def test_windows_build_main_packs_both_variants_and_checks_console_version(
+    build_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dist, build, packs = (tmp_path / name for name in ("dist", "build", "packs"))
+    for name, path in (("DIST", dist), ("BUILD", build), ("PACKS", packs)):
+        monkeypatch.setattr(build_module, name, path)
+    rc = build_module.rc
+    monkeypatch.setattr(rc, "BUILD", build)
+    monkeypatch.setattr(rc, "EXE_SUFFIX", ".exe")
+    monkeypatch.setattr(rc, "host_platform", lambda: "windows-x86_64")
+    monkeypatch.setitem(rc.REQUIRED_BY_KIND, "edge", ("bin/coglink-edge.exe",))
+    monkeypatch.delenv("COGLINK_TARGET_PLATFORM", raising=False)
+    monkeypatch.setattr(build_module, "EXE_SUFFIX", ".exe")
+    monkeypatch.setattr(
+        build_module,
+        "sys",
+        SimpleNamespace(
+            platform="win32",
+            executable=sys.executable,
+            base_prefix=sys.base_prefix,
+            stderr=sys.stderr,
+        ),
+    )
+    version = rc.load_release().version
+    config = tmp_path / "edge.yaml"
+    config.write_text("version: 1\n", encoding="utf-8")
+    commands: list[list[str]] = []
+    version_commands: list[str] = []
+    fake_build = _fake_run(commands, dist, ".exe")
+    real_run = subprocess.run
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[1:3] == ["-m", "PyInstaller"] and "--onefile" in command:
+            return fake_build(command)
+        if len(command) == 2 and command[1] == "--version" and command[0].endswith(".exe"):
+            name = Path(command[0]).name
+            version_commands.append(name)
+            output = version if name == "coglink-edge-console.exe" else ""
+            return subprocess.CompletedProcess(command, 0, output, "")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(build_module.subprocess, "run", run)
+
+    assert build_module.main(["--only", "edge", "--edge-config", str(config)]) == 0
+    assert len(commands) == 2
+    assert "coglink-edge-console.exe" in version_commands
+    assert (dist / f"coglink-edge-{version}-windows-x86_64.zip").is_file()
 
 
 def test_missing_edge_config_fails_clearly(

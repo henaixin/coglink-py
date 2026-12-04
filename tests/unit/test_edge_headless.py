@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import argparse
 import builtins
 import os
 import subprocess
 import sys
 import threading
-from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -21,67 +18,6 @@ from coglink.edge import __main__ as edge
 from coglink.edge import gui
 from coglink.edge.commands import enroll
 from coglink.edge.state import DEVICE_FILENAME
-
-
-@pytest.mark.parametrize(("platform", "has_stdout"), [("linux", False), ("win32", True)])
-def test_attach_windows_console_skips_ctypes(
-    monkeypatch: pytest.MonkeyPatch, platform: str, has_stdout: bool
-) -> None:
-    stdout = StringIO() if has_stdout else None
-    stderr = StringIO()
-    streams = SimpleNamespace(platform=platform, stdout=stdout, stderr=stderr)
-    monkeypatch.setattr(edge, "sys", streams)
-    monkeypatch.setitem(sys.modules, "ctypes", None)
-
-    edge._attach_windows_console()
-
-    assert streams.stdout is stdout
-    assert streams.stderr is stderr
-
-
-@pytest.mark.parametrize("result", [0, 1])
-def test_attach_windows_console_uses_parent(monkeypatch: pytest.MonkeyPatch, result: int) -> None:
-    stderr = StringIO()
-    streams = SimpleNamespace(platform="win32", stdout=None, stderr=stderr)
-    attach = Mock(return_value=result)
-    ctypes = SimpleNamespace(windll=SimpleNamespace(kernel32=SimpleNamespace(AttachConsole=attach)))
-    console = StringIO()
-    open_console = Mock(return_value=console)
-    monkeypatch.setattr(edge, "sys", streams)
-    monkeypatch.setitem(sys.modules, "ctypes", ctypes)
-    monkeypatch.setattr(edge, "open", open_console, raising=False)
-
-    edge._attach_windows_console()
-
-    attach.assert_called_once_with(-1)
-    if result:
-        open_console.assert_called_once_with("CONOUT$", "w", buffering=1)
-        assert streams.stdout is console
-        assert streams.stderr is console
-    else:
-        open_console.assert_not_called()
-        assert streams.stdout is None
-        assert streams.stderr is stderr
-
-
-def test_main_continues_when_console_attachment_raises(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    attach = Mock(side_effect=OSError("控制台不可用"))
-    original_build_parser = edge.build_parser
-
-    def build_parser() -> argparse.ArgumentParser:
-        attach.assert_called_once_with()
-        return original_build_parser()
-
-    monkeypatch.setattr(edge, "_attach_windows_console", attach)
-    monkeypatch.setattr(edge, "build_parser", build_parser)
-
-    with pytest.raises(SystemExit) as exc:
-        edge.main(["--version"])
-
-    assert exc.value.code == 0
-    assert capsys.readouterr() == (f"{edge.__version__}\n", "")
 
 
 def test_headless_no_qt() -> None:

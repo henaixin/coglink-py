@@ -59,8 +59,11 @@ _SECRETS: Final = {
 _BINARY_PATHS: Final = {
     ("client-mcp", "linux-x86_64"): "bin/coglink-client",
     ("client-mcp", "windows-x86_64"): "bin/coglink-client.exe",
-    ("edge", "linux-x86_64"): "coglink-edge",
-    ("edge", "windows-x86_64"): "coglink-edge.exe",
+}
+
+_EDGE_BINARIES: Final = {
+    "linux-x86_64": {"coglink-edge"},
+    "windows-x86_64": {"coglink-edge.exe", "coglink-edge-console.exe"},
 }
 
 _CENTER_REQUIRED: Final = frozenset(
@@ -295,8 +298,7 @@ def _expected_mode(component: str, platform: str, relative: str) -> int:
             return 0o755
         return 0o644
     if component == "edge":
-        binary = _BINARY_PATHS.get(("edge", platform))
-        if relative == binary:
+        if relative in _EDGE_BINARIES[platform]:
             return 0o755
         return 0o644
     raise VerifyError(f"未知组件：{component}")
@@ -373,10 +375,10 @@ def _check_component_tree(component: str, platform: str, payload: set[str]) -> N
         return
 
     if component == "edge":
-        binary = _BINARY_PATHS.get(("edge", platform))
-        if binary is None:
+        binaries = _EDGE_BINARIES.get(platform)
+        if binaries is None:
             raise VerifyError("edge 平台不合法")
-        _assert_exact(payload, {binary})
+        _assert_exact(payload, binaries)
         return
 
     raise VerifyError(f"未知组件：{component}")

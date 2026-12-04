@@ -1,8 +1,7 @@
 """P6-05：按 `release-v1.yaml` 把四包装配到 `packs/<包名>/`。
 
 职责边界：
-- **包内容清单与来源只来自 `release-v1.yaml`**（`sources` 定义 from/to，`include` / `exclude`
-  负责白名单与排除）；
+- `release-v1.yaml` 定义包内容来源与白名单，Windows edge 另带同目录的控制台版；
 - 本脚本只负责展开 `sources`、复制文件以及生成三件套
   （`install.json` / `checksums.txt` / `manifest.json`）；
 - 缺必填项（安装器、清单、二进制、连接配置等）或 `sources` 指向不存在的路径时直接
@@ -19,6 +18,7 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Final
 
@@ -35,6 +35,15 @@ from tools import release_common as rc  # noqa: E402
 NEXT_ACTION_ENUM: Final[frozenset[str]] = frozenset(
     {"rerun_as_root", "install_glibc", "open_outbound", "retry_later", "abort_contact_vendor"}
 )
+EDGE_CONSOLE_NAME: Final = "coglink-edge-console"
+
+
+def windows_edge_spec(spec: rc.PackSpec) -> rc.PackSpec:
+    """把 Windows 专用的控制台版加入旧版流水线的装配与门禁白名单。"""
+    console = f"bin/{EDGE_CONSOLE_NAME}"
+    if rc.EXE_SUFFIX and spec.kind == "edge" and console not in spec.include:
+        return replace(spec, include=(*spec.include, console))
+    return spec
 
 
 def _add_tree(files: dict[str, Path], root: Path, prefix: str = "") -> None:
@@ -70,7 +79,7 @@ def _resolve_source(entry: rc.SourceSpec) -> Path:
 
 
 def _sources(spec: rc.PackSpec, binary: Path | None) -> dict[str, Path]:
-    """完全按 `release-v1.yaml` 的 `sources` 展开包内容，不再在代码里列清单。"""
+    """展开配置来源，并从同一构建目录取得 Windows edge 控制台版。"""
     files: dict[str, Path] = {}
     binary_dest = f"bin/coglink-{spec.kind}{rc.EXE_SUFFIX}"
     for entry in spec.sources:
@@ -96,6 +105,12 @@ def _sources(spec: rc.PackSpec, binary: Path | None) -> dict[str, Path]:
         if not source.is_file():
             raise SystemExit(f"装配源缺失：{entry.dest} ← {entry.source}")
         files[dest] = source
+    if rc.EXE_SUFFIX and spec.kind == "edge":
+        console_name = f"{EDGE_CONSOLE_NAME}{rc.EXE_SUFFIX}"
+        console = files[binary_dest].with_name(console_name)
+        if not console.is_file():
+            raise SystemExit(f"装配源缺失：{console}")
+        files[f"bin/{console_name}"] = console
     return files
 
 
@@ -333,7 +348,7 @@ def assemble_pack(
 ) -> Path:
     """装配一个包，返回 `packs/<包名>/` 路径。"""
     release = release or rc.load_release()
-    spec = release.spec(kind_or_name)
+    spec = windows_edge_spec(release.spec(kind_or_name))
     kind = spec.kind
     sources = _sources(spec, binary)
     files, _ = _filter_whitelist(sources, spec)

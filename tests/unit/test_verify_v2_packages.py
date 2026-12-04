@@ -133,8 +133,12 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
             "skills/coglink-admin/scripts/helper.sh": (b"#!/bin/sh\n", 0o755),
         }
     if component == "edge":
-        binary = "coglink-edge" if platform == "linux-x86_64" else "coglink-edge.exe"
-        return {binary: (b"\x7fELF" if platform == "linux-x86_64" else b"MZ", 0o755)}
+        if platform == "linux-x86_64":
+            return {"coglink-edge": (b"\x7fELF", 0o755)}
+        return {
+            "coglink-edge.exe": (b"MZwindowed", 0o755),
+            "coglink-edge-console.exe": (b"MZconsole", 0o755),
+        }
     raise AssertionError(component)
 
 
@@ -396,19 +400,21 @@ def test_wrong_top_level_dir_fails(
     assert "顶层目录" in output
 
 
-def test_extra_file_fails(
+@pytest.mark.parametrize("extra", ["edge.yaml", "coglink-edge-console.exe"])
+def test_linux_edge_extra_file_fails(
     verifier: ModuleType,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    extra: str,
 ) -> None:
-    spec = SPECS["edge-linux"]
-    stem = spec["artifact"].replace("<version>", VERSION)[:-4]
+    payload = _payload("edge-linux")
+    payload[extra] = (b"extra", 0o755)
     code, output, _release, _packages = _one_component(
         verifier,
         tmp_path,
         capsys,
         "edge-linux",
-        extra_entries=[(f"{stem}/edge.yaml", b"version: 1\n", 0o644)],
+        payload=payload,
     )
 
     assert code == 1
