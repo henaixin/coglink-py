@@ -592,6 +592,18 @@ def _run_gui(config: EdgeConfig) -> int:
     return run_gui(state, provider=lambda: _gui_state(config))
 
 
+def _attach_windows_console() -> None:
+    """让 Windows 窗口版把输出写到启动它的控制台。"""
+    if sys.platform != "win32" or sys.stdout is not None:
+        return
+
+    import ctypes
+
+    if ctypes.windll.kernel32.AttachConsole(-1):  # ATTACH_PARENT_PROCESS
+        # 标准流在进程运行期间保持打开。
+        sys.stdout = sys.stderr = open("CONOUT$", "w", buffering=1)  # noqa: SIM115
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coglink-agent", description="CogLink 被控端：注册、执行动作、回报进度与结果。"
@@ -632,6 +644,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:  # noqa: SIM105 — 入口显式捕获控制台接管异常。
+        _attach_windows_console()
+    except Exception:
+        pass
+
     # Windows 窗口版没有命令行：双击 exe 时 argv 为空，默认按 run 启动（内部会先注册）。
     if argv is None and len(sys.argv) == 1:
         argv = ["run"]
