@@ -6,7 +6,7 @@
 #   且每一项声明都必须在包里有对应文件，否则 verify_pack 点名失败；
 # - `exclude` 命中即跳过（优先级高于 include）；
 # - 本轮只产出 linux-x86_64，其余平台不声明，避免「声明了但没产物」。
-version: 1.4.2
+version: 1.4.2.1
 
 packs:
   coglink-client:
