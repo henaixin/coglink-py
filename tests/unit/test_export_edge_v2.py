@@ -1,4 +1,4 @@
-"""v2 Edge single-file zip exporter."""
+"""v2 Edge zip exporter."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from types import ModuleType
 
 import pytest
 import yaml
+from tools import verify_v2_packages as verifier
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "9.9.9"
@@ -22,6 +23,7 @@ CLIENT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 CLIENT_TOKEN = "client-" + "a" * 32
 EDGE_TOKEN = "edge_enroll-" + "b" * 32
 ADMIN_TOKEN = "admin-" + "c" * 32
+WINDOWS_CONSOLE = "coglink-edge-console.exe"
 PUBLIC_URL = "https://center.example:10083"
 EDGE_WS_URL = "wss://center.example:10083/ws/v1/edge"
 EDGE_ENROLL_URL = "https://center.example:10083/api/v1/edge/enroll"
@@ -127,6 +129,8 @@ def center_info(tmp_path: Path) -> Path:
 def _binary(tmp_path: Path, platform: str) -> Path:
     path = tmp_path / PLATFORM[platform]["binary"]
     path.write_bytes(PLATFORM[platform]["magic"])
+    if platform == "windows-x86_64":
+        path.with_name(WINDOWS_CONSOLE).write_bytes(b"MZconsole")
     return path
 
 
@@ -170,8 +174,15 @@ def _zip_read(archive: Path, name: str) -> bytes:
 
 
 def _expected_zip_entries(stem: str, platform: str) -> set[str]:
-    binary = PLATFORM[platform]["binary"]
-    return {f"{stem}/{binary}", f"{stem}/manifest.json", f"{stem}/SHA256SUMS"}
+    names = _expected_binaries(platform) | {"manifest.json", "SHA256SUMS"}
+    return {f"{stem}/{name}" for name in names}
+
+
+def _expected_binaries(platform: str) -> set[str]:
+    names = {PLATFORM[platform]["binary"]}
+    if platform == "windows-x86_64":
+        names.add(WINDOWS_CONSOLE)
+    return names
 
 
 def _assert_zip_shape(archive: Path, expected: set[str]) -> None:
@@ -212,19 +223,15 @@ def test_zip_name_and_exact_tree(
     _assert_zip_shape(archive, _expected_zip_entries(archive.stem, platform))
 
     prefix = f"{archive.stem}/"
-    binary_name = PLATFORM[platform]["binary"]
-    expected = {
-        f"{prefix}{binary_name}",
-        f"{prefix}manifest.json",
-        f"{prefix}SHA256SUMS",
-    }
-    assert _zip_entries(archive) == expected
-    assert _zip_read(archive, f"{prefix}{binary_name}") == binary.read_bytes()
-
     modes = _zip_modes(archive)
-    assert modes[f"{prefix}{binary_name}"] == 0o755
+    for name in _expected_binaries(platform):
+        assert _zip_read(archive, f"{prefix}{name}") == binary.with_name(name).read_bytes()
+        assert modes[f"{prefix}{name}"] == 0o755
     assert modes[f"{prefix}manifest.json"] == 0o644
     assert modes[f"{prefix}SHA256SUMS"] == 0o644
+    component = verifier.ComponentSpec("edge", "edge", platform, archive.name, True)
+    release = verifier.ReleaseSpec(VERSION, "v1", (component,))
+    assert verifier.verify_package(component, release, archive.parent, CENTER_ID) == CENTER_ID
 
 
 @pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
@@ -252,13 +259,14 @@ def test_manifest_fields_and_checksums(
     assert manifest["reproducible"] is False
     assert manifest["secrets"] == {"embedded": True, "rotation": "rebuild"}
 
-    binary_name = PLATFORM[platform]["binary"]
+    binaries = _expected_binaries(platform)
     listed = {entry["path"]: entry for entry in manifest["files"]}
-    assert set(listed) == {binary_name}
-    data = _zip_read(archive, f"{prefix}{binary_name}")
-    assert listed[binary_name]["size"] == len(data)
-    assert listed[binary_name]["sha256"] == hashlib.sha256(data).hexdigest()
-    assert listed[binary_name]["mode"] == "0755"
+    assert set(listed) == binaries
+    for name in binaries:
+        data = _zip_read(archive, f"{prefix}{name}")
+        assert listed[name]["size"] == len(data)
+        assert listed[name]["sha256"] == hashlib.sha256(data).hexdigest()
+        assert listed[name]["mode"] == "0755"
 
     lines = _zip_read(archive, f"{prefix}SHA256SUMS").decode("utf-8").splitlines()
     assert lines
@@ -269,7 +277,7 @@ def test_manifest_fields_and_checksums(
         assert not Path(relative).is_absolute()
         assert hashlib.sha256(_zip_read(archive, f"{prefix}{relative}")).hexdigest() == digest
         checksums[relative] = digest
-    assert set(checksums) == {binary_name, "manifest.json"}
+    assert set(checksums) == binaries | {"manifest.json"}
 
 
 @pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
@@ -302,12 +310,13 @@ def test_no_forbidden_files(
     assert not any(set(Path(name).parts[:-1]) & forbidden_dirs for name in relative_names)
     forbidden_suffixes = (".yaml", ".yml", ".crt", ".pem", ".toml")
     assert not any(name.endswith(forbidden_suffixes) for name in relative_names)
-    assert relative_names - {"manifest.json"} == {PLATFORM[platform]["binary"], "SHA256SUMS"}
+    binaries = _expected_binaries(platform)
+    assert relative_names == binaries | {"manifest.json", "SHA256SUMS"}
 
-    executable_entries = [
+    executable_entries = {
         name for name, mode in _zip_modes(archive).items() if mode & 0o111
-    ]
-    assert executable_entries == [f"{prefix}{PLATFORM[platform]['binary']}"]
+    }
+    assert executable_entries == {f"{prefix}{name}" for name in binaries}
 
 
 @pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
@@ -425,6 +434,36 @@ def test_missing_or_empty_binary_fails(
         _export(
             exporter, center_info, tmp_path / "out", platform="linux-x86_64", binary=binary
         )
+
+
+def test_windows_export_requires_console_sibling(
+    exporter: ModuleType, center_info: Path, tmp_path: Path
+) -> None:
+    binary = tmp_path / "coglink-edge.exe"
+    binary.write_bytes(b"MZwindowed")
+
+    with pytest.raises(exporter.ExportError, match=WINDOWS_CONSOLE):
+        _export(exporter, center_info, tmp_path / "out", platform="windows-x86_64", binary=binary)
+
+
+def test_windows_config_bootstrap_writes_config_before_edge_is_built(
+    exporter: ModuleType, center_info: Path, tmp_path: Path
+) -> None:
+    client = tmp_path / "coglink-client.exe"
+    client.write_bytes(b"MZclient")
+    config = tmp_path / "edge.yaml"
+    out = tmp_path / "edge-config-only"
+
+    code = exporter.main([
+        "--center-info", str(center_info), "--version", VERSION, "--platform", "windows-x86_64",
+        "--binary", str(client), "--edge-config-out", str(config), "--out", str(out),
+    ])
+
+    assert code == 0
+    assert yaml.safe_load(config.read_text(encoding="utf-8"))["agent"]["state_dir"] == (
+        PLATFORM["windows-x86_64"]["state_dir"]
+    )
+    assert not list(out.glob("*.zip"))
 
 
 def test_version_mismatch_fails(

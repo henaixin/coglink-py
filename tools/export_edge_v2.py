@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Export a v2 Edge single-file package for one center and one platform.
+"""Export a v2 Edge package for one center and one platform.
 
 Contract: `docs/delivery/package-contract-v2.md` §2, §3.2, §5.3, §6, §7, §10.
 
-The tool takes a prebuilt edge binary; it never builds, cross-compiles, or patches
-the binary. The returned package contains exactly:
+The tool takes prebuilt onefile binaries. The returned package contains exactly:
 
     CogLink-Edge-<version>-<platform>.zip
     └── CogLink-Edge-<version>-<platform>/
         ├── coglink-edge[.exe]
+        ├── coglink-edge-console.exe (Windows only)
         ├── manifest.json
         └── SHA256SUMS
 
@@ -44,6 +44,7 @@ CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
 PLATFORM_WINDOWS: Final = "windows-x86_64"
 PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_WINDOWS)
+WINDOWS_CONSOLE_BINARY: Final = "coglink-edge-console.exe"
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
@@ -354,9 +355,14 @@ def _files_under(root: Path) -> list[Path]:
     )
 
 
+def _binary_names(platform: str) -> tuple[str, ...]:
+    primary = _PLATFORM_SETTINGS[platform]["binary"]
+    return (primary, WINDOWS_CONSOLE_BINARY) if platform == PLATFORM_WINDOWS else (primary,)
+
+
 def _package_mode(relative: str, platform: str) -> int:
     """Contract modes independent of host filesystem chmod semantics."""
-    if relative == _PLATFORM_SETTINGS[platform]["binary"]:
+    if relative in _binary_names(platform):
         return 0o755
     return 0o644
 
@@ -431,18 +437,18 @@ def _build_package(
     *,
     info: CenterInfo,
     platform: str,
-    binary: Path,
+    binaries: dict[str, Path],
 ) -> None:
-    binary_name = _PLATFORM_SETTINGS[platform]["binary"]
-    binary_target = package / binary_name
-    binary_target.parent.mkdir(parents=True)
-    shutil.copyfile(binary.expanduser(), binary_target)
-    binary_target.chmod(0o755)
+    package.mkdir(parents=True)
+    for name, source in binaries.items():
+        target = package / name
+        shutil.copyfile(source, target)
+        target.chmod(0o755)
 
     _assert_no_forbidden_contents(package)
     _write_manifest(package, info=info, platform=platform)
     _write_checksums(package)
-    _assert_exact_tree(package, {binary_name, "manifest.json", "SHA256SUMS"})
+    _assert_exact_tree(package, {*_binary_names(platform), "manifest.json", "SHA256SUMS"})
 
 
 def _remove_existing(path: Path) -> None:
@@ -505,7 +511,11 @@ def export_edge(
     if not name:
         raise ExportError("--edge-name 必须是非空字符串")
     info = _load_center_info(center_info, version)
-    _validate_binary(binary, platform)
+    binary = binary.expanduser()
+    primary, *companions = _binary_names(platform)
+    binaries = {primary: binary, **{name: binary.with_name(name) for name in companions}}
+    for source in binaries.values():
+        _validate_binary(source, platform)
 
     destination_root = out.expanduser()
     destination_root.mkdir(parents=True, exist_ok=True)
@@ -521,7 +531,7 @@ def export_edge(
     with tempfile.TemporaryDirectory(prefix=".coglink-edge-", dir=destination_root) as temp:
         staging = Path(temp)
         package = staging / stem
-        _build_package(package, info=info, platform=platform, binary=binary)
+        _build_package(package, info=info, platform=platform, binaries=binaries)
         archive = _zip_package(package, staging / final.name, platform)
         if edge_config_out is not None:
             _write_export_config(
@@ -535,7 +545,7 @@ def export_edge(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="导出 v2 Edge 单文件包")
+    parser = argparse.ArgumentParser(description="导出 v2 Edge 包")
     parser.add_argument("--center-info", type=Path, required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--platform", choices=PLATFORMS, required=True)
@@ -552,6 +562,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        # Windows 发布流程在编译 edge 前用 client 占位，只取渲染后的配置。
+        if (
+            args.platform == PLATFORM_WINDOWS
+            and args.edge_config_out is not None
+            and args.binary.name == "coglink-client.exe"
+        ):
+            info = _load_center_info(args.center_info, _validate_version(args.version))
+            name = args.edge_name.strip()
+            if not name:
+                raise ExportError("--edge-name 必须是非空字符串")
+            _validate_binary(args.binary, args.platform)
+            _write_export_config(
+                args.edge_config_out,
+                _render_edge_config(info, edge_name=name, platform=args.platform),
+            )
+            print(f"edge config: {args.edge_config_out}")
+            return 0
         archive = export_edge(
             center_info=args.center_info,
             version=args.version,

@@ -232,6 +232,31 @@ def test_edge_pack_has_no_mcp(
             assert "mcpServers" not in path.read_text(encoding="utf-8"), path
 
 
+def test_windows_edge_assembles_both_binaries(
+    assemble_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rc = assemble_module.rc
+    monkeypatch.setattr(rc, "EXE_SUFFIX", ".exe")
+    monkeypatch.setattr(rc, "host_platform", lambda: "windows-x86_64")
+    monkeypatch.setitem(rc.REQUIRED_BY_KIND, "edge", ("bin/coglink-edge.exe",))
+    binary = tmp_path / "coglink-edge.exe"
+    binary.write_bytes(b"MZwindowed")
+    console = tmp_path / "coglink-edge-console.exe"
+    console.write_bytes(b"MZconsole")
+
+    package = assemble_module.assemble_pack("edge", binary=binary, output_root=tmp_path / "packs")
+
+    assert sorted(path.name for path in (package / "bin").iterdir()) == [console.name, binary.name]
+    manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+    checksums = (package / "checksums.txt").read_text(encoding="utf-8").splitlines()
+    listed = {item["path"]: item["md5"] for item in manifest["files"]}
+    for source in (binary, console):
+        relative = f"bin/{source.name}"
+        assert (package / relative).read_bytes() == source.read_bytes()
+        assert listed[relative] == _md5(source)
+        assert f"{_md5(source)}  {relative}" in checksums
+
+
 def test_verify_pack_passes_for_all_four(
     assemble_module: ModuleType, verify_module: ModuleType, fake_binary: Path, tmp_path: Path
 ) -> None:
