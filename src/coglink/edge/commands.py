@@ -20,6 +20,7 @@ import os
 import platform
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -57,22 +58,27 @@ PROBE_TIMEOUT_S = 5.0
 DEVICE_FILE_MODE = 0o600
 
 
-def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json: bool) -> int:
+def enroll(
+    config: EdgeConfig, *, token: str | None, center: str | None, as_json: bool, quiet: bool = False
+) -> int:
     """申领身份并写 `device.json`。
 
     已有 `device.json` 时不发请求（`12` §4.2「已有 device.json 时不发请求」）。
+    自动登记使用 `quiet`，由启动入口统一显示运行信息。
     """
+    fail = partial(_fail, as_json, quiet=quiet)
     state_dir = Path(config.agent.state_dir)
     if os.path.lexists(state_dir / DEVICE_FILENAME):
         try:
             existing = read_device(state_dir)
         except StateError:
-            return _fail(
-                as_json,
+            return fail(
                 "无法读取现有 device.json：请先重命名为 .bak 备份，再重新 enroll",
                 code=None,
                 next_action=None,
             )
+        if quiet:
+            return 0
         _print(
             as_json,
             {
@@ -98,8 +104,7 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
     if not raw_token:
         # `12:335`：二进制里读不到内置 token → exit 2 + E_EDGE_TOKEN，
         # 且**不得向用户要 token**（用户手里没有）。
-        return _fail(
-            as_json,
+        return fail(
             "缺少注册令牌：请在 edge.yaml 的 tokens.edge_token 配置，或用 --token 显式指定",
             code="E_EDGE_TOKEN",
             next_action="abort_contact_vendor",
@@ -108,7 +113,7 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
     try:
         install_id = load_or_create_install_id(state_dir)
     except (OSError, StateError) as exc:
-        return _fail(as_json, f"无法准备 state_dir：{exc}", code=None, next_action="rerun_as_root")
+        return fail(f"无法准备 state_dir：{exc}", code=None, next_action="rerun_as_root")
 
     enroll_url, base = _endpoints(config, center)
     request = {
@@ -124,8 +129,7 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
         ) as client:
             response = client.post(enroll_url, json=request)
     except httpx.HTTPError as exc:
-        return _fail(
-            as_json,
+        return fail(
             f"无法连接 center：{exc}",
             code="E_EDGE_NET",
             next_action="open_outbound",
@@ -134,14 +138,14 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
     body = _json_object_or_none(response.text)
     if response.status_code not in (200, 201) or body is None:
         code, message = _error_from_body(body, fallback="center 拒绝了登记请求")
-        return _fail(as_json, message, code=code, next_action=_next_action_for(code))
+        return fail(message, code=code, next_action=_next_action_for(code))
 
     try:
         device_id = _text_field(body, "device_id")
         device_code = _text_field(body, "device_code")
         raw_secret = _text_field(body, "device_secret")
     except ValueError as exc:
-        return _fail(as_json, f"center 响应缺少字段：{exc}", code=None, next_action="retry_later")
+        return fail(f"center 响应缺少字段：{exc}", code=None, next_action="retry_later")
 
     enrolled_at = _optional_text(body, "center_time") or utc_now_rfc3339()
     local_password = generate_local_password()
@@ -156,10 +160,10 @@ def enroll(config: EdgeConfig, *, token: str | None, center: str | None, as_json
             enrolled_at=enrolled_at,
         )
     except OSError as exc:
-        return _fail(
-            as_json, f"写入 device.json 失败：{exc}", code=None, next_action="rerun_as_root"
-        )
+        return fail(f"写入 device.json 失败：{exc}", code=None, next_action="rerun_as_root")
 
+    if quiet:
+        return 0
     _print(
         as_json,
         {
@@ -442,7 +446,11 @@ def _print(as_json: bool, payload: dict[str, object], *, lines: list[str]) -> No
         print(line)
 
 
-def _fail(as_json: bool, message: str, *, code: str | None, next_action: str | None) -> int:
+def _fail(
+    as_json: bool, message: str, *, code: str | None, next_action: str | None, quiet: bool = False
+) -> int:
+    if quiet:
+        return 1
     if as_json:
         print(
             json.dumps(
