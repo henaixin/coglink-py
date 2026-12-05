@@ -411,7 +411,7 @@ tab 分隔、共 21 行，已用 Python csv 模块转成标准 CSV。）
   各 Agent 的临时 HOME。
 - 保留（用于复核）：`build/verify-r7/` 下的两个 tar.gz、`build/verify-r7/logs/<agent>/raw.jsonl`
   三份原始 JSON-RPC 记录、`docs/probe/algorithm-point-mapping.csv`。
-- **注意**：`build/verify-r7/logs/` 中的原始报文含明文测试口令（`r7pi` / `r7oc` / `r7wb` / `corerain`）
+- **注意**：`build/verify-r7/logs/` 中的原始报文含明文测试口令（`r7pi` / `r7oc` / `r7wb` / `<SSH_PASSWORD>`）
   与设备 device_id；对外交付前需脱敏或删除。
 - 未改动 `src/`、`specs/`、`tests/`，未改动交付包内任何文件。
 

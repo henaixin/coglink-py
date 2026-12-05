@@ -21,7 +21,7 @@ center:
 credentials:
   token_store: "inline"
   # 占位 token：装完改这里（保持 client-<32 hex> 形态）
-  token: "client-0123456789abcdef0123456789abcdef"
+  token: "<CLIENT_TOKEN>"
 
 knowledge:
   node_id: "client-home"        # 必须等于 client.id

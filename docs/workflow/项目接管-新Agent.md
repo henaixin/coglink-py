@@ -1,12 +1,14 @@
-# CogLink 项目接管：新 Agent 从这里开始
+# CogLink 项目接管：1.3.3 历史指南
+
+> ⚠️ 本文停留于 1.3.3，仅作历史参考；当前状态以 docs/workflow/项目状态.md 为准。
 
 > 面向：新接手本项目的 Agent（DSH / WorkBuddy / pi / 其他）。
 > 目标：**不依赖聊天记录**，读这一份 + 两三个链接，就能继续加功能、修 Bug、改交付逻辑。
-> 当前版本：**1.3.3**；最后更新：2026-11-23。
+> 快照版本：**1.3.3**；最后更新：2026-11-23。
 
 ---
 
-## 0. 先复制这段提示词
+## 0. 历史接管提示词
 
 ```text
 你是 CogLink 项目的新接手 Agent。先不要改代码，也不要动交付目录。
@@ -152,7 +154,7 @@ GUI 需宿主机（容器缺 libGL）：
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/unit/test_edge_gui_style.py -q
 ```
 
-当前全量 `tests/unit+contract` 有 2 条**环境性**基线失败（见未收口登记），不要误判为本轮代码问题。
+1.3.3 时期的全量 `tests/unit+contract` 有 2 条环境性基线失败（历史值）。
 
 ### 4.5 交付 / 发版
 
@@ -203,6 +205,8 @@ bash ops/docker/center/verify.sh
 
 ### 4.6 部署 center
 
+`tools/deploy_center.sh` 仅适用于 v1 包。v2 包按 [CI/CD 交付手册 §4「阶段 B」](../deployment/CI-CD-交付手册.md#4-阶段-b部署-center-并生成-center-info) 部署。
+
 ```bash
 bash tools/deploy_center.sh $V
 # 或指定交付目录/部署根目录
@@ -234,11 +238,11 @@ bash tools/deploy_center.sh $V
 | 回归 | `tc-crip-003-client-checks.py` FAIL=0；`pytest -k crip` 全绿；`ruff`/`mypy` 全绿 |
 | 文档 | `RELEASE.md`、`SHA256SUMS`、测试记录、状态页同步 |
 
-当前基线：58 项 = PASS 53 / FAIL 0 / BLOCKED 4 / SKIP 1；`pytest -k crip` 149 passed。
+历史值：当时现场验收 58 项（PASS 53 / FAIL 0 / BLOCKED 4 / SKIP 1），`pytest -k crip` 149 passed。项目状态 R20 章节中的单测 1137 passed 也是历史值。当前基线见[项目状态](项目状态.md)。
 
 ---
 
-## 6. 当前交付物（1.3.3）
+## 6. 历史交付物（1.3.3）
 
 | 路径 | 内容 |
 |---|---|
