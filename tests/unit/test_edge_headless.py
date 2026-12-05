@@ -96,20 +96,41 @@ def config(tmp_path: Path) -> EdgeConfig:
 
 @pytest.mark.parametrize("mode", ["flag", "env", "qt-import", "xcb-plugin"])
 def test_run_falls_back_before_starting_worker(
-    mode: str, config: EdgeConfig, monkeypatch: pytest.MonkeyPatch
+    mode: str,
+    config: EdgeConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     def unexpected(*args: object, **kwargs: object) -> None:
         pytest.fail("无界面运行不应打开窗口或启动服务线程")
 
-    seen: list[EdgeConfig] = []
+    steps: list[str] = []
+    identity_path = Path(config.agent.state_dir) / DEVICE_FILENAME
 
-    async def run_forever(effective: EdgeConfig) -> None:
-        seen.append(effective)
+    def enroll_for_startup(effective: EdgeConfig, **kwargs: object) -> int:
+        assert effective == config
+        assert kwargs == {"token": None, "center": None, "as_json": False, "quiet": True}
+        assert not identity_path.exists()
+        steps.append("enroll")
+        identity_path.touch()
+        return 0
+
+    def read_device(state_dir: Path) -> SimpleNamespace:
+        if not (state_dir / DEVICE_FILENAME).exists():
+            raise edge.StateError("没有身份文件")
+        return SimpleNamespace(device_code="TEST-EDGE-CODE", center_url=None)
+
+    async def serve_once(effective: EdgeConfig) -> None:
+        assert effective == config
+        steps.append("serve")
+        raise KeyboardInterrupt
 
     monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
     monkeypatch.setattr(edge, "load_edge_config", lambda path: config)
     monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
-    monkeypatch.setattr(edge, "run_forever", run_forever)
+    monkeypatch.setattr(edge, "enroll_fn", enroll_for_startup)
+    monkeypatch.setattr(edge, "read_device", read_device)
+    monkeypatch.setattr(edge, "serve_once", serve_once)
     monkeypatch.setattr(threading.Thread, "start", unexpected)
     monkeypatch.setattr(gui, "run_gui", unexpected)
     monkeypatch.setenv("DISPLAY", ":0")
@@ -145,7 +166,12 @@ def test_run_falls_back_before_starting_worker(
             monkeypatch.setenv(gui.NO_GUI_ENV, " YES ")
 
     assert edge.main(args) == 0
-    assert seen == [config]
+    assert steps == ["enroll", "serve"]
+    lines = capsys.readouterr().err.splitlines()
+    assert lines[-1] == (
+        f"[edge] 设备码：TEST-EDGE-CODE  中心地址：{config.center.enroll_url}  "
+        f"日志目录：{config.logging.dir}"
+    )
     if mode == "xcb-plugin":
         assert paths == ["libqxcb.so"]
 

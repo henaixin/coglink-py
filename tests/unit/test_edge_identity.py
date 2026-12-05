@@ -1,12 +1,14 @@
 """R5-06：edge 身份只能来自 `<state_dir>/device.json`（`06` S19、`05` §3.2）。
 
-没有 `device.json` 时 `run` 必须失败，并且**不得发起任何 WS 连接**；环境变量
-不能提供身份，也不能绕开落盘。
+自动登记失败时不建立 WS 连接。环境变量不能提供身份，也不能绕开落盘。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,8 @@ import yaml
 
 from coglink.common.config import EdgeConfig
 from coglink.edge import __main__ as edge_main
+from coglink.edge import gui
+from coglink.edge.commands import enroll
 
 DEVICE_ID = "dev-0123456789abcdef0123456789abcdef"
 DEVICE_SECRET = "device-secret-from-file"
@@ -42,14 +46,14 @@ def write_edge_config(tmp_path: Path) -> tuple[Path, EdgeConfig]:
     return path, config
 
 
-def write_device(state_dir: Path) -> Path:
+def write_device(state_dir: Path, *, device_code: str = "7K2M-9QX4-RBDV") -> Path:
     state_dir.mkdir(parents=True, exist_ok=True)
     path = state_dir / "device.json"
     path.write_text(
         json.dumps(
             {
                 "device_id": DEVICE_ID,
-                "device_code": "7K2M-9QX4-RBDV",
+                "device_code": device_code,
                 "device_secret": DEVICE_SECRET,
                 "center_url": "http://127.0.0.1:1",
                 "enrolled_at": "2026-11-14T00:00:00.000Z",
@@ -68,7 +72,7 @@ def test_credentials_come_from_device_file(tmp_path: Path) -> None:
     assert edge_main.agent_credentials(config) == (DEVICE_ID, DEVICE_SECRET)
 
 
-def test_run_without_device_file_fails_without_ws_connect(
+def test_run_after_enroll_failure_does_not_connect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config_path, _ = write_edge_config(tmp_path)
@@ -81,7 +85,7 @@ def test_run_without_device_file_fails_without_ws_connect(
     monkeypatch.setattr(edge_main.websockets, "connect", forbidden_connect)
 
     with pytest.raises(SystemExit) as excinfo:
-        edge_main.main(["run", "--config", str(config_path)])
+        edge_main.main(["run", "--no-gui", "--config", str(config_path)])
     assert excinfo.value.code not in (0, None)
     assert connects == []
 
@@ -99,10 +103,118 @@ def test_env_cannot_supply_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(edge_main.websockets, "connect", forbidden_connect)
 
     with pytest.raises(SystemExit) as excinfo:
-        edge_main.main(["run", "--config", str(config_path)])
+        edge_main.main(["run", "--no-gui", "--config", str(config_path)])
     assert excinfo.value.code not in (0, None)
     assert connects == []
 
 
 def test_alias_function_removed() -> None:
     assert not hasattr(edge_main, "agent_secret")
+
+
+def test_missing_identity_hint_names_packaged_executable(tmp_path: Path) -> None:
+    _, config = write_edge_config(tmp_path)
+
+    with pytest.raises(SystemExit, match="coglink-edge enroll"):
+        edge_main.agent_credentials(config)
+
+
+@pytest.mark.parametrize("mode", ["headless", "gui"])
+def test_run_reads_and_prints_startup_information_each_time(
+    mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, config = write_edge_config(tmp_path)
+    state_dir = Path(config.agent.state_dir)
+
+    async def stop_service(_config: EdgeConfig) -> None:
+        raise KeyboardInterrupt
+
+    def unexpected_enroll(*args: object, **kwargs: object) -> int:
+        pytest.fail("已有身份时无需重新登记")
+
+    monkeypatch.setattr(edge_main, "serve_once", stop_service)
+    monkeypatch.setattr(edge_main, "enroll_fn", unexpected_enroll)
+    monkeypatch.setattr(gui, "xcb_available", lambda: True)
+    monkeypatch.setattr(gui, "run_gui", lambda state, *, provider: 0)
+    monkeypatch.setattr(threading.Thread, "start", threading.Thread.run)
+    run = edge_main._run_gui if mode == "gui" else edge_main._run_headless
+
+    codes = ("AAAA-BBBB-CCCC", "DDDD-EEEE-FFFF")
+    for code in codes:
+        write_device(state_dir, device_code=code)
+        assert run(config) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err.splitlines() == [
+        f"[edge] 设备码：{code}  中心地址：http://127.0.0.1:1  日志目录：{config.logging.dir}"
+        for code in codes
+    ]
+    assert captured.out == ""
+
+
+def test_headless_startup_without_stderr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, config = write_edge_config(tmp_path)
+    write_device(Path(config.agent.state_dir))
+
+    async def stop_service(_config: EdgeConfig) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(edge_main, "serve_once", stop_service)
+    monkeypatch.setattr(sys, "stderr", None)
+
+    assert edge_main._run_headless(config, qt_unavailable=True) == 0
+
+
+def test_quiet_enroll_has_no_console_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, config = write_edge_config(tmp_path)
+    assert enroll(config, token=None, center=None, as_json=False, quiet=True) == 1
+    write_device(Path(config.agent.state_dir))
+    assert enroll(config, token=None, center=None, as_json=False, quiet=True) == 0
+    assert capsys.readouterr() == ("", "")
+
+
+async def test_connection_retries_and_recovery_are_printed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, config = write_edge_config(tmp_path)
+    config = config.model_copy(
+        update={"center": config.center.model_copy(update={"reconnect_min_ms": 1})}
+    )
+    write_device(Path(config.agent.state_dir))
+    failures = iter([OSError("中心不可达"), OSError("连接超时")])
+
+    class Socket:
+        async def send(self, message: str) -> None:
+            pass
+
+        async def recv(self) -> str:
+            return '{"type":"registered","ok":true}'
+
+        async def __aenter__(self) -> Socket:
+            failure = next(failures, None)
+            if failure is not None:
+                raise failure
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            pass
+
+    async def stop_after_registration(*args: object) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(edge_main.websockets, "connect", lambda *args, **kwargs: Socket())
+    monkeypatch.setattr(edge_main, "_run_until", stop_after_registration)
+
+    with pytest.raises(asyncio.CancelledError):
+        await edge_main.run_forever(config)
+
+    assert capsys.readouterr().err.splitlines()[1:] == [
+        "[edge] 连接失败：中心不可达",
+        "[edge] 连接失败：连接超时",
+        "[edge] 已连接",
+    ]

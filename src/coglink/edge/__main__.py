@@ -1,7 +1,6 @@
 """edge-agent 进程入口：`python -m coglink.edge run --config <path>`。
 
-`08` §六 的 systemd 单元写的是 `coglink-agent run --config …`，因此本模块提供 `run`
-子命令；`python -m coglink.edge` 与 console script `coglink-agent` 共用 `main()`。
+打包后的 `coglink-edge` 与 `python -m coglink.edge` 共用 `main()`。
 
 **这一层负责的是接线**（D-3）：把 `EdgeWs` + `Runner` + `connect_request` 应答回调
 真正连起来，让「注册 → 收 task → 执行 → 回 result」与「收 connect_request → 回
@@ -44,6 +43,7 @@ from coglink.common.config import (
 from coglink.common.ids import new_request_id
 from coglink.common.licenses import print_licenses
 from coglink.common.log import configure_logging, get_logger
+from coglink.common.redact import redact_text
 from coglink.edge.commands import doctor as doctor_command
 from coglink.edge.commands import enroll as enroll_command
 from coglink.edge.commands import enroll as enroll_fn
@@ -53,7 +53,14 @@ from coglink.edge.http_request import http_request_action
 from coglink.edge.runner import ActionHandler, ActionRegistry, ProgressSink
 from coglink.edge.runner import Runner as EdgeRunner
 from coglink.edge.ssh_exec import ssh_exec_action
-from coglink.edge.state import DEVICE_FILENAME, StateError, read_device, read_runtime, write_runtime
+from coglink.edge.state import (
+    DEVICE_FILENAME,
+    DeviceIdentity,
+    StateError,
+    read_device,
+    read_runtime,
+    write_runtime,
+)
 from coglink.edge.ws import EdgeConnectionError, EdgeWs
 from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 from coglink.protocol.ws import ConnectRequestMessage, ProgressMessage, ResultMessage, TaskMessage
@@ -351,9 +358,7 @@ async def serve_once(config: EdgeConfig, *, stop: asyncio.Event | None = None) -
         # 协议层自己的 ping/pong 归 `05` §3.5 管，别让 websockets 库再发一套心跳。
         ping_interval=None,
         # 自签/内网 CA 部署：`tls_verify` 与内联 `ca_pem` 同时作用于 WS。
-        ssl=ssl_context_for(
-            config.center.ws_url, config.center.tls_verify, config.center.ca_pem
-        ),
+        ssl=ssl_context_for(config.center.ws_url, config.center.tls_verify, config.center.ca_pem),
     ) as socket:
         # Runner 与 EdgeWs 互相需要：runner 的进度出口是 ws.send_progress，
         # ws 的执行入口是 runner.handle。用一个可替换的转发器破环，而不是
@@ -394,6 +399,7 @@ async def serve_once(config: EdgeConfig, *, stop: asyncio.Event | None = None) -
             )
             logger.info("edge 已注册", entity_id=entity_id, ws_url=config.center.ws_url)
             _record_runtime(config, connection="connected", last_error=None)
+            _console_message("[edge] 已连接")
             await _run_until(config, ws, stop)
         finally:
             await runner.stop()
@@ -432,8 +438,8 @@ def agent_credentials(config: EdgeConfig) -> tuple[str, str]:
     device_file = Path(config.agent.state_dir) / "device.json"
     if not device_file.exists():
         raise SystemExit(
-            "缺少 edge 身份：请先运行 coglink-agent enroll --token <token> --center <url>，"
-            "它会写入 <state_dir>/device.json（含 device_id 与 device_secret）"
+            "缺少 edge 身份：请先运行 coglink-edge enroll --token <token> --center <url>，"
+            "它会写入 <state_dir>/device.json"
         )
     try:
         device = read_device(Path(config.agent.state_dir))
@@ -468,19 +474,33 @@ def capabilities() -> list[str]:
 
 async def run_forever(config: EdgeConfig) -> None:
     """按 `08` §六 的指数退避重连，直到进程被终止。"""
+    device = _startup_device(config)
+    if device is None:
+        raise SystemExit(1)
+    _console_message(
+        f"[edge] 设备码：{device.device_code}  "
+        f"中心地址：{device.center_url or config.center.enroll_url}  "
+        f"日志目录：{config.logging.dir}"
+    )
     delay_ms = config.center.reconnect_min_ms
     while True:
         try:
             await serve_once(config)
             _record_runtime(config, connection="disconnected", last_error=None)
+            _console_message("[edge] 连接失败：连接已关闭")
         except asyncio.CancelledError:
             raise
         except (EdgeConnectionError, OSError, websockets.WebSocketException) as exc:
-            _record_runtime(config, connection="disconnected", last_error=str(exc))
-            logger.warning("edge 连接结束，准备重连", detail=str(exc))
+            reason = str(exc)
+            _record_runtime(config, connection="disconnected", last_error=reason)
+            logger.warning("edge 连接结束，准备重连", detail=reason)
+            if isinstance(exc, EdgeConnectionError):
+                reason = f"注册或协议错误（{exc.error.code.value}）"
+            _console_message(f"[edge] 连接失败：{reason or type(exc).__name__}")
         except Exception:  # noqa: BLE001 - 任何异常都不该让 agent 直接退出
             _record_runtime(config, connection="disconnected", last_error="运行期异常")
             logger.exception("edge 运行期异常，准备重连")
+            _console_message("[edge] 连接失败：运行期异常")
         await asyncio.sleep(delay_ms / 1000)
         delay_ms = min(delay_ms * 2, config.center.reconnect_max_ms)
 
@@ -527,9 +547,36 @@ def _qt_available() -> bool:
     return True
 
 
+def _console_message(message: str) -> None:
+    stream = sys.stderr
+    if stream is not None:
+        with contextlib.suppress(OSError, ValueError):
+            print(" ".join(redact_text(message).splitlines()), file=stream, flush=True)
+
+
+def _startup_device(config: EdgeConfig) -> DeviceIdentity | None:
+    state_dir = Path(config.agent.state_dir)
+    try:
+        return read_device(state_dir)
+    except StateError:
+        if _has_device(state_dir):
+            _console_message("[edge] 无法读取现有 device.json，请先备份后重新登记")
+            return None
+
+    _console_message("[edge] 尚未注册，正在自动注册…")
+    if enroll_fn(config, token=None, center=None, as_json=False, quiet=True) == 0:
+        try:
+            return read_device(state_dir)
+        except StateError:
+            _console_message("[edge] 自动注册后无法读取 device.json")
+            return None
+    _console_message("[edge] 自动注册失败，请检查中心地址/证书配置")
+    return None
+
+
 def _run_headless(config: EdgeConfig, *, qt_unavailable: bool = False) -> int:
     if qt_unavailable:
-        print("[edge] Qt 或其系统依赖不可用，转为无界面模式运行。", file=sys.stderr)
+        _console_message("[edge] Qt 或其系统依赖不可用，转为无界面模式运行。")
     try:
         asyncio.run(run_forever(config))
     except KeyboardInterrupt:
@@ -555,23 +602,12 @@ def _run_gui(config: EdgeConfig) -> int:
         return _run_headless(config, qt_unavailable=True)
 
     state_dir = Path(config.agent.state_dir)
-    try:
-        device = read_device(state_dir)
-    except StateError:
-        # R15：窗口版没有终端，不能要求用户去命令行 enroll —— 在这里用内嵌令牌自动完成。
-        print("[edge] 尚未注册，正在自动注册…", flush=True)
-        code = enroll_fn(config, token=None, center=None, as_json=False)
-        last_error = ""
-        if code != 0:
-            print("[edge] 自动注册失败，请检查中心地址/证书配置", file=sys.stderr)
-            last_error = "自动注册失败（控制中心地址不可达或证书不受信）"
-        try:
-            device = read_device(state_dir)
-        except StateError:
-            return run_gui(
-                GuiState("", "", config.center.enroll_url, False, "", last_error),
-                provider=lambda: _gui_state(config),
-            )
+    device = _startup_device(config)
+    if device is None:
+        return run_gui(
+            GuiState("", "", config.center.enroll_url, False, "", "设备身份不可用，请检查登记配置"),
+            provider=lambda: _gui_state(config),
+        )
     try:
         runtime = read_runtime(state_dir)
     except StateError:
@@ -594,7 +630,7 @@ def _run_gui(config: EdgeConfig) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="coglink-agent", description="CogLink 被控端：注册、执行动作、回报进度与结果。"
+        prog="coglink-edge", description="CogLink 被控端：注册、执行动作、回报进度与结果。"
     )
     parser.add_argument("--version", action=_VersionAction)
     sub = parser.add_subparsers(dest="command", required=True)
