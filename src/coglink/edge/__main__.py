@@ -482,6 +482,9 @@ async def run_forever(config: EdgeConfig) -> None:
         f"中心地址：{device.center_url or config.center.enroll_url}  "
         f"日志目录：{config.logging.dir}"
     )
+    if sys.stderr is not None and sys.stderr.isatty():
+        password = None if device.local_password is None else device.local_password.reveal()
+        _console_message(f"[edge] 本地口令：{password or '（未设置）'}")
     delay_ms = config.center.reconnect_min_ms
     while True:
         try:
@@ -697,7 +700,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         return status_command(config, as_json=args.as_json)
     configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
-    if args.command == "run":
+    if args.command == "run" and sys.stdout is None:
         from coglink.edge.gui import has_display
 
         if not args.no_gui and has_display():
