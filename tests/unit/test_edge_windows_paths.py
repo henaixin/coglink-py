@@ -308,8 +308,11 @@ def test_edge_entry_points_share_portable_paths(
 
     if entry == "gui":
         # `main()` 会在进窗口前探测 Qt；本用例只验证路径一致性，直接放行探测。
+        # `sys.stdout is None` 模拟窗口版（PyInstaller `--windowed`）；控制台版
+        # 会直接走无界面分支，不会进 `_run_gui`。
         monkeypatch.setattr(edge, "_qt_available", lambda: True)
         monkeypatch.setattr(edge, "_run_gui", dispatch)
+        monkeypatch.setattr(edge.sys, "stdout", None)
         monkeypatch.setattr(sys, "argv", [sys.executable])
         assert edge.main() == 0
     elif entry == "cli":
