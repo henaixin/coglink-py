@@ -77,11 +77,14 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           umask 077
 
-          cat > "$tmp/center.yaml" <<'YAML'
+          client_token="client-$(uv run --frozen --all-extras python -c 'import secrets; print(secrets.token_hex(32))')"
+          edge_enroll_token="edge_enroll-$(uv run --frozen --all-extras python -c 'import secrets; print(secrets.token_hex(32))')"
+
+          cat > "$tmp/center.yaml" <<YAML
           tokens:
-            client_id: "client-0123456789abcdef0123456789abcdef"
-            client: "client-0123456789abcdef0123456789abcdef"
-            edge_enroll: "edge_enroll-0123456789abcdef0123456789abcdef"
+            client_id: "${client_token}"
+            client: "${client_token}"
+            edge_enroll: "${edge_enroll_token}"
           YAML
 
           uv run --frozen --all-extras python -c "import secrets; print(secrets.token_hex(32))" > "$tmp/admin.token"
