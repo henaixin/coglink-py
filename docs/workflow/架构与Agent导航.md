@@ -32,8 +32,8 @@ pending / dispatched / running
 ```
 
 - 终态只写一次；迟到 progress/result 只记事件，不覆盖终态。
-- `control(cancel)` 目前只记请求；终态与实际进程终止仍待 design 项 A08。
-- watchdog 判死窗口是 A06 的待决契约，不要把它当“已正确”。
+- `control(cancel)` 目前只记录请求；终态与实际进程终止的待决事项见[项目状态](项目状态.md) §三之十三。
+- watchdog 判死窗口契约见[项目状态](项目状态.md) §三之十二。
 
 ### 会话（client `SessionState`）
 
@@ -43,7 +43,7 @@ connecting → ready ⇄ degraded
 ```
 
 - `lost` 表示连接已断；不得在 `lost` 上继续下发任务。
-- 当前 client 断线收尾仍有 A10 缺口：已建立会话可能短暂保持 `ready`。
+- client 断线后，已建立的会话可能短暂保持 `ready`。历史记录见[审计台账对照表](审计台账.md#旧编号与项目状态对照)。
 
 ### 设备身份
 
@@ -76,7 +76,7 @@ enroll → active(enabled=1)
 | client WS | `/ws/v1/client` | `client_token` → `principal(role=client)` |
 | edge WS | `/ws/v1/edge` | `device_secret` → `principal(role=edge)` + 生命周期状态 |
 | edge enroll | `POST /api/v1/edge/enroll` | enroll token 指纹、批次限额/时效/吊销、IP 限流 |
-| KB HTTP | `/api/v1/kb/*` | `client_token` + `X-CogLink-Node-Id`；旧客户端无头时保留“第一个启用 client”兼容路径（A14/R22） |
+| KB HTTP | `/api/v1/kb/*` | `client_token` + `X-CogLink-Node-Id`；缺少身份头时默认只校验第一个启用的 client（[项目状态](项目状态.md) A3 / R22）。多 client 扫描由 `knowledge.compat_client_scan` 控制，关闭条件见[审核决定 #8](收口待定项-20261205.md) |
 | admin API/page | `/api/v1/admin/*`、`/admin/*` | Bearer/cookie 会话 + 角色门 + CSRF |
 | 本机秘密 | `data/`、`~/.config`、token 文件 | 目录/文件权限、原子写、不打印 |
 | TLS | 部署层反向代理 | compose 内仍是 HTTP；生产必须由 nginx/证书终结 |
@@ -91,7 +91,7 @@ enroll → active(enabled=1)
 | 管理 API | `center/admin/*` | 角色矩阵、审计、幂等、页面是否需要入口 |
 | KB 同步/发布 | `center/knowledge/` + `client/sync_tools.py` | bundle/hash、原子 mirror、pending report、`sync_*` 工具 |
 | 凭据/轮换 | `common/credentials.py`、`tokens_sync`、部署脚本 | 哈希查询方式、撤销语义、0600、重启行为 |
-| 安装/升级 | `ops/docker/center/`、`tools/deploy_center.sh` | SHA/manifest、双架构、备份/回滚、v2 包名 |
+| 安装/升级 | v2 见 [CI/CD 交付手册](../deployment/CI-CD-交付手册.md) 阶段 B；v1 使用 `tools/deploy_center.sh` | SHA/manifest、双架构、备份/回滚、v2 包名 |
 | 新 Agent 工作流 | `docs/workflow/项目接管-新Agent.md` | 审计台账、未收口登记、测试流程 |
 
 ## 6. 测试矩阵
@@ -109,17 +109,15 @@ enroll → active(enabled=1)
 
 ## 7. 已知陷阱
 
-- **A06 watchdog**：默认 heartbeat 30s，但复核窗口 10s；长任务误判问题未修。
-- **A07 token sync**：重启可能恢复 config 凭据的撤销状态；轮换语义未定。
-- **A08 取消**：admin 终态早于 edge 确认；edge 尚未真正杀进程。
-- **A10 断线会话**：client 重连后旧会话仍可能显示 `ready`。
-- **A11 幂等**：同 key 并发可重复执行；不要假设写端点“天然幂等”。
-- **A13 默认凭据/端口**：默认 admin 密码与 8080 暴露策略未收口。
+- watchdog 默认 heartbeat 为 30s，复核窗口为 10s，长任务可能误判。见[项目状态](项目状态.md) §三之十二。
+- `tokens_sync` 的撤销与轮换语义见[项目状态](项目状态.md) §三之十二和 R22。
+- 管理端同一幂等 key 的并发请求可能重复执行。见[项目状态](项目状态.md) §三之十三。
+- 默认管理员密码与 8080 暴露策略的历史记录见[审计台账对照表](审计台账.md#旧编号与项目状态对照)，当前默认密码状态见[项目状态](项目状态.md) §五。
 - 测试若从源码树直接跑 center 安装脚本，它要求真实包内 `manifest.json`/`SHA256SUMS`；用交付包夹具测试。
 
 ## 8. 审计入口
 
-1. 先读 `docs/workflow/审计台账.md`，确认问题状态。
+1. 先读[项目状态](项目状态.md)确认现行审计编号和结论。历史编号查[审计台账对照表](审计台账.md#旧编号与项目状态对照)。
 2. 对本页的“已知陷阱”先找现有失败用例/规格，不要直接改。
-3. 修完在台账记录：状态、证据测试、残余风险、下一步负责人。
+3. 修完在项目状态记录处理结果、验证证据、残余风险和下一步负责人。
 4. 代码只 `git add` 本次改的文件，不 `git add -A`。

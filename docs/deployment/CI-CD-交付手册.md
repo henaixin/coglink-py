@@ -9,7 +9,7 @@
 >
 > 发布命名：`docs/delivery/发布命名规范.md`。
 >
-> 最后更新：2026-11-26。本文只描述交付流程，不改变任何运行时行为。
+> 最后更新：2026-12-05。
 
 ## 1. 固定两段式模型
 
@@ -21,6 +21,12 @@ A、B、C 三个阶段。阶段边界不能交换：
 | A | 构建 center 基础包 | `release-center.yml` | `CogLink-Center-<version>-linux-<arch>.zip`、`SHA256SUMS`、`BUILD-REPORT.md` | 包内不含 token、admin 密码或 CA 私钥 |
 | B | 部署 center | 包内 `install.sh` | 运行中的 center、`data/center-info.yaml` | 部署时生成 token、admin、`center_id`；`center-info.yaml` 权限 `0600` |
 | C | 按 center 导出下游包 | `export-center-bundles.yml` | 通用 client MCP、client skill、admin、edge 的私有 Release | 只使用目标 center 的 `center-info.yaml`，不得跨 center 复用 |
+
+**center 与下游组件独立验收。** 发布 center 时，同一站点的 center Release 必须
+齐备 `release.yaml` 定义的 `center-amd64` 与 `center-arm64` 两套 v2 资产，并按 §4.1
+校验。发布 edge、client 或 admin 时，在对应站点的 `clients` Release 中按本次发布
+组件核齐其在 `release.yaml` 中定义的平台和资产。下游发布可复用同站点已验收的
+center 及其 `center-info.yaml`，直接执行阶段 C。
 
 **构建期禁止预定义**：
 
@@ -68,8 +74,8 @@ A、B、C 三个阶段。阶段边界不能交换：
 
 ## 3. 阶段 A：首次构建 center 包
 
-工作流：`.github/workflows/release-center.yml`。每次构建一个架构；同一站点同一 tag
-可先跑 `amd64` 再跑 `arm64`，工作流会聚合两个包的校验和与构建报告。
+工作流：`.github/workflows/release-center.yml`。每次构建一个架构。同一站点使用同一
+tag 构建 `amd64` 和 `arm64`，工作流会聚合两个包的校验和与构建报告。
 
 ### 3.1 输入
 
@@ -112,7 +118,7 @@ gh workflow run release-center.yml \
   -f release_tag=site-a-center-v1.4.0
 ```
 
-site-a 如需 arm64，使用同一 tag 再跑一次；不要为 arm64 换新 tag：
+site-a 使用同一 tag 再构建 arm64：
 
 ```bash
 gh workflow run release-center.yml \
@@ -153,6 +159,8 @@ gh run watch <run-id>
 
 ## 4. 阶段 B：部署 center 并生成 center-info
 
+1.4.x 的 v2 包使用本节流程。`tools/deploy_center.sh` 仅适用 v1 包布局。
+
 ### 4.1 下载与校验
 
 私有仓库先认证：
@@ -176,8 +184,9 @@ gh release download "$tag" \
 )
 ```
 
-center 的 `SHA256SUMS` 覆盖该 tag 下全部 center zip 和 `BUILD-REPORT.md`。如果 tag
-同时有 amd64 与 arm64，必须先把两个 zip 都下载完再校验；只下单个架构会报缺文件。
+center 的 `SHA256SUMS` 覆盖该 tag 下全部 center zip 和 `BUILD-REPORT.md`。发布验收先
+确认 `amd64` 与 `arm64` 两个 zip 均存在并列入清单，再下载全部文件校验。部署时选用
+与主机架构匹配的包。
 
 ### 4.2 配置并安装
 
@@ -321,6 +330,7 @@ CogLink-Client-MCP-<version>-linux-x86_64.zip
 CogLink-Client-Skill-<version>.zip
 CogLink-Admin-<version>.zip
 CogLink-Edge-<version>-linux-x86_64.zip
+CogLink-Edge-<version>-linux-arm64.zip
 CogLink-Client-MCP-<version>-windows-x86_64.zip
 CogLink-Edge-<version>-windows-x86_64.zip
 SHA256SUMS
@@ -464,7 +474,7 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 - [ ] site-a 使用仓库默认公开证书；site-b 使用独立公开证书
 - [ ] `ca_cert_b64` 只含公开 PEM，不含 `PRIVATE KEY`
 - [ ] `release_tag` 按站点唯一（site-a / site-b 不共用）
-- [ ] Release 含 zip、`SHA256SUMS`、`BUILD-REPORT.md`
+- [ ] 同一站点的 center Release 含 amd64 与 arm64 两个 v2 zip、`SHA256SUMS` 和 `BUILD-REPORT.md`
 - [ ] `sha256sum -c SHA256SUMS` 通过
 
 ### site-a
@@ -497,7 +507,8 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 - [ ] `version`、`center_id` 与目标 `center-info.yaml` 完全一致
 - [ ] `environment` 与站点匹配
 - [ ] admin token 未过期，剩余有效期满足交付窗口
-- [ ] Release 为 private，并含对应平台的全部预期 assets
+- [ ] 已记录本次使用的同站点已验收 center 版本
+- [ ] `clients` Release 为 private，且本次发布组件在 `release.yaml` 中定义的平台和资产均齐备
 - [ ] client MCP 包内身份为 `__enroll__`、token 为空，manifest 为
   `secrets.embedded=false` / `secrets.rotation=enrollment`
 - [ ] 下载后 `sha256sum -c SHA256SUMS` 与包内 `SHA256SUMS` 均通过

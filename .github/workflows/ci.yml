@@ -41,6 +41,28 @@ jobs:
       - name: Unit and contract tests
         run: uv run --frozen pytest -q tests/unit tests/contract
 
+  test-python-311:
+    name: Test on Python 3.11
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.11"
+      - name: Sync dependencies
+        run: uv sync --frozen --all-extras
+      - name: Ruff
+        run: uv run --frozen ruff check .
+      - name: Unit tests
+        # This test asserts Python >= 3.12 and still runs in the 3.12 job.
+        run: >-
+          uv run --frozen pytest -q tests/unit
+          --deselect=tests/unit/test_bundle_config.py::test_doctor_reports_config_origin
+
   packaging-matrix:
     name: Packaging tests (${{ matrix.os }})
     if: github.event_name == 'pull_request'

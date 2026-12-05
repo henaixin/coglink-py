@@ -18,11 +18,12 @@ import asyncio
 import json
 import os
 import platform
+import ssl
 import sys
 import time
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import NotRequired, TypedDict
 
 import httpx
 import websockets
@@ -386,6 +387,12 @@ def _doctor_next_action(checks: list[dict[str, object]]) -> str | None:
 # ------------------------------------------------------------------ WS 探测
 
 
+class _ProbeConnectKwargs(TypedDict):
+    open_timeout: float
+    ping_interval: None
+    ssl: NotRequired[ssl.SSLContext | bool]
+
+
 async def _probe_register(
     ws_url: str,
     device: DeviceIdentity,
@@ -412,7 +419,7 @@ async def _probe_register(
         ],
         "client_version": __version__,
     }
-    connect_kwargs: dict[str, Any] = {
+    connect_kwargs: _ProbeConnectKwargs = {
         "open_timeout": PROBE_TIMEOUT_S,
         "ping_interval": None,
     }
