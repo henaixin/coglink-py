@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -46,21 +48,21 @@ def write_edge_config(tmp_path: Path) -> tuple[Path, EdgeConfig]:
     return path, config
 
 
-def write_device(state_dir: Path, *, device_code: str = "7K2M-9QX4-RBDV") -> Path:
+def write_device(
+    state_dir: Path, *, device_code: str = "7K2M-9QX4-RBDV", local_password: str | None = None
+) -> Path:
     state_dir.mkdir(parents=True, exist_ok=True)
     path = state_dir / "device.json"
-    path.write_text(
-        json.dumps(
-            {
-                "device_id": DEVICE_ID,
-                "device_code": device_code,
-                "device_secret": DEVICE_SECRET,
-                "center_url": "http://127.0.0.1:1",
-                "enrolled_at": "2026-11-14T00:00:00.000Z",
-            }
-        ),
-        encoding="utf-8",
-    )
+    identity = {
+        "device_id": DEVICE_ID,
+        "device_code": device_code,
+        "device_secret": DEVICE_SECRET,
+        "center_url": "http://127.0.0.1:1",
+        "enrolled_at": "2026-11-14T00:00:00.000Z",
+    }
+    if local_password is not None:
+        identity["local_password"] = local_password
+    path.write_text(json.dumps(identity), encoding="utf-8")
     path.chmod(0o600)
     return path
 
@@ -166,6 +168,55 @@ def test_headless_startup_without_stderr(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr(sys, "stderr", None)
 
     assert edge_main._run_headless(config, qt_unavailable=True) == 0
+
+
+@pytest.mark.parametrize(
+    ("tty", "local_password"),
+    [(True, f"{42:06d}"), (False, f"{42:06d}"), (True, None), (True, "")],
+    ids=["tty", "redirected", "unset", "empty"],
+)
+async def test_startup_password_only_goes_to_terminal_stderr(
+    tty: bool,
+    local_password: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, config = write_edge_config(tmp_path)
+    write_device(Path(config.agent.state_dir), local_password=local_password)
+
+    async def stop_service(_config: EdgeConfig) -> None:
+        edge_main.logger.debug("测试服务已启动")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: tty)
+    monkeypatch.setattr(edge_main, "serve_once", stop_service)
+    caplog.set_level(logging.DEBUG, logger=edge_main.__name__)
+    log_path = Path(config.logging.dir) / "edge.log"
+    log_path.parent.mkdir()
+    logger = logging.getLogger(edge_main.__name__)
+    with (
+        closing(logging.FileHandler(log_path, encoding="utf-8")) as handler,
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(logger, "handlers", [*logger.handlers, handler])
+        with pytest.raises(asyncio.CancelledError):
+            await edge_main.run_forever(config)
+
+    captured = capsys.readouterr()
+    lines = captured.err.splitlines()
+    assert lines[0].startswith("[edge] 设备码：")
+    expected = [f"[edge] 本地口令：{local_password or '（未设置）'}"] if tty else []
+    assert lines[1:] == expected
+    assert captured.out == ""
+    assert any(record.getMessage() == "测试服务已启动" for record in caplog.records)
+    log_contents = log_path.read_text(encoding="utf-8")
+    assert "测试服务已启动" in log_contents
+    for contents in [log_contents, *(repr(vars(record)) for record in caplog.records)]:
+        assert "本地口令" not in contents
+        if local_password:
+            assert local_password not in contents
 
 
 def test_quiet_enroll_has_no_console_output(
