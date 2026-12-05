@@ -2,11 +2,11 @@
 
 本地 MCP 控制端（`local-client`）、中心服务（`center`）与边缘执行器（`edge-agent`）的 Python 实现。
 
-规格基线见 `docs/refactor/`（只读），本轮范围见 `specs/R1-P0P1.md`。
+从 [AGENTS.md](AGENTS.md) 接手。当前版本、验收基线与下一步见[项目状态](docs/workflow/项目状态.md)。历史设计规格见 `docs/refactor/`（只读）。
 
 ## 前置条件
 
-- Python 3.12+
+- 开发与 CI 使用 Python 3.12。包元数据声明 `requires-python >=3.11`。
 - [`uv`](https://docs.astral.sh/uv/)：本机装在 **`~/.local/bin/uv`**，不在默认 `PATH` 里。
   用之前先确认：
 
@@ -68,9 +68,7 @@ python -m coglink.center --config ./center.yaml --host 127.0.0.1 --port 8181
 启动时会建齐三个库（`admin` / `forward` / `knowledge`）并执行 schema v1 迁移。
 配置有误时会逐条打印哪个字段错在哪，退出码 `2`。
 
-> Docker 部署（amd64 / arm64）、升级与回滚见 `docs/deployment/交付与部署手册.md`；
-> 发布包内 `install.sh` / `uninstall.sh` 与 `tools/deploy_center.sh` 同时兼容
-> `docker compose`（插件）与 `docker-compose`（独立 v2 二进制），v1 不支持。
+> Center v2 的首次部署见 [CI/CD 交付手册](docs/deployment/CI-CD-交付手册.md) §4。升级见[交付与部署手册](docs/deployment/交付与部署手册.md)。安装脚本支持 Compose v2 的 `docker compose` 和 `docker-compose` 两种命令。
 
 ### 2. edge-agent
 
