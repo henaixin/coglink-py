@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# 【仅适用于 v1 包布局】1.4.x 的 v2 包请按
+# docs/deployment/CI-CD-交付手册.md 的「阶段 B：部署 center 并生成 center-info」部署。
+#
 # 把交付目录里的 center 部署包装到部署目录，并切换服务。
 #
 # 用法：
