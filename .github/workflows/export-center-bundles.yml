@@ -750,7 +750,10 @@ jobs:
 
   macos-export:
     name: Export macOS bundles
-    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'macos' }}
+    # arm64 macOS 标准 runner 不对私有仓开放（macos-14 会被解析成付费的
+    # macos-14-arm64-us-xl）。拿到 larger runner 或自建 Mac 后把仓库变量
+    # MACOS_EXPORT 设为 true 即可启用，不需要改本文件。
+    if: ${{ (inputs.platforms == 'all' || inputs.platforms == 'macos') && vars.MACOS_EXPORT == 'true' }}
     runs-on: macos-14
     environment: ${{ inputs.environment }}
     timeout-minutes: 90
@@ -1114,8 +1117,6 @@ jobs:
                 "CogLink-Edge-${VERSION}-linux-x86_64.zip"
                 "CogLink-Client-MCP-${VERSION}-windows-x86_64.zip"
                 "CogLink-Edge-${VERSION}-windows-x86_64.zip"
-                "CogLink-Client-MCP-${VERSION}-macos-arm64.zip"
-                "CogLink-Edge-${VERSION}-macos-arm64.zip"
               )
               ;;
             linux)
@@ -1143,6 +1144,17 @@ jobs:
               exit 1
               ;;
           esac
+
+          if [[ "$PLATFORMS" == all ]]; then
+            # macOS 资产可选：没有可用的 arm64 runner 时跳过，不阻断 linux/windows 发布。
+            mac_client="CogLink-Client-MCP-${VERSION}-macos-arm64.zip"
+            mac_edge="CogLink-Edge-${VERSION}-macos-arm64.zip"
+            if [[ -f "release/$mac_client" || -f "release/$mac_edge" ]]; then
+              expected+=("$mac_client" "$mac_edge")
+            else
+              echo "::warning title=macOS assets skipped::no macOS runner was used for this export."
+            fi
+          fi
 
           if [[ "$PLATFORMS" == all || "$PLATFORMS" == linux ]]; then
             arm_archive="CogLink-Edge-${VERSION}-linux-arm64.zip"
