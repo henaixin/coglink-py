@@ -10,7 +10,7 @@
 - `known_hosts` / `private_key_path` 只作为 `-o UserKnownHostsFile=…` / `-i …` 的参数；
 - 超时杀整个进程组，输出各保留前 64 KiB。
 
-测试用假 `ssh` 脚本替换系统二进制（`monkeypatch` 模块的 `_ssh_executable`），
+测试用假 `ssh` 脚本替换系统二进制（注入候选与探测结果），
 从而在不起真实 SSH 服务的前提下验证「argv 组装」与「子进程收尾」两条逻辑。
 """
 
@@ -28,6 +28,7 @@ import pytest
 
 from coglink.common.ids import new_conn_id, new_request_id, new_task_id
 from coglink.common.log import configure_logging
+from coglink.edge import ssh_exec, ssh_resolve
 from coglink.edge.runner import ProgressSink
 from coglink.edge.ssh_exec import (
     DEFAULT_TIMEOUT_MS,
@@ -72,6 +73,19 @@ def _fake_ssh(tmp_path: Path, body: str = 'for last do :; done\nexec /bin/sh -c 
     script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
     script.chmod(0o755)
     return script
+
+
+def _set_candidates(monkeypatch: pytest.MonkeyPatch, *paths: Path) -> None:
+    options = [
+        ssh_resolve.Candidate(path, "env" if not index else "path")
+        for index, path in enumerate(paths)
+    ]
+    monkeypatch.setattr(ssh_resolve, "candidates", lambda **kwargs: options)
+    monkeypatch.setattr(
+        ssh_resolve,
+        "probe",
+        lambda path: ssh_resolve.SshProbe(True, (9, 6), "OpenSSH_9.6p1, OpenSSL"),
+    )
 
 
 def test_defaults_and_upper_bound_are_part_of_the_contract() -> None:
@@ -218,7 +232,7 @@ async def test_password_is_delivered_through_the_environment(
         'if [ "$COGLINK_SSH_PASSWORD" = "P7-02-ssh-password-marker" ]; '
         "then echo password-ok; else echo missing; exit 9; fi\n",
     )
-    monkeypatch.setattr("coglink.edge.ssh_exec._ssh_executable", lambda: str(script))
+    _set_candidates(monkeypatch, script)
 
     result = await _run(
         {
@@ -245,7 +259,7 @@ async def test_top_level_password_is_delivered_through_the_environment(
         'if [ "$COGLINK_SSH_PASSWORD" = "P7-03-top-level-password-marker" ]; '
         "then echo password-ok; else echo missing; exit 9; fi\n",
     )
-    monkeypatch.setattr("coglink.edge.ssh_exec._ssh_executable", lambda: str(script))
+    _set_candidates(monkeypatch, script)
 
     result = await _run(
         {
@@ -266,7 +280,7 @@ async def test_success_captures_both_streams_and_exit_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     script = _fake_ssh(tmp_path)
-    monkeypatch.setattr("coglink.edge.ssh_exec._ssh_executable", lambda: str(script))
+    _set_candidates(monkeypatch, script)
 
     result = await _run(
         {"host": "10.0.0.20", "username": "admin", "command": "printf out; printf err >&2"}
@@ -283,7 +297,10 @@ async def test_success_captures_both_streams_and_exit_code(
         "stderr_truncated",
         "duration_ms",
         "timed_out",
+        "details",
     }
+    assert result.data["details"]["engine"] == "openssh"
+    assert result.data["details"]["source"] == "env"
     assert result.data["exit_code"] == 0
     assert result.data["stdout"] == "out"
     assert result.data["stderr"] == "err"
@@ -294,7 +311,7 @@ async def test_nonzero_exit_is_a_successful_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     script = _fake_ssh(tmp_path)
-    monkeypatch.setattr("coglink.edge.ssh_exec._ssh_executable", lambda: str(script))
+    _set_candidates(monkeypatch, script)
 
     result = await _run({"host": "10.0.0.20", "username": "admin", "command": "exit 255"})
 
@@ -309,7 +326,7 @@ async def test_timeout_kills_the_whole_process_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     script = _fake_ssh(tmp_path)
-    monkeypatch.setattr("coglink.edge.ssh_exec._ssh_executable", lambda: str(script))
+    _set_candidates(monkeypatch, script)
     marker = tmp_path / "leaked"
 
     result = await _run(
@@ -336,7 +353,7 @@ async def test_output_is_capped_per_stream_and_flagged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     script = _fake_ssh(tmp_path)
-    monkeypatch.setattr("coglink.edge.ssh_exec._ssh_executable", lambda: str(script))
+    _set_candidates(monkeypatch, script)
     inner = "import sys;sys.stdout.write('a'*70000);sys.stderr.write('b'*70000)"
     command = f"{shlex.quote(sys.executable)} -c {shlex.quote(inner)}"
 
@@ -353,7 +370,7 @@ async def test_command_and_password_are_not_logged_in_plaintext(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     script = _fake_ssh(tmp_path)
-    monkeypatch.setattr("coglink.edge.ssh_exec._ssh_executable", lambda: str(script))
+    _set_candidates(monkeypatch, script)
     command_marker = "P7-02-command-secret-marker"
     password_marker = "P7-02-password-secret-marker"
     configure_logging(component="edge-ssh-test", level="info", log_dir=tmp_path / "log")
@@ -386,3 +403,131 @@ def _reset_logging() -> Iterator[None]:
         if getattr(handler, "_coglink_owned", False):
             logger.removeHandler(handler)
             handler.close()
+
+
+@pytest.mark.parametrize(
+    "code, stdout, stderr, setting, count, classification",
+    [
+        (255, b"", b"no matching host key type found", "auto", 3, "handshake_failed"),
+        (255, b"", b"No matching MAC found", "auto", 3, "handshake_failed"),
+        (255, b"", b"no common algorithms", "auto", 3, "handshake_failed"),
+        (255, b"remote output", b"no matching host key", "auto", 1, "remote_failed"),
+        (1, b"", b"no common algorithm", "auto", 1, "remote_failed"),
+        (255, b"", b"Permission denied (publickey).", "auto", 1, "auth_failed"),
+        (255, b"", b"no matching cipher", "off", 1, "handshake_failed"),
+    ],
+)
+async def test_legacy_retry_requires_an_unexecuted_remote_command(
+    tmp_path,
+    monkeypatch,
+    code,
+    stdout,
+    stderr,
+    setting,
+    count,
+    classification,
+):
+    first, second, third = (tmp_path / name for name in ("first", "second", "third"))
+    _set_candidates(monkeypatch, first, second, third)
+    monkeypatch.setenv("COGLINK_SSH_LEGACY", setting)
+    calls = []
+
+    async def execute(params, ssh, engine, legacy_options, **kwargs):
+        calls.append((ssh, legacy_options))
+        return ssh_exec.SshOutcome(
+            code,
+            ssh_exec.StreamCapture(stdout, False),
+            ssh_exec.StreamCapture(stderr, False),
+            0,
+            False,
+        )
+
+    monkeypatch.setattr(ssh_exec, "_execute", execute)
+    result = await _run({"host": "target", "username": "u", "command": "id"})
+    assert len(calls) == count
+    assert calls[0] == (first, ())
+    assert result.data["details"]["failure_kind"] == classification
+    details = result.data["details"]
+    assert details["engine"] == "openssh" and details["version"] == "OpenSSH_9.6p1"
+    assert details["candidates"] == list(map(str, (first, second, third)))
+    assert len(details["attempts"]) == count and "reason" not in details
+    assert details["legacy_fallback"] == (count == 3)
+    if count == 3:
+        assert calls[1] == (first, ssh_resolve.legacy_profile((9, 6)))
+        assert calls[2] == (second, ())
+        assert details["source"] == "path"
+    if classification != "remote_failed":
+        assert result.outcome is TaskOutcome.FAILED
+        assert result.error.details["failure_kind"] == classification
+
+
+async def test_legacy_success_adds_options_to_argv(tmp_path, monkeypatch):
+    script = _fake_ssh(
+        tmp_path,
+        body="""
+for arg do
+    if [ "$arg" = 'HostKeyAlgorithms=+ssh-rsa' ]; then echo success; exit 0; fi
+done
+echo 'no matching key exchange method found' >&2
+exit 255
+""",
+    )
+    monkeypatch.delenv("COGLINK_SSH_LEGACY", raising=False)
+    _set_candidates(monkeypatch, script)
+    result = await _run({"host": "target", "username": "u", "command": "id"})
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data["stdout"] == "success\n"
+    assert result.data["details"]["legacy_fallback"] is True
+    assert [item["legacy"] for item in result.data["details"]["attempts"]] == [False, True]
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+async def test_resolution_failures_have_a_fix_command(tmp_path, monkeypatch, resolved):
+    _set_candidates(monkeypatch, *((tmp_path / "ssh",) if resolved else ()))
+    monkeypatch.setattr(ssh_resolve, "probe", lambda path: ssh_resolve.SshProbe(False, None, ""))
+    result = await _run({"host": "target", "username": "u", "command": "id"})
+    assert result.error.code is ErrorCode.E_TASK_FAILED
+    assert result.error.details["reason"] == ("unusable" if resolved else "missing")
+    assert "failure_kind" not in result.error.details
+    assert "doctor --fix-ssh" in result.error.hint
+
+
+async def test_password_length_counts_utf8_bytes():
+    result = await _run(
+        {"host": "target", "username": "u", "command": "id", "password": "中" * 342}
+    )
+    assert result.error.code is ErrorCode.E_INVALID_PARAMS
+    assert "1024 B" in result.error.message
+
+
+@pytest.mark.parametrize(
+    "password", ["a&b%PATH%c", 'p@ss"word', "ends in a space ", "中文", "p" * 1024]
+)
+async def test_windows_uses_independent_askpass_exe(tmp_path, monkeypatch, password):
+    client = tmp_path / "System32" / "ssh.exe"
+    _set_candidates(monkeypatch, client)
+    monkeypatch.setattr(ssh_exec, "IS_WINDOWS", True)
+    monkeypatch.setattr(ssh_resolve, "IS_WINDOWS", True)
+    monkeypatch.setattr(ssh_exec.sys, "platform", "win32")
+    monkeypatch.setattr(ssh_resolve, "exe_dir", lambda: tmp_path / "bin")
+    helper = tmp_path / "bin" / "ssh" / "coglink-askpass.exe"
+    helper.parent.mkdir(parents=True)
+    helper.touch()
+    monkeypatch.delenv(ssh_exec.PASSWORD_ENV, raising=False)
+
+    async def spawn(argv, *, env):
+        assert argv[0] == str(client)
+        assert password not in argv
+        assert env["SSH_ASKPASS"] == str(helper)
+        assert env["SSH_ASKPASS_REQUIRE"] == "force" and env[ssh_exec.PASSWORD_ENV] == password
+        raise PermissionError("simulated Windows spawn failure")
+
+    monkeypatch.setattr(ssh_exec, "spawn", spawn)
+    params = {"host": "target", "username": "u", "command": "id", "password": password}
+    result = await _run(params)
+    assert result.error.details["reason"] == "not_executable"
+    assert ssh_exec.PASSWORD_ENV not in os.environ
+    helper.unlink()
+    result = await _run(params)
+    assert result.error.details["reason"] == "missing"
+    assert "doctor --fix-ssh" in result.error.hint

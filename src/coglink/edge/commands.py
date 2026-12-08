@@ -3,7 +3,7 @@
 分工：
 
 - `enroll`：POST `/api/v1/edge/enroll`，把 `device.json` 原子写到 `<state_dir>`（0600）；
-- `doctor`：三项检查（`device.json` 存在且 0600、能连 center、能注册），
+- `doctor` 检查 `device.json`、center 连通性、设备注册以及 SSH 客户端，
   **注册失败只报不退出**——结论放在 `status` 与 `checks` 里，命令退出码恒为 0；
 - `status`：只读，输出掩码后的 `device_code`、连接状态与最近一次错误。
 
@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import platform
@@ -35,6 +36,7 @@ from coglink.common.config import EdgeConfig
 from coglink.common.credentials import Secret
 from coglink.common.ids import new_request_id
 from coglink.common.time import utc_now_rfc3339
+from coglink.edge import ssh_fetch, ssh_resolve
 from coglink.edge.state import (
     DEVICE_FILENAME,
     DeviceIdentity,
@@ -186,8 +188,82 @@ def enroll(
     return 0
 
 
-def doctor(config: EdgeConfig, *, as_json: bool) -> int:
-    """逐项自检。**注册失败只报不退出**：命令始终返回 0，结论在 `status` / `next_action`。"""
+def _check_ssh(cache_root: Path, *, fix: bool) -> dict[str, object]:
+    started = time.monotonic()
+    options = ssh_resolve.candidates(cache_root=cache_root)
+    selected = next(ssh_resolve.usable(options), None)
+    repair: ssh_fetch.FetchResult | None = None
+    if fix and selected is None:
+        if ssh_resolve.IS_WINDOWS:
+            repair = asyncio.run(
+                ssh_fetch.fetch(
+                    cache_root,
+                    budget=ssh_fetch.REPAIR_BUDGET,
+                    helpers=[ssh_resolve.exe_dir() / "ssh" / "coglink-askpass.exe"],
+                    refresh=any(candidate.source == "cache" for candidate in options),
+                )
+            )
+            options = ssh_resolve.candidates(cache_root=cache_root)
+            selected = next(ssh_resolve.usable(options), None)
+        else:
+            repair = ssh_fetch.FetchResult(
+                False, "download_failed", detail="自动修复仅适用于 Windows"
+            )
+
+    source, path, version = "none", None, None
+    askpass = False
+    if selected is not None:
+        candidate, parsed_version = selected
+        source = "bundled" if candidate.source == "meipass" else candidate.source
+        path, version = str(candidate.path), candidate.version
+        if ssh_resolve.IS_WINDOWS:
+            with contextlib.suppress(OSError):
+                askpass = ssh_resolve.askpass_for(ssh_resolve.exe_dir(), cache_root) is not None
+        else:
+            askpass = ssh_resolve.askpass_supported(parsed_version, sys.platform)
+    check: dict[str, object] = {
+        "id": "ssh_client",
+        "ok": selected is not None,
+        "source": source,
+        "path": path,
+        "version": version,
+        "askpass": askpass,
+        "fix_command": ssh_resolve.fix_command(),
+    }
+    if selected is None:
+        check["reason"] = (
+            repair.reason if repair and not repair.ok else "unusable" if options else "missing"
+        )
+    if fix:
+        check["repair"] = {
+            "source": repair.source if repair else source,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "path": str(repair.path) if repair and repair.path is not None else path,
+            "version": version,
+            "detail": repair.detail if repair else None,
+        }
+    return check
+
+
+def _ssh_check_lines(check: dict[str, object]) -> list[str]:
+    repair = check.get("repair")
+    source = repair.get("source") if isinstance(repair, dict) else check["source"]
+    path = repair.get("path") if isinstance(repair, dict) else check["path"]
+    lines = [
+        f"    source={source or 'none'} path={path or '—'} version={check['version'] or '—'}"
+        f" askpass={'ok' if check['askpass'] else 'missing'}",
+    ]
+    if isinstance(repair, dict):
+        lines.append(f"    duration_ms={repair['duration_ms']}")
+        if repair.get("detail"):
+            lines.append(f"    {repair['detail']}")
+    if not check["ok"] or not check["askpass"]:
+        lines.append(f"    {check['fix_command']}")
+    return lines
+
+
+def doctor(config: EdgeConfig, *, as_json: bool, fix_ssh: bool = False) -> int:
+    """Report registration checks and optionally repair the Windows SSH client."""
     state_dir = Path(config.agent.state_dir)
     device, device_check = _device_check(state_dir)
     checks: list[dict[str, object]] = [device_check]
@@ -201,6 +277,8 @@ def doctor(config: EdgeConfig, *, as_json: bool) -> int:
     checks.append(outbound)
     checks.append(_check_registered(config, device, outbound_ok=outbound["ok"] is True))
 
+    ssh_check = _check_ssh(ssh_resolve.cache_root_for(config.agent.state_dir), fix=fix_ssh)
+    checks.append(ssh_check)
     next_action = _doctor_next_action(checks)
     verdict = "blocked" if next_action is not None else "ok"
     payload: dict[str, object] = {
@@ -220,10 +298,11 @@ def doctor(config: EdgeConfig, *, as_json: bool) -> int:
                 + (f"（{item['reason']}）" if item.get("reason") else "")
                 for item in checks
             ),
+            *_ssh_check_lines(ssh_check),
             *([f"next_action: {next_action}"] if next_action else []),
         ],
     )
-    return 0
+    return int(fix_ssh and ssh_check["ok"] is not True)
 
 
 def _config_sha256() -> str:
@@ -374,7 +453,10 @@ def _check_registered(
 
 
 def _doctor_next_action(checks: list[dict[str, object]]) -> str | None:
-    device, outbound, registered = checks
+    by_id = {item["id"]: item for item in checks}
+    device = by_id["device_file"]
+    outbound = by_id["outbound_center"]
+    registered = by_id["registered"]
     if device["ok"] is not True:
         return "run_enroll"
     if outbound["ok"] is not True:

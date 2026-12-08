@@ -1,24 +1,4 @@
-"""`ssh_exec` 动作：在远端主机执行一条命令并回报退出码与两个输出流（R7 / P7-02）。
-
-**它是 `ljb_call(action="ssh_exec", params=…)` 的一个 action，不是新的 MCP 工具。**
-17 个工具的冻结判据见 `tests/contract/test_tools_exist.py` 与
-`tests/integration/test_mcp_surface.py::test_mcp_001`。
-
-实现方案：**系统 `ssh` 子进程**（`uv.lock` 没有 paramiko，本轮不新增依赖）。
-OpenSSH 的选项承担鉴权、主机密钥校验与连接超时；本模块只负责参数校验、argv 组装、
-密码通道与子进程收尾。
-
-安全边界（按任务书与 `05`）：
-
-- 主机密钥默认 `StrictHostKeyChecking=accept-new`：新主机可连并写入 known_hosts，
-  主机密钥变化一律拒绝，**不存在「不校验就连接」的分支**；
-- 密码通过 `SSH_ASKPASS` 指向的临时脚本 + 环境变量传递，**argv 里永远没有密码明文**
-  （进程列表可见的是 argv，不是环境）；
-- 命令与密码都不进日志，只记长度与 SHA-256（`05` §二 末条）；
-- 超时杀整个进程组（复用 `edge/process.py`），输出各保留前 64 KiB。
-
-平台差异（askpass 脚本后缀与内容）只在本模块的 `_askpass_environment` 一处。
-"""
+"""Run the ssh_exec action through a resolved local OpenSSH client."""
 
 from __future__ import annotations
 
@@ -26,13 +6,17 @@ import asyncio
 import contextlib
 import hashlib
 import os
+import re
+import sys
 import tempfile
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Final
+from pathlib import Path
+from typing import Final, Literal, Protocol
 
 from coglink.common.log import get_logger
+from coglink.edge import ssh_fetch, ssh_resolve
 from coglink.edge.process import (
     IS_WINDOWS,
     StreamCapture,
@@ -63,9 +47,6 @@ DEFAULT_PORT: Final = 22
 #: 端口合法区间。
 MIN_PORT: Final = 1
 MAX_PORT: Final = 65_535
-
-#: 允许覆盖 ssh 可执行文件的环境变量（测试与受限环境用；不写入配置面）。
-SSH_BINARY_ENV: Final = "COGLINK_SSH_BIN"
 
 #: 传给 askpass 脚本的环境变量名。密码只在环境里，不在 argv 里。
 PASSWORD_ENV: Final = "COGLINK_SSH_PASSWORD"
@@ -161,6 +142,12 @@ def _validate_password(value: object, label: str) -> str:
         raise ParamError(f"{label} 必须是非空字符串")
     if "\x00" in value:
         raise ParamError(f"{label} 不能包含 NUL 字符")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ParamError(f"{label} 必须是有效的 UTF-8 文本") from exc
+    if size > 1024:
+        raise ParamError(f"{label} 长度不能超过 1024 B")
     return value
 
 
@@ -228,7 +215,7 @@ def invalid_params_error(request_id: str, detail: str) -> ErrorObject:
 
 
 def task_failed_error(
-    request_id: str, message: str, *, details: dict[str, object] | None = None
+    request_id: str, message: str, *, details: dict[str, object], hint: str | None = None
 ) -> ErrorObject:
     """明确执行失败（含超时被终止）。`E_TASK_FAILED` 不可自动重试。"""
     return ErrorObject(
@@ -238,15 +225,11 @@ def task_failed_error(
         source=ErrorSource.EDGE_AGENT,
         request_id=request_id,
         details=details,
+        hint=hint,
     )
 
 
 # --------------------------------------------------------------------- 平台分支
-
-
-def _ssh_executable() -> str:
-    """ssh 可执行文件。默认取 PATH 里的 `ssh`，测试可经环境变量替换。"""
-    return os.environ.get(SSH_BINARY_ENV) or "ssh"
 
 
 def _connect_timeout_s(timeout_ms: int) -> int:
@@ -254,10 +237,16 @@ def _connect_timeout_s(timeout_ms: int) -> int:
     return max(1, (timeout_ms + 999) // 1000)
 
 
-def build_argv(params: SshParams) -> list[str]:
+def build_argv(
+    params: SshParams,
+    *,
+    ssh: str = "ssh",
+    legacy: bool = False,
+    legacy_options: tuple[str, ...] = (),
+) -> list[str]:
     """把参数转成 `ssh` 的 argv。**密码永远不进这里。**"""
     argv = [
-        _ssh_executable(),
+        ssh,
         "-o",
         "StrictHostKeyChecking=accept-new",
         "-o",
@@ -287,46 +276,79 @@ def build_argv(params: SshParams) -> list[str]:
         argv += ["-o", "BatchMode=yes"]
     if params.private_key_path is not None:
         argv += ["-i", params.private_key_path, "-o", "IdentitiesOnly=yes"]
+    if legacy:
+        for option in legacy_options:
+            argv += ["-o", option]
     argv += ["-p", str(params.port), f"{params.username}@{params.host}", params.command]
     return argv
 
 
 @contextlib.contextmanager
-def _askpass_environment(password: str | None) -> Iterator[dict[str, str]]:
-    """构造子进程环境；有密码时写一个只读一次的 askpass 脚本。
-
-    脚本内容只引用环境变量 `COGLINK_SSH_PASSWORD`，自身不含密码；用完即删。
-    POSIX 用 `sh` 脚本，Windows 用 `.bat`。这是本模块唯一的平台分支。
-    """
+def _askpass_environment(
+    password: str | None, *, askpass: Path | None = None
+) -> Iterator[dict[str, str]]:
+    """Pass the password in the child environment and remove any POSIX helper on exit."""
     env = dict(os.environ)
     if password is None:
         yield env
         return
 
-    suffix = ".bat" if IS_WINDOWS else ".sh"
-    fd, path = tempfile.mkstemp(prefix="coglink-askpass-", suffix=suffix)
+    env.update(
+        SSH_ASKPASS_REQUIRE="force",
+        DISPLAY=env.get("DISPLAY") or ":0",
+        COGLINK_SSH_PASSWORD=password,
+    )
+    if askpass is not None:
+        env["SSH_ASKPASS"] = str(askpass)
+        yield env
+        return
+
+    fd, path = tempfile.mkstemp(prefix="coglink-askpass-", suffix=".sh")
     try:
-        script = (
-            "@echo off\r\necho %COGLINK_SSH_PASSWORD%\r\n"
-            if IS_WINDOWS
-            else "#!/bin/sh\nprintf '%s\\n' \"$COGLINK_SSH_PASSWORD\"\n"
-        )
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(script)
+            handle.write(f"#!/bin/sh\nprintf '%s\\n' \"${PASSWORD_ENV}\"\n")
         os.chmod(path, 0o700)
-        env.update(
-            {
-                "SSH_ASKPASS": path,
-                "SSH_ASKPASS_REQUIRE": "force",
-                # OpenSSH 历史上要求 DISPLAY 存在才走 askpass；给个占位值即可。
-                "DISPLAY": env.get("DISPLAY") or ":0",
-                PASSWORD_ENV: password,
-            }
-        )
+        env["SSH_ASKPASS"] = path
         yield env
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
+
+
+FailureKind = Literal["handshake_failed", "auth_failed", "remote_failed", "timeout"]
+_HANDSHAKE_FAILURE = re.compile(
+    rb"\b(?:no matching (?:host key|key exchange|key type|cipher|mac)\b|"
+    rb"no common algorithms?\b)",
+    re.IGNORECASE,
+)
+_AUTH_FAILURE = re.compile(rb"(?:permission denied \(.*\)|too many authentication failures)", re.I)
+
+
+class Engine(Protocol):
+    name: str
+
+    def build_argv(
+        self, params: SshParams, *, ssh: str, legacy: bool, legacy_options: tuple[str, ...]
+    ) -> list[str]: ...
+
+    def classify(self, outcome: SshOutcome) -> FailureKind | None: ...
+
+
+class OpenSSHEngine:
+    name = "openssh"
+    build_argv = staticmethod(build_argv)
+
+    def classify(self, outcome: SshOutcome) -> FailureKind | None:
+        if outcome.timed_out:
+            return "timeout"
+        if outcome.exit_code == 0:
+            return None
+        if outcome.exit_code == 255 and not outcome.stdout.data:
+            if _HANDSHAKE_FAILURE.search(outcome.stderr.data):
+                return "handshake_failed"
+            if _AUTH_FAILURE.search(outcome.stderr.data):
+                return "auth_failed"
+        return "remote_failed"
 
 
 # --------------------------------------------------------------------- 执行
@@ -343,12 +365,22 @@ class SshOutcome:
     timed_out: bool
 
 
-async def _execute(params: SshParams) -> SshOutcome:
+async def _execute(
+    params: SshParams,
+    ssh: Path,
+    engine: Engine,
+    legacy_options: tuple[str, ...],
+    *,
+    askpass: Path | None,
+    timeout: float,
+) -> SshOutcome:
     """起 ssh → 读两个流 → 到点杀进程组 → 返回结果。"""
-    argv = build_argv(params)
+    argv = engine.build_argv(
+        params, ssh=str(ssh), legacy=bool(legacy_options), legacy_options=legacy_options
+    )
     started = time.monotonic()
 
-    with _askpass_environment(params.password) as env:
+    with _askpass_environment(params.password, askpass=askpass) as env:
         process = await spawn(argv, env=env)
         stdout_task = asyncio.create_task(
             capture(process.stdout, OUTPUT_LIMIT_BYTES), name="coglink-ssh-stdout"
@@ -359,7 +391,7 @@ async def _execute(params: SshParams) -> SshOutcome:
 
         timed_out = False
         try:
-            await asyncio.wait_for(process.wait(), timeout=params.timeout_ms / 1000)
+            await asyncio.wait_for(process.wait(), timeout=timeout)
         except TimeoutError:
             timed_out = True
             await kill_process_group(process)
@@ -439,30 +471,145 @@ async def ssh_exec_action(task: TaskMessage, sink: ProgressSink) -> ResultMessag
     _log_params(params)
     await sink.report("connecting", f"{params.username}@{params.host}:{params.port}")
 
-    try:
-        outcome = await _execute(params)
-    except asyncio.CancelledError:
-        raise
-    except OSError as exc:
-        # 不记录异常文本：它可能带上可执行文件路径之外的信息；类型名足够定位。
-        logger.error(
-            "ssh_exec 无法启动",
-            task_id=task.task_id,
-            error_type=type(exc).__name__,
-            command_length=len(params.command),
-        )
-        return ResultMessage(
-            request_id=task.request_id,
-            task_id=task.task_id,
-            outcome=TaskOutcome.FAILED,
-            error=task_failed_error(
-                task.request_id,
-                "ssh 无法启动",
-                details={"reason": type(exc).__name__},
-            ),
-        )
+    raw_cache_root = task.params.get("_ssh_cache_root")
+    cache_root = Path(raw_cache_root) if isinstance(raw_cache_root, str) else None
+    options = ssh_resolve.candidates(cache_root=cache_root)
+    engine: Engine = OpenSSHEngine()
+    attempts: list[dict[str, object]] = []
+    details: dict[str, object] = {
+        "engine": engine.name,
+        "source": None,
+        "version": None,
+        "path": None,
+        "candidates": [str(candidate.path) for candidate in options],
+        "cache_dir": str(cache_root / ssh_fetch.CACHE_NAME) if cache_root is not None else None,
+        "fix_command": ssh_resolve.fix_command(),
+        "legacy_fallback": False,
+        "attempts": attempts,
+    }
+    # Probe off the WS loop: a missing or unresponsive client must not stall heartbeats.
+    usable = ssh_resolve.usable(options)
+    selected = await asyncio.to_thread(next, usable, None)
+    if selected is None:
+        reason = "unusable" if options else "missing"
+        return _resolution_failure(task, details, reason, "未找到可用的 OpenSSH 客户端")
 
+    askpass = None
+    if params.password is not None and IS_WINDOWS:
+        with contextlib.suppress(OSError):
+            askpass = ssh_resolve.askpass_for(ssh_resolve.exe_dir(), cache_root)
+        if askpass is None:
+            _record_candidate(details, selected[0])
+            return _resolution_failure(task, details, "missing", "未找到 coglink-askpass.exe")
+
+    compatible = (
+        (candidate, version)
+        for candidate, version in usable
+        if params.password is None or ssh_resolve.askpass_supported(version, sys.platform)
+    )
+    if params.password is not None and not ssh_resolve.askpass_supported(selected[1], sys.platform):
+        _record_candidate(details, selected[0])
+        selected = await asyncio.to_thread(next, compatible, None)
+        if selected is None:
+            return _resolution_failure(
+                task, details, "unusable", "密码认证需要 OpenSSH 8.4 或更新版本"
+            )
+
+    deadline = time.monotonic() + params.timeout_ms / 1000
+    legacy_enabled = os.environ.get("COGLINK_SSH_LEGACY") != "off"
+    legacy_options: tuple[str, ...] = ()
+    switched = False
+    while True:
+        candidate, version = selected
+        _record_candidate(details, candidate)
+        logger.info(
+            "ssh_exec 使用 OpenSSH",
+            path=str(candidate.path),
+            source=candidate.source,
+            version=candidate.version,
+        )
+        attempt: dict[str, object] = {
+            "path": str(candidate.path),
+            "source": candidate.source,
+            "version": candidate.version,
+            "legacy": bool(legacy_options),
+        }
+        attempts.append(attempt)
+        try:
+            outcome = await _execute(
+                params,
+                candidate.path,
+                engine,
+                legacy_options,
+                askpass=askpass,
+                timeout=max(0, deadline - time.monotonic()),
+            )
+        except OSError as exc:
+            reason = "missing" if isinstance(exc, FileNotFoundError) else "not_executable"
+            attempt["reason"] = reason
+            logger.warning(
+                "ssh_exec 无法启动", path=str(candidate.path), error_type=type(exc).__name__
+            )
+            return _resolution_failure(task, details, reason, "ssh 无法启动")
+
+        failure = engine.classify(outcome)
+        attempt["exit_code"] = outcome.exit_code
+        if failure is not None:
+            attempt["failure_kind"] = failure
+        if failure != "handshake_failed" or not legacy_enabled or switched:
+            break
+        if (
+            len(attempts) == 1
+            and time.monotonic() < deadline
+            and (legacy_options := ssh_resolve.legacy_profile(version))
+        ):
+            details["legacy_fallback"] = True
+            logger.info("ssh_exec 放宽握手算法", path=str(candidate.path), options=legacy_options)
+            continue
+        if time.monotonic() >= deadline:
+            break
+        fallback = await asyncio.to_thread(next, compatible, None)
+        if fallback is None or time.monotonic() >= deadline:
+            break
+        selected = fallback
+        switched = True
+        legacy_options = ()
+
+    return _execution_result(task, params, outcome, failure, details)
+
+
+def _record_candidate(details: dict[str, object], candidate: ssh_resolve.Candidate) -> None:
+    details.update(source=candidate.source, path=str(candidate.path), version=candidate.version)
+
+
+def _resolution_failure(
+    task: TaskMessage, details: dict[str, object], reason: str, message: str
+) -> ResultMessage:
+    paths = details["candidates"]
+    hint = f"候选路径：{paths}。请运行 {details['fix_command']}。"
+    if IS_WINDOWS:
+        hint += "旧版没有该命令时，可按 R25 固定哈希流程预置 OpenSSH 缓存。"
+    return ResultMessage(
+        request_id=task.request_id,
+        task_id=task.task_id,
+        outcome=TaskOutcome.FAILED,
+        error=task_failed_error(
+            task.request_id, message, details={**details, "reason": reason}, hint=hint
+        ),
+    )
+
+
+def _execution_result(
+    task: TaskMessage,
+    params: SshParams,
+    outcome: SshOutcome,
+    failure: FailureKind | None,
+    details: dict[str, object],
+) -> ResultMessage:
     data = _result_data(outcome)
+    if failure is not None:
+        details["failure_kind"] = failure
+    data["details"] = details
     logger.info(
         "ssh_exec 结束",
         task_id=task.task_id,
@@ -470,31 +617,27 @@ async def ssh_exec_action(task: TaskMessage, sink: ProgressSink) -> ResultMessag
         duration_ms=outcome.duration_ms,
         stdout_bytes=len(outcome.stdout.data),
         stderr_bytes=len(outcome.stderr.data),
-        stdout_truncated=outcome.stdout.truncated,
-        stderr_truncated=outcome.stderr.truncated,
         timed_out=outcome.timed_out,
     )
-
-    if outcome.timed_out:
-        # 冻结的 46 个错误码里没有 `E_TASK_TIMEOUT`（`03` §五）；沿用 `exec` 的口径：
-        # 归 `E_TASK_FAILED`，用 `details.timed_out` 与结果字段区分原因。
-        return ResultMessage(
-            request_id=task.request_id,
-            task_id=task.task_id,
-            outcome=TaskOutcome.FAILED,
-            data=data,
-            error=task_failed_error(
-                task.request_id,
-                "ssh 执行超时，已终止进程组",
-                details={"timed_out": True, "timeout_ms": params.timeout_ms},
-            ),
+    error = None
+    if failure == "timeout":
+        details.update(timed_out=True, timeout_ms=params.timeout_ms)
+        error = task_failed_error(task.request_id, "ssh 执行超时，已终止进程组", details=details)
+    elif failure == "handshake_failed":
+        error = task_failed_error(
+            task.request_id,
+            "ssh 握手协商失败",
+            details=details,
+            hint="可用 COGLINK_SSH_BIN 指向兼容的系统 OpenSSH，并检查 COGLINK_SSH_LEGACY。",
         )
-
+    elif failure == "auth_failed":
+        error = task_failed_error(task.request_id, "ssh 认证失败", details=details)
     return ResultMessage(
         request_id=task.request_id,
         task_id=task.task_id,
-        outcome=TaskOutcome.SUCCEEDED,
+        outcome=TaskOutcome.FAILED if error is not None else TaskOutcome.SUCCEEDED,
         data=data,
+        error=error,
     )
 
 

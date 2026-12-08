@@ -27,6 +27,7 @@ READ_CHUNK_BYTES: Final = 64 * 1024
 #: `subprocess.CREATE_NEW_PROCESS_GROUP` 只在 Windows 的 typeshed/运行时里存在，
 #: 用 `getattr` 取值让同一条 mypy 检查也能在 Linux 上通过。
 _CREATE_NEW_PROCESS_GROUP: Final = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+CREATE_NO_WINDOW: Final = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +56,7 @@ async def spawn(
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             env=env,
-            creationflags=_CREATE_NEW_PROCESS_GROUP,
+            creationflags=_CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
         )
     return await asyncio.create_subprocess_exec(
         *argv,
@@ -86,6 +87,7 @@ async def kill_process_group(process: asyncio.subprocess.Process) -> None:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
             )
             await killer.wait()
         except OSError:
