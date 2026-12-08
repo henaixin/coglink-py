@@ -3,7 +3,7 @@
 > 触发：现场 `ljb_call(action="ssh_exec", …)` 返回 `E_TASK_FAILED`，message `ssh 无法启动`，
 > `details.reason = FileNotFoundError`、`source = edge_agent`。
 > 状态：**规格稿，未实现**（代码与文档均未落地；实现前先跑 §13 探针）
-> 基线：1.4.2.4 · 目标版本 1.4.2.5（§10）· 日期 2026-12-08
+> 基线：1.4.2.6（R26 macOS 首发）· 目标版本 **1.4.2.6 同版一起出**（§10）· 日期 2026-12-08
 
 ## 〇、决策记录（2026-12-08，负责人已定）
 
@@ -77,18 +77,34 @@ temp 执行；现场可单独替换 ssh 而不重发 edge；每次启动不多�
 
 ### 4.1 包内布局
 
+落点规则只有一条：**`<edge.exe 所在目录>/ssh/`**。两条交付链路的包布局不同（v1 把 exe 放在
+`bin/`，v2 的 edge 包是扁平的），所以同一个规则落成两种目录，解析器不用分支：
+
 ```
-CogLink-Edge-<version>-windows-x86_64/
-├── bin/
-│   ├── coglink-edge.exe
-│   ├── coglink-edge-console.exe      # 已有，不改
-│   └── ssh/                          # 新增
-│       ├── ssh.exe                   # 1,500,960 B
-│       ├── libcrypto.dll             # 1,801,032 B（ssh.exe 只依赖它 + 系统 DLL）
-│       ├── coglink-askpass.exe       # ~15 KB，源码见 §4.3（不是 .bat）
-│       ├── LICENSE.txt               # BSD 许可原文
-│       └── NOTICE.txt                # 36,008 B，Microsoft 第三方/OpenSSL 通知
+# v1（make_bundle，开发/内部）
+CogLink-Edge-<v>-windows-x86_64/bin/
+├── coglink-edge.exe
+├── coglink-edge-console.exe      # 已有，不改
+└── ssh/                          # 新增 —— exe 同级
+    ├── ssh.exe                   # 1,500,960 B
+    ├── libcrypto.dll             # 1,801,032 B
+    ├── coglink-askpass.exe       # ~15 KB，源码见 §4.3（不是 .bat）
+    ├── LICENSE.txt
+    └── NOTICE.txt
+
+# v2（export_edge_v2，site-first 实际交付）
+CogLink-Edge-<v>-windows-x86_64/
+├── coglink-edge.exe
+├── coglink-edge-console.exe
+├── ssh/                          # 新增 —— exe 同级
+│   └── （同上 5 个文件）
+├── manifest.json
+└── SHA256SUMS
 ```
+
+> **v2 必须一起改**：Windows 现场拿到的是 v2 包（`export_edge_v2` 产出），只改
+> `make_bundle` 等于 A 层根本没发出去。`verify_v2_packages` 的 Windows 精确文件集也
+> 要加这 5 个文件，否则校验器会判"多出来的文件"。
 
 `ssh.exe` 与 `libcrypto.dll` 必须在**同一目录**：导入表里写的是裸名 `libcrypto.dll`，
 Windows 先查可执行文件所在目录，同目录布局是唯一稳妥形态（已用 PE 导入表复核：
@@ -218,8 +234,8 @@ CI 里用 `objdump -p` 断言只导入系统 DLL、`PE32+ console`。
 | 顺序 | 候选 | 说明 |
 |---|---|---|
 | 1 | `COGLINK_SSH_BIN` | 运维显式覆盖；**设了就不再预取** |
-| 2 | `<edge.exe 同级>/bin/ssh/ssh.exe` | A 的落点；Linux 包同样查 `bin/ssh/ssh`，不存在则跳过 |
-| 3 | `sys._MEIPASS/bin/ssh/ssh.exe` | 兼容 onedir/将来改 onefile 的形态（源码运行时为 `None`，跳过） |
+| 2 | `<exe 目录>/ssh/ssh.exe` | A 的落点（v1 = `bin/ssh/`，v2 = 包根 `ssh/`）；Linux 包同样查 `ssh/ssh`，不存在则跳过 |
+| 3 | `sys._MEIPASS/ssh/ssh.exe` | 兼容 onedir/将来改 onefile 的形态（源码运行时为 `None`，跳过） |
 | 4 | `shutil.which("ssh")` / `("ssh.exe")` | 命中后必须过 §6.2 探测（Windows 上 App Execution Alias 会给出假 `ssh`） |
 | 5 | `<state 根>/ssh/<tag>-win64/ssh.exe` | B 的缓存；**每次调用都重新看一眼**（agent 修完立即生效，不用重启） |
 | 6 | B | 只在启动预取与 `doctor --fix-ssh` 里发生，不在 `ssh_exec` 里 |
@@ -338,7 +354,10 @@ Windows 上 ssh 起不来、这条路径从未真正跑到。
 修法：
 
 - POSIX 不变（`sh` 脚本 + `printf`，`SSH_ASKPASS_REQUIRE=force`）；
-- Windows 改为 `SSH_ASKPASS=<bin/ssh/coglink-askpass.exe>` + `SSH_ASKPASS_REQUIRE=force`
+- **askpass 独立解析**，不跟着 ssh 候选走：`<exe 目录>/ssh/coglink-askpass.exe` → B 的缓存目录
+  → 都没有则密码认证直接失败（`reason=missing`，hint 指向 `doctor --fix-ssh`）。
+  这样 `COGLINK_SSH_BIN` 指向系统 7.7 时，密码认证仍然能用随包的 askpass.exe；
+- Windows 改为 `SSH_ASKPASS=<ssh 目录>/coglink-askpass.exe` + `SSH_ASKPASS_REQUIRE=force`
   + `DISPLAY=:0`（两代实现的安全交集：老实现只认 `SSH_ASKPASS`，新实现按上游逻辑处理）；
 - 密码仍然只在子进程环境里，argv 里永远没有明文；父进程 `os.environ` 不被改写；
   子进程结束即消失，无临时文件、无残留；
@@ -369,9 +388,12 @@ Windows 上 ssh 起不来、这条路径从未真正跑到。
 |---|---|---|
 | `tools/fetch_openssh.py` | 新增：多源 + 双校验 + 缓存 + `required/skip` + 镜像前缀 | A |
 | `tools/askpass/askpass.c` | 新增：~30 行 ASCII，读 env 写 stdout | A |
-| `tools/build_askpass.py` | 新增：MinGW 交叉编译 + 自检（导入表/子系统/sha256） | A |
+| `tools/build_askpass.py` | 新增：MinGW 交叉编译（`x86_64-w64-mingw32-gcc`）+ 自检（导入表/子系统/sha256）；**本机无 MinGW 时给出可读错误而不是崩** | A |
 | `tools/make_build_kit.py` | edge 编译包新增 `openssh/win64/` 与 `askpass/win64/` 两段 + SHA256SUMS | A |
-| [`tools/make_bundle.py`](../tools/make_bundle.py) | 复制 `bin/ssh/`、`_required()` 五条断言、缺文件即失败（不联网） | A |
+| [`tools/make_bundle.py`](../tools/make_bundle.py) | 从 `build/openssh/win64/` 复制到 `bin/ssh/`、`_required()` 五条断言、缺文件即失败（不联网） | A |
+| [`tools/export_edge_v2.py`](../tools/export_edge_v2.py) | **v2 交付链**：Windows 包写 `ssh/`（5 个文件），`_assert_exact_tree` 与 `_package_mode` 同步；`--ssh-dir` 缺省不启用 | A |
+| [`tools/verify_v2_packages.py`](../tools/verify_v2_packages.py) | Windows 精确文件集加 `ssh/` 5 项；`ssh.exe`/`coglink-askpass.exe` 0755、`libcrypto.dll` 0644 | A |
+| [`.github/workflows/export-center-bundles.yml`](../.github/workflows/export-center-bundles.yml) | ubuntu job 装 `gcc-mingw-w64-x86-64` 构建 askpass.exe 作 artifact；windows job 取 artifact + `fetch_openssh.py`，再 `export_edge_v2 --ssh-dir` | A |
 | [`src/coglink/edge/ssh_exec.py`](../src/coglink/edge/ssh_exec.py) | 解析注入、`Engine` 接口、askpass 换 exe、legacy 重试、失败 hint/details | A/B/C |
 | `src/coglink/edge/ssh_resolve.py` | 新增：候选解析 + 带缓存的 `-V` 探测 + 能力位（纯函数 + 可注入） | A |
 | `src/coglink/edge/ssh_fetch.py` | 新增：运行期下载器（纯函数 + 可注入 opener，便于单测） | B |
@@ -390,9 +412,11 @@ Windows 上 ssh 起不来、这条路径从未真正跑到。
 | [`ops/windows/verify-windows.ps1`](../ops/windows/verify-windows.ps1) | 包内 `bin/ssh/ssh.exe -V`、`coglink-askpass.exe` 冒烟 | A |
 | [`docs/workflow/项目状态.md`](../docs/workflow/项目状态.md) | D1–D5 决策表、本文件与最后更新 | 全部 |
 
-版本：**1.4.2.5，全组件重出**。注意**版本号是四处一致**：`pyproject.toml`、`release.yaml`、
+版本：**随 1.4.2.6 一起出**（R26 的 macOS 首发同版，代码版本已经是 1.4.2.6，本轮**不再 bump**）。
+改动只落在 Windows edge 包，Linux / macOS 包不受影响；但 `release.yaml` 的 version 是全局的，
+所以发版时仍是"全组件同版本号重出"。版本号四处一致：`pyproject.toml`、`release.yaml`、
 `release-v1.yaml`（`make_bundle._version()` 读的是这一份）、`src/coglink/__init__.py`；
-`release.yaml` 共 9 个 component，`verify_v2_packages.py` 全部校验、无子集开关，
+`release.yaml` 共 11 个 component（R26 后），`verify_v2_packages.py` 全部校验、无子集开关，
 "只重出 Windows edge"需要额外的变体与发布规范条目，本轮不做。
 
 ## 十一、验收判据
