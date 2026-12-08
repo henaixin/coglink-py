@@ -107,6 +107,14 @@ def test_no_token_reader_left(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 def test_macos_development_bundle_skip_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
 ) -> None:
+    fake_packaging = tmp_path / "packaging"
+    fake_packaging.mkdir()
+    (fake_packaging / "client.yaml").write_text("version: 1\n", encoding="utf-8")
+    (fake_packaging / "edge.yaml").write_text(
+        'tokens:\n  edge_token: "edge_test-token"\n', encoding="utf-8",
+    )
+    monkeypatch.setattr(mb, "PACKAGING", fake_packaging)
+
     dist = tmp_path / "dist"
     dist.mkdir()
     packs = tmp_path / "packs"
