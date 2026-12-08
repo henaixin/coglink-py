@@ -36,6 +36,7 @@ NEXT_ACTION_ENUM: Final[frozenset[str]] = frozenset(
     {"rerun_as_root", "install_glibc", "open_outbound", "retry_later", "abort_contact_vendor"}
 )
 EDGE_CONSOLE_NAME: Final = "coglink-edge-console"
+MACOS_CLIENT_CONFIG: Final = "client.yaml"
 
 
 def windows_edge_spec(spec: rc.PackSpec) -> rc.PackSpec:
@@ -44,6 +45,27 @@ def windows_edge_spec(spec: rc.PackSpec) -> rc.PackSpec:
     if rc.EXE_SUFFIX and spec.kind == "edge" and console not in spec.include:
         return replace(spec, include=(*spec.include, console))
     return spec
+
+
+def macos_client_spec(spec: rc.PackSpec, host: str) -> rc.PackSpec:
+    """将 v1 macOS client 的配置落在包根，供装配和校验共用。"""
+    if spec.kind != "client" or not host.startswith("macos-"):
+        return spec
+    config = "config/client.yaml"
+    sources = tuple(
+        replace(entry, dest=MACOS_CLIENT_CONFIG) if entry.dest == config else entry
+        for entry in spec.sources
+    )
+    if sources == spec.sources:
+        return spec
+    has_other_configs = any(
+        entry.dest == "config" or entry.dest.startswith("config/") for entry in sources
+    )
+    include = tuple(
+        pattern for pattern in spec.include
+        if pattern != config and (pattern != "config/**" or has_other_configs)
+    )
+    return replace(spec, sources=sources, include=(*include, MACOS_CLIENT_CONFIG))
 
 
 def _add_tree(files: dict[str, Path], root: Path, prefix: str = "") -> None:
@@ -128,6 +150,7 @@ def _install_payload(
     version: str,
     built_at: str,
     binary_md5: str,
+    os_name: str,
 ) -> dict[str, object]:
     kind = spec.kind
     service_block, service_name = _service_block(kind)
@@ -146,7 +169,9 @@ def _install_payload(
             "service": service_name,
         }
         requires = {"python": False, "root": False, "outbound": ["tcp/443", "tcp/10080"]}
-        platform_block = {"os": "linux", "arch": rc.arch(), "glibc_min": "2.17"}
+        platform_block = {"os": os_name, "arch": rc.arch()}
+        if os_name == "linux":
+            platform_block["glibc_min"] = "2.17"
         steps = [
             {"id": "check", "cmd": "./install.sh --check", "expect": {"ready": True}},
             {"id": "install", "cmd": "./install.sh"},
@@ -218,7 +243,7 @@ def _install_payload(
             "service": None,
         }
         requires = {"docker": True, "python": False, "root": False}
-        platform_block = {"os": "linux", "arch": rc.arch()}
+        platform_block = {"os": os_name, "arch": rc.arch()}
         steps = [
             {"id": "check", "cmd": "./install.sh --check", "expect": {"ready": True}},
             {"id": "install", "cmd": "./install.sh"},
@@ -234,7 +259,7 @@ def _install_payload(
             "service": None,
         }
         requires = {"python": False, "root": False, "outbound": ["tcp/443"]}
-        platform_block = {"os": "linux", "arch": rc.arch()}
+        platform_block = {"os": os_name, "arch": rc.arch()}
         steps = [
             {"id": "check", "cmd": "./install.sh --check", "expect": {"ready": True}},
             {"id": "install", "cmd": "./install.sh"},
@@ -251,6 +276,24 @@ def _install_payload(
                 "message": "目标目录不可写，改用 --prefix 指定可写目录",
             },
         }
+
+    if os_name == "macos" and kind == "edge":
+        service_block = None
+        install = {
+            "state_dir": "~/Library/Application Support/CogLink/edge/state",
+            "service": None,
+        }
+        steps = [
+            {"id": "run", "cmd": "./bin/coglink-edge run"},
+            {"id": "doctor", "cmd": "./bin/coglink-edge doctor --json"},
+        ]
+        del error_codes["E_EDGE_GLIBC"]
+    elif os_name == "macos" and kind == "client":
+        install = {"config": MACOS_CLIENT_CONFIG, "service": None}
+        steps = [{
+            "id": "doctor",
+            "cmd": f"./bin/coglink-client doctor --config {MACOS_CLIENT_CONFIG}",
+        }]
 
     for code, entry in error_codes.items():
         assert isinstance(entry, dict)
@@ -294,8 +337,7 @@ def _copy_payload(package: Path, files: dict[str, Path]) -> None:
 
 
 def _check_required(package: Path, kind: str) -> None:
-    required = rc.REQUIRED_COMMON + rc.REQUIRED_BY_KIND.get(kind, ())
-    missing = [relative for relative in required if not (package / relative).is_file()]
+    missing = [relative for relative in required_files(kind) if not (package / relative).is_file()]
     if missing:
         raise SystemExit(f"{package.name} 缺少必填项：{', '.join(missing)}")
 
@@ -326,12 +368,27 @@ def _filter_whitelist(
 _PLATFORM_ONLY_FILES: Final[dict[str, tuple[str, ...]]] = {
     "windows": ("install.sh", "start.sh", "start.cmd"),
     "posix": ("start.cmd",),
+    "macos": ("install.ps1", "uninstall.ps1", "start.cmd"),
 }
 
 
-def _drop_foreign_platform_files(package: Path, host: str) -> None:
-    drop = _PLATFORM_ONLY_FILES["windows" if host.startswith("windows") else "posix"]
-    for name in drop:
+def foreign_platform_files(host: str, kind: str) -> tuple[str, ...]:
+    os_name = host.partition("-")[0]
+    files = _PLATFORM_ONLY_FILES.get(os_name, _PLATFORM_ONLY_FILES["posix"])
+    if os_name == "macos" and kind in {"client", "edge"}:
+        return (*files, "install.sh")
+    return files
+
+
+def required_files(kind: str) -> tuple[str, ...]:
+    drop = foreign_platform_files(rc.host_platform(), kind)
+    return rc.REQUIRED_COMMON + tuple(
+        path for path in rc.REQUIRED_BY_KIND.get(kind, ()) if path not in drop
+    )
+
+
+def _drop_foreign_platform_files(package: Path, host: str, kind: str) -> None:
+    for name in foreign_platform_files(host, kind):
         target = package / name
         if target.is_file():
             target.unlink()
@@ -348,7 +405,8 @@ def assemble_pack(
 ) -> Path:
     """装配一个包，返回 `packs/<包名>/` 路径。"""
     release = release or rc.load_release()
-    spec = windows_edge_spec(release.spec(kind_or_name))
+    host = rc.host_platform()
+    spec = macos_client_spec(windows_edge_spec(release.spec(kind_or_name)), host)
     kind = spec.kind
     sources = _sources(spec, binary)
     files, _ = _filter_whitelist(sources, spec)
@@ -368,10 +426,11 @@ def assemble_pack(
         if kind in {"client", "edge"}
         else ""
     )
-    install_payload = _install_payload(spec, release.version, built_at, binary_md5)
+    os_name = host.partition("-")[0]
+    install_payload = _install_payload(spec, release.version, built_at, binary_md5, os_name)
     rc.write_json(package / "install.json", install_payload)
 
-    _drop_foreign_platform_files(package, rc.host_platform())
+    _drop_foreign_platform_files(package, host, kind)
     present = {p.relative_to(package).as_posix() for p in package.rglob("*") if p.is_file()}
     payload = sorted({*files, "install.json"} & present)
     rc.write_checksums(package, payload)
@@ -383,9 +442,9 @@ def assemble_pack(
         "kind": kind,
         "version": release.version,
         "built_at": built_at,
-        "platform": (
-            {"os": "any", "arch": "any"} if kind == "admin" else {"os": "linux", "arch": rc.arch()}
-        ),
+        "platform": {"os": "any", "arch": "any"} if kind == "admin" else {
+            "os": os_name, "arch": rc.arch(),
+        },
         "reproducible": False,
         "build": {
             "commit": rc.git_commit(),

@@ -43,8 +43,8 @@ DIST: Final = ROOT / "dist"
 PACKS: Final = ROOT / "packs"
 PACKAGING: Final = ROOT / "ops" / "packaging"
 
-#: 两种平台的归档规则。Windows 用 zip（双击即解压），Linux 用 tar.gz（保留权限位）。
-PLATFORMS: Final[frozenset[str]] = frozenset({"windows-x86_64", "linux-x86_64"})
+#: Windows 用 zip，Linux 和 macOS 用 tar.gz 保留权限位。
+PLATFORMS: Final[frozenset[str]] = frozenset({"windows-x86_64", "linux-x86_64", "macos-arm64"})
 
 _KIND_TITLE: Final[dict[str, str]] = {"client": "Client", "edge": "Edge"}
 
@@ -87,11 +87,14 @@ def _resolve_platform(value: str) -> str:
             raise SystemExit(f"不支持的平台：{value}（可选：auto / {allowed}）")
         return value
     machine = host.machine().lower()
-    if machine not in {"x86_64", "amd64"}:
-        raise SystemExit(f"auto 只支持 x86_64，当前机器是 {machine}；请显式给 --platform")
-    if sys.platform == "win32":
-        return "windows-x86_64"
-    return "linux-x86_64"
+    if sys.platform == "darwin" and machine in {"arm64", "aarch64"}:
+        return "macos-arm64"
+    if machine in {"x86_64", "amd64"}:
+        if sys.platform == "win32":
+            return "windows-x86_64"
+        if sys.platform == "linux":
+            return "linux-x86_64"
+    raise SystemExit(f"auto 不支持当前平台：{sys.platform}/{machine}；请显式给 --platform")
 
 
 def _runner() -> list[str]:
@@ -123,6 +126,10 @@ def _run(label: str, command: list[str], env: dict[str, str]) -> None:
 def _build(kind: str, platform: str, *, skip_build: bool) -> Path:
     env = os.environ.copy()
     env["COGLINK_BUILD_PLATFORM"] = platform
+    if platform == "macos-arm64":
+        if not skip_build and (sys.platform != "darwin" or host.machine().lower() != "arm64"):
+            raise SystemExit("macos-arm64 必须在 Apple Silicon macOS 上原生构建")
+        env["COGLINK_TARGET_PLATFORM"] = platform
 
     if skip_build:
         # 复用已有二进制时只重装 packs/；`build.py --assemble-only` 在 Windows 上
@@ -155,10 +162,20 @@ def _product_files(kind: str) -> list[str]:
     return names
 
 
-def _copy_static(kind: str, pkg: Path, version: str) -> None:
+def _copy_static(kind: str, pkg: Path, version: str, platform: str) -> None:
     for name in _product_files(kind):
+        if platform == "macos-arm64" and name not in {
+            "README-INSTALL.txt", "AGENT-INSTALL.md", _KIND_FILES[kind][0],
+        }:
+            continue
         source = PRODUCT / name
-        if name in ("install.sh", "install.ps1"):
+        if platform == "macos-arm64" and name == "start-edge.sh":
+            (pkg / name).write_text(
+                '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\n'
+                'exec ./bin/coglink-edge run "$@"\n',
+                encoding="ascii",
+            )
+        elif name in ("install.sh", "install.ps1"):
             # 版本只在安装器里出现；显式 LF，避免 Windows 上被写成 CRLF 后 bash 拒跑。
             text = source.read_text(encoding="utf-8").replace("__PKG_VERSION__", version)
             (pkg / name).write_text(text, encoding="ascii", newline="\n")
@@ -172,6 +189,8 @@ def _copy_static(kind: str, pkg: Path, version: str) -> None:
         path = pkg / name
         if path.is_file():
             path.chmod(0o755)
+    if platform == "macos-arm64":
+        shutil.copy2(ROOT / "ops" / "macos" / "README-MACOS.txt", pkg)
 
 
 def _client_yaml() -> str:
@@ -212,7 +231,7 @@ def _populate(kind: str, platform: str, version: str, binary: Path) -> Path:
     shutil.copy2(binary, pkg / "bin" / binary.name)
     (pkg / "bin" / binary.name).chmod(0o755)
 
-    _copy_static(kind, pkg, version)
+    _copy_static(kind, pkg, version, platform)
 
     pack = PACKS / f"coglink-{kind}-{version}-{platform}"
     for name in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
@@ -270,22 +289,27 @@ def _entries(archive: Path, folder: str) -> dict[str, int]:
 
 def _required(kind: str, platform: str) -> tuple[str, ...]:
     suffix = ".exe" if platform == "windows-x86_64" else ""
+    common = _REQUIRED_COMMON
+    windows_script = (_KIND_FILES[kind][1],)
+    if platform == "macos-arm64":
+        common = ("README-INSTALL.txt", "AGENT-INSTALL.md", "README-MACOS.txt")
+        windows_script = ()
     if kind == "client":
         return (
-            *_REQUIRED_COMMON,
+            *common,
             f"bin/coglink-client{suffix}",
             "client.yaml",
             "mcp/coglink.mcp.json",
             "skills/coglink/SKILL.md",
             "try-client.sh",
-            "try-client.cmd",
+            *windows_script,
         )
     return (
-        *_REQUIRED_COMMON,
+        *common,
         f"bin/coglink-edge{suffix}",
         "edge.yaml",
         "start-edge.sh",
-        "start-edge.cmd",
+        *windows_script,
     )
 
 
@@ -339,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--platform",
         default="auto",
-        help="auto（默认）| windows-x86_64 | linux-x86_64",
+        help="auto（默认）| windows-x86_64 | linux-x86_64 | macos-arm64",
     )
     args = parser.parse_args(argv)
 

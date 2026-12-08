@@ -60,6 +60,17 @@ def test_linux_paths_untouched() -> None:
     ) == ("/var/lib/coglink-edge", "/var/log/coglink-edge")
 
 
+@pytest.mark.parametrize("paths", [
+    ("/var/lib/coglink-edge", "/var/log/coglink-edge"),
+    ("./state", "./logs"),
+    ("/Users/test/custom/state", "/Users/test/custom/logs"),
+])
+def test_macos_remaps_only_system_paths(paths: tuple[str, str]) -> None:
+    root = Path.home() / "Library" / "Application Support" / "CogLink" / "edge"
+    expected = (str(root / "state"), str(root / "logs")) if paths[0].startswith("/var/") else paths
+    assert cfg._platform_edge_paths(*paths, platform="darwin", local_app_data=None) == expected
+
+
 def test_load_on_windows_uses_writable_state_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -162,6 +173,17 @@ def test_portable_defaults_return_original_without_frozen_runtime_or_program_dir
     monkeypatch.setattr(sys, "executable", "")
     monkeypatch.setattr(sys, "argv", ["coglink-edge"])
     assert edge.apply_portable_defaults(config) is config
+
+
+def test_frozen_macos_edge_preserves_loaded_config(
+    portable_install: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_path, _ = portable_install
+    config_path.write_text(EDGE_YAML, encoding="utf-8")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    config = cfg.load_edge_config(config_path)
+    assert edge.apply_portable_defaults(config) is config
+    assert config.agent.state_dir.endswith("Library/Application Support/CogLink/edge/state")
 
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])

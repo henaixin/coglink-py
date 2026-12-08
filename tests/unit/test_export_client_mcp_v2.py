@@ -15,6 +15,7 @@ from types import ModuleType
 import httpx
 import pytest
 import yaml
+from tools import verify_v2_packages as verifier
 
 from coglink.client import __main__ as client_entry
 from coglink.client import enroll as enroll_module
@@ -39,6 +40,12 @@ REPO_CA_PEM = (
 ).read_text(encoding="utf-8")
 
 PLATFORM_PATHS = {
+    "macos-arm64": {
+        "binary": "bin/coglink-client",
+        "workspace": "~/Library/Application Support/CogLink/workspace",
+        "state_dir": "~/Library/Application Support/CogLink",
+        "log": "~/Library/Application Support/CogLink/logs/client.log",
+    },
     "linux-x86_64": {
         "binary": "bin/coglink-client",
         "workspace": "~/.local/state/coglink/workspace",
@@ -123,6 +130,10 @@ def pe_binary(tmp_path: Path) -> Path:
 
 
 def _binary_for(platform: str, elf_binary: Path, pe_binary: Path) -> Path:
+    if platform == "macos-arm64":
+        binary = elf_binary.with_name("mac-client")
+        binary.write_bytes(b"\xcf\xfa\xed\xfe" + b"fixture")
+        return binary
     return elf_binary if platform == "linux-x86_64" else pe_binary
 
 
@@ -183,7 +194,7 @@ def _assert_text_absent(text: str, values: tuple[str, ...]) -> None:
         assert text.count(value) == 0, "secret value leaked"
 
 
-@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+@pytest.mark.parametrize("platform", PLATFORM_PATHS)
 def test_zip_name_and_exact_tree(
     exporter: ModuleType,
     center_info: Path,
@@ -213,6 +224,9 @@ def test_zip_name_and_exact_tree(
         f"{prefix}SHA256SUMS",
     }
     assert _zip_entries(archive) == expected
+    component = verifier.ComponentSpec("client-mcp", "client-mcp", platform, archive.name, True)
+    release = verifier.ReleaseSpec(VERSION, "v1", (component,))
+    assert verifier.verify_package(component, release, archive.parent, CENTER_ID) == CENTER_ID
     assert _zip_read(archive, f"{prefix}{config_binary}") == binary.read_bytes()
     assert _zip_read(archive, f"{prefix}certs/coglink-center-ca.crt").decode("utf-8") == CA_PEM
 
@@ -223,7 +237,7 @@ def test_zip_name_and_exact_tree(
         assert modes[f"{prefix}{relative}"] == 0o644
 
 
-@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+@pytest.mark.parametrize("platform", PLATFORM_PATHS)
 def test_client_yaml_values_and_platform_paths(
     exporter: ModuleType,
     center_info: Path,
@@ -274,7 +288,7 @@ def test_client_yaml_values_and_platform_paths(
     assert config["knowledge"]["node_id"] == config["client"]["id"]
 
 
-@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+@pytest.mark.parametrize("platform", PLATFORM_PATHS)
 def test_enrollment_template_contains_no_client_identity_or_token(
     exporter: ModuleType,
     center_info: Path,
@@ -427,7 +441,7 @@ def test_exported_enrollment_template_can_be_consumed_by_init(
     assert not code_file.exists()
 
 
-@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+@pytest.mark.parametrize("platform", PLATFORM_PATHS)
 def test_manifest_fields_and_checksums(
     exporter: ModuleType,
     center_info: Path,
@@ -508,7 +522,7 @@ def test_no_forbidden_files(
 
 @pytest.mark.parametrize(
     ("platform", "magic"),
-    [("linux-x86_64", b"MZ" + b"\x00" * 16), ("windows-x86_64", b"\x7fELF" + b"\x00" * 16)],
+    [("linux-x86_64", b"MZ"), ("windows-x86_64", b"\x7fELF"), ("macos-arm64", b"\x7fELF")],
 )
 def test_wrong_binary_magic_fails(
     exporter: ModuleType,

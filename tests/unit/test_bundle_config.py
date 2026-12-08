@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
+from tools import assemble
 from tools import make_bundle as mb
 
 from coglink.client import __main__ as entry
@@ -98,6 +100,37 @@ def test_no_token_reader_left(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert not hasattr(mb, "_read_token")
     assert not hasattr(mb, "_TOKEN_FILE")
     assert not hasattr(mb, "_TOKEN_ENV")
+
+
+@pytest.mark.parametrize("kind", ["client", "edge"])
+def test_macos_development_bundle_skip_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    packs = tmp_path / "packs"
+    monkeypatch.setattr(mb, "DIST", dist)
+    monkeypatch.setattr(mb, "PACKS", packs)
+    binary = dist / f"coglink-{kind}"
+    binary.write_bytes(b"\xcf\xfa\xed\xfefixture")
+
+    def assemble_only(label: str, command: list[str], env: dict[str, str]) -> None:
+        assert label == "assemble"
+        assert command[-3:] == ["tools/assemble.py", "--only", kind]
+        assert env["COGLINK_BUILD_PLATFORM"] == "macos-arm64"
+        monkeypatch.setenv("COGLINK_TARGET_PLATFORM", env["COGLINK_TARGET_PLATFORM"])
+        assemble.assemble_pack(kind, binary=binary, output_root=packs)
+
+    monkeypatch.setattr(mb, "_run", assemble_only)
+    assert mb.main(["--kind", kind, "--platform", "macos-arm64", "--skip-build"]) == 0
+
+    [archive] = dist.glob("*-macos-arm64.tar.gz")
+    folder = archive.name.removesuffix(".tar.gz")
+    with tarfile.open(archive) as bundle:
+        assert bundle.getmember(f"{folder}/bin/coglink-{kind}").mode == 0o755
+        assert f"{folder}/README-MACOS.txt" in bundle.getnames()
+        for name in ("install.sh", "install.ps1", "uninstall.sh", "uninstall.ps1"):
+            assert f"{folder}/{name}" not in bundle.getnames()
 
 
 def test_doctor_reports_config_origin(

@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools import assemble  # noqa: E402
 from tools import release_common as rc  # noqa: E402
 
 #: `12` §4.4 已登记的错误码（edge 六条 + client 权限一条）。
@@ -181,7 +182,7 @@ def _read_text(path: Path) -> str:
 
 
 def _check_required(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
-    required = rc.REQUIRED_COMMON + rc.REQUIRED_BY_KIND.get(spec.kind, ())
+    required = assemble.required_files(spec.kind)
     missing = [relative for relative in required if not (pack_dir / relative).is_file()]
     report.add(
         spec.kind,
@@ -541,9 +542,7 @@ def _check_declared(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
     """
     actual = [rc.strip_platform_suffix(relative) for relative in rc.iter_files(pack_dir)]
     # 平台专属的安装/启动脚本按当前平台裁掉对方那套，不算「缺失」。
-    foreign = {"windows": {"install.sh", "start.sh", "start.cmd"}, "posix": {"start.cmd"}}[
-        "windows" if rc.host_platform().startswith("windows") else "posix"
-    ]
+    foreign = assemble.foreign_platform_files(rc.host_platform(), spec.kind)
     missing = [
         pattern
         for pattern in spec.include
@@ -709,7 +708,7 @@ def verify(
     report = Report(version=release.version)
 
     for kind in selected:
-        spec = release.spec(kind)
+        spec = assemble.macos_client_spec(release.spec(kind), rc.host_platform())
         pack_dir = root / rc.pack_dir_name(spec, release.version)
         if not pack_dir.is_dir():
             report.add(spec.kind, "discover", False, f"找不到包目录：{pack_dir}")

@@ -42,10 +42,10 @@ _DRIVE_RE: Final = re.compile(r"^[A-Za-z]:")
 
 _COMPONENT_PLATFORMS: Final = {
     "center": frozenset({"linux-amd64", "linux-arm64"}),
-    "client-mcp": frozenset({"linux-x86_64", "windows-x86_64"}),
+    "client-mcp": frozenset({"linux-x86_64", "windows-x86_64", "macos-arm64"}),
     "client-skill": frozenset({"any"}),
     "admin": frozenset({"any"}),
-    "edge": frozenset({"linux-x86_64", "linux-arm64", "windows-x86_64"}),
+    "edge": frozenset({"linux-x86_64", "linux-arm64", "windows-x86_64", "macos-arm64"}),
 }
 
 _SECRETS: Final = {
@@ -59,12 +59,15 @@ _SECRETS: Final = {
 _BINARY_PATHS: Final = {
     ("client-mcp", "linux-x86_64"): "bin/coglink-client",
     ("client-mcp", "windows-x86_64"): "bin/coglink-client.exe",
+    ("client-mcp", "macos-arm64"): "bin/coglink-client",
 }
 
+_EDGE_APP_PLIST: Final = "CogLink Edge.app/Contents/Info.plist"
 _EDGE_BINARIES: Final = {
     "linux-x86_64": {"coglink-edge"},
     "linux-arm64": {"coglink-edge"},
     "windows-x86_64": {"coglink-edge.exe", "coglink-edge-console.exe"},
+    "macos-arm64": {"coglink-edge", _EDGE_APP_PLIST, "CogLink Edge.app/Contents/MacOS/launch"},
 }
 
 _CENTER_REQUIRED: Final = frozenset(
@@ -299,6 +302,8 @@ def _expected_mode(component: str, platform: str, relative: str) -> int:
             return 0o755
         return 0o644
     if component == "edge":
+        if relative == _EDGE_APP_PLIST:
+            return 0o644
         if relative in _EDGE_BINARIES[platform]:
             return 0o755
         return 0o644

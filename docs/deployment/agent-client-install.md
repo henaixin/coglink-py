@@ -13,22 +13,22 @@
 - 一次性登记 code 单独安全传递
 
 不要求 KIT-INFO.txt 或 KIT-SHA256SUMS。kit 是可选的发送方防错层，见
-agent-kit.md；只有发送方明确提供了 kit 文件时，才执行第 2、3 节的 KIT 校验。
+agent-kit.md；只有发送方明确提供了 kit 文件时，才执行第 2 节的 KIT 校验。
 
 没有 KIT 文件时：
 
-- 跳过第 2、3 节的 KIT-SHA/KIT-INFO 校验；
+- 跳过第 2 节的 KIT 校验，按第 3 节解压并校验包内清单；
 - 在第 4 节 init 之前，用发送方消息里的 center_id、version 与两个包内
   manifest.json 对照；不一致就停止。
 
-发送方仍可用 tools/make_client_kit.py 生成可选 kit；使用 kit 时按第 2、3 节执行。
+发送方仍可用 tools/make_client_kit.py 生成可选 kit。
 
 ## 1. 开工前检查
 
 任一条件不满足就停止并报告，不要猜、不要改造安装方式：
 
-- 已确认主机 OS/arch；包平台必须匹配主机。1.4.2 交付包支持 `linux-x86_64` 和
-  `windows-x86_64`；macOS 只有在发送方明确提供兼容包时才继续。
+- 已确认主机 OS/arch；包平台必须匹配主机。按发送方提供的资产选择 `linux-x86_64`、
+  `windows-x86_64` 或 `macos-arm64`。`macos-arm64` 需要 Apple Silicon 和 macOS 13.0 或更新版本。
 - 已确认可用的解压命令：Linux/macOS 用 `unzip`，Windows PowerShell 用
   `Expand-Archive`。
 - 已选定固定安装目录，且该目录尚不存在或为空；不要把新版本混进旧版本目录。
@@ -40,21 +40,26 @@ agent-kit.md；只有发送方明确提供了 kit 文件时，才执行第 2、3
 以下命令假定在同一 shell 会话中按顺序执行；变量会供后续步骤复用。若必须分段执行，
 先重新设置前面用到的变量。
 
+Linux / macOS 在下载目录定义后续校验使用的函数。
+
+```bash
+die() { echo "$1" >&2; exit 1; }
+check_sums() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c "$1"
+  else
+    shasum -a 256 -c "$1"
+  fi
+}
+```
+
 ## 2. 校验发送方清单
 
 ### Linux / macOS
 
 ```bash
 KIT_DIR="$PWD"
-die() { echo "$1" >&2; exit 1; }
-check_sums() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -c KIT-SHA256SUMS
-  else
-    shasum -a 256 -c KIT-SHA256SUMS
-  fi
-}
-cd "$KIT_DIR" && check_sums
+cd "$KIT_DIR" && check_sums KIT-SHA256SUMS
 ```
 
 `KIT-SHA256SUMS` 只列本次发送的 MCP/Skill 两个 zip；任一缺失或哈希不符即停止。
@@ -111,9 +116,14 @@ unzip -q "$SKILL_ZIP" -d "$INSTALL_PARENT"
 chmod 755 "$INSTALL_DIR/bin/coglink-client"
 chmod 600 "$INSTALL_DIR/config/client.yaml"
 
-(cd "$INSTALL_DIR" && check_sums) || die "MCP 包内 SHA256SUMS 失败"
-(cd "$SKILL_PKG" && check_sums) || die "Skill 包内 SHA256SUMS 失败"
+(cd "$INSTALL_DIR" && check_sums SHA256SUMS) || die "MCP 包内 SHA256SUMS 失败"
+(cd "$SKILL_PKG" && check_sums SHA256SUMS) || die "Skill 包内 SHA256SUMS 失败"
 ```
+
+macOS 在运行上面的解压命令前，把 `PLATFORM` 改为 `macos-arm64`，`VERSION` 改为发送方包的版本。
+解压命令会设置 `bin/coglink-client` 的执行位并校验清单。若已验证来源和校验和，且 Gatekeeper
+因隔离属性拦截下载文件，在登记前执行 `xattr -dr com.apple.quarantine "$INSTALL_DIR"`。
+登记与第 6 节的 MCP 条目使用 `"$INSTALL_DIR/config/client.yaml"`。
 
 ### Windows PowerShell
 
@@ -266,6 +276,11 @@ Windows PowerShell：
 - `status=snippet_only`：只在宿主配置不在自动探测列表时允许；把生成的片段手工合并到
   宿主当前 MCP 配置，记录实际路径后再继续。做不到就停止。
 - `status=failed`、宿主目标 `skipped`，或配置文件不可写：停止并报告，不新建或猜配置。
+
+macOS 上的 Claude Desktop 使用 `~/Library/Application Support/Claude/claude_desktop_config.json`。
+若收到 `snippet_only`，将 `share/coglink/mcp/coglink.mcp.json` 中的 `mcpServers.coglink`
+条目合并到该文件的 `mcpServers`，并保留生成的绝对路径。
+其他 MCP 宿主以其当前配置路径为准。
 
 然后重启或重载宿主，打开 CogLink MCP。宿主必须出现名为 `coglink` 的 server，并列出
 17 个工具。

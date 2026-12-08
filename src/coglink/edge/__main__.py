@@ -102,7 +102,7 @@ def _has_device(state_dir: Path) -> bool:
 
 def apply_portable_defaults(config: EdgeConfig) -> EdgeConfig:
     """为冻结产物选择状态和日志目录，仅检查身份文件是否存在。"""
-    if not getattr(sys, "frozen", False):
+    if sys.platform == "darwin" or not getattr(sys, "frozen", False):
         return config
     directory = program_dir()
     if directory is None:
@@ -700,7 +700,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         return status_command(config, as_json=args.as_json)
     configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
-    if args.command == "run" and sys.stdout is None:
+    if args.command == "run" and (sys.stdout is None or sys.platform == "darwin"):
         from coglink.edge.gui import has_display
 
         if not args.no_gui and has_display():

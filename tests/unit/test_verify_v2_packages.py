@@ -14,8 +14,10 @@ from types import ModuleType
 import pytest
 import yaml
 
+import coglink
+
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "1.4.2.4"
+VERSION = coglink.__version__
 CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 OTHER_CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 
@@ -74,6 +76,18 @@ SPECS = {
         "artifact": "CogLink-Edge-<version>-windows-x86_64.zip",
         "center_bound": True,
     },
+    "client-mcp-macos": {
+        "component": "client-mcp",
+        "platform": "macos-arm64",
+        "artifact": "CogLink-Client-MCP-<version>-macos-arm64.zip",
+        "center_bound": True,
+    },
+    "edge-macos": {
+        "component": "edge",
+        "platform": "macos-arm64",
+        "artifact": "CogLink-Edge-<version>-macos-arm64.zip",
+        "center_bound": True,
+    },
 }
 
 SECRETS = {
@@ -121,9 +135,13 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
             "certs/coglink-center-ca.crt": (b"fake-ca\n", 0o644),
         }
     if component == "client-mcp":
-        binary = "bin/coglink-client" if platform == "linux-x86_64" else "bin/coglink-client.exe"
+        binary, magic = {
+            "linux-x86_64": ("bin/coglink-client", b"\x7fELF"),
+            "windows-x86_64": ("bin/coglink-client.exe", b"MZ"),
+            "macos-arm64": ("bin/coglink-client", b"\xcf\xfa\xed\xfe"),
+        }[platform]
         return {
-            binary: (b"\x7fELF" if platform == "linux-x86_64" else b"MZ", 0o755),
+            binary: (magic, 0o755),
             "config/client.yaml": (b"version: 1\n", 0o600),
             "certs/coglink-center-ca.crt": (b"fake-ca\n", 0o644),
         }
@@ -141,6 +159,12 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
     if component == "edge":
         if platform in {"linux-x86_64", "linux-arm64"}:
             return {"coglink-edge": (b"\x7fELF", 0o755)}
+        if platform == "macos-arm64":
+            return {
+                "coglink-edge": (b"\xcf\xfa\xed\xfe", 0o755),
+                "CogLink Edge.app/Contents/Info.plist": (b"<plist/>", 0o644),
+                "CogLink Edge.app/Contents/MacOS/launch": (b"#!/bin/sh\n", 0o755),
+            }
         return {
             "coglink-edge.exe": (b"MZwindowed", 0o755),
             "coglink-edge-console.exe": (b"MZconsole", 0o755),

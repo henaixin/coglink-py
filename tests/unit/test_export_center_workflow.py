@@ -72,7 +72,7 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
     assert inputs["platforms"]["required"] is True
     assert inputs["platforms"]["type"] == "choice"
     assert inputs["platforms"]["default"] == "all"
-    assert inputs["platforms"]["options"] == ["all", "linux", "windows"]
+    assert inputs["platforms"]["options"] == ["all", "linux", "windows", "macos"]
     assert inputs["environment"] == {
         "description": "GitHub Environment that holds CENTER_INFO_B64",
         "required": True,
@@ -89,22 +89,22 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
 def test_build_jobs_use_environment_and_expected_runners() -> None:
     workflow = _load_workflow()
     assert set(workflow["jobs"]) == {
-        "linux-export", "linux-arm-export", "windows-export", "publish",
+        "linux-export", "linux-arm-export", "windows-export", "macos-export", "publish",
     }
 
     linux = _job(workflow, "linux-export")
     assert linux["runs-on"] == "ubuntu-latest"
-    assert linux["if"] == "${{ inputs.platforms != 'windows' }}"
+    assert linux["if"] == "${{ inputs.platforms == 'all' || inputs.platforms == 'linux' }}"
     assert linux["environment"] == "${{ inputs.environment }}"
 
     arm = _job(workflow, "linux-arm-export")
     assert arm["runs-on"] == "ubuntu-24.04-arm"
-    assert arm["if"] == "${{ inputs.platforms != 'windows' }}"
+    assert arm["if"] == "${{ inputs.platforms == 'all' || inputs.platforms == 'linux' }}"
     assert arm["environment"] == "${{ inputs.environment }}"
 
     windows = _job(workflow, "windows-export")
     assert windows["runs-on"] == "windows-2022"
-    assert windows["if"] == "${{ inputs.platforms != 'linux' }}"
+    assert windows["if"] == "${{ inputs.platforms == 'all' || inputs.platforms == 'windows' }}"
     assert windows["environment"] == "${{ inputs.environment }}"
     assert windows["defaults"] == {"run": {"shell": "bash"}}
 
@@ -112,7 +112,7 @@ def test_build_jobs_use_environment_and_expected_runners() -> None:
 def test_secret_is_read_from_environment_and_never_echoed() -> None:
     workflow = _load_workflow()
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert text.count("${{ secrets.CENTER_INFO_B64 }}") == 3
+    assert text.count("${{ secrets.CENTER_INFO_B64 }}") == 4
     assert "CENTER_INFO_B64 missing" in text
     assert "CENTER_INFO_B64" in text
     assert "0o600" in text
@@ -124,7 +124,7 @@ def test_secret_is_read_from_environment_and_never_echoed() -> None:
     assert "printf '%s' \"$center_info_b64\"" not in lowered
     assert "echo ${center_info_b64}" not in lowered
 
-    for name in ("linux-export", "linux-arm-export", "windows-export"):
+    for name in ("linux-export", "linux-arm-export", "windows-export", "macos-export"):
         job = _job(workflow, name)
         decode_steps = [
             step for step in _steps(job) if "decode center info" in str(step.get("name", ""))
@@ -214,16 +214,47 @@ def test_linux_arm64_builds_and_verifies_only_edge() -> None:
     assert upload["with"]["name"] == "center-bundles-linux-arm64"
 
 
+def test_macos_builds_and_verifies_native_packages() -> None:
+    job = _job(_load_workflow(), "macos-export")
+    assert job["runs-on"] == "macos-14"
+    assert job["timeout-minutes"] == 90
+    assert job["if"] == "${{ inputs.platforms == 'all' || inputs.platforms == 'macos' }}"
+    assert job["environment"] == "${{ inputs.environment }}"
+    text = _run_text(job)
+    for required in (
+        "MACOSX_DEPLOYMENT_TARGET=13.0", "--only client", "--only edge",
+        '--edge-config-out "$EXPORT_DIR/edge.yaml"', "--platform macos-arm64",
+        'keep = ("client-mcp-macos", "edge-macos")', "tools/verify_v2_packages.py",
+        'for name in "$client" "$edge"', 'test "$(lipo -archs "$name")" = arm64',
+        'codesign -dv --verbose=4 "$name"', 'codesign --verify --strict "$name"',
+        'plutil -lint "$app/Contents/Info.plist"',
+        'plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist"',
+        'test -x "$app/Contents/MacOS/launch"', 'sh -n "$app/Contents/MacOS/launch"',
+        'test -x "$app/Contents/MacOS/../../../coglink-edge"',
+    ):
+        assert required in text
+    notary = next(step for step in _steps(job) if "notarytool submit" in step.get("run", ""))
+    assert all('"$app"' not in line and "--deep" not in line
+               for line in text.splitlines() if "/codesign" not in line and "codesign " in line)
+    assert 'for name in "$client" "$package/coglink-edge"' in notary["run"]
+    assert 'ditto "$package" "$work/payload/edge"' in notary["run"]
+    assert 'cp "$client" "$work/payload/coglink-client"' in notary["run"]
+    assert "env.MACOS_SIGNING_IDENTITY != ''" in notary["if"]
+    assert _step_using(job, "actions/upload-artifact")["with"]["name"] == "center-bundles-macos"
+
+
 def test_publish_requires_selected_success_and_creates_private_release() -> None:
     workflow = _load_workflow()
     publish = _job(workflow, "publish")
-    assert publish["needs"] == ["linux-export", "windows-export", "linux-arm-export"]
+    assert publish["needs"] == [
+        "linux-export", "windows-export", "linux-arm-export", "macos-export",
+    ]
     assert publish["permissions"] == {"contents": "write"}
 
     condition = str(publish["if"])
     assert "always()" in condition
     assert "needs.linux-arm-export" not in condition
-    for job in ("linux-export", "windows-export"):
+    for job in ("linux-export", "windows-export", "macos-export"):
         assert f"needs.{job}.result == 'success'" in condition
         assert f"needs.{job}.result == 'skipped'" in condition
 
@@ -258,7 +289,10 @@ def test_publish_requires_selected_success_and_creates_private_release() -> None
 
 @pytest.mark.parametrize(
     ("platforms", "with_arm"),
-    [("all", True), ("all", False), ("linux", True), ("linux", False), ("windows", False)],
+    [
+        ("all", True), ("all", False), ("linux", True), ("linux", False),
+        ("windows", False), ("macos", False),
+    ],
 )
 def test_publish_collects_and_hashes_optional_arm_archive(
     tmp_path: Path, platforms: str, with_arm: bool
@@ -268,14 +302,18 @@ def test_publish_collects_and_hashes_optional_arm_archive(
     downloads = tmp_path / "downloads"
     downloads.mkdir()
     names = []
-    if platforms != "windows":
+    if platforms in {"all", "linux"}:
         names.extend([
             "CogLink-Client-MCP-1.0-linux-x86_64.zip", "CogLink-Client-Skill-1.0.zip",
             "CogLink-Admin-1.0.zip", "CogLink-Edge-1.0-linux-x86_64.zip",
         ])
-    if platforms != "linux":
+    if platforms in {"all", "windows"}:
         names.extend([
             "CogLink-Client-MCP-1.0-windows-x86_64.zip", "CogLink-Edge-1.0-windows-x86_64.zip",
+        ])
+    if platforms in {"all", "macos"}:
+        names.extend([
+            "CogLink-Client-MCP-1.0-macos-arm64.zip", "CogLink-Edge-1.0-macos-arm64.zip",
         ])
     if with_arm:
         names.append("CogLink-Edge-1.0-linux-arm64.zip")
@@ -291,18 +329,18 @@ def test_publish_collects_and_hashes_optional_arm_archive(
         ["bash", "-c", scripts["Collect and validate release archives"]],
         env=env, cwd=tmp_path, check=True, capture_output=True, text=True,
     )
-    assert ("::warning" in collect.stdout) == (platforms != "windows" and not with_arm)
+    assert ("::warning" in collect.stdout) == (platforms in {"all", "linux"} and not with_arm)
     subprocess.run(
         ["bash", "-c", scripts["Write aggregate report and checksums"]],
         env=env, cwd=tmp_path, check=True, capture_output=True, text=True,
     )
     sums = (tmp_path / "release" / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
-    assert [line.split()[1] for line in sums] == [*names, "BUILD-REPORT.md"]
+    assert [line.split()[1] for line in sums] == [*sorted(names), "BUILD-REPORT.md"]
 
 
 def test_public_repository_is_rejected_before_export() -> None:
     workflow = _load_workflow()
-    for name in ("linux-export", "linux-arm-export", "windows-export"):
+    for name in ("linux-export", "linux-arm-export", "windows-export", "macos-export"):
         runs = _run_text(_job(workflow, name))
         assert "private repository required" in runs.lower()
         assert "::error" in runs

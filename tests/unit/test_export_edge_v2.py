@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import plistlib
 import stat
 import sys
 import zipfile
@@ -49,7 +50,20 @@ adS+YV5AjwoQMwwaOWF2fievIhFADC7bhRFRJr/BU2jQxQr5dR17AYrHMEvk8x2k
 -----END CERTIFICATE-----
 """
 
+APP_PLIST = "CogLink Edge.app/Contents/Info.plist"
+APP_LAUNCHER = "CogLink Edge.app/Contents/MacOS/launch"
+MACOS_ROOT = "~/Library/Application Support/CogLink/edge"
 PLATFORM = {
+    "macos-arm64": {
+        "binary": "coglink-edge",
+        "state_dir": f"{MACOS_ROOT}/state",
+        "releases_dir": f"{MACOS_ROOT}/releases",
+        "current_link": f"{MACOS_ROOT}/current",
+        "previous_link": f"{MACOS_ROOT}/previous",
+        "logs_dir": f"{MACOS_ROOT}/logs",
+        "serial_allow": ["/dev/cu.*"],
+        "magic": b"\xcf\xfa\xed\xfe" + b"fixture",
+    },
     "linux-x86_64": {
         "binary": "coglink-edge",
         "state_dir": "/var/lib/coglink-edge",
@@ -176,6 +190,8 @@ def _zip_read(archive: Path, name: str) -> bytes:
 
 def _expected_zip_entries(stem: str, platform: str) -> set[str]:
     names = _expected_binaries(platform) | {"manifest.json", "SHA256SUMS"}
+    if platform == "macos-arm64":
+        names.update((APP_PLIST, APP_LAUNCHER))
     return {f"{stem}/{name}" for name in names}
 
 
@@ -230,6 +246,19 @@ def test_zip_name_and_exact_tree(
     for name in _expected_binaries(platform):
         assert _zip_read(archive, f"{prefix}{name}") == binary.with_name(name).read_bytes()
         assert modes[f"{prefix}{name}"] == 0o755
+    if platform == "macos-arm64":
+        assert modes[f"{prefix}{APP_PLIST}"] == 0o644
+        assert modes[f"{prefix}{APP_LAUNCHER}"] == 0o755
+        plist = plistlib.loads(_zip_read(archive, f"{prefix}{APP_PLIST}"))
+        assert plist["CFBundleExecutable"] == "launch"
+        assert plist["CFBundleIdentifier"] == "com.coglink.edge"
+        assert plist["LSMinimumSystemVersion"] == "13.0"
+        assert plist["CFBundleVersion"] == VERSION
+        launcher = _zip_read(archive, f"{prefix}{APP_LAUNCHER}").decode("ascii")
+        assert launcher.splitlines() == [
+            "#!/bin/sh", 'here=$(cd "$(dirname "$0")" && pwd)',
+            'exec "$here/../../../coglink-edge" "$@"',
+        ]
     assert modes[f"{prefix}manifest.json"] == 0o644
     assert modes[f"{prefix}SHA256SUMS"] == 0o644
     component = verifier.ComponentSpec("edge", "edge", platform, archive.name, True)
@@ -237,7 +266,7 @@ def test_zip_name_and_exact_tree(
     assert verifier.verify_package(component, release, archive.parent, CENTER_ID) == CENTER_ID
 
 
-@pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
+@pytest.mark.parametrize("platform", PLATFORM)
 def test_manifest_fields_and_checksums(
     exporter: ModuleType,
     center_info: Path,
@@ -262,14 +291,16 @@ def test_manifest_fields_and_checksums(
     assert manifest["reproducible"] is False
     assert manifest["secrets"] == {"embedded": True, "rotation": "rebuild"}
 
-    binaries = _expected_binaries(platform)
+    payload = dict.fromkeys(_expected_binaries(platform), "0755")
+    if platform == "macos-arm64":
+        payload.update({APP_PLIST: "0644", APP_LAUNCHER: "0755"})
     listed = {entry["path"]: entry for entry in manifest["files"]}
-    assert set(listed) == binaries
-    for name in binaries:
+    assert set(listed) == set(payload)
+    for name, mode in payload.items():
         data = _zip_read(archive, f"{prefix}{name}")
         assert listed[name]["size"] == len(data)
         assert listed[name]["sha256"] == hashlib.sha256(data).hexdigest()
-        assert listed[name]["mode"] == "0755"
+        assert listed[name]["mode"] == mode
 
     lines = _zip_read(archive, f"{prefix}SHA256SUMS").decode("utf-8").splitlines()
     assert lines
@@ -280,7 +311,7 @@ def test_manifest_fields_and_checksums(
         assert not Path(relative).is_absolute()
         assert hashlib.sha256(_zip_read(archive, f"{prefix}{relative}")).hexdigest() == digest
         checksums[relative] = digest
-    assert set(checksums) == binaries | {"manifest.json"}
+    assert set(checksums) == set(payload) | {"manifest.json"}
 
 
 @pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
@@ -409,7 +440,10 @@ def test_config_out_is_not_written_on_invalid_binary(
 
 @pytest.mark.parametrize(
     ("platform", "magic"),
-    [("linux-x86_64", b"MZ"), ("linux-arm64", b"MZ"), ("windows-x86_64", b"\x7fELF")],
+    [
+        ("linux-x86_64", b"MZ"), ("linux-arm64", b"MZ"),
+        ("windows-x86_64", b"\x7fELF"), ("macos-arm64", b"\x7fELF"),
+    ],
 )
 def test_wrong_binary_magic_fails(
     exporter: ModuleType,
