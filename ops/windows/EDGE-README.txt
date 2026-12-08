@@ -39,6 +39,16 @@ TROUBLESHOOTING
   端口/证书错误
       edge.yaml has tls_verify: false for the self-signed center certificate.
 
+BUNDLED SSH
+  The package ships OpenSSH under bin\ssh\ (ssh.exe, libcrypto.dll,
+  coglink-askpass.exe, LICENSE.txt, NOTICE.txt). ssh_exec uses it, so this
+  machine does not need the Windows OpenSSH optional feature.
+  Check:    bin\coglink-edge-console.exe doctor --json   (see ssh_client)
+  Repair:   bin\coglink-edge-console.exe doctor --fix-ssh
+  Offline:  ssh_exec returns E_TASK_FAILED with reason=missing and points to
+            the repair command; edge never downloads while handling a task.
+  Override: set COGLINK_SSH_BIN to use a specific ssh.exe instead.
+
 KNOWN LIMITATIONS (1.0)
   - The connect password is NOT verified yet; the device code alone is enough.
   - ljb_exec / ljb_ssh_exec / ljb_http_request are NOT implemented:

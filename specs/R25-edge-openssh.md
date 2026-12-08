@@ -125,9 +125,9 @@ Windows 先查可执行文件所在目录，同目录布局是唯一稳妥形态
 - `--openssh=required|skip`：release 构建默认 `required`；`skip` 仅供 dev 构建，
   且必须在 `dist/` 旁留 `openssh-skipped.txt` 标记，避免"以为带了其实没带"。
 
-> **调用者**：本脚本与 `tools/build_askpass.py` 由 **CI 的 Linux 构建步骤**执行，产物写进
-> edge 编译包（`make_build_kit.py --kind edge` 新增 `openssh/win64/` 与 `askpass/win64/` 两段）。
-> `make_bundle.py` 在 Windows 构建机上**只做复制 + 断言，不联网**——否则"构建可离线"这条纪律被破。
+> **调用者**：CI 的 `build-askpass` job 在 Ubuntu 上用 MinGW 产出 askpass artifact；
+> `windows-export` job 取回该 artifact，运行 `tools/fetch_openssh.py`，再把两者交给
+> `export_edge_v2 --ssh-dir`。编译包不携带 ssh payload，`make_build_kit.py` 不参与这条交付链。
 
 `tools/make_bundle.py`：Windows edge 打包时把上面 5 个文件复制进 `pkg/bin/ssh/`，
 `_required()` 增加 `bin/ssh/ssh.exe`、`bin/ssh/libcrypto.dll`、`bin/ssh/coglink-askpass.exe`、
@@ -386,14 +386,13 @@ Windows 上 ssh 起不来、这条路径从未真正跑到。
 
 | 文件 | 改什么 | 层 |
 |---|---|---|
-| `tools/fetch_openssh.py` | 新增：多源 + 双校验 + 缓存 + `required/skip` + 镜像前缀 | A |
 | `tools/askpass/askpass.c` | 新增：~30 行 ASCII，读 env 写 stdout | A |
 | `tools/build_askpass.py` | 新增：MinGW 交叉编译（`x86_64-w64-mingw32-gcc`）+ 自检（导入表/子系统/sha256）；**本机无 MinGW 时给出可读错误而不是崩** | A |
-| `tools/make_build_kit.py` | edge 编译包新增 `openssh/win64/` 与 `askpass/win64/` 两段 + SHA256SUMS | A |
+| [`.github/workflows/export-center-bundles.yml`](../.github/workflows/export-center-bundles.yml) | `build-askpass`（Ubuntu + MinGW）产出 artifact；`windows-export` 取 artifact、取回 OpenSSH 并调用 `export_edge_v2 --ssh-dir` | A |
+| [`tools/fetch_openssh.py`](../tools/fetch_openssh.py) | 由 `windows-export` 在导出前调用，取回并校验固定版本的 OpenSSH，再以 `--check` 复核，供 `--ssh-dir` 装配 | A |
 | [`tools/make_bundle.py`](../tools/make_bundle.py) | 从 `build/openssh/win64/` 复制到 `bin/ssh/`、`_required()` 五条断言、缺文件即失败（不联网） | A |
 | [`tools/export_edge_v2.py`](../tools/export_edge_v2.py) | **v2 交付链**：Windows 包写 `ssh/`（5 个文件），`_assert_exact_tree` 与 `_package_mode` 同步；`--ssh-dir` 缺省不启用 | A |
 | [`tools/verify_v2_packages.py`](../tools/verify_v2_packages.py) | Windows 精确文件集加 `ssh/` 5 项；`ssh.exe`/`coglink-askpass.exe` 0755、`libcrypto.dll` 0644 | A |
-| [`.github/workflows/export-center-bundles.yml`](../.github/workflows/export-center-bundles.yml) | ubuntu job 装 `gcc-mingw-w64-x86-64` 构建 askpass.exe 作 artifact；windows job 取 artifact + `fetch_openssh.py`，再 `export_edge_v2 --ssh-dir` | A |
 | [`src/coglink/edge/ssh_exec.py`](../src/coglink/edge/ssh_exec.py) | 解析注入、`Engine` 接口、askpass 换 exe、legacy 重试、失败 hint/details | A/B/C |
 | `src/coglink/edge/ssh_resolve.py` | 新增：候选解析 + 带缓存的 `-V` 探测 + 能力位（纯函数 + 可注入） | A |
 | `src/coglink/edge/ssh_fetch.py` | 新增：运行期下载器（纯函数 + 可注入 opener，便于单测） | B |
