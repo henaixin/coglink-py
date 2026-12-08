@@ -421,6 +421,9 @@ Windows 上 ssh 起不来、这条路径从未真正跑到。
 
 ## 十一、验收判据
 
+> 可逐项勾选的执行版见 [`docs/delivery/Windows-验收清单.md`](../docs/delivery/Windows-验收清单.md)
+> （含已完成的 Linux 预检证据、CI 前置条件与结论模板）。
+
 ### 11.1 静态门禁（可自动化，必须全绿）
 
 - `ruff check .`、`mypy src` 通过；单测基线 **1529** + 新增用例全过（实测基线 1529）。
