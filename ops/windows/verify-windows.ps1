@@ -6,7 +6,7 @@
 # Optional:
 #   -CenterUrl https://host:port   -DeviceCode XXXX-XXXX-XXXX
 #   -SshHost 1.2.3.4               -HttpUrl http://1.2.3.4:8123/
-#   -KeepTemp
+#   -KeepTemp                    -SshEdgeZip C:\delivery\CogLink-Edge.zip
 #
 # Output:
 #   [NN] Name  OK/FAIL/SKIP  evidence
@@ -25,7 +25,8 @@ param(
     [string]$SshPassword = "corerain",
     [string]$HttpUrl = "http://172.19.11.152:8123/",
     [string]$Version = "1.0.0",
-    [switch]$KeepTemp
+    [switch]$KeepTemp,
+    [string]$SshEdgeZip = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -1387,6 +1388,42 @@ try {
     }
 
     # ================================================================= E. business
+
+    Invoke-Check 34 "E" "bundled OpenSSH and askpass smoke" {
+        $zip = if ($SshEdgeZip) { (Resolve-Path -LiteralPath $SshEdgeZip).Path } else { $script:EdgeZip }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $extract = Join-Path $script:TempRoot "pkg-edge-ssh"
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $extract)
+        $roots = @(Get-ChildItem -LiteralPath $extract -Directory)
+        if ($roots.Count -ne 1) { throw "edge archive must contain one package directory" }
+        $root = $roots[0].FullName
+        $sshDir = Join-Path $root "ssh"
+        if (-not (Test-Path -LiteralPath $sshDir -PathType Container)) {
+            $sshDir = Join-Path $root "bin\ssh"
+        }
+        $ssh = Join-Path $sshDir "ssh.exe"
+        $helper = Join-Path $sshDir "coglink-askpass.exe"
+        foreach ($file in @($ssh, $helper)) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "missing bundled file: $file" }
+        }
+        $versionProbe = Invoke-Capture -FileName $ssh -Arguments @("-V") -TimeoutMs 5000
+        if ($versionProbe.TimedOut -or $versionProbe.ExitCode -ne 0 -or $versionProbe.StdErr -notmatch 'OpenSSH_for_Windows_10\.4p1') {
+            return New-CheckOutcome "FAIL" "bundled ssh.exe -V failed" @{ exit = $versionProbe.ExitCode } $versionProbe.StdErr
+        }
+
+        $synthetic = 'r25&|<>^%"' + [char]0x4E2D + ' '
+        $probe = Invoke-Capture -FileName $helper -TimeoutMs 5000 `
+            -Environment @{ COGLINK_SSH_PASSWORD = $synthetic }
+        $oversize = Invoke-Capture -FileName $helper -TimeoutMs 5000 `
+            -Environment @{ COGLINK_SSH_PASSWORD = ('x' * 1025) }
+        if ($probe.TimedOut -or $probe.ExitCode -ne 0 -or $probe.StdOut -cne ($synthetic + "`r`n") -or $probe.StdErr) {
+            return New-CheckOutcome "FAIL" "askpass UTF-8/CRLF check failed" @{ exit = $probe.ExitCode } $null
+        }
+        if ($oversize.TimedOut -or $oversize.ExitCode -ne 2 -or $oversize.StdOut -or $oversize.StdErr -notmatch '^coglink-askpass:') {
+            return New-CheckOutcome "FAIL" "askpass oversize check failed" @{ exit = $oversize.ExitCode } $null
+        }
+        return New-CheckOutcome "OK" (One-Line $versionProbe.StdErr) @{ askpass = "UTF-8/CRLF and oversize OK" } $null
+    }
 
     Invoke-Check 26 "E" "ssh_exec hostname && uname -a" {
         Assert-Conn

@@ -101,9 +101,8 @@ ljb_connect(device_id="dev-01JXXXX", password="483920", purpose="排查 CRIP 报
 
 **`ssh_exec` 的前提**（写不清会误导决策）：
 
-- 本版本由**被控端调用系统 `ssh` 子进程**发起，所以**被控端必须装了 ssh 客户端**。
-  Windows 被控端常没有 → 得到 `E_TASK_FAILED`（message 类似 `ssh 无法启动`）。
-  这时不要假装能连：现场装 OpenSSH 客户端，或改用 `exec` / `http_request` 走别的路径。
+- 官方 Windows edge 包已内置 OpenSSH 和 askpass。失败先看被控端 `doctor` 的 `ssh_client`，
+  再按 [`reason` / `failure_kind` 判定表](../SKILL.md#windows-ssh-排障)处理。
 - 主机密钥默认 `StrictHostKeyChecking=accept-new`：新主机可连并记入 known_hosts，
   **密钥变化一律拒绝**（不存在"不校验就连"的开关）；`known_hosts` 可指定文件。
 - 鉴权二选一：`auth.password` 或 `auth.private_key_path`，顶层 `password` 等价且不可与

@@ -51,11 +51,48 @@ description: /remote 远程运维入口：发现设备、建立会话、选择�
 1. `E_TASK_UNKNOWN` 表示任务已下发但结果未知：**禁止自动重试**，先 `ljb_session` 看状态并人工确认现场。
 2. `E_TASK_NOT_STARTED` 才能确定没执行；`E_BUSY` 表示未执行，二者重试也要有上限。
 3. 用 `exec` 去 ssh/curl 第三台主机属于绕路；目标不是被控端本机时优先 `ssh_exec`。
-4. 被控端没有 ssh 客户端时 `ssh_exec` 会 `E_TASK_FAILED`；不要假装能连，改路径或装客户端。
+4. 官方 Windows edge 包已内置 SSH。失败先看被控端 `doctor` 的 `ssh_client`，再按下表处理。
 5. `tcp_probe` 只答三次握手；“端口通”不代表 SSH 能登录或 HTTP 健康。
 6. `http_request` 的 4xx/5xx 也是成功执行；要看 `status`，不能只看工具是否报错。
 7. 输出固定按 UTF-8 解码且各截断 64 KiB；乱码或截断不能当结论。
 8. 删除、重启、改配置、清日志等破坏性操作必须先说清影响与回滚并取得用户确认。
+
+## Windows SSH 排障
+
+用 `exec` 在被控端运行 edge 的绝对路径。v2 用 `& '<解压目录>\coglink-edge-console.exe' doctor --json`，
+v1 开发包的可执行文件位于 `<解压目录>\bin\`。优先使用 `ssh_client.fix_command`，并核对它指向实际安装目录。
+
+| `details.reason` / `details.failure_kind` | 下一步 |
+|---|---|
+| `reason=missing` / `reason=unusable` | `& '<解压目录>\coglink-edge-console.exe' doctor --fix-ssh`；修复成功后再试一次 `ssh_exec`。v1 用 `bin\coglink-edge.exe`。 |
+| `reason=download_failed` | `Get-WindowsCapability -Online -Name OpenSSH.Client*`。经授权且有管理员权限时用 `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0`；旧 edge 无 `--fix-ssh` 时可按下文预置缓存。 |
+| `reason=hash_mismatch` | **停止并报告**。保留诊断信息，不重试、不换源绕过。 |
+| `reason=not_executable` | 报告现场安全团队。获准后在启动 edge 的环境中设置 `$env:COGLINK_SSH_BIN = '<已放行 ssh.exe 的绝对路径>'`，再重启 edge。 |
+| `failure_kind=handshake_failed` | 检查 `$env:COGLINK_SSH_LEGACY` 是否为 `off`；需要切换时设置 `$env:COGLINK_SSH_BIN = 'C:\Windows\System32\OpenSSH\ssh.exe'` 指向已安装的系统 OpenSSH（如 7.7），再重启 edge。 |
+
+旧 edge 缺少 `--fix-ssh` 且支持 R25 缓存布局时，从下列固定地址预置。先核对 `state_dir`，缓存落在
+其父目录下的 `ssh\10.4.0.0p1-Preview-win64\`。只复制 `ssh.exe` 与 `libcrypto.dll`，密码认证还需要已有的
+CogLink askpass。校验不符立即停止并报告，禁止另选下载源、版本或改写 PATH。
+
+```powershell
+$url = 'https://gh-proxy.com/https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip'
+$work = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $work | Out-Null
+try {
+    $zip = Join-Path $work 'OpenSSH-Win64.zip'
+    Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -ErrorAction Stop
+    if ((Get-Item $zip).Length -ne 6021393 -or
+        (Get-FileHash $zip -Algorithm SHA256).Hash -ine 'b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957') {
+        throw 'OpenSSH archive verification failed; stop and report.'
+    }
+    Expand-Archive -Path $zip -DestinationPath $work -ErrorAction Stop
+    $cache = 'C:\path\to\state-parent\ssh\10.4.0.0p1-Preview-win64'
+    New-Item -ItemType Directory -Force -Path $cache -ErrorAction Stop | Out-Null
+    Copy-Item (Join-Path $work 'OpenSSH-Win64\ssh.exe'), (Join-Path $work 'OpenSSH-Win64\libcrypto.dll') $cache -ErrorAction Stop
+} finally {
+    Remove-Item -LiteralPath $work -Recurse -Force
+}
+```
 
 ## 详细参考
 
@@ -68,7 +105,7 @@ description: /remote 远程运维入口：发现设备、建立会话、选择�
 ## 安全与边界
 
 - **不查知识库、不做同步、不发布**：分别属于 `/ask` 与 `/sync-data`。
-- **不能把 `exec` 当万能跳板**：它只在本机执行；没有 ssh 客户端的被控端也用不了 `ssh_exec`。
+- `exec` 只在被控端本机执行。到第三台主机执行命令用 `ssh_exec`。
 - **不能交互、不能指定编码、不能假设命令语法**：没有 stdin；固定 UTF-8 解码；被控端不返回
   `os`/`arch`/`shell`。
 - 密码不写入台账与知识库；不复制无关数据；只操作用户授权的设备；不尝试提权、绕过限制或隐藏行为。

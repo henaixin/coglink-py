@@ -62,11 +62,15 @@ _BINARY_PATHS: Final = {
     ("client-mcp", "macos-arm64"): "bin/coglink-client",
 }
 
+_EDGE_SSH_DATA: Final = {"ssh/libcrypto.dll", "ssh/LICENSE.txt", "ssh/NOTICE.txt"}
 _EDGE_APP_PLIST: Final = "CogLink Edge.app/Contents/Info.plist"
 _EDGE_BINARIES: Final = {
     "linux-x86_64": {"coglink-edge"},
     "linux-arm64": {"coglink-edge"},
-    "windows-x86_64": {"coglink-edge.exe", "coglink-edge-console.exe"},
+    "windows-x86_64": {
+        "coglink-edge.exe", "coglink-edge-console.exe", "ssh/ssh.exe", "ssh/coglink-askpass.exe",
+        *_EDGE_SSH_DATA,
+    },
     "macos-arm64": {"coglink-edge", _EDGE_APP_PLIST, "CogLink Edge.app/Contents/MacOS/launch"},
 }
 
@@ -302,7 +306,7 @@ def _expected_mode(component: str, platform: str, relative: str) -> int:
             return 0o755
         return 0o644
     if component == "edge":
-        if relative == _EDGE_APP_PLIST:
+        if relative == _EDGE_APP_PLIST or relative in _EDGE_SSH_DATA:
             return 0o644
         if relative in _EDGE_BINARIES[platform]:
             return 0o755

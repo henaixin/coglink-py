@@ -124,12 +124,12 @@ if ($runningCount -gt 0) {
 }
 
 # ---- 3. install the config (never clobber an existing one by default)
-# 凭据由 center 部署脚本写进包内 client.yaml；安装器只负责拷过来，不生成、不改写。
+# The center deployment script writes credentials to client.yaml. The installer copies it as supplied.
 if (-not (Test-Path $configDir)) { New-Item -ItemType Directory -Force -Path $configDir | Out-Null }
 if ((Test-Path $configPath) -and (-not $ForceConfig)) {
     $configNote = "kept existing"
-    # 静默保留是本机「换了包还是连旧地址」的第一原因：包内那份已经换了 token / id，
-    # 运行期读的却是这里这份旧的。哈希不同就明说，别让人猜。
+    # An existing config can keep the old endpoint or identity after an upgrade. Compare hashes
+    # so the user can tell when the package config differs from the active config.
     $installedHash = (Get-FileHash -Algorithm SHA256 -Path $configPath).Hash
     $packageHash = (Get-FileHash -Algorithm SHA256 -Path $configSrc).Hash
     if ($installedHash -ne $packageHash) {

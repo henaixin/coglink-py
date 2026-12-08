@@ -123,9 +123,21 @@ def _run(label: str, command: list[str], env: dict[str, str]) -> None:
         raise SystemExit(f"{label} 失败（exit {result.returncode}）")
 
 
+def _ssh_payload(kind: str, platform: str) -> dict[str, Path]:
+    if kind != "edge" or platform != "windows-x86_64" or (ROOT / "openssh-skipped.txt").is_file():
+        return {}
+    openssh = ROOT / "build" / "openssh" / "win64"
+    askpass = ROOT / "build" / "askpass" / "win64" / "coglink-askpass.exe"
+    if not (openssh.is_dir() and askpass.is_file()):
+        return {}
+    names = ("ssh.exe", "libcrypto.dll", "LICENSE.txt", "NOTICE.txt")
+    return {**{name: openssh / name for name in names}, askpass.name: askpass}
+
+
 def _build(kind: str, platform: str, *, skip_build: bool) -> Path:
     env = os.environ.copy()
     env["COGLINK_BUILD_PLATFORM"] = platform
+    env["COGLINK_BUNDLED_SSH_DIR"] = "bin/ssh" if _ssh_payload(kind, platform) else ""
     if platform == "macos-arm64":
         if not skip_build and (sys.platform != "darwin" or host.machine().lower() != "arm64"):
             raise SystemExit("macos-arm64 必须在 Apple Silicon macOS 上原生构建")
@@ -248,6 +260,20 @@ def _populate(kind: str, platform: str, version: str, binary: Path) -> Path:
         (workspace / "README.txt").write_text("CogLink workspace\n", encoding="ascii")
     else:
         (pkg / "edge.yaml").write_text(_edge_yaml(), encoding="utf-8")
+        if platform == "windows-x86_64":
+            payload = _ssh_payload(kind, platform)
+            if payload:
+                ssh_dir = pkg / "bin" / "ssh"
+                ssh_dir.mkdir()
+                for name, source in payload.items():
+                    if not source.is_file():
+                        raise SystemExit(f"Windows edge SSH payload 缺少文件：{source}")
+                    shutil.copy2(source, ssh_dir / name)
+            else:
+                print(
+                    "[bundle] warning: v1 Windows edge 开发包未内置 OpenSSH/askpass",
+                    file=sys.stderr,
+                )
 
     return pkg
 
@@ -310,6 +336,7 @@ def _required(kind: str, platform: str) -> tuple[str, ...]:
         "edge.yaml",
         "start-edge.sh",
         *windows_script,
+        *(f"bin/ssh/{name}" for name in _ssh_payload(kind, platform)),
     )
 
 

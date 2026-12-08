@@ -168,6 +168,11 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
         return {
             "coglink-edge.exe": (b"MZwindowed", 0o755),
             "coglink-edge-console.exe": (b"MZconsole", 0o755),
+            "ssh/ssh.exe": (b"MZssh", 0o755),
+            "ssh/coglink-askpass.exe": (b"MZaskpass", 0o755),
+            "ssh/libcrypto.dll": (b"MZcrypto", 0o644),
+            "ssh/LICENSE.txt": (b"license", 0o644),
+            "ssh/NOTICE.txt": (b"notice", 0o644),
         }
     raise AssertionError(component)
 
@@ -707,3 +712,17 @@ def test_wrong_platform_binary_name_fails(
 
     assert code == 1
     assert "文件集不符" in output
+
+
+@pytest.mark.parametrize("missing", [
+    "ssh/ssh.exe", "ssh/coglink-askpass.exe", "ssh/libcrypto.dll", "ssh/LICENSE.txt",
+    "ssh/NOTICE.txt",
+])
+def test_windows_edge_requires_each_bundled_ssh_file(
+    verifier: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], missing: str,
+) -> None:
+    payload = _payload("edge-windows")
+    del payload[missing]
+    code, output, _, _ = _one_component(verifier, tmp_path, capsys, "edge-windows", payload=payload)
+    assert code == 1
+    assert "文件集不符" in output and missing in output

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 from dataclasses import replace
@@ -88,7 +89,8 @@ def _notices_source() -> Path:
     """把当前环境的依赖清单写成包内 `THIRD-PARTY-NOTICES.md`（同一份数据供 CLI）。"""
     rc.BUILD.mkdir(parents=True, exist_ok=True)
     path = rc.BUILD / "THIRD-PARTY-NOTICES.md"
-    path.write_text(render_notices(), encoding="utf-8")
+    ssh_dir = os.environ.get("COGLINK_BUNDLED_SSH_DIR")
+    path.write_text(render_notices(ssh_dir=ssh_dir), encoding="utf-8")
     return path
 
 

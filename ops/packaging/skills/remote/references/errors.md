@@ -30,7 +30,7 @@
 | `E_SESSION_EXPIRED` / `E_SESSION_PEER_GONE` | 会话失效 / 对端或控制端连接已断 | 重新 `ljb_connect`，别复用旧 `conn_id` |
 | `E_SESSION_FOREIGN` | `conn_id` 不属于当前客户端 | 用 `ljb_session` 看真实列表 |
 | `E_DEVICE_NOT_FOUND` / `E_DEVICE_OFFLINE` / `E_DEVICE_EVICTED` | 没登记 / 不在线 / 被停用 | 核对设备码；让对方查进程；被停用需管理员恢复 |
-| `E_TASK_FAILED` | 命令失败、超时被杀、ssh 起不来、HTTP 失败 | 看 `details` 的 `timed_out`/`reason`/`reachable`/`error_type` |
+| `E_TASK_FAILED` | 命令失败、超时被杀、ssh 起不来、HTTP 失败 | 官方 Windows edge 包已内置 SSH。SSH 失败先看 `doctor` 的 `ssh_client`，再按 [`details.reason` / `details.failure_kind` 判定表](../SKILL.md#windows-ssh-排障)处理。其他动作看 `timed_out` / `reachable` / `error_type` |
 | `E_BUSY` / `E_TTL_EXCEED` | 队列满未执行 / `deadline_ms` 超上限 | 退避重试一次 / 压到 30 分钟内 |
 | `E_PROTOCOL_VERSION` / `E_AUTH_UNAUTHORIZED` | 协议不一致 / 凭据无效 | 升级到同一交付版本；按安装说明重配凭据 |
 | `E_UNAVAILABLE` | 等应答超时 / 服务暂时不可用 | 稍后重试；不要当"设备坏了" |

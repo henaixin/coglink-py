@@ -89,7 +89,8 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
 def test_build_jobs_use_environment_and_expected_runners() -> None:
     workflow = _load_workflow()
     assert set(workflow["jobs"]) == {
-        "linux-export", "linux-arm-export", "windows-export", "macos-export", "publish",
+        "linux-export", "linux-arm-export", "build-askpass", "windows-export", "macos-export",
+        "publish",
     }
 
     linux = _job(workflow, "linux-export")
@@ -195,6 +196,26 @@ def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
     assert "*.zip" in upload["with"]["path"]
     assert "BUILD-REPORT.md" in upload["with"]["path"]
     assert "SHA256SUMS" in upload["with"]["path"]
+
+
+def test_windows_ssh_payload_is_required_in_ci() -> None:
+    workflow = _load_workflow()
+    askpass = _job(workflow, "build-askpass")
+    windows = _job(workflow, "windows-export")
+    assert askpass["runs-on"] == "ubuntu-latest"
+    assert askpass["if"] == windows["if"]
+    assert windows["needs"] == "build-askpass"
+    assert "apt-get install -y gcc-mingw-w64-x86-64" in _run_text(askpass)
+    assert "python tools/build_askpass.py" in _run_text(askpass)
+    upload = _step_using(askpass, "actions/upload-artifact")["with"]
+    download = _step_using(windows, "actions/download-artifact")["with"]
+    assert upload["name"] == download["name"] == "coglink-askpass-win64"
+    assert upload["path"] == f"{download['path']}/coglink-askpass.exe"
+    runs = _run_text(windows)
+    assert "python tools/fetch_openssh.py --check" in runs
+    assert "--ssh-dir build/openssh/win64" in runs
+    assert runs.index("cp build/askpass/win64/") < runs.index("--ssh-dir")
+    assert runs.index("--ssh-dir") < runs.index("archive.namelist()")
 
 
 def test_linux_arm64_builds_and_verifies_only_edge() -> None:

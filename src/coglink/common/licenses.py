@@ -186,7 +186,9 @@ def render_json(component: str, entries: list[LicenseEntry]) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
-def render_notices(entries: list[LicenseEntry] | None = None) -> str:
+def render_notices(
+    entries: list[LicenseEntry] | None = None, *, ssh_dir: str | None = None,
+) -> str:
     """生成 `THIRD-PARTY-NOTICES.md`；构建期与 `licenses` 共用同一份数据。"""
     rows = entries if entries is not None else collect_entries()
     lines = [
@@ -203,6 +205,16 @@ def render_notices(entries: list[LicenseEntry] | None = None) -> str:
         version = entry.version.replace("|", r"\|")
         license_id = entry.license.replace("|", r"\|")
         lines.append(f"| {name} | {version} | {license_id} |")
+    if ssh_dir:
+        lines.extend([
+            "",
+            "## 随包分发的非 Python 组件",
+            "",
+            "- OpenSSH `10.4.0.0p1-Preview`（BSD）。",
+            "- OpenSSL/libcrypto（Microsoft 的 Win32-OpenSSH 构建自带）。",
+            "",
+            f"版本与许可原文见包内 `{ssh_dir}/LICENSE.txt` 和 `{ssh_dir}/NOTICE.txt`。",
+        ])
     return "\n".join(lines) + "\n"
 
 

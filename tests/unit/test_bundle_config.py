@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -147,3 +148,38 @@ def test_doctor_reports_config_origin(
     assert entry._config_origin(None, bundled) == "$COGLINK_CONFIG"
     assert entry._config_origin(Path("x.yaml"), bundled) == "--config"
     assert sys.version_info >= (3, 12)
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_windows_v1_ssh_payload_archive_and_assertions(tmp_path, monkeypatch, capsys, skip):
+    _fake_root(tmp_path, monkeypatch, "edge", EDGE_YAML)
+    monkeypatch.setattr(mb, "DIST", tmp_path / "dist")
+    openssh = tmp_path / "build" / "openssh" / "win64"
+    openssh.mkdir(parents=True)
+    binary = tmp_path / "coglink-edge.exe"
+    binary.write_bytes(b"MZedge")
+    files = ("ssh.exe", "libcrypto.dll", "LICENSE.txt", "NOTICE.txt")
+    for name in files:
+        (openssh / name).write_bytes(name.encode())
+    helper = tmp_path / "build" / "askpass" / "win64" / "coglink-askpass.exe"
+    helper.parent.mkdir(parents=True)
+    helper.write_bytes(helper.name.encode())
+    if skip:
+        (tmp_path / "openssh-skipped.txt").write_text("dev skip", encoding="ascii")
+    platform = "windows-x86_64"
+    package = mb._populate("edge", platform, "1.0", binary)
+    archive = tmp_path / "edge.zip"
+    mb._write_zip(package, archive)
+    mb._verify(archive, package.name, "edge", platform)
+    paths = {f"bin/ssh/{name}" for name in (*files, helper.name)}
+    with zipfile.ZipFile(archive) as bundle:
+        included = {name.removeprefix(f"{package.name}/") for name in bundle.namelist()}
+        assert included & paths == (set() if skip else paths)
+    assert set(mb._required("edge", platform)) & paths == (set() if skip else paths)
+    if skip:
+        assert "warning" in capsys.readouterr().err
+    else:
+        (package / "bin/ssh/NOTICE.txt").unlink()
+        mb._write_zip(package, archive)
+        with pytest.raises(SystemExit, match="bin/ssh/NOTICE.txt"):
+            mb._verify(archive, package.name, "edge", platform)

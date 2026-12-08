@@ -9,6 +9,7 @@ The tool takes prebuilt onefile binaries. The returned package contains exactly:
     └── CogLink-Edge-<version>-<platform>/
         ├── coglink-edge[.exe]
         ├── coglink-edge-console.exe (Windows only)
+        ├── ssh/ (Windows with --ssh-dir)
         ├── CogLink Edge.app/Contents/ (macOS only)
         │   ├── Info.plist
         │   └── MacOS/launch
@@ -51,6 +52,8 @@ PLATFORM_WINDOWS: Final = "windows-x86_64"
 PLATFORM_MACOS: Final = "macos-arm64"
 PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_LINUX_ARM, PLATFORM_WINDOWS, PLATFORM_MACOS)
 WINDOWS_CONSOLE_BINARY: Final = "coglink-edge-console.exe"
+_SSH_FILES: Final = ("ssh.exe", "libcrypto.dll", "coglink-askpass.exe", "LICENSE.txt", "NOTICE.txt")
+_SSH_EXECUTABLES: Final = {"ssh/ssh.exe", "ssh/coglink-askpass.exe"}
 _MACOS_EDGE_ROOT: Final = "~/Library/Application Support/CogLink/edge"
 _APP_PLIST: Final = "CogLink Edge.app/Contents/Info.plist"
 _APP_LAUNCHER: Final = "CogLink Edge.app/Contents/MacOS/launch"
@@ -389,7 +392,7 @@ def _package_mode(relative: str, platform: str) -> int:
     """Contract modes independent of host filesystem chmod semantics."""
     if relative in _binary_names(platform) or (
         platform == PLATFORM_MACOS and relative == _APP_LAUNCHER
-    ):
+    ) or (platform == PLATFORM_WINDOWS and relative in _SSH_EXECUTABLES):
         return 0o755
     return 0o644
 
@@ -486,6 +489,7 @@ def _build_package(
     info: CenterInfo,
     platform: str,
     binaries: dict[str, Path],
+    ssh_files: dict[str, Path],
 ) -> None:
     package.mkdir(parents=True)
     for name, source in binaries.items():
@@ -493,7 +497,14 @@ def _build_package(
         shutil.copyfile(source, target)
         target.chmod(0o755)
 
-    expected = {*binaries, "manifest.json", "SHA256SUMS"}
+    if ssh_files:
+        (package / "ssh").mkdir()
+        for relative, source in ssh_files.items():
+            target = package / relative
+            shutil.copyfile(source, target)
+            target.chmod(_package_mode(relative, platform))
+
+    expected = {*binaries, *ssh_files, "manifest.json", "SHA256SUMS"}
     if platform == PLATFORM_MACOS:
         _write_app_shell(package, info.version)
         expected.update((_APP_PLIST, _APP_LAUNCHER))
@@ -553,6 +564,7 @@ def export_edge(
     out: Path,
     edge_name: str = "edge",
     edge_config_out: Path | None = None,
+    ssh_dir: Path | None = None,
     force: bool = False,
 ) -> Path:
     """Build one edge zip archive and return its path."""
@@ -569,6 +581,15 @@ def export_edge(
     for source in binaries.values():
         _validate_binary(source, platform)
 
+    ssh_files: dict[str, Path] = {}
+    if platform == PLATFORM_WINDOWS and ssh_dir is not None:
+        ssh_dir = ssh_dir.expanduser()
+        missing = [name for name in _SSH_FILES if not (ssh_dir / name).is_file()]
+        if missing:
+            raise ExportError(f"--ssh-dir 缺少文件：{', '.join(missing)}")
+        _validate_binary(ssh_dir / "ssh.exe", platform)
+        ssh_files = {f"ssh/{name}": ssh_dir / name for name in _SSH_FILES}
+
     destination_root = out.expanduser()
     destination_root.mkdir(parents=True, exist_ok=True)
     stem = f"CogLink-Edge-{version}-{platform}"
@@ -583,7 +604,9 @@ def export_edge(
     with tempfile.TemporaryDirectory(prefix=".coglink-edge-", dir=destination_root) as temp:
         staging = Path(temp)
         package = staging / stem
-        _build_package(package, info=info, platform=platform, binaries=binaries)
+        _build_package(
+            package, info=info, platform=platform, binaries=binaries, ssh_files=ssh_files,
+        )
         archive = _zip_package(package, staging / final.name, platform)
         if edge_config_out is not None:
             _write_export_config(
@@ -604,6 +627,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--binary", type=Path, help="预编译的 edge 可执行文件")
     parser.add_argument("--out", type=Path, help="zip 输出目录")
     parser.add_argument("--edge-name", default="edge")
+    parser.add_argument("--ssh-dir", type=Path, help="Windows OpenSSH 和 askpass 文件目录")
     parser.add_argument(
         "--edge-config-out",
         type=Path,
@@ -644,6 +668,7 @@ def main(argv: list[str] | None = None) -> int:
             out=args.out,
             edge_name=args.edge_name,
             edge_config_out=args.edge_config_out,
+            ssh_dir=args.ssh_dir,
             force=args.force,
         )
     except ExportError as exc:
