@@ -262,7 +262,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: downloaded-center-bundles/linux
-          key: center-bundles-${{ github.run_id }}-linux
+          key: center-bundles-${{ github.run_id }}-${{ github.run_attempt }}-linux
 
   linux-arm-export:
     name: Export Linux ARM64 edge bundle
@@ -470,7 +470,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: downloaded-center-bundles/linux-arm64
-          key: center-bundles-${{ github.run_id }}-linux-arm64
+          key: center-bundles-${{ github.run_id }}-${{ github.run_attempt }}-linux-arm64
 
   build-askpass:
     name: Build Windows askpass
@@ -488,7 +488,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build/askpass/win64/coglink-askpass.exe
-          key: coglink-askpass-${{ github.run_id }}
+          key: coglink-askpass-${{ github.run_id }}-${{ github.run_attempt }}
           enableCrossOsArchive: true
 
   windows-export:
@@ -638,7 +638,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/askpass/win64/coglink-askpass.exe
-          key: coglink-askpass-${{ github.run_id }}
+          key: coglink-askpass-${{ github.run_id }}-${{ github.run_attempt }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
 
@@ -751,7 +751,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: downloaded-center-bundles/windows
-          key: center-bundles-${{ github.run_id }}-windows
+          key: center-bundles-${{ github.run_id }}-${{ github.run_attempt }}-windows
           enableCrossOsArchive: true
 
   publish:
@@ -786,7 +786,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: downloaded-center-bundles/linux
-          key: center-bundles-${{ github.run_id }}-linux
+          key: center-bundles-${{ github.run_id }}-${{ github.run_attempt }}-linux
           fail-on-cache-miss: true
 
       - name: Restore Linux ARM64 bundle
@@ -794,7 +794,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: downloaded-center-bundles/linux-arm64
-          key: center-bundles-${{ github.run_id }}-linux-arm64
+          key: center-bundles-${{ github.run_id }}-${{ github.run_attempt }}-linux-arm64
           fail-on-cache-miss: true
 
       - name: Restore Windows bundles
@@ -802,7 +802,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: downloaded-center-bundles/windows
-          key: center-bundles-${{ github.run_id }}-windows
+          key: center-bundles-${{ github.run_id }}-${{ github.run_attempt }}-windows
           enableCrossOsArchive: true
           fail-on-cache-miss: true
 
