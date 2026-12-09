@@ -83,6 +83,22 @@ def test_build_one_uses_custom_edge_config(
     assert f"{build_module.EDGE_CONFIG}{os.pathsep}." not in add_data
 
 
+def test_build_client_excludes_edge_only_modules(
+    build_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dist = tmp_path / "dist"
+    monkeypatch.setattr(build_module, "DIST", dist)
+    monkeypatch.setattr(build_module, "BUILD", tmp_path / "build")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(build_module.subprocess, "run", _fake_run(commands, dist))
+    build_module.build_one("client")
+    command = commands[0]
+    assert "--exclude-module" in command
+    assert "PySide6" in command and "shiboken6" in command
+    assert "PySide6.QtWebEngineCore" not in command
+    assert "--strip" not in command
+
+
 def test_build_one_omitted_uses_default_edge_config(
     build_module: ModuleType,
     tmp_path: Path,

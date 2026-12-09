@@ -19,9 +19,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Final, cast
 
@@ -62,6 +64,9 @@ CONFIG_HELP: Final = (
     f"配置文件路径（--config > ${CONFIG_PATH_ENV} > 包内 config/client.yaml > "
     f"{DEFAULT_CONFIG_PATH}）"
 )
+_CLOSE_TIMEOUT_S: Final = 5.0
+_BUNDLE_LOCK: int | None = None
+logger = logging.getLogger("coglink.client")
 
 
 def _bundled_config() -> Path | None:
@@ -182,16 +187,46 @@ async def _serve(config: ClientConfig, *, with_mcp: bool) -> int:
             await runtime.pump()
             return 0
         server = build_server(runtime.tools, runtime.kb_tools, runtime.sync_tools)
-        # 读循环与 MCP server 必须并发跑在**同一个**事件循环里：`result` 帧由前者分发，
-        # `ljb_call` 在后者里等 future。用 TaskGroup 让任一先结束就收掉另一个。
-        # `pump()` 等的是**连接守护**（读循环 + 断线重连都在里面），所以这里不会再起
-        # 第二条读循环去抢同一条连接。
-        async with asyncio.TaskGroup() as group:
-            group.create_task(runtime.pump(), name="coglink-client-pump")
-            await server.run_stdio_async()
+        pump_task = asyncio.create_task(runtime.pump(), name="coglink-client-pump")
+        stdio_task = asyncio.create_task(
+            server.run_stdio_async(), name="coglink-client-stdio"
+        )
+        try:
+            done, _ = await asyncio.wait(
+                {pump_task, stdio_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
+        finally:
+            for task in (pump_task, stdio_task):
+                task.cancel()
+            # 取消失败的任务若一直不收敛，这里会变成新的死锁点，所以照样带超时。
+            # 局限：这只保证清理流程不被卡住；`asyncio.run` 收尾时仍会无超时地等剩余
+            # 任务，真要彻底兜住得在返回后强退进程，代价是丢掉正常收尾，暂不做。
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(pump_task, stdio_task, return_exceptions=True),
+                    timeout=_CLOSE_TIMEOUT_S,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "client tasks did not stop after cancel (%s)", type(exc).__name__
+                )
     finally:
-        await runtime.close()
-        await writer.close()
+        try:
+            await asyncio.wait_for(runtime.close(), timeout=_CLOSE_TIMEOUT_S)
+        except Exception as exc:
+            logger.warning(
+                "client runtime close failed (%s)", type(exc).__name__
+            )
+        try:
+            await asyncio.wait_for(writer.close(), timeout=_CLOSE_TIMEOUT_S)
+        except Exception as exc:
+            logger.warning("client writer close failed (%s)", type(exc).__name__)
     return 0
 
 
@@ -537,6 +572,29 @@ def _install_mcp(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _BUNDLE_LOCK
+    if getattr(sys, "frozen", False):
+        try:
+            from coglink.client.reap import claim_bundle, reap_stale_bundles
+
+            _BUNDLE_LOCK = claim_bundle()
+        except Exception as exc:  # noqa: BLE001 - 启动期清理失败不能挡住主流程
+            # 打包漏带模块、或 claim_bundle 抛出非 OSError 时，"清理没跑"和
+            # "清理跑了但没事可清"必须能区分，否则残留会一直涨而没人知道原因。
+            print(
+                f"警告：client 解包目录清理不可用（{type(exc).__name__}）。",
+                file=sys.stderr,
+            )
+        else:
+            if _BUNDLE_LOCK is None:
+                print(
+                    "警告：未取得 client 解包目录锁，跳过残留清理以免删除正在使用的目录。",
+                    file=sys.stderr,
+                )
+            else:
+                threading.Thread(
+                    target=reap_stale_bundles, name="coglink-client-reap", daemon=True
+                ).start()
     # 见 edge 同名注释：`--version` 等本地命令不碰 SSL。
     arguments = list(sys.argv[1:] if argv is None else argv)
     # 不接受命令行明文 token；错误信息里也不回显它。

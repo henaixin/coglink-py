@@ -36,7 +36,7 @@ from coglink.common.config import EdgeConfig
 from coglink.common.credentials import Secret
 from coglink.common.ids import new_request_id
 from coglink.common.time import utc_now_rfc3339
-from coglink.edge import ssh_fetch, ssh_resolve
+from coglink.edge import ssh_diag, ssh_fetch, ssh_resolve
 from coglink.edge.state import (
     DEVICE_FILENAME,
     DeviceIdentity,
@@ -213,14 +213,12 @@ def _check_ssh(cache_root: Path, *, fix: bool) -> dict[str, object]:
     source, path, version = "none", None, None
     askpass = False
     if selected is not None:
-        candidate, parsed_version = selected
+        candidate, _version = selected
         source = "bundled" if candidate.source == "meipass" else candidate.source
         path, version = str(candidate.path), candidate.version
         if ssh_resolve.IS_WINDOWS:
             with contextlib.suppress(OSError):
                 askpass = ssh_resolve.askpass_for(ssh_resolve.exe_dir(), cache_root) is not None
-        else:
-            askpass = ssh_resolve.askpass_supported(parsed_version, sys.platform)
     check: dict[str, object] = {
         "id": "ssh_client",
         "ok": selected is not None,
@@ -234,6 +232,14 @@ def _check_ssh(cache_root: Path, *, fix: bool) -> dict[str, object]:
         check["reason"] = (
             repair.reason if repair and not repair.ok else "unusable" if options else "missing"
         )
+    if not ssh_resolve.IS_WINDOWS:
+        # POSIX 侧只有一条口令通道：sshpass。两种失败要分开报——没装和装了但容器
+        # 没有 /dev/ptmx，修法完全不同（装包 vs 挂 devpts）。
+        found = ssh_resolve.sshpass_found()
+        pty_ok = ssh_resolve.sshpass_usable()
+        check["password_channel"] = "sshpass" if found is not None and pty_ok else None
+        check["sshpass"] = str(found) if found is not None else None
+        check["sshpass_pty"] = pty_ok
     if fix:
         check["repair"] = {
             "source": repair.source if repair else source,
@@ -249,20 +255,119 @@ def _ssh_check_lines(check: dict[str, object]) -> list[str]:
     repair = check.get("repair")
     source = repair.get("source") if isinstance(repair, dict) else check["source"]
     path = repair.get("path") if isinstance(repair, dict) else check["path"]
-    lines = [
-        f"    source={source or 'none'} path={path or '—'} version={check['version'] or '—'}"
-        f" askpass={'ok' if check['askpass'] else 'missing'}",
-    ]
+    head = (
+        f"    source={source or 'none'} path={path or '—'}"
+        f" version={check['version'] or '—'}"
+    )
+    if ssh_resolve.IS_WINDOWS:
+        # Windows 的口令通道是 askpass，缺它才是真问题。
+        lines = [f"{head} askpass={'ok' if check['askpass'] else 'missing'}"]
+    else:
+        # POSIX 走 sshpass，askpass 已不是这条链路的组件，不该再报缺失。
+        channel = check.get("password_channel") or "—"
+        sshpass = check.get("sshpass") or "null"
+        pty = "ok" if check.get("sshpass_pty") else "missing"
+        lines = [f"{head} password_channel={channel} sshpass={sshpass} pty={pty}"]
     if isinstance(repair, dict):
         lines.append(f"    duration_ms={repair['duration_ms']}")
         if repair.get("detail"):
             lines.append(f"    {repair['detail']}")
-    if not check["ok"] or not check["askpass"]:
+    if not check["ok"] or (ssh_resolve.IS_WINDOWS and not check["askpass"]):
         lines.append(f"    {check['fix_command']}")
     return lines
 
 
-def doctor(config: EdgeConfig, *, as_json: bool, fix_ssh: bool = False) -> int:
+def _ssh_diag_check(cache_root: Path) -> dict[str, object]:
+    """`doctor --ssh-diag`：判断口令通道**是否具备工作条件**。
+
+    这里刻意**不做真实网络连接**——那需要口令，而口令不能进 argv。动态证据靠
+    `COGLINK_SSH_DEBUG=1` 在真实 `ssh_exec` 调用里采集（`ssh -E` 落到 `diag/`）。
+    本子命令负责把「不改代码、不连网就能查到的」那部分一次问清。
+    """
+    findings: list[str] = []
+    result: dict[str, object] = {
+        "id": "ssh_password_diag",
+        "ok": False,
+        "runtime": ssh_diag.runtime_snapshot(),
+        "environment": ssh_diag.environment_snapshot(),
+        "findings": findings,
+    }
+    if not ssh_resolve.IS_WINDOWS:
+        result.update(ok=True, reason="not_applicable")
+        findings.append(
+            "密码通道诊断只针对 Windows：POSIX 侧通过 sshpass -e 提供口令。"
+        )
+        return result
+
+    selected = next(ssh_resolve.usable(ssh_resolve.candidates(cache_root=cache_root)), None)
+    if selected is None:
+        result["reason"] = "ssh_missing"
+        findings.append("没有可用的 ssh 客户端；先跑 doctor --fix-ssh。")
+        return result
+
+    candidate, _version = selected
+    result["ssh"] = {
+        "path": str(candidate.path),
+        "version": candidate.version,
+        "source": candidate.source,
+    }
+
+    askpass = ssh_resolve.askpass_for(ssh_resolve.exe_dir(), cache_root)
+    if askpass is None:
+        result["reason"] = "askpass_missing"
+        findings.append("找不到 coglink-askpass.exe；密码认证必然失败。")
+        return result
+
+    # 固定探测口令，绝不使用真实口令。
+    check = asyncio.run(ssh_diag.check_askpass(askpass, "coglink-diag-probe"))
+    non_ascii = ssh_diag.has_non_ascii(askpass)
+    result["askpass"] = {
+        "path": str(askpass),
+        "non_ascii": non_ascii,
+        "selfcheck": check.as_details(),
+    }
+    if not check.ok:
+        result["reason"] = check.status
+        findings.append(f"askpass 自检失败（{check.status}）：{check.detail}")
+    if non_ascii:
+        findings.append(
+            "askpass 路径含非 ASCII 字符。Win32-OpenSSH 在部分版本用 ANSI 接口创建该子进程，"
+            "由 ssh 去起它必然失败，而从 Python（宽字符接口）起同一个文件是成功的——"
+            "与「口令从未送达」的现象一致，优先按这一条排查。"
+        )
+    if ssh_diag.has_non_ascii(sys.executable):
+        findings.append("edge 自身安装路径含非 ASCII 字符，同上。")
+    environment = ssh_diag.environment_snapshot()
+    # 只作为快照上报，不作结论：`_password_environment` 是从 `dict(os.environ)` 起手
+    # 再无条件覆盖这两个变量的，外面预设的值根本到不了 ssh。写成 finding 会把人
+    # 引到一个代码上不成立的方向。
+    result["environment"] = environment
+    result["ok"] = check.ok and not non_ascii
+    return result
+
+
+def _ssh_diag_lines(check: dict[str, object]) -> list[str]:
+    head = f"  ssh 密码通道诊断：{'ok' if check['ok'] else 'FAIL'}"
+    reason = check.get("reason")
+    lines = [head + (f"（{reason}）" if reason else "")]
+    findings = check.get("findings")
+    if isinstance(findings, list):
+        for finding in findings:
+            lines.append(f"    - {finding}")
+    askpass = check.get("askpass")
+    if isinstance(askpass, dict):
+        selfcheck = askpass.get("selfcheck")
+        status = selfcheck.get("status") if isinstance(selfcheck, dict) else "—"
+        lines.append(
+            f"    askpass={askpass.get('path')} non_ascii={askpass.get('non_ascii')}"
+            f" selfcheck={status}"
+        )
+    return lines
+
+
+def doctor(
+    config: EdgeConfig, *, as_json: bool, fix_ssh: bool = False, diag: bool = False
+) -> int:
     """Report registration checks and optionally repair the Windows SSH client."""
     state_dir = Path(config.agent.state_dir)
     device, device_check = _device_check(state_dir)
@@ -279,6 +384,11 @@ def doctor(config: EdgeConfig, *, as_json: bool, fix_ssh: bool = False) -> int:
 
     ssh_check = _check_ssh(ssh_resolve.cache_root_for(config.agent.state_dir), fix=fix_ssh)
     checks.append(ssh_check)
+    # 诊断结论**不进 `checks`**：它只回答「口令通道能不能工作」，不该影响
+    # `verdict` 与 `next_action` 的注册链路判定。
+    diag_check = (
+        _ssh_diag_check(ssh_resolve.cache_root_for(config.agent.state_dir)) if diag else None
+    )
     next_action = _doctor_next_action(checks)
     verdict = "blocked" if next_action is not None else "ok"
     payload: dict[str, object] = {
@@ -288,6 +398,8 @@ def doctor(config: EdgeConfig, *, as_json: bool, fix_ssh: bool = False) -> int:
         "checks": checks,
         "next_action": next_action,
     }
+    if diag_check is not None:
+        payload["ssh_diag"] = diag_check
     _print(
         as_json,
         payload,
@@ -299,6 +411,7 @@ def doctor(config: EdgeConfig, *, as_json: bool, fix_ssh: bool = False) -> int:
                 for item in checks
             ),
             *_ssh_check_lines(ssh_check),
+            *(_ssh_diag_lines(diag_check) if diag_check is not None else []),
             *([f"next_action: {next_action}"] if next_action else []),
         ],
     )

@@ -17,6 +17,7 @@ from coglink.edge.process import IS_WINDOWS as IS_WINDOWS
 from coglink.edge.ssh_fetch import CACHE_NAME
 
 SSH_BINARY_ENV = "COGLINK_SSH_BIN"
+SSHPASS_BINARY_ENV = "COGLINK_SSHPASS_BIN"
 _VERSION = re.compile(r"\bOpenSSH_(?:for_Windows_)?(\d+)\.(\d+)(?:p\d+)?(?=\s|,|$)")
 
 
@@ -158,5 +159,28 @@ def legacy_profile(version: tuple[int, int]) -> tuple[str, ...]:
     return ()
 
 
-def askpass_supported(version: tuple[int, int], platform: str) -> bool:
-    return platform in {"win32", "nt", "windows"} or version >= (8, 4)
+# sshpass 靠伪终端把口令"敲"给 ssh，所以必须有 /dev/ptmx。容器里这个设备经常
+# 不存在（CogLink 自己的开发容器就没有），此时 sshpass 必然以 3 退出。
+_PTY_DEVICE = Path("/dev/ptmx")
+
+
+def sshpass_found(*, which: Callable[[str], str | None] = shutil.which) -> Path | None:
+    """发现 sshpass 二进制，独立于运行它所需的伪终端设备。"""
+    if override := os.environ.get(SSHPASS_BINARY_ENV):
+        candidate = Path(override)
+        return candidate if candidate.is_file() else None
+    found = which("sshpass")
+    return Path(found) if found else None
+
+
+def sshpass_usable(*, pty_device: Path | None = None) -> bool:
+    """sshpass 只有同时存在 /dev/ptmx 才能启动口令输入伪终端。"""
+    return (pty_device or _PTY_DEVICE).exists()
+
+
+def sshpass_binary(
+    *, which: Callable[[str], str | None] = shutil.which, pty_device: Path | None = None
+) -> Path | None:
+    """发现可运行的 sshpass；路径发现与伪终端可用性可分别查询。"""
+    found = sshpass_found(which=which)
+    return found if found is not None and sshpass_usable(pty_device=pty_device) else None

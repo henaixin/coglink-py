@@ -85,6 +85,8 @@ EDGE_QT_EXCLUDES: Final[tuple[str, ...]] = (
     "PySide6.QtSvgWidgets",
 )
 
+CLIENT_EXCLUDES: Final[tuple[str, ...]] = ("PySide6", "shiboken6")
+
 #: 需要 PyInstaller 的包 → 入口模块。包清单来自 release-v1.yaml，入口是构建层信息。
 ENTRYPOINTS: Final[dict[str, str]] = {
     "edge": "src/coglink/edge/__main__.py",
@@ -203,7 +205,10 @@ def build_one(
     if target == "edge" and sys.platform == "win32" and not console:
         command.append("--windowed")
 
-    if target == "edge":
+    if target == "client":
+        for module in CLIENT_EXCLUDES:
+            command.extend(["--exclude-module", module])
+    elif target == "edge":
         # R14：裁掉用不到的 Qt 大模块并 strip，把体积压回 120 MB 以内（P14-022）。
         for module in EDGE_QT_EXCLUDES:
             command.extend(["--exclude-module", module])

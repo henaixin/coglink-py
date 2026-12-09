@@ -23,12 +23,14 @@ import shlex
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from coglink.common.ids import new_conn_id, new_request_id, new_task_id
 from coglink.common.log import configure_logging
-from coglink.edge import ssh_exec, ssh_resolve
+from coglink.edge import ssh_diag, ssh_exec, ssh_resolve
+from coglink.edge.process import StreamCapture
 from coglink.edge.runner import ProgressSink
 from coglink.edge.ssh_exec import (
     DEFAULT_TIMEOUT_MS,
@@ -73,6 +75,16 @@ def _fake_ssh(tmp_path: Path, body: str = 'for last do :; done\nexec /bin/sh -c 
     script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
     script.chmod(0o755)
     return script
+
+
+@pytest.fixture
+def posix_sshpass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """把 sshpass 桩成"剥掉 -e、把剩下的交给 ssh"，让 POSIX 口令路径可测。"""
+    helper = tmp_path / "sshpass"
+    helper.write_text('#!/bin/sh\nshift 1\nexec "$@"\n', encoding="utf-8")
+    helper.chmod(0o755)
+    monkeypatch.setattr(ssh_resolve, "sshpass_binary", lambda **_: helper)
+    return helper
 
 
 def _set_candidates(monkeypatch: pytest.MonkeyPatch, *paths: Path) -> None:
@@ -223,13 +235,13 @@ def test_password_never_appears_in_argv() -> None:
 
 
 async def test_password_is_delivered_through_the_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, posix_sshpass: Path
 ) -> None:
     """假 ssh 只从环境变量读密码，证明密码通道不是 argv。"""
     secret = "P7-02-ssh-password-marker"
     script = _fake_ssh(
         tmp_path,
-        'if [ "$COGLINK_SSH_PASSWORD" = "P7-02-ssh-password-marker" ]; '
+        'if [ "$SSHPASS" = "P7-02-ssh-password-marker" ]; '
         "then echo password-ok; else echo missing; exit 9; fi\n",
     )
     _set_candidates(monkeypatch, script)
@@ -250,13 +262,13 @@ async def test_password_is_delivered_through_the_environment(
 
 
 async def test_top_level_password_is_delivered_through_the_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, posix_sshpass: Path
 ) -> None:
     """顶层 `password` 与 `auth.password` 走同一条 askpass 环境通道。"""
     secret = "P7-03-top-level-password-marker"
     script = _fake_ssh(
         tmp_path,
-        'if [ "$COGLINK_SSH_PASSWORD" = "P7-03-top-level-password-marker" ]; '
+        'if [ "$SSHPASS" = "P7-03-top-level-password-marker" ]; '
         "then echo password-ok; else echo missing; exit 9; fi\n",
     )
     _set_candidates(monkeypatch, script)
@@ -367,7 +379,7 @@ async def test_output_is_capped_per_stream_and_flagged(
 
 
 async def test_command_and_password_are_not_logged_in_plaintext(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, posix_sshpass: Path
 ) -> None:
     script = _fake_ssh(tmp_path)
     _set_candidates(monkeypatch, script)
@@ -508,12 +520,14 @@ async def test_windows_uses_independent_askpass_exe(tmp_path, monkeypatch, passw
     _set_candidates(monkeypatch, client)
     monkeypatch.setattr(ssh_exec, "IS_WINDOWS", True)
     monkeypatch.setattr(ssh_resolve, "IS_WINDOWS", True)
-    monkeypatch.setattr(ssh_exec.sys, "platform", "win32")
     monkeypatch.setattr(ssh_resolve, "exe_dir", lambda: tmp_path / "bin")
     helper = tmp_path / "bin" / "ssh" / "coglink-askpass.exe"
     helper.parent.mkdir(parents=True)
     helper.touch()
     monkeypatch.delenv(ssh_exec.PASSWORD_ENV, raising=False)
+    monkeypatch.setattr(
+        ssh_diag, "check_askpass", AsyncMock(return_value=ssh_diag.AskpassCheck("ok", "", 0))
+    )
 
     async def spawn(argv, *, env):
         assert argv[0] == str(client)
@@ -531,3 +545,340 @@ async def test_windows_uses_independent_askpass_exe(tmp_path, monkeypatch, passw
     result = await _run(params)
     assert result.error.details["reason"] == "missing"
     assert "doctor --fix-ssh" in result.error.hint
+
+
+@pytest.fixture
+def windows_askpass(tmp_path, monkeypatch):
+    _set_candidates(monkeypatch, tmp_path / "ssh.exe")
+    monkeypatch.setattr(ssh_exec, "IS_WINDOWS", True)
+    monkeypatch.delenv("COGLINK_SSH_ASKPASS_CHECK", raising=False)
+    monkeypatch.delenv("COGLINK_SSH_DEBUG", raising=False)
+    helper = tmp_path / "coglink-askpass.exe"
+    helper.write_bytes(b"MZ\x00\xff")
+    monkeypatch.setattr(ssh_resolve, "askpass_for", lambda *_: helper)
+    check = AsyncMock(return_value=ssh_diag.AskpassCheck("ok", "matched", 0))
+    monkeypatch.setattr(ssh_diag, "check_askpass", check)
+    execute = AsyncMock(
+        return_value=ssh_exec.SshOutcome(
+            exit_code=0,
+            stdout=StreamCapture(data=b"output\n", truncated=False),
+            stderr=StreamCapture(data=b"", truncated=False),
+            duration_ms=1,
+            timed_out=False,
+        )
+    )
+    monkeypatch.setattr(ssh_exec, "_execute", execute)
+    return helper, check, execute
+
+
+@pytest.mark.parametrize("scenario", ["non_ascii", "ascii", "copy_failure", "non_ascii_temp"])
+async def test_windows_askpass_staging(tmp_path, monkeypatch, windows_askpass, scenario):
+    helper, check, execute = windows_askpass
+    if scenario != "ascii":
+        directory = tmp_path / "安装路径"
+        directory.mkdir()
+        helper = helper.rename(directory / helper.name)
+        monkeypatch.setattr(ssh_resolve, "askpass_for", lambda *_: helper)
+    temp = tmp_path / ("临时目录" if scenario == "non_ascii_temp" else "temp")
+    monkeypatch.setattr(ssh_exec.tempfile, "gettempdir", lambda: str(temp))
+    def staged_dir() -> Path:
+        # 目录名由 mkdtemp 生成（不可预测），不能写死。
+        found = list(temp.glob("coglink-askpass-*"))
+        assert found, "没有创建暂存目录"
+        return found[0]
+
+    if scenario == "copy_failure":
+        copy = Mock(side_effect=OSError("simulated copy failure"))
+        monkeypatch.setattr(ssh_exec.shutil, "copyfile", copy)
+
+    result = await _run({"host": "target", "username": "u", "command": "id", "password": "pw"})
+
+    staged = scenario == "non_ascii"
+    used = staged_dir() / "coglink-askpass.exe" if staged else helper
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    check.assert_awaited_once_with(used, "pw")
+    execute.assert_awaited_once()
+    assert execute.await_args.kwargs["askpass"] == used
+    details = result.data["details"]
+    assert details["askpass"] == {
+        "path": str(helper),
+        "non_ascii": scenario != "ascii",
+        "used": str(used),
+        "staged": staged,
+    }
+    assert details["password_channel"] == {
+        "askpass": str(used),
+        "staged": staged,
+        "selfcheck": "ok",
+    }
+    if staged:
+        assert str(used).isascii()
+        assert used.read_bytes() == helper.read_bytes()
+    elif scenario == "copy_failure":
+        copy.assert_called_once()
+        # 暂存目录可能已建，但里面不该留下任何可执行文件。
+        assert not list(temp.glob("coglink-askpass-*/*"))
+    else:
+        assert not temp.exists()
+
+
+async def test_windows_askpass_selfcheck_failure_skips_ssh(windows_askpass):
+    helper, check, execute = windows_askpass
+    check.return_value = ssh_diag.AskpassCheck("empty", "no output", 0)
+
+    result = await _run({"host": "target", "username": "u", "command": "id", "password": "pw"})
+
+    check.assert_awaited_once_with(helper, "pw")
+    execute.assert_not_called()
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error.code is ErrorCode.E_TASK_FAILED
+    assert result.error.details["reason"] == "askpass_unusable"
+    assert result.error.details["askpass_selfcheck"] == {
+        "status": "empty",
+        "detail": "no output",
+        "exit_code": 0,
+    }
+    assert result.error.details["attempts"] == []
+
+
+@pytest.mark.parametrize("setting", ["off", "0", "FaLsE"])
+async def test_windows_askpass_selfcheck_failure_can_continue(
+    monkeypatch, windows_askpass, setting
+):
+    helper, check, execute = windows_askpass
+    check.return_value = ssh_diag.AskpassCheck("empty", "no output", 0)
+    monkeypatch.setenv("COGLINK_SSH_ASKPASS_CHECK", setting)
+
+    result = await _run({"host": "target", "username": "u", "command": "id", "password": "pw"})
+
+    check.assert_awaited_once_with(helper, "pw")
+    execute.assert_awaited_once()
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data["details"]["password_channel"]["selfcheck"] == "empty"
+
+
+async def test_windows_askpass_selfcheck_ok_on_ssh_auth_failure(windows_askpass):
+    helper, check, execute = windows_askpass
+    execute.return_value = ssh_exec.SshOutcome(
+        exit_code=255,
+        stdout=StreamCapture(data=b"", truncated=False),
+        stderr=StreamCapture(data=b"Permission denied (password).\n", truncated=False),
+        duration_ms=1,
+        timed_out=False,
+    )
+
+    result = await _run({"host": "target", "username": "u", "command": "id", "password": "pw"})
+
+    check.assert_awaited_once_with(helper, "pw")
+    execute.assert_awaited_once()
+    assert result.error.code is ErrorCode.E_TASK_FAILED
+    assert result.data["exit_code"] == 255
+    assert result.data["stdout"] == ""
+    assert result.data["stderr"] == "Permission denied (password).\n"
+    assert result.data["details"]["failure_kind"] == "auth_failed"
+    assert result.error.details["password_channel"]["selfcheck"] == "ok"
+
+
+# ------------------------------------------------------- POSIX：sshpass 优先
+
+
+def _fake_sshpass(tmp_path: Path, body: str) -> Path:
+    """假 sshpass：`-e` 时把 SSHPASS 与 argv 记下来，再把剩下的交给 ssh。"""
+    script = tmp_path / "sshpass"
+    script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+async def test_posix_password_prefers_sshpass_and_keeps_it_out_of_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = tmp_path / "record"
+    record.mkdir()
+    helper = _fake_sshpass(
+        tmp_path,
+        'printf %s "$SSHPASS" > "$RECORD/pw"\n'
+        'printf "%s\\n" "$@" > "$RECORD/argv"\n'
+        'shift 1\n'
+        'exec "$@"\n',
+    )
+    shim = _fake_ssh(tmp_path, 'echo "remote-ok"\n')
+    _set_candidates(monkeypatch, shim)
+    monkeypatch.setattr(ssh_exec, "IS_WINDOWS", False)
+    monkeypatch.setattr(ssh_resolve, "sshpass_binary", lambda **_: helper)
+    monkeypatch.setenv("RECORD", str(record))
+
+    result = await _run({"host": "h", "username": "u", "command": "id", "password": "p@ss"})
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert result.data["stdout"] == "remote-ok\n"
+    assert (record / "pw").read_text(encoding="utf-8") == "p@ss"
+    forwarded = (record / "argv").read_text(encoding="utf-8").splitlines()
+    # argv[0] 是 `-e`，argv[1] 才是真的 ssh：口令只经环境，不进命令行。
+    assert forwarded[0] == "-e"
+    assert forwarded[1] == str(shim)
+    assert "p@ss" not in " ".join(forwarded)
+    assert result.data["details"]["password_channel"]["kind"] == "sshpass"
+
+
+async def test_posix_password_without_sshpass_fails_before_running_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POSIX 只剩 sshpass 一条口令通道：没有它就直接报可执行的错，不假装在跑。"""
+    shim = _fake_ssh(tmp_path, 'echo "should-not-run"\n')
+    _set_candidates(monkeypatch, shim)
+    monkeypatch.setattr(ssh_exec, "IS_WINDOWS", False)
+    monkeypatch.setattr(ssh_resolve, "sshpass_binary", lambda **_: None)
+    # 两个分支给的修法不同，必须把"没装"和"装了没 pty"分开打桩。
+    monkeypatch.setattr(ssh_resolve, "sshpass_found", lambda **_: None)
+
+    result = await _run({"host": "h", "username": "u", "command": "id", "password": "pw"})
+
+    assert result.error.code is ErrorCode.E_TASK_FAILED
+    assert result.error.details["reason"] == "sshpass_missing"
+    assert "COGLINK_SSHPASS_BIN" in result.error.message
+
+
+async def test_posix_sshpass_without_pty_points_at_devpts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """装了 sshpass 但容器没有 /dev/ptmx：提示要挂 devpts，而不是让人再装一遍。"""
+    shim = _fake_ssh(tmp_path, 'echo "should-not-run"\n')
+    _set_candidates(monkeypatch, shim)
+    monkeypatch.setattr(ssh_exec, "IS_WINDOWS", False)
+    monkeypatch.setattr(ssh_resolve, "sshpass_binary", lambda **_: None)
+    monkeypatch.setattr(ssh_resolve, "sshpass_found", lambda **_: Path("/usr/bin/sshpass"))
+
+    result = await _run({"host": "h", "username": "u", "command": "id", "password": "pw"})
+
+    assert result.error.details["reason"] == "sshpass_missing"
+    assert "devpts" in result.error.message
+
+
+async def test_sshpass_local_failure_is_not_reported_as_a_remote_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = _fake_sshpass(
+        tmp_path,
+        'echo "Failed to get a pseudo terminal: No such file or directory" >&2\n'
+        "exit 3\n",
+    )
+    shim = _fake_ssh(tmp_path, 'echo "should-not-run"\n')
+    _set_candidates(monkeypatch, shim)
+    monkeypatch.setattr(ssh_exec, "IS_WINDOWS", False)
+    monkeypatch.setattr(ssh_resolve, "sshpass_binary", lambda **_: helper)
+
+    result = await _run({"host": "h", "username": "u", "command": "id", "password": "pw"})
+
+    assert result.error.code is ErrorCode.E_TASK_FAILED
+    assert result.error.details["reason"] == "sshpass_failed"
+    # 关键：不能落成"远端命令失败"，也不能触发 legacy 放宽。
+    assert "failure_kind" not in (result.data or {}).get("details", {})
+    assert "legacy_fallback" not in (result.data or {}).get("details", {})
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr", "failure_kind"),
+    [
+        (5, "Permission denied (password).", "auth_failed"),
+        (6, "Host key verification failed.", "handshake_failed"),
+        (5, "remote application exit", "remote_failed"),
+    ],
+)
+async def test_sshpass_exit_codes_require_matching_ssh_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, stderr: str, failure_kind: str
+) -> None:
+    helper = _fake_sshpass(tmp_path, f'echo "{stderr}" >&2\nexit {code}\n')
+    shim = _fake_ssh(tmp_path, 'echo "remote output"\n')
+    _set_candidates(monkeypatch, shim)
+    monkeypatch.setattr(ssh_exec, "IS_WINDOWS", False)
+    monkeypatch.setattr(ssh_resolve, "sshpass_binary", lambda **_: helper)
+    result = await _run({"host": "h", "username": "u", "command": "id", "password": "pw"})
+    assert result.data["details"]["failure_kind"] == failure_kind
+    expected = TaskOutcome.SUCCEEDED if failure_kind == "remote_failed" else TaskOutcome.FAILED
+    assert result.outcome is expected
+
+
+async def test_sshpass_exit_three_is_local_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = _fake_sshpass(
+        tmp_path, 'echo "Failed to get a pseudo terminal" >&2\nexit 3\n'
+    )
+    shim = _fake_ssh(tmp_path, 'echo "should-not-run"\n')
+    _set_candidates(monkeypatch, shim)
+    monkeypatch.setattr(ssh_exec, "IS_WINDOWS", False)
+    monkeypatch.setattr(ssh_resolve, "sshpass_binary", lambda **_: helper)
+    result = await _run({"host": "h", "username": "u", "command": "id", "password": "pw"})
+    assert result.error.details["reason"] == "sshpass_failed"
+    assert "failure_kind" not in result.error.details
+
+
+def test_host_key_rejection_on_255_is_a_handshake_failure() -> None:
+    """主机密钥被拒也是 255；落成 remote_failed 会被当成任务成功返回。"""
+    outcome = ssh_exec.SshOutcome(
+        exit_code=255,
+        stdout=StreamCapture(data=b"", truncated=False),
+        stderr=StreamCapture(data=b"@@@\nHost key verification failed.\n", truncated=False),
+        duration_ms=1,
+        timed_out=False,
+    )
+    assert ssh_exec.OpenSSHEngine().classify(outcome) == "handshake_failed"
+
+
+def test_copy_helper_reuses_identical_staged_helper(tmp_path: Path) -> None:
+    """目标可能正被上一次 ssh 拉起的 askpass 占着，Windows 不允许替换运行中的镜像。
+
+    内容一致就直接复用，否则 `os.replace` 失败会让上层静默回退到非 ASCII 路径，
+    正好把 staging 的目的作废。
+    """
+    source = tmp_path / "src.exe"
+    source.write_bytes(b"MZ\x00helper")
+    staged = ssh_exec._copy_helper(source, tmp_path / "stage")
+    stamp = staged.stat().st_mtime_ns
+
+    again = ssh_exec._copy_helper(source, tmp_path / "stage")
+
+    assert again == staged
+    assert again.stat().st_mtime_ns == stamp
+
+
+def test_sshpass_classification_reads_the_pty_stream() -> None:
+    """sshpass 把 pty 输出转到自己的 stdout，判定不能要求 stdout 为空。
+
+    真实 sshpass 不 exec ssh，而是从 pty 主端读回一切写到自己的 stdout；
+    照搬 OpenSSHEngine 的 `not stdout` 前提，口令失败会变成“任务成功”。
+    """
+    def outcome(stdout: bytes, stderr: bytes, code: int = 255) -> ssh_exec.SshOutcome:
+        return ssh_exec.SshOutcome(
+            exit_code=code,
+            stdout=StreamCapture(data=stdout, truncated=False),
+            stderr=StreamCapture(data=stderr, truncated=False),
+            duration_ms=1,
+            timed_out=False,
+        )
+
+    assert ssh_exec._classify_sshpass(outcome(b"Permission denied (password).\n", b"")) == (
+        "auth_failed"
+    )
+    assert ssh_exec._classify_sshpass(
+        outcome(b"Host key verification failed.\n", b"")
+    ) == "handshake_failed"
+
+
+async def test_host_key_rejection_does_not_trigger_legacy_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """主机密钥被拒不是算法问题：放宽算法只会多烧两次连接，还可能把原因盖成超时。"""
+    shim = _fake_ssh(tmp_path, 'echo "Host key verification failed." >&2\nexit 255\n')
+    _set_candidates(monkeypatch, shim)
+    monkeypatch.setenv("COGLINK_SSH_LEGACY", "auto")
+
+    result = await _run({"host": "h", "username": "u", "command": "id"})
+
+    details = result.data["details"]
+    assert details["host_key_rejected"] is True
+    assert details["failure_kind"] == "handshake_failed"
+    assert len(details["attempts"]) == 1
+    # 该键默认就是 False，只关心有没有被置真。
+    assert details.get("legacy_fallback") is not True

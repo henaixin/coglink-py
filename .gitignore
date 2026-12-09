@@ -16,6 +16,7 @@ packs/
 *.egg-info/
 .Trash-0/
 .pytest-tmp/
+.agent-dispatch/
 specs/.raw-*
 specs/.prompt-*
 specs/.handoff-*

@@ -108,6 +108,32 @@ def test_legacy_and_askpass_capabilities():
         "HostKeyAlgorithms=+ssh-rsa",
         "PubkeyAcceptedAlgorithms=+ssh-rsa",
     )
-    assert ssh_resolve.askpass_supported((7, 7), "win32") is True
-    assert ssh_resolve.askpass_supported((8, 3), "linux") is False
-    assert ssh_resolve.askpass_supported((8, 4), "darwin") is True
+
+
+def test_sshpass_binary_requires_a_pty_and_honours_the_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = tmp_path / "sshpass"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    pty = tmp_path / "ptmx"
+    pty.write_text("", encoding="utf-8")
+
+    monkeypatch.setenv(ssh_resolve.SSHPASS_BINARY_ENV, str(fake))
+    assert ssh_resolve.sshpass_binary(pty_device=pty) == fake
+    # sshpass 靠伪终端注入口令；没有 /dev/ptmx 的容器里它必然以 3 退出，
+    # 与其半路失败，不如一开始就不选它。
+    assert ssh_resolve.sshpass_binary(pty_device=tmp_path / "absent") is None
+
+    monkeypatch.delenv(ssh_resolve.SSHPASS_BINARY_ENV)
+    assert ssh_resolve.sshpass_binary(pty_device=pty, which=lambda name: str(fake)) == fake
+    assert ssh_resolve.sshpass_binary(pty_device=pty, which=lambda name: None) is None
+
+
+def test_sshpass_override_pointing_nowhere_disables_the_channel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pty = tmp_path / "ptmx"
+    pty.write_text("", encoding="utf-8")
+    monkeypatch.setenv(ssh_resolve.SSHPASS_BINARY_ENV, str(tmp_path / "missing"))
+    assert ssh_resolve.sshpass_binary(pty_device=pty, which=lambda name: "/usr/bin/sshpass") is None

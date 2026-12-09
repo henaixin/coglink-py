@@ -237,6 +237,7 @@ def test_missing_ssh_does_not_change_registration_verdict(tmp_path, monkeypatch,
     assert payload["status"] == "ok" and payload["next_action"] is None
     ssh = next(item for item in payload["checks"] if item["id"] == "ssh_client")
     assert not ssh["ok"] and not ssh["askpass"]
+    assert "askpass=missing" not in "\n".join(commands._ssh_check_lines(ssh))
     assert ssh["source"] == "none" and "doctor --fix-ssh" in ssh["fix_command"]
     assert edge_main(["status", "--config", str(config_path), "--json"]) == 0
     assert load_json(capsys.readouterr().out)["status"] == "ok"

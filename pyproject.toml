@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "coglink"
-version = "1.4.2.6"
+version = "1.4.2.7"
 description = "CogLink：本地 MCP 控制端、center 服务与 edge 执行器"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -70,7 +70,9 @@ packages = ["src/coglink"]
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
-extend-exclude = ["docs"]
+# `.agent-dispatch/` 与 `.pytest-tmp/` 是本地产物（方案稿、复现脚本、测试临时目录），
+# 不属产品代码；它们未入库，但 `ruff check .` 会扫到。
+extend-exclude = ["docs", ".agent-dispatch"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]

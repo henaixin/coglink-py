@@ -69,6 +69,8 @@ v1 开发包的可执行文件位于 `<解压目录>\bin\`。优先使用 `ssh_c
 | `reason=hash_mismatch` | **停止并报告**。保留诊断信息，不重试、不换源绕过。 |
 | `reason=not_executable` | 报告现场安全团队。获准后在启动 edge 的环境中设置 `$env:COGLINK_SSH_BIN = '<已放行 ssh.exe 的绝对路径>'`，再重启 edge。 |
 | `failure_kind=handshake_failed` | 检查 `$env:COGLINK_SSH_LEGACY` 是否为 `off`；需要切换时设置 `$env:COGLINK_SSH_BIN = 'C:\Windows\System32\OpenSSH\ssh.exe'` 指向已安装的系统 OpenSSH（如 7.7），再重启 edge。 |
+| `details.askpass_selfcheck.status` 不是 `ok` | askpass 通道有问题，先跑 `& '<解压目录>\coglink-edge-console.exe' doctor --ssh-diag --json` 看 `ssh_diag.findings`。`spawn_failed` + `details.askpass.non_ascii=true` → 把 edge 移到纯 ASCII 路径（如 `C:\CogLink`）后重启；`empty` → 看 `details.ssh_log` 里 askpass 相关的 `debug1:` 行；`exit_nonzero` → 看 `selfcheck.detail` 原文。 |
+| 现象是「口令从未被服务器问到」且上面几条都不命中 | 设 `$env:COGLINK_SSH_DEBUG = '1'` 后重启 edge，再跑一次 `ssh_exec`：`details.ssh_log` 会有 ssh 自己的 `debug1:`/`debug3:`，`details.diag.log` 指向完整日志（命令已脱敏为 `<command>`）。采完删掉该变量并重启。 |
 
 旧 edge 缺少 `--fix-ssh` 且支持 R25 缓存布局时，从下列固定地址预置。先核对 `state_dir`，缓存落在
 其父目录下的 `ssh\10.4.0.0p1-Preview-win64\`。只复制 `ssh.exe` 与 `libcrypto.dll`，密码认证还需要已有的

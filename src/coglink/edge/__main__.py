@@ -734,6 +734,12 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
     doctor.add_argument("--fix-ssh", action="store_true", help="修复 Windows OpenSSH 客户端")
+    doctor.add_argument(
+        "--ssh-diag",
+        dest="ssh_diag",
+        action="store_true",
+        help="诊断密码认证通道：askpass 自检、路径编码、环境变量干扰（不连网、不传口令）",
+    )
 
     status = sub.add_parser("status", help="查看注册状态与最近一次错误（只读）")
     status.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
@@ -770,7 +776,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "enroll":
         return enroll_command(config, token=args.token, center=args.center, as_json=args.as_json)
     if args.command == "doctor":
-        return doctor_command(config, as_json=args.as_json, fix_ssh=args.fix_ssh)
+        return doctor_command(
+            config, as_json=args.as_json, fix_ssh=args.fix_ssh, diag=args.ssh_diag
+        )
     if args.command == "status":
         return status_command(config, as_json=args.as_json)
     configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
