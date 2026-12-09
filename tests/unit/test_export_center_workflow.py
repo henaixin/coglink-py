@@ -159,12 +159,6 @@ def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
     assert "dist/coglink-client.exe" not in runs
     assert "windows-x86_64" not in runs
 
-    upload = _step_using(linux, "actions/upload-artifact")
-    assert upload["with"]["name"] == "center-bundles-linux"
-    assert "*.zip" in upload["with"]["path"]
-    assert "BUILD-REPORT.md" in upload["with"]["path"]
-    assert "SHA256SUMS" in upload["with"]["path"]
-
 
 def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
     workflow = _load_workflow()
@@ -191,12 +185,6 @@ def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
     assert "tools/verify_v2_packages.py" in runs
     assert '.venv/Scripts/python.exe' in runs
 
-    upload = _step_using(windows, "actions/upload-artifact")
-    assert upload["with"]["name"] == "center-bundles-windows"
-    assert "*.zip" in upload["with"]["path"]
-    assert "BUILD-REPORT.md" in upload["with"]["path"]
-    assert "SHA256SUMS" in upload["with"]["path"]
-
 
 def test_windows_ssh_payload_is_required_in_ci() -> None:
     workflow = _load_workflow()
@@ -207,10 +195,20 @@ def test_windows_ssh_payload_is_required_in_ci() -> None:
     assert windows["needs"] == "build-askpass"
     assert "apt-get install -y gcc-mingw-w64-x86-64" in _run_text(askpass)
     assert "python tools/build_askpass.py" in _run_text(askpass)
-    upload = _step_using(askpass, "actions/upload-artifact")["with"]
-    download = _step_using(windows, "actions/download-artifact")["with"]
-    assert upload["name"] == download["name"] == "coglink-askpass-win64"
-    assert upload["path"] == f"{download['path']}/coglink-askpass.exe"
+    save = _step_using(askpass, "actions/cache/save")
+    restore = _step_using(windows, "actions/cache/restore")
+    assert (save["name"], save["uses"]) == ("Save Windows askpass", "actions/cache/save@v4")
+    assert (restore["name"], restore["uses"]) == (
+        "Restore Windows askpass", "actions/cache/restore@v4",
+    )
+    assert save["with"] == {
+        "path": "build/askpass/win64/coglink-askpass.exe",
+        "key": "coglink-askpass-${{ github.run_id }}",
+        "enableCrossOsArchive": True,
+    }
+    assert restore["with"] == {**save["with"], "fail-on-cache-miss": True}
+    windows_steps = [step["name"] for step in _steps(windows)]
+    assert windows_steps.index(restore["name"]) < windows_steps.index("Prepare Windows SSH payload")
     runs = _run_text(windows)
     assert "python tools/fetch_openssh.py --check" in runs
     assert "--ssh-dir build/openssh/win64" in runs
@@ -231,8 +229,6 @@ def test_linux_arm64_builds_and_verifies_only_edge() -> None:
     assert 'keep = ("edge-linux-arm64",)' in runs
     assert "tools/verify_v2_packages.py" in runs
     assert '"CogLink-Edge-${VERSION}-linux-arm64.zip"' in runs
-    upload = _step_using(arm, "actions/upload-artifact")
-    assert upload["with"]["name"] == "center-bundles-linux-arm64"
 
 
 def test_publish_requires_selected_success_and_creates_private_release() -> None:
@@ -250,8 +246,25 @@ def test_publish_requires_selected_success_and_creates_private_release() -> None
         assert f"needs.{job}.result == 'success'" in condition
         assert f"needs.{job}.result == 'skipped'" in condition
 
-    download = _step_using(publish, "actions/download-artifact")
-    assert "path" in download["with"]
+    restores = [step for step in _steps(publish) if step.get("uses") == "actions/cache/restore@v4"]
+    assert len(restores) == 3
+    for job, platform, bundle in (
+        ("linux-export", "linux", "Linux bundles"),
+        ("linux-arm-export", "linux-arm64", "Linux ARM64 bundle"),
+        ("windows-export", "windows", "Windows bundles"),
+    ):
+        save = _step_using(_job(workflow, job), "actions/cache/save")
+        assert (save["name"], save["uses"]) == (f"Save {bundle}", "actions/cache/save@v4")
+        expected = {
+            "path": f"downloaded-center-bundles/{platform}",
+            "key": "center-bundles-${{ github.run_id }}-" + platform,
+        }
+        if platform == "windows":
+            expected["enableCrossOsArchive"] = True
+        assert save["with"] == expected
+        restore = next(step for step in restores if step["name"] == f"Restore {bundle}")
+        assert restore["if"] == "${{ needs." + job + ".result == 'success' }}"
+        assert restore["with"] == {**expected, "fail-on-cache-miss": True}
 
     release = _step_using(publish, "softprops/action-gh-release")
     with_ = release["with"]
@@ -291,25 +304,34 @@ def test_publish_collects_and_hashes_optional_arm_archive(
 ) -> None:
     publish = _job(_load_workflow(), "publish")
     scripts = {step["name"]: step["run"] for step in _steps(publish) if "run" in step}
-    downloads = tmp_path / "downloads"
-    downloads.mkdir()
-    names = []
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    bundle_names = {}
     if platforms in {"all", "linux"}:
-        names.extend([
+        bundle_names["linux"] = [
             "CogLink-Client-MCP-1.0-linux-x86_64.zip", "CogLink-Client-Skill-1.0.zip",
             "CogLink-Admin-1.0.zip", "CogLink-Edge-1.0-linux-x86_64.zip",
-        ])
+        ]
     if platforms in {"all", "windows"}:
-        names.extend([
+        bundle_names["windows"] = [
             "CogLink-Client-MCP-1.0-windows-x86_64.zip", "CogLink-Edge-1.0-windows-x86_64.zip",
-        ])
+        ]
     if with_arm:
-        names.append("CogLink-Edge-1.0-linux-arm64.zip")
-    for name in names:
-        (downloads / name).write_bytes(b"test archive")
+        bundle_names["linux-arm64"] = ["CogLink-Edge-1.0-linux-arm64.zip"]
+    for platform, names in bundle_names.items():
+        restored = tmp_path / "downloaded-center-bundles" / platform
+        restored.mkdir(parents=True)
+        for name in names:
+            (restored / name).write_bytes(b"test archive")
+
+    subprocess.run(
+        ["bash", "-c", scripts["Move restored bundles to the download directory"]],
+        env={"RUNNER_TEMP": str(runner_temp)}, cwd=tmp_path, check=True,
+    )
 
     env = {
-        "DOWNLOADS": str(downloads), "PLATFORMS": platforms, "VERSION": "1.0",
+        "DOWNLOADS": str(runner_temp / "downloaded-center-bundles"),
+        "PLATFORMS": platforms, "VERSION": "1.0",
         "CENTER_ID": "test", "SITE": "test", "RELEASE_TAG_VALUE": "test",
         "GITHUB_SHA": "test", "GITHUB_REPOSITORY": "test", "GITHUB_RUN_ID": "test",
     }
@@ -323,7 +345,8 @@ def test_publish_collects_and_hashes_optional_arm_archive(
         env=env, cwd=tmp_path, check=True, capture_output=True, text=True,
     )
     sums = (tmp_path / "release" / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
-    assert [line.split()[1] for line in sums] == [*sorted(names), "BUILD-REPORT.md"]
+    expected_names = sorted(name for names in bundle_names.values() for name in names)
+    assert [line.split()[1] for line in sums] == [*expected_names, "BUILD-REPORT.md"]
 
 
 def test_public_repository_is_rejected_before_export() -> None:

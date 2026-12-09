@@ -251,16 +251,18 @@ jobs:
             sha256sum -c SHA256SUMS
           )
 
-      - name: Upload Linux bundles
-        uses: actions/upload-artifact@v4
+      # Cache versions include the path. Use the same workspace-relative path in publish.
+      - name: Stage Linux bundles for cache
+        run: |
+          set -euo pipefail
+          mkdir -p downloaded-center-bundles
+          mv "$EXPORT_DIR/packages" downloaded-center-bundles/linux
+
+      - name: Save Linux bundles
+        uses: actions/cache/save@v4
         with:
-          name: center-bundles-linux
-          path: |
-            ${{ env.EXPORT_DIR }}/packages/*.zip
-            ${{ env.EXPORT_DIR }}/packages/BUILD-REPORT.md
-            ${{ env.EXPORT_DIR }}/packages/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 30
+          path: downloaded-center-bundles/linux
+          key: center-bundles-${{ github.run_id }}-linux
 
   linux-arm-export:
     name: Export Linux ARM64 edge bundle
@@ -458,16 +460,17 @@ jobs:
             sha256sum -c SHA256SUMS
           )
 
-      - name: Upload Linux ARM64 edge bundle
-        uses: actions/upload-artifact@v4
+      - name: Stage Linux ARM64 bundle for cache
+        run: |
+          set -euo pipefail
+          mkdir -p downloaded-center-bundles
+          mv "$EXPORT_DIR/packages" downloaded-center-bundles/linux-arm64
+
+      - name: Save Linux ARM64 bundle
+        uses: actions/cache/save@v4
         with:
-          name: center-bundles-linux-arm64
-          path: |
-            ${{ env.EXPORT_DIR }}/packages/*.zip
-            ${{ env.EXPORT_DIR }}/packages/BUILD-REPORT.md
-            ${{ env.EXPORT_DIR }}/packages/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 30
+          path: downloaded-center-bundles/linux-arm64
+          key: center-bundles-${{ github.run_id }}-linux-arm64
 
   build-askpass:
     name: Build Windows askpass
@@ -481,12 +484,12 @@ jobs:
           sudo apt-get install -y gcc-mingw-w64-x86-64
       - name: Cross-compile askpass
         run: python tools/build_askpass.py
-      - uses: actions/upload-artifact@v4
+      - name: Save Windows askpass
+        uses: actions/cache/save@v4
         with:
-          name: coglink-askpass-win64
           path: build/askpass/win64/coglink-askpass.exe
-          if-no-files-found: error
-          retention-days: 1
+          key: coglink-askpass-${{ github.run_id }}
+          enableCrossOsArchive: true
 
   windows-export:
     name: Export Windows bundles
@@ -631,11 +634,13 @@ jobs:
             --only edge \
             --edge-config "$EXPORT_DIR/edge.yaml"
 
-      - name: Download Windows askpass
-        uses: actions/download-artifact@v4
+      - name: Restore Windows askpass
+        uses: actions/cache/restore@v4
         with:
-          name: coglink-askpass-win64
-          path: build/askpass/win64
+          path: build/askpass/win64/coglink-askpass.exe
+          key: coglink-askpass-${{ github.run_id }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
 
       - name: Prepare Windows SSH payload
         run: |
@@ -736,16 +741,18 @@ jobs:
                   raise SystemExit("Windows edge archive is missing ssh/ssh.exe")
           PY
 
-      - name: Upload Windows bundles
-        uses: actions/upload-artifact@v4
+      - name: Stage Windows bundles for cache
+        run: |
+          set -euo pipefail
+          mkdir -p downloaded-center-bundles
+          mv "$EXPORT_DIR/packages" downloaded-center-bundles/windows
+
+      - name: Save Windows bundles
+        uses: actions/cache/save@v4
         with:
-          name: center-bundles-windows
-          path: |
-            ${{ env.EXPORT_DIR }}/packages/*.zip
-            ${{ env.EXPORT_DIR }}/packages/BUILD-REPORT.md
-            ${{ env.EXPORT_DIR }}/packages/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 30
+          path: downloaded-center-bundles/windows
+          key: center-bundles-${{ github.run_id }}-windows
+          enableCrossOsArchive: true
 
   publish:
     name: Publish private clients release
@@ -774,10 +781,33 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Download all bundle artifacts
-        uses: actions/download-artifact@v4
+      - name: Restore Linux bundles
+        if: ${{ needs.linux-export.result == 'success' }}
+        uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/downloaded-center-bundles
+          path: downloaded-center-bundles/linux
+          key: center-bundles-${{ github.run_id }}-linux
+          fail-on-cache-miss: true
+
+      - name: Restore Linux ARM64 bundle
+        if: ${{ needs.linux-arm-export.result == 'success' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: downloaded-center-bundles/linux-arm64
+          key: center-bundles-${{ github.run_id }}-linux-arm64
+          fail-on-cache-miss: true
+
+      - name: Restore Windows bundles
+        if: ${{ needs.windows-export.result == 'success' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: downloaded-center-bundles/windows
+          key: center-bundles-${{ github.run_id }}-windows
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
+      - name: Move restored bundles to the download directory
+        run: mv downloaded-center-bundles "$RUNNER_TEMP/"
 
       - name: Resolve release tag
         id: release-tag
