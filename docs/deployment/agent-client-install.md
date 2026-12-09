@@ -27,9 +27,9 @@ agent-kit.md；只有发送方明确提供了 kit 文件时，才执行第 2 节
 
 任一条件不满足就停止并报告，不要猜、不要改造安装方式：
 
-- 已确认主机 OS/arch；包平台必须匹配主机。按发送方提供的资产选择 `linux-x86_64`、
-  `windows-x86_64` 或 `macos-arm64`。`macos-arm64` 需要 Apple Silicon 和 macOS 13.0 或更新版本。
-- 已确认可用的解压命令：Linux/macOS 用 `unzip`，Windows PowerShell 用
+- 已确认主机 OS/arch；包平台必须匹配主机。按发送方提供的资产选择 `linux-x86_64`
+  或 `windows-x86_64`。
+- 已确认可用的解压命令：Linux 用 `unzip`，Windows PowerShell 用
   `Expand-Archive`。
 - 已选定固定安装目录，且该目录尚不存在或为空；不要把新版本混进旧版本目录。
 - 有权限修改宿主 MCP 配置，并有权限重启或重载宿主。
@@ -40,7 +40,7 @@ agent-kit.md；只有发送方明确提供了 kit 文件时，才执行第 2 节
 以下命令假定在同一 shell 会话中按顺序执行；变量会供后续步骤复用。若必须分段执行，
 先重新设置前面用到的变量。
 
-Linux / macOS 在下载目录定义后续校验使用的函数。
+Linux 在下载目录定义后续校验使用的函数。
 
 ```bash
 die() { echo "$1" >&2; exit 1; }
@@ -55,7 +55,7 @@ check_sums() {
 
 ## 2. 校验发送方清单
 
-### Linux / macOS
+### Linux
 
 ```bash
 KIT_DIR="$PWD"
@@ -94,7 +94,7 @@ Assert-Sha256Manifest $KitDir
 
 固定使用下列版本目录；目录已存在就停止并报告。
 
-### Linux / macOS
+### Linux
 
 ```bash
 VERSION="1.4.2"
@@ -119,11 +119,6 @@ chmod 600 "$INSTALL_DIR/config/client.yaml"
 (cd "$INSTALL_DIR" && check_sums SHA256SUMS) || die "MCP 包内 SHA256SUMS 失败"
 (cd "$SKILL_PKG" && check_sums SHA256SUMS) || die "Skill 包内 SHA256SUMS 失败"
 ```
-
-macOS 在运行上面的解压命令前，把 `PLATFORM` 改为 `macos-arm64`，`VERSION` 改为发送方包的版本。
-解压命令会设置 `bin/coglink-client` 的执行位并校验清单。若已验证来源和校验和，且 Gatekeeper
-因隔离属性拦截下载文件，在登记前执行 `xattr -dr com.apple.quarantine "$INSTALL_DIR"`。
-登记与第 6 节的 MCP 条目使用 `"$INSTALL_DIR/config/client.yaml"`。
 
 ### Windows PowerShell
 
@@ -152,7 +147,7 @@ Assert-Sha256Manifest $SkillPkg
 从 `KIT-INFO.txt` 原样读取 `center_id`，不要从文件名推断。两个包内
 `manifest.json` 的 `center_id`、`version` 必须与 KIT-INFO 一致。
 
-Linux / macOS：
+Linux：
 
 ```bash
 json_string() {
@@ -186,7 +181,7 @@ if ($SkillManifest.version -ne "1.4.2") { throw "Skill 包版本不匹配" }
 
 code 只走独立安全渠道。不要回显、不要写进报告、不要留在命令行历史。
 
-### Linux / macOS
+### Linux
 
 ```bash
 cd "$INSTALL_DIR"
@@ -277,11 +272,6 @@ Windows PowerShell：
   宿主当前 MCP 配置，记录实际路径后再继续。做不到就停止。
 - `status=failed`、宿主目标 `skipped`，或配置文件不可写：停止并报告，不新建或猜配置。
 
-macOS 上的 Claude Desktop 使用 `~/Library/Application Support/Claude/claude_desktop_config.json`。
-若收到 `snippet_only`，将 `share/coglink/mcp/coglink.mcp.json` 中的 `mcpServers.coglink`
-条目合并到该文件的 `mcpServers`，并保留生成的绝对路径。
-其他 MCP 宿主以其当前配置路径为准。
-
 然后重启或重载宿主，打开 CogLink MCP。宿主必须出现名为 `coglink` 的 server，并列出
 17 个工具。
 
@@ -300,7 +290,7 @@ skills/_shared
 
 必须按目录整体复制到宿主文档给出的 Skill 根目录，保持目录层级，不要拍平成单文件。
 
-Linux / macOS：
+Linux：
 
 ```bash
 HOST_SKILL_ROOT="<宿主文档给出的 Skill 根目录>"

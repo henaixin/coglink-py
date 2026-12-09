@@ -542,7 +542,7 @@ def _check_declared(pack_dir: Path, spec: rc.PackSpec, report: Report) -> None:
     """
     actual = [rc.strip_platform_suffix(relative) for relative in rc.iter_files(pack_dir)]
     # 平台专属的安装/启动脚本按当前平台裁掉对方那套，不算「缺失」。
-    foreign = assemble.foreign_platform_files(rc.host_platform(), spec.kind)
+    foreign = assemble.foreign_platform_files(rc.host_platform())
     missing = [
         pattern
         for pattern in spec.include
@@ -708,7 +708,7 @@ def verify(
     report = Report(version=release.version)
 
     for kind in selected:
-        spec = assemble.macos_client_spec(release.spec(kind), rc.host_platform())
+        spec = release.spec(kind)
         pack_dir = root / rc.pack_dir_name(spec, release.version)
         if not pack_dir.is_dir():
             report.add(spec.kind, "discover", False, f"找不到包目录：{pack_dir}")

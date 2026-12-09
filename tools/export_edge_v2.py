@@ -10,9 +10,6 @@ The tool takes prebuilt onefile binaries. The returned package contains exactly:
         ├── coglink-edge[.exe]
         ├── coglink-edge-console.exe (Windows only)
         ├── ssh/ (Windows with --ssh-dir)
-        ├── CogLink Edge.app/Contents/ (macOS only)
-        │   ├── Info.plist
-        │   └── MacOS/launch
         ├── manifest.json
         └── SHA256SUMS
 
@@ -26,7 +23,6 @@ import argparse
 import hashlib
 import json
 import os
-import plistlib
 import re
 import shutil
 import stat
@@ -49,14 +45,10 @@ CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
 PLATFORM_LINUX_ARM: Final = "linux-arm64"
 PLATFORM_WINDOWS: Final = "windows-x86_64"
-PLATFORM_MACOS: Final = "macos-arm64"
-PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_LINUX_ARM, PLATFORM_WINDOWS, PLATFORM_MACOS)
+PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_LINUX_ARM, PLATFORM_WINDOWS)
 WINDOWS_CONSOLE_BINARY: Final = "coglink-edge-console.exe"
 _SSH_FILES: Final = ("ssh.exe", "libcrypto.dll", "coglink-askpass.exe", "LICENSE.txt", "NOTICE.txt")
 _SSH_EXECUTABLES: Final = {"ssh/ssh.exe", "ssh/coglink-askpass.exe"}
-_MACOS_EDGE_ROOT: Final = "~/Library/Application Support/CogLink/edge"
-_APP_PLIST: Final = "CogLink Edge.app/Contents/Info.plist"
-_APP_LAUNCHER: Final = "CogLink Edge.app/Contents/MacOS/launch"
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
@@ -84,15 +76,6 @@ _LINUX_SETTINGS: Final = {
 _PLATFORM_SETTINGS: Final = {
     PLATFORM_LINUX: _LINUX_SETTINGS,
     PLATFORM_LINUX_ARM: _LINUX_SETTINGS,
-    PLATFORM_MACOS: {
-        "binary": "coglink-edge",
-        "state_dir": f"{_MACOS_EDGE_ROOT}/state",
-        "releases_dir": f"{_MACOS_EDGE_ROOT}/releases",
-        "current_link": f"{_MACOS_EDGE_ROOT}/current",
-        "previous_link": f"{_MACOS_EDGE_ROOT}/previous",
-        "logs_dir": f"{_MACOS_EDGE_ROOT}/logs",
-        "serial_allow": ["/dev/cu.*"],
-    },
     PLATFORM_WINDOWS: {
         "binary": "coglink-edge.exe",
         "state_dir": r"C:\ProgramData\CogLink\Edge\state",
@@ -277,10 +260,6 @@ def _validate_binary(binary: Path, platform: str) -> None:
         raise ExportError(f"{platform} 包需要 ELF 二进制")
     if platform == PLATFORM_WINDOWS and magic[:2] != b"MZ":
         raise ExportError("windows-x86_64 包需要 PE/MZ 二进制")
-    if platform == PLATFORM_MACOS and magic not in {
-        b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xcf",
-    }:
-        raise ExportError("macos-arm64 包需要 Mach-O 二进制")
 
 
 def _render_edge_config(info: CenterInfo, *, edge_name: str, platform: str) -> str:
@@ -391,31 +370,10 @@ def _binary_names(platform: str) -> tuple[str, ...]:
 def _package_mode(relative: str, platform: str) -> int:
     """Contract modes independent of host filesystem chmod semantics."""
     if relative in _binary_names(platform) or (
-        platform == PLATFORM_MACOS and relative == _APP_LAUNCHER
-    ) or (platform == PLATFORM_WINDOWS and relative in _SSH_EXECUTABLES):
+        platform == PLATFORM_WINDOWS and relative in _SSH_EXECUTABLES
+    ):
         return 0o755
     return 0o644
-
-
-def _write_app_shell(package: Path, version: str) -> None:
-    launcher = package / _APP_LAUNCHER
-    launcher.parent.mkdir(parents=True)
-    plist = plistlib.dumps({
-        "CFBundleExecutable": "launch",
-        "CFBundleIdentifier": "com.coglink.edge",
-        "CFBundleName": "CogLink Edge",
-        "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": version,
-        "CFBundleVersion": version,
-        "LSMinimumSystemVersion": "13.0",
-    }).decode("ascii")
-    _write_text(package / _APP_PLIST, plist, 0o644)
-    _write_text(
-        launcher,
-        '#!/bin/sh\nhere=$(cd "$(dirname "$0")" && pwd)\n'
-        'exec "$here/../../../coglink-edge" "$@"\n',
-        0o755,
-    )
 
 
 def _manifest_files(package: Path, platform: str) -> list[dict[str, object]]:
@@ -505,9 +463,6 @@ def _build_package(
             target.chmod(_package_mode(relative, platform))
 
     expected = {*binaries, *ssh_files, "manifest.json", "SHA256SUMS"}
-    if platform == PLATFORM_MACOS:
-        _write_app_shell(package, info.version)
-        expected.update((_APP_PLIST, _APP_LAUNCHER))
     _assert_no_forbidden_contents(package)
     _write_manifest(package, info=info, platform=platform)
     _write_checksums(package)

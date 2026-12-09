@@ -21,15 +21,15 @@ coglink-client-<版本>-<平台>/
 | 系统 | 建议位置 |
 |---|---|
 | Windows | `%LOCALAPPDATA%\CogLink\client\coglink-client.exe` |
-| Linux/macOS | `~/.local/lib/coglink-client/coglink-client` |
+| Linux | `~/.local/lib/coglink-client/coglink-client` |
 
-Linux/macOS 记得 `chmod +x`。**记下这个绝对路径**，第 4 步要用。
+Linux 记得 `chmod +x`。**记下这个绝对路径**，第 4 步要用。
 
 ## 第 2 步：选配置落点
 
-从包内取配置 `config/client.yaml`（macOS v1 开发包为包根的 `client.yaml`）。二选一——
+从包内取配置 `config/client.yaml`。二选一——
 
-- 用户级：`~/.config/coglink/client.yaml`（Linux/macOS）、`%APPDATA%\coglink\client.yaml`（Windows）
+- 用户级：`~/.config/coglink/client.yaml`（Linux）、`%APPDATA%\coglink\client.yaml`（Windows）
 - 项目级：项目根目录 `./client.yaml`
 
 **优先级**：`--config` > `$COGLINK_CONFIG` > 包内自带 > `~/.config`。

@@ -249,14 +249,14 @@ def is_allowed(relative: str, spec: PackSpec) -> bool:
 
 
 def host_platform() -> str:
-    """当前机器的平台标识，如 `windows-x86_64` / `linux-x86_64` / `macos-arm64`。"""
+    """当前机器的平台标识，如 `windows-x86_64` / `linux-x86_64`。"""
     machine = platform.machine().lower()
     arch = {"amd64": "x86_64", "x86-64": "x86_64", "arm64": "arm64"}.get(machine, machine)
     if sys.platform == "win32":
         return f"windows-{arch}"
-    if sys.platform == "darwin":
-        return f"macos-{arch}"
-    return f"linux-{arch}"
+    if sys.platform == "linux":
+        return f"linux-{arch}"
+    raise SystemExit(f"不支持的构建平台：{sys.platform}/{arch}")
 
 
 def platform_for(spec: PackSpec) -> str:

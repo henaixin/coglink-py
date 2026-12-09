@@ -28,7 +28,7 @@ ROOT: Final = Path(__file__).resolve().parents[1]
 DEFAULT_INSTALL_DOC: Final = ROOT / "docs" / "deployment" / "agent-client-install.md"
 
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
-MCP_PLATFORMS: Final = frozenset({"linux-x86_64", "windows-x86_64", "macos-arm64"})
+MCP_PLATFORMS: Final = frozenset({"linux-x86_64", "windows-x86_64"})
 RESERVED_NAMES: Final = frozenset({"KIT-INFO.txt", "KIT-SHA256SUMS"})
 
 _CHUNK_SIZE: Final = 1024 * 1024
@@ -259,7 +259,7 @@ def _validate_mcp_manifest(
         raise KitError("MCP manifest center_id 与 --center-id 不一致")
     platform = _require_text(manifest.get("platform"), "MCP manifest platform")
     if platform not in MCP_PLATFORMS:
-        raise KitError(f"MCP manifest platform 必须是 {' / '.join(sorted(MCP_PLATFORMS))}")
+        raise KitError("MCP manifest platform 必须是 linux-x86_64 或 windows-x86_64")
     secrets = _require_mapping(manifest.get("secrets"), "MCP manifest secrets")
     if secrets.get("embedded") is not False:
         raise KitError("MCP manifest secrets.embedded 必须为 false")

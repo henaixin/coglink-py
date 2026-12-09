@@ -71,10 +71,10 @@ def gui_disabled_by_env() -> bool:
 
 
 def has_display() -> bool:
-    """允许窗口时，Linux 检查显示变量，Windows/macOS 默认有显示环境。"""
+    """允许窗口时，Linux 检查显示变量，Windows 默认有显示环境。"""
     if gui_disabled_by_env():
         return False
-    if sys.platform.startswith("win") or sys.platform == "darwin":
+    if sys.platform.startswith("win"):
         return True
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 

@@ -99,11 +99,9 @@ def _valid_inputs(
     mcp_manifest: dict[str, Any] | None = None,
     skill_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Path]:
-    mcp_manifest = _mcp_manifest() if mcp_manifest is None else mcp_manifest
-    platform = mcp_manifest.get("platform", "linux-x86_64")
     mcp = _write_zip(
-        tmp_path / f"CogLink-Client-MCP-{VERSION}-{platform}.zip",
-        mcp_manifest,
+        tmp_path / f"CogLink-Client-MCP-{VERSION}-linux-x86_64.zip",
+        _mcp_manifest() if mcp_manifest is None else mcp_manifest,
         extras={
             "bin/coglink-client": b"\x7fELF" + TOKEN_SENTINEL.encode("ascii"),
             "config/client.yaml": TOKEN_SENTINEL.encode("ascii"),
@@ -170,11 +168,10 @@ def _expected_names(inputs: dict[str, Path]) -> set[str]:
     }
 
 
-@pytest.mark.parametrize("platform", ["linux-x86_64", "macos-arm64"])
 def test_happy_path_exact_files_metadata_and_hashes(
-    tool: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], platform: str,
+    tool: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    inputs = _valid_inputs(tmp_path, mcp_manifest=_mcp_manifest(platform=platform))
+    inputs = _valid_inputs(tmp_path)
     out = tmp_path / "kit"
 
     assert _run(tool, inputs, out) == 0
@@ -207,7 +204,7 @@ def test_happy_path_exact_files_metadata_and_hashes(
 
     summary = capsys.readouterr()
     assert CENTER_ID in summary.out
-    assert platform in summary.out
+    assert "linux-x86_64" in summary.out
     assert str(out / inputs["mcp"].name) in summary.out
     assert TOKEN_SENTINEL not in summary.out + summary.err
     assert CODE_SENTINEL not in summary.out + summary.err

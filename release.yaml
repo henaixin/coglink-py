@@ -37,12 +37,6 @@ components:
     artifact: CogLink-Client-Skill-<version>.zip
     center_bound: true
 
-  client-mcp-macos:
-    component: client-mcp
-    platform: macos-arm64
-    artifact: CogLink-Client-MCP-<version>-macos-arm64.zip
-    center_bound: true
-
   admin:
     component: admin
     platform: any
@@ -65,10 +59,4 @@ components:
     component: edge
     platform: windows-x86_64
     artifact: CogLink-Edge-<version>-windows-x86_64.zip
-    center_bound: true
-
-  edge-macos:
-    component: edge
-    platform: macos-arm64
-    artifact: CogLink-Edge-<version>-macos-arm64.zip
     center_bound: true

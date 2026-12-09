@@ -42,8 +42,7 @@ PACKAGE_SCHEMA: Final = "coglink.package/v2"
 CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
 PLATFORM_WINDOWS: Final = "windows-x86_64"
-PLATFORM_MACOS: Final = "macos-arm64"
-PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_WINDOWS, PLATFORM_MACOS)
+PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_WINDOWS)
 ENROLL_PLACEHOLDER: Final = "__enroll__"
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
@@ -59,12 +58,6 @@ _PRIVATE_KEY_MARKERS: Final = (
 )
 
 _PLATFORM_PATHS: Final = {
-    PLATFORM_MACOS: {
-        "binary": "bin/coglink-client",
-        "workspace": "~/Library/Application Support/CogLink/workspace",
-        "state_dir": "~/Library/Application Support/CogLink",
-        "log": "~/Library/Application Support/CogLink/logs/client.log",
-    },
     PLATFORM_LINUX: {
         "binary": "bin/coglink-client",
         "workspace": "~/.local/state/coglink/workspace",
@@ -251,10 +244,6 @@ def _validate_binary(binary: Path, platform: str) -> None:
         raise ExportError("linux-x86_64 包需要 ELF 二进制")
     if platform == PLATFORM_WINDOWS and magic[:2] != b"MZ":
         raise ExportError("windows-x86_64 包需要 PE/MZ 二进制")
-    if platform == PLATFORM_MACOS and magic not in {
-        b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xcf",
-    }:
-        raise ExportError("macos-arm64 包需要 Mach-O 二进制")
 
 
 def _render_client_yaml(

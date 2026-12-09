@@ -33,7 +33,6 @@ center 及其 `center-info.yaml`，直接执行阶段 C。
 | `linux-x86_64` | client MCP、edge |
 | `linux-arm64` | edge |
 | `windows-x86_64` | client MCP、edge |
-| `macos-arm64` | client MCP、edge（Apple Silicon，macOS 13.0+） |
 | `any` | client Skill、admin，由 Linux job 导出 |
 
 **构建期禁止预定义**：
@@ -100,7 +99,6 @@ tag 构建 `amd64` 和 `arm64`，工作流会聚合两个包的校验和与构�
 
 ```bash
 base64 -w0 /secure/site-b/coglink-center-ca.crt
-# macOS: base64 < /secure/site-b/coglink-center-ca.crt | tr -d '\n'
 ```
 
 ### 3.2 明确不是构建输入
@@ -270,7 +268,7 @@ site-b 使用同样的步骤，只替换为 site-b 的包、公网地址、CA �
 | `version` | 是 | `1.4.0` | 必须与 `center-info.yaml` 的 `version` 完全一致 |
 | `center_id` | 是 | `<26 位 ULID>` | 必须与 `center-info.yaml` 的 `center_id` 一致；工作流会转大写校验 |
 | `site` | 是 | `site-a` | 站点名，用于 Release 名称与默认 tag |
-| `platforms` | 是 | `all` | `all` / `linux` / `windows` / `macos` |
+| `platforms` | 是 | `all` | `all` / `linux` / `windows` |
 | `environment` | 是 | `center-site-a` | GitHub Environment，保存该站点的 `CENTER_INFO_B64` |
 | `release_tag` | 否 | `site-a-clients-v1.4.0-<center-id>` | 留空时默认 `<site>-clients-v<version>-<center_id>` |
 
@@ -341,19 +339,13 @@ CogLink-Edge-<version>-linux-x86_64.zip
 CogLink-Edge-<version>-linux-arm64.zip
 CogLink-Client-MCP-<version>-windows-x86_64.zip
 CogLink-Edge-<version>-windows-x86_64.zip
-CogLink-Client-MCP-<version>-macos-arm64.zip
-CogLink-Edge-<version>-macos-arm64.zip
 SHA256SUMS
 BUILD-REPORT.md
 ```
 
 注意：`admin` 和 `client-skill` 只由 Linux job 产出；`platforms=windows` 只产出
 Windows client MCP 与 edge。Windows 包必须在 Windows runner 原生构建，PyInstaller
-不能跨平台生成 `.exe`。
-
-`platforms=macos` 由 `macos-export` 在 `macos-14` arm64 runner 上原生构建并校验两个 macOS
-ZIP。CI 校验 ZIP 内两个 onefile 的 arm64 架构和签名，并检查 `.app` 的 `Info.plist`、`launch`
-及其指向的包根二进制。Developer ID 签名与公证试跑默认关闭。
+不能跨平台生成 `.exe`。Linux ARM64 edge ZIP 为可选资产，构建产出后才纳入发布。
 
 查看运行：
 

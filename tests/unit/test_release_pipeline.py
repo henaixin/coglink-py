@@ -275,56 +275,6 @@ def test_v1_assembly_renders_bundled_ssh_notices(
         assert expected in notice
 
 
-def test_macos_client_assembly_uses_package_root_config(
-    assemble_module: ModuleType, verify_module: ModuleType,
-    fake_binary: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(assemble_module.rc, "host_platform", lambda: "macos-arm64")
-    output_root = tmp_path / "packs"
-    package = assemble_module.assemble_pack("client", binary=fake_binary, output_root=output_root)
-
-    assert (package / "client.yaml").is_file()
-    assert not (package / "config/client.yaml").exists()
-    payload = json.loads((package / "install.json").read_text(encoding="utf-8"))
-    assert payload["install"]["config"] == "client.yaml"
-    assert payload["steps"] == [
-        {"id": "doctor", "cmd": "./bin/coglink-client doctor --config client.yaml"},
-    ]
-    report = verify_module.verify(output_root, kinds=["client"])
-    assert report.ok, [check for check in report.checks if not check.ok]
-
-
-def test_macos_edge_assembly_drops_installers(
-    assemble_module: ModuleType, verify_module: ModuleType,
-    fake_binary: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    rc = assemble_module.rc
-    monkeypatch.setattr(rc, "host_platform", lambda: "macos-arm64")
-    release = rc.load_release()
-    spec = release.spec("edge")
-    spec = replace(spec, include=(*spec.include, "install.ps1"))
-    release = replace(release, packs={**release.packs, spec.name: spec})
-    sources = assemble_module._sources
-    installer = tmp_path / "install.ps1"
-    installer.write_text("# fixture\n", encoding="ascii")
-    monkeypatch.setattr(
-        assemble_module, "_sources",
-        lambda spec, binary: {**sources(spec, binary), installer.name: installer},
-    )
-
-    output_root = tmp_path / "packs"
-    package = assemble_module.assemble_pack(
-        "edge", binary=fake_binary, output_root=output_root, release=release,
-    )
-    for name in ("install.json", "manifest.json"):
-        payload = json.loads((package / name).read_text(encoding="utf-8"))
-        assert payload["platform"]["os"] == "macos"
-    for name in ("install.sh", "install.ps1", "start.cmd"):
-        assert not (package / name).exists()
-    report = verify_module.verify(output_root, kinds=["edge"], release=release)
-    assert report.ok, [check for check in report.checks if not check.ok]
-
-
 def test_verify_pack_passes_for_all_four(
     assemble_module: ModuleType, verify_module: ModuleType, fake_binary: Path, tmp_path: Path
 ) -> None:

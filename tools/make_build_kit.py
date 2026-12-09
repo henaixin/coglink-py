@@ -173,7 +173,7 @@ exit /b %RC%
 ## 编译
 
 ```bash
-./build-{kind}.sh          # Linux / macOS
+./build-{kind}.sh          # Linux
 build-{kind}.cmd           # Windows
 ```
 

@@ -895,20 +895,13 @@ def _platform_edge_paths(
     platform: str,
     local_app_data: str | None,
 ) -> tuple[str, str]:
-    """Windows 和 macOS 将 Linux 系统路径改到各自的用户数据目录。"""
-    if platform == "win32":
-        root = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
-    elif platform == "darwin":
-        root = Path.home() / "Library" / "Application Support"
-    else:
+    """Windows 兜底：把 Linux 路径改到用户可写目录（`%LOCALAPPDATA%\\CogLink\\edge`）。"""
+    if platform != "win32":
         return state_dir, log_dir
-    if _posix_system_path(state_dir) and (
-        platform == "win32" or state_dir.startswith(("/var/lib/", "/var/log/"))
-    ):
+    root = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+    if _posix_system_path(state_dir):
         state_dir = str(root / "CogLink" / "edge" / "state")
-    if _posix_system_path(log_dir) and (
-        platform == "win32" or log_dir.startswith(("/var/lib/", "/var/log/"))
-    ):
+    if _posix_system_path(log_dir):
         log_dir = str(root / "CogLink" / "edge" / "logs")
     return state_dir, log_dir
 

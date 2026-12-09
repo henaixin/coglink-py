@@ -76,18 +76,6 @@ SPECS = {
         "artifact": "CogLink-Edge-<version>-windows-x86_64.zip",
         "center_bound": True,
     },
-    "client-mcp-macos": {
-        "component": "client-mcp",
-        "platform": "macos-arm64",
-        "artifact": "CogLink-Client-MCP-<version>-macos-arm64.zip",
-        "center_bound": True,
-    },
-    "edge-macos": {
-        "component": "edge",
-        "platform": "macos-arm64",
-        "artifact": "CogLink-Edge-<version>-macos-arm64.zip",
-        "center_bound": True,
-    },
 }
 
 SECRETS = {
@@ -138,7 +126,6 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
         binary, magic = {
             "linux-x86_64": ("bin/coglink-client", b"\x7fELF"),
             "windows-x86_64": ("bin/coglink-client.exe", b"MZ"),
-            "macos-arm64": ("bin/coglink-client", b"\xcf\xfa\xed\xfe"),
         }[platform]
         return {
             binary: (magic, 0o755),
@@ -159,12 +146,6 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
     if component == "edge":
         if platform in {"linux-x86_64", "linux-arm64"}:
             return {"coglink-edge": (b"\x7fELF", 0o755)}
-        if platform == "macos-arm64":
-            return {
-                "coglink-edge": (b"\xcf\xfa\xed\xfe", 0o755),
-                "CogLink Edge.app/Contents/Info.plist": (b"<plist/>", 0o644),
-                "CogLink Edge.app/Contents/MacOS/launch": (b"#!/bin/sh\n", 0o755),
-            }
         return {
             "coglink-edge.exe": (b"MZwindowed", 0o755),
             "coglink-edge-console.exe": (b"MZconsole", 0o755),
