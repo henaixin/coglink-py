@@ -203,7 +203,7 @@ def test_windows_ssh_payload_is_required_in_ci() -> None:
     )
     assert save["with"] == {
         "path": "build/askpass/win64/coglink-askpass.exe",
-        "key": "coglink-askpass-${{ github.run_id }}",
+        "key": "coglink-askpass-${{ github.run_id }}-${{ github.run_attempt }}",
         "enableCrossOsArchive": True,
     }
     assert restore["with"] == {**save["with"], "fail-on-cache-miss": True}
@@ -257,7 +257,7 @@ def test_publish_requires_selected_success_and_creates_private_release() -> None
         assert (save["name"], save["uses"]) == (f"Save {bundle}", "actions/cache/save@v4")
         expected = {
             "path": f"downloaded-center-bundles/{platform}",
-            "key": "center-bundles-${{ github.run_id }}-" + platform,
+            "key": "center-bundles-${{ github.run_id }}-${{ github.run_attempt }}-" + platform,
         }
         if platform == "windows":
             expected["enableCrossOsArchive"] = True
