@@ -798,7 +798,7 @@ def plink_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(putty_resolve, "engine_choice", lambda **_: "plink")
     monkeypatch.setattr(putty_resolve, "connect_probe_enabled", lambda: False)
     tool = putty_resolve.PuttyTool(tmp_path / "putty" / "plink.exe", "bundled", "Release 0.85")
-    monkeypatch.setattr(putty_resolve, "plink", lambda **_: tool)
+    monkeypatch.setattr(putty_resolve, "plink_state", lambda **_: (tool, ""))
     return tool.path
 
 
@@ -889,28 +889,30 @@ async def test_plink_missing_puttygen_fails_private_key_auth(
     execute.assert_not_called()
 
 
-async def test_plink_missing_falls_back_to_system_openssh(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("reason", ["plink_missing", "plink_unusable"])
+async def test_plink_failure_falls_back_to_system_openssh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
     script = _fake_ssh(tmp_path)
     _set_candidates(monkeypatch, script)
     monkeypatch.setattr(putty_resolve, "engine_choice", lambda **_: "plink")
-    monkeypatch.setattr(putty_resolve, "plink", lambda **_: None)
+    monkeypatch.setattr(putty_resolve, "plink_state", lambda **_: (None, reason))
 
     result = await _run({"host": "10.0.0.20", "username": "u", "command": "printf out"})
 
     assert result.outcome is TaskOutcome.SUCCEEDED
     details = result.data["details"]  # type: ignore[index]
     assert details["engine"] == "openssh"
-    assert details["engine_fallback"] == "plink_missing"
+    assert details["engine_fallback"] == reason
 
 
+@pytest.mark.parametrize("reason", ["plink_missing", "plink_unusable"])
 async def test_windows_password_auth_without_plink_refuses_to_fall_back(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
     """Windows 回退的 OpenSSH 没有口令通道（askpass 已删），不能假装能连。"""
     monkeypatch.setattr(putty_resolve, "engine_choice", lambda **_: "plink")
-    monkeypatch.setattr(putty_resolve, "plink", lambda **_: None)
+    monkeypatch.setattr(putty_resolve, "plink_state", lambda **_: (None, reason))
     monkeypatch.setattr(ssh_exec, "IS_WINDOWS", True)
     monkeypatch.setattr(ssh_resolve, "IS_WINDOWS", True)
     _set_candidates(monkeypatch, tmp_path / "ssh.exe")
@@ -918,6 +920,41 @@ async def test_windows_password_auth_without_plink_refuses_to_fall_back(
     result = await _run({"host": "target", "username": "u", "command": "id", "password": "pw"})
 
     assert result.outcome is TaskOutcome.FAILED
-    assert result.error.details["reason"] == "plink_missing"  # type: ignore[index]
+    assert result.error.details["reason"] == reason  # type: ignore[index]
     # 回退说明要给出可行路径：装/带 plink，或显式改用 PATH 里的 OpenSSH。
     assert "plink" in result.error.hint and "COGLINK_SSH_ENGINE=openssh" in result.error.hint
+
+
+@pytest.mark.parametrize(
+    ("spawn_error", "reason"),
+    [(PermissionError, "plink_unusable"), (FileNotFoundError, "plink_missing")],
+)
+async def test_plink_spawn_oserror_is_reported_and_cleans_up_password_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plink_env: Path,
+    spawn_error: type[OSError],
+    reason: str,
+) -> None:
+    if spawn_error is PermissionError:
+        plink_env.parent.mkdir()
+        plink_env.touch()
+    execute = AsyncMock(side_effect=spawn_error())
+    monkeypatch.setattr(ssh_exec, "_execute", execute)
+
+    result = await _run(
+        {
+            "host": "target",
+            "username": "u",
+            "command": "id",
+            "password": "pw-secret",
+            "ssh_cache_root": str(tmp_path / "state" / "ssh"),
+        }
+    )
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error.details["reason"] == reason  # type: ignore[index]
+    assert result.error.details["attempts"][0]["reason"] == reason  # type: ignore[index]
+    assert "COGLINK_PLINK_BIN" in result.error.hint
+    argv = execute.await_args.args[0]
+    assert not Path(argv[argv.index("-pwfile") + 1]).exists()

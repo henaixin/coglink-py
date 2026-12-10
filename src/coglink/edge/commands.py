@@ -191,7 +191,7 @@ def _check_ssh(cache_root: Path) -> dict[str, object]:
     """`doctor` 的 SSH 通道检查（只读；R28 起 Windows 不再按需下载 OpenSSH）。
 
     Windows 先报包内 PuTTY：`plink` 可用即通过，并顺带报 `pscp`/`puttygen` 是否在包里；
-    `plink` 缺失时按口径回退系统 OpenSSH（PATH 上的 `ssh.exe`），并留下
+    `plink` 缺失或探测失败时回退系统 OpenSSH（PATH 上的 `ssh.exe`），并留下
     `engine_fallback`，让人一眼看出走的是回退通道。Linux 报系统 OpenSSH 与 sshpass。
     """
     started = time.monotonic()
@@ -206,7 +206,7 @@ def _check_ssh(cache_root: Path) -> dict[str, object]:
         "fix_command": ssh_resolve.fix_command(),
     }
     if putty_resolve.engine_choice() == "plink":
-        tool = putty_resolve.plink()
+        tool, plink_failure = putty_resolve.plink_state()
         check.update(
             engine="plink" if tool is not None else "openssh",
             source=tool.source if tool is not None else None,
@@ -222,7 +222,7 @@ def _check_ssh(cache_root: Path) -> dict[str, object]:
             check["ok"] = True
             check["duration_ms"] = int((time.monotonic() - started) * 1000)
             return check
-        check["engine_fallback"] = "plink_missing"
+        check["engine_fallback"] = plink_failure
 
     options = ssh_resolve.candidates()
     selected = next(ssh_resolve.usable(options), None)
@@ -300,9 +300,9 @@ def _ssh_diag_check(cache_root: Path) -> dict[str, object]:
         )
         return result
 
-    tool = putty_resolve.plink()
+    tool, plink_failure = putty_resolve.plink_state()
     if tool is None:
-        result["reason"] = "plink_missing"
+        result["reason"] = plink_failure
         findings.append(
             "包内没有可用的 plink。Windows 会回退系统 OpenSSH，但回退通道不接受口令"
             "（askpass 已删除）——需要口令时请先修好 putty\\plink.exe。"

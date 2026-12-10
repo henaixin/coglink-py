@@ -269,7 +269,7 @@ def _ssh_check(capsys):
 def test_windows_doctor_reports_bundled_plink(tmp_path, monkeypatch, capsys):
     config_path = _windows_doctor(tmp_path, monkeypatch, capsys)
     plink = putty_resolve.PuttyTool(tmp_path / "putty" / "plink.exe", "bundled", "Release 0.85")
-    monkeypatch.setattr(putty_resolve, "plink", lambda **_: plink)
+    monkeypatch.setattr(putty_resolve, "plink_state", lambda **_: (plink, ""))
     monkeypatch.setattr(putty_resolve, "pscp", lambda **_: plink)
     monkeypatch.setattr(putty_resolve, "puttygen", lambda **_: None)
 
@@ -282,12 +282,17 @@ def test_windows_doctor_reports_bundled_plink(tmp_path, monkeypatch, capsys):
     assert "engine_fallback" not in ssh
 
 
-def test_windows_doctor_reports_system_openssh_fallback(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("found", [False, True], ids=["missing", "unusable"])
+def test_windows_doctor_reports_system_openssh_fallback(tmp_path, monkeypatch, capsys, found):
     config_path = _windows_doctor(tmp_path, monkeypatch, capsys)
-    candidate = ssh_resolve.Candidate(tmp_path / "ssh.exe", "path")
-    monkeypatch.setattr(putty_resolve, "plink", lambda **_: None)
+    plink = tmp_path / "putty" / "plink.exe"
+    tool = putty_resolve.PuttyTool(plink, "bundled") if found else None
+    monkeypatch.setattr(putty_resolve, "_find", lambda *a, **kw: tool)
+    failed_probe = putty_resolve.ToolProbe(False, None, "")
+    monkeypatch.setattr(putty_resolve, "probe", lambda _path: failed_probe)
     monkeypatch.setattr(putty_resolve, "pscp", lambda **_: None)
     monkeypatch.setattr(putty_resolve, "puttygen", lambda **_: None)
+    candidate = ssh_resolve.Candidate(tmp_path / "ssh.exe", "path")
     monkeypatch.setattr(ssh_resolve, "candidates", lambda **_: [candidate])
     monkeypatch.setattr(
         ssh_resolve, "probe", lambda path: ssh_resolve.SshProbe(True, (9, 6), "OpenSSH_9.6p1")
@@ -296,9 +301,8 @@ def test_windows_doctor_reports_system_openssh_fallback(tmp_path, monkeypatch, c
     assert edge_main(["doctor", "--config", str(config_path), "--json"]) == 0
     ssh = _ssh_check(capsys)
     assert ssh["ok"] is True and ssh["engine"] == "openssh"
-    assert ssh["engine_fallback"] == "plink_missing"
+    assert ssh["engine_fallback"] == ("plink_unusable" if found else "plink_missing")
     assert ssh["path"] == str(candidate.path)
-    # 回退通道没有口令能力：Windows 上不能把"ssh 存在"当成"口令能用"。
     assert "password_channel" not in ssh
 
 
@@ -310,7 +314,7 @@ def test_ssh_diag_reports_plink_on_windows(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(ssh_resolve, "IS_WINDOWS", True)
     plink = putty_resolve.PuttyTool(tmp_path / "putty" / "plink.exe", "bundled", "Release 0.85")
-    monkeypatch.setattr(putty_resolve, "plink", lambda **_: plink)
+    monkeypatch.setattr(putty_resolve, "plink_state", lambda **_: (plink, ""))
     check = commands._ssh_diag_check(ssh_resolve.cache_root_for(config.agent.state_dir))
     assert check["ok"] is True
     plink_info = check["plink"]

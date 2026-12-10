@@ -67,6 +67,30 @@ def test_missing_plink_returns_none_instead_of_raising(tmp_path: Path) -> None:
     assert monkeypatch_free is None
 
 
+def test_plink_state_distinguishes_missing_from_failed_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _tool(tmp_path)
+    failed_probe = putty_resolve.ToolProbe(False, None, "")
+    monkeypatch.setattr(putty_resolve, "probe", lambda _path: failed_probe)
+
+    tool, state = putty_resolve.plink_state(
+        program_dir=tmp_path, which=lambda _name: None
+    )
+
+    assert tool is None
+    assert state == "plink_unusable"
+
+
+def test_plink_state_reports_missing_binary(tmp_path: Path) -> None:
+    tool, state = putty_resolve.plink_state(
+        program_dir=tmp_path / "empty", which=lambda _name: None
+    )
+
+    assert tool is None
+    assert state == "plink_missing"
+
+
 def test_plink_is_not_used_off_windows(monkeypatch) -> None:
     monkeypatch.setattr(putty_resolve, "IS_WINDOWS", False)
     monkeypatch.setenv("COGLINK_SSH_ENGINE", "plink")
