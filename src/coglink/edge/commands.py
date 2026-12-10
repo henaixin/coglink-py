@@ -35,6 +35,7 @@ from coglink.common.certs import https_verify_for, ssl_context_for
 from coglink.common.config import EdgeConfig
 from coglink.common.credentials import Secret
 from coglink.common.ids import new_request_id
+from coglink.common.redact import mask_center_url, mask_center_url_in_text
 from coglink.common.time import utc_now_rfc3339
 from coglink.edge import putty_resolve, ssh_diag, ssh_resolve
 from coglink.edge.state import (
@@ -132,7 +133,9 @@ def _report_existing_identity(state_dir: Path, *, as_json: bool, quiet: bool) ->
                 "registered": True,
                 "already_registered": True,
                 "device_code": existing.device_code,
-                "center_url": existing.center_url,
+                "center_url": (
+                    None if existing.center_url is None else mask_center_url(existing.center_url)
+                ),
                 "device_file": str(state_dir / DEVICE_FILENAME),
                 "next_action": None,
             },
@@ -208,7 +211,7 @@ def _enroll_locked(
             response = client.post(enroll_url, json=request)
     except httpx.HTTPError as exc:
         return fail(
-            f"无法连接 center：{exc}",
+            mask_center_url_in_text(f"无法连接 center：{exc}", enroll_url),
             code="E_EDGE_NET",
             next_action="open_outbound",
         )
@@ -216,7 +219,11 @@ def _enroll_locked(
     body = _json_object_or_none(response.text)
     if response.status_code not in (200, 201) or body is None:
         code, message = _error_from_body(body, fallback="center 拒绝了登记请求")
-        return fail(message, code=code, next_action=_next_action_for(code))
+        return fail(
+            mask_center_url_in_text(message, enroll_url),
+            code=code,
+            next_action=_next_action_for(code),
+        )
 
     try:
         device_id = _text_field(body, "device_id")
@@ -283,6 +290,7 @@ def _print_enrolled(
 
     if quiet:
         return 0
+    displayed_base = None if base is None else mask_center_url(base)
     _print(
         as_json,
         {
@@ -290,14 +298,14 @@ def _print_enrolled(
             "registered": True,
             "already_registered": False,
             "device_code": device_code,
-            "center_url": base,
+            "center_url": displayed_base,
             "device_file": str(device_file),
             "next_action": None,
         },
         lines=[
             f"设备码：{device_code}",
             f"本地密码：{local_password.reveal() if local_password else '（未设置）'}",
-            f"center: {base}",
+            f"center: {displayed_base}",
             f"device.json: {device_file}（0600）",
         ],
     )
@@ -525,7 +533,11 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
     state_dir = Path(config.agent.state_dir)
     device, device_check = _device_check(state_dir)
     if device is None:
-        reason = str(device_check.get("reason") or "device.json 不可用")
+        reason = mask_center_url_in_text(
+            str(device_check.get("reason") or "device.json 不可用"),
+            config.center.enroll_url,
+            config.center.ws_url,
+        )
         payload: dict[str, object] = {
             "status": "blocked",
             "version": __version__,
@@ -560,13 +572,19 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             connection = runtime.connection
             last_error = runtime.last_error
 
+    center_url = device.center_url or _center_base(config.center.enroll_url)
+    if last_error is not None:
+        last_error = mask_center_url_in_text(
+            last_error, center_url, config.center.enroll_url, config.center.ws_url
+        )
+
     verdict = "ok" if connection == "connected" else "degraded"
     payload = {
         "status": verdict,
         "version": __version__,
         "registered": True,
         "device_code": mask_device_code(device.device_code),
-        "center_url": device.center_url or _center_base(config.center.enroll_url),
+        "center_url": center_url,
         "state_dir": str(state_dir),
         "connection": connection,
         "last_error": last_error,
@@ -631,7 +649,11 @@ def _check_outbound(base: str, config: EdgeConfig) -> dict[str, object]:
         ) as client:
             client.get(base)
     except httpx.HTTPError as exc:
-        return {"id": "outbound_center", "ok": False, "reason": str(exc)}
+        return {
+            "id": "outbound_center",
+            "ok": False,
+            "reason": mask_center_url_in_text(str(exc), base),
+        }
     latency_ms = int((time.monotonic() - started) * 1000)
     return {"id": "outbound_center", "ok": True, "latency_ms": latency_ms}
 
@@ -657,7 +679,7 @@ def _check_registered(
         "device_code": mask_device_code(device.device_code),
     }
     if not ok:
-        payload["reason"] = code or "注册被拒绝"
+        payload["reason"] = mask_center_url_in_text(code or "注册被拒绝", config.center.ws_url)
     return payload
 
 

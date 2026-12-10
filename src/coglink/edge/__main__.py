@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import sys
+import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol
@@ -43,7 +44,7 @@ from coglink.common.config import (
 from coglink.common.ids import new_request_id
 from coglink.common.licenses import print_licenses
 from coglink.common.log import configure_logging, get_logger
-from coglink.common.redact import redact_text
+from coglink.common.redact import mask_center_url, mask_center_url_in_text, redact_text
 from coglink.edge import ssh_resolve
 from coglink.edge.commands import doctor as doctor_command
 from coglink.edge.commands import enroll as enroll_command
@@ -410,7 +411,9 @@ async def serve_once(config: EdgeConfig, *, stop: asyncio.Event | None = None) -
                 capabilities=capabilities(),
                 client_version=CLIENT_VERSION,
             )
-            logger.info("edge 已注册", entity_id=entity_id, ws_url=config.center.ws_url)
+            logger.info(
+                "edge 已注册", entity_id=entity_id, ws_url=mask_center_url(config.center.ws_url)
+            )
             _record_runtime(config, connection="connected", last_error=None)
             _console_message("[edge] 已连接")
             await _run_until(config, ws, stop)
@@ -492,9 +495,11 @@ async def run_forever(config: EdgeConfig) -> None:
     except StateError as exc:
         _console_message(f"[edge] {exc}")
         raise SystemExit(3) from None
+    center_url = device.center_url or config.center.enroll_url
+    center_urls = (center_url, config.center.enroll_url, config.center.ws_url)
     _console_message(
         f"[edge] 设备码：{device.device_code}  "
-        f"中心地址：{device.center_url or config.center.enroll_url}  "
+        f"中心地址：{mask_center_url(center_url)}  "
         f"日志目录：{config.logging.dir}"
     )
     if sys.stderr is not None and sys.stderr.isatty():
@@ -526,13 +531,17 @@ async def run_forever(config: EdgeConfig) -> None:
                 return
             reason = str(exc)
             _record_runtime(config, connection="disconnected", last_error=reason)
+            reason = mask_center_url_in_text(reason, *center_urls)
             logger.warning("edge 连接结束，准备重连", detail=reason)
             if isinstance(exc, EdgeConnectionError):
                 reason = f"注册或协议错误（{exc.error.code.value}）"
             _console_message(f"[edge] 连接失败：{reason or type(exc).__name__}")
         except Exception:  # noqa: BLE001 - 任何异常都不该让 agent 直接退出
             _record_runtime(config, connection="disconnected", last_error="运行期异常")
-            logger.exception("edge 运行期异常，准备重连")
+            logger.error(
+                "edge 运行期异常，准备重连",
+                error=mask_center_url_in_text(traceback.format_exc(), *center_urls),
+            )
             _console_message("[edge] 连接失败：运行期异常")
         await asyncio.sleep(delay_ms / 1000)
         delay_ms = min(delay_ms * 2, config.center.reconnect_max_ms)
@@ -566,7 +575,12 @@ def _gui_state(config: EdgeConfig, device: DeviceIdentity | None = None) -> GuiS
         center_url=device.center_url or config.center.enroll_url,
         online=runtime is not None and runtime.connection == "connected",
         enrolled_at=device.enrolled_at or "",
-        last_error="" if runtime is None else (runtime.last_error or ""),
+        last_error=mask_center_url_in_text(
+            runtime.last_error or "" if runtime is not None else "",
+            device.center_url or config.center.enroll_url,
+            config.center.enroll_url,
+            config.center.ws_url,
+        ),
         stopped=runtime is not None and runtime.connection == "stopped",
     )
 
