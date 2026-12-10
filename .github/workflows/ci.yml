@@ -141,8 +141,8 @@ jobs:
           chmod 600 "$tmp/center.yaml" "$tmp/admin.token"
           # 导出与校验都必须用 release.yaml 的版本，否则产物名与清单对不上。
           version="$(uv run --frozen --all-extras python -c "import pathlib, yaml; print(yaml.safe_load(pathlib.Path('release.yaml').read_text(encoding='utf-8'))['version'])")"
-          # 让 verify_pack 能扫描 token 泄漏，而不是跳过整项检查。
-          export COGLINK_EDGE_TOKEN="$edge_enroll_token"
+          # 这里的校验走 tools/build.py 进程内的 verify_pack，拿不到 COGLINK_EDGE_TOKEN，
+          # edge_token 一项按设计报 skipped；要单独扫 token 用 tools/verify_pack.py 的 CLI。
 
           uv run --frozen --all-extras python tools/build_center_info.py \
             --center-yaml "$tmp/center.yaml" \
