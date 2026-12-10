@@ -467,7 +467,9 @@ def _ssh_diag_lines(check: dict[str, object]) -> list[str]:
     return lines
 
 
-def doctor(config: EdgeConfig, *, as_json: bool, diag: bool = False) -> int:
+def doctor(
+    config: EdgeConfig, *, as_json: bool, diag: bool = False, show_center_url: bool = False
+) -> int:
     """逐项自检：device.json、连通性、注册、SSH 通道（Windows 为 plink）。"""
     state_dir = Path(config.agent.state_dir)
     device, device_check = _device_check(state_dir)
@@ -500,11 +502,18 @@ def doctor(config: EdgeConfig, *, as_json: bool, diag: bool = False) -> int:
     }
     if diag_check is not None:
         payload["ssh_diag"] = diag_check
+    displayed_base = base if show_center_url else mask_center_url(base)
+    if not show_center_url:
+        payload.update(center_url=displayed_base, center_url_masked=True)
+    elif as_json:
+        # The legacy doctor JSON has no URL field. Keep stdout machine-readable.
+        print(f"中心地址：{displayed_base}", file=sys.stderr)
     _print(
         as_json,
         payload,
         lines=[
             f"自检：{verdict}",
+            f"中心地址：{displayed_base}",
             *(
                 f"  {item['id']}: {'ok' if item['ok'] else 'FAIL'}"
                 + (f"（{item['reason']}）" if item.get("reason") else "")
@@ -528,7 +537,13 @@ def _config_sha256() -> str:
         return ""
 
 
-def status(config: EdgeConfig, *, as_json: bool) -> int:
+def _status_center_url(url: str, show_center_url: bool) -> dict[str, object]:
+    if show_center_url:
+        return {"center_url": url}
+    return {"center_url": mask_center_url(url), "center_url_masked": True}
+
+
+def status(config: EdgeConfig, *, as_json: bool, show_center_url: bool = False) -> int:
     """只读状态：掩码 `device_code`、连接状态、最近一次错误。不输出 `device_secret`。"""
     state_dir = Path(config.agent.state_dir)
     device, device_check = _device_check(state_dir)
@@ -544,7 +559,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             "registered": False,
             "device_code": None,
             "config_sha256": _config_sha256(),
-            "center_url": _center_base(config.center.enroll_url),
+            **_status_center_url(_center_base(config.center.enroll_url), show_center_url),
             "state_dir": str(state_dir),
             "connection": "unregistered",
             "last_error": reason,
@@ -584,7 +599,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
         "version": __version__,
         "registered": True,
         "device_code": mask_device_code(device.device_code),
-        "center_url": center_url,
+        **_status_center_url(center_url, show_center_url),
         "state_dir": str(state_dir),
         "connection": connection,
         "last_error": last_error,

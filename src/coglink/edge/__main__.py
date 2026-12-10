@@ -722,6 +722,10 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     status.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
+    doctor.add_argument(
+        "--show-center-url", action="store_true", help="显示中心地址真值（JSON 模式下写入 stderr）"
+    )
+    status.add_argument("--show-center-url", action="store_true", help="在 JSON 中显示中心地址真值")
     for command in (run, enroll, doctor, status):
         command.add_argument(
             "--state-dir", type=_state_dir_argument, help="使用指定的现有设备状态目录"
@@ -769,9 +773,11 @@ def main(argv: list[str] | None = None) -> int:
             config, token=args.token, center=args.center, as_json=args.as_json, replace=args.replace
         )
     if args.command == "doctor":
-        return doctor_command(config, as_json=args.as_json, diag=args.ssh_diag)
+        return doctor_command(
+            config, as_json=args.as_json, diag=args.ssh_diag, show_center_url=args.show_center_url
+        )
     if args.command == "status":
-        return status_command(config, as_json=args.as_json)
+        return status_command(config, as_json=args.as_json, show_center_url=args.show_center_url)
     configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
     if args.command == "run" and sys.stdout is None:
         from coglink.edge.gui import has_display
