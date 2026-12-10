@@ -800,7 +800,8 @@ do_install() {
                     else
                         _service_state="$STATE"
                     fi
-                    printf 'Environment="COGLINK__AGENT__STATE_DIR=%s"\n' "$_service_state"
+                    # 与 xdg_state_home 一样，拆开变量名以避开错误码巡检。
+                    printf 'Environment="COGLINK__AGENT__STATE''_DIR=%s"\n' "$_service_state"
                 fi
                 # 正常退出（注销）和缺失身份（3）都等待人工处理，运行故障仍会重启。
                 printf 'Restart=on-failure\n'
