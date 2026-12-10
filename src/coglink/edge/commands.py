@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import platform
@@ -36,7 +35,7 @@ from coglink.common.config import EdgeConfig
 from coglink.common.credentials import Secret
 from coglink.common.ids import new_request_id
 from coglink.common.time import utc_now_rfc3339
-from coglink.edge import ssh_diag, ssh_fetch, ssh_resolve
+from coglink.edge import putty_resolve, ssh_diag, ssh_resolve
 from coglink.edge.state import (
     DEVICE_FILENAME,
     DeviceIdentity,
@@ -188,50 +187,58 @@ def enroll(
     return 0
 
 
-def _check_ssh(cache_root: Path, *, fix: bool) -> dict[str, object]:
-    started = time.monotonic()
-    options = ssh_resolve.candidates(cache_root=cache_root)
-    selected = next(ssh_resolve.usable(options), None)
-    repair: ssh_fetch.FetchResult | None = None
-    if fix and selected is None:
-        if ssh_resolve.IS_WINDOWS:
-            repair = asyncio.run(
-                ssh_fetch.fetch(
-                    cache_root,
-                    budget=ssh_fetch.REPAIR_BUDGET,
-                    helpers=[ssh_resolve.exe_dir() / "ssh" / "coglink-askpass.exe"],
-                    refresh=any(candidate.source == "cache" for candidate in options),
-                )
-            )
-            options = ssh_resolve.candidates(cache_root=cache_root)
-            selected = next(ssh_resolve.usable(options), None)
-        else:
-            repair = ssh_fetch.FetchResult(
-                False, "download_failed", detail="自动修复仅适用于 Windows"
-            )
+def _check_ssh(cache_root: Path) -> dict[str, object]:
+    """`doctor` 的 SSH 通道检查（只读；R28 起 Windows 不再按需下载 OpenSSH）。
 
-    source, path, version = "none", None, None
-    askpass = False
-    if selected is not None:
-        candidate, _version = selected
-        source = "bundled" if candidate.source == "meipass" else candidate.source
-        path, version = str(candidate.path), candidate.version
-        if ssh_resolve.IS_WINDOWS:
-            with contextlib.suppress(OSError):
-                askpass = ssh_resolve.askpass_for(ssh_resolve.exe_dir(), cache_root) is not None
+    Windows 先报包内 PuTTY：`plink` 可用即通过，并顺带报 `pscp`/`puttygen` 是否在包里；
+    `plink` 缺失时按口径回退系统 OpenSSH（PATH 上的 `ssh.exe`），并留下
+    `engine_fallback`，让人一眼看出走的是回退通道。Linux 报系统 OpenSSH 与 sshpass。
+    """
+    started = time.monotonic()
     check: dict[str, object] = {
         "id": "ssh_client",
-        "ok": selected is not None,
-        "source": source,
-        "path": path,
-        "version": version,
-        "askpass": askpass,
+        "ok": False,
+        # 三个字段恒定存在（缺失时为 None），JSON 消费方不必区分"没有这个键"和"没找到"。
+        "engine": "openssh",
+        "source": None,
+        "path": None,
+        "version": None,
         "fix_command": ssh_resolve.fix_command(),
     }
-    if selected is None:
-        check["reason"] = (
-            repair.reason if repair and not repair.ok else "unusable" if options else "missing"
+    if putty_resolve.engine_choice() == "plink":
+        tool = putty_resolve.plink()
+        check.update(
+            engine="plink" if tool is not None else "openssh",
+            source=tool.source if tool is not None else None,
+            path=str(tool.path) if tool is not None else None,
+            version=tool.version if tool is not None else None,
+            putty={
+                "plink": tool is not None,
+                "pscp": putty_resolve.pscp() is not None,
+                "puttygen": putty_resolve.puttygen() is not None,
+            },
         )
+        if tool is not None:
+            check["ok"] = True
+            check["duration_ms"] = int((time.monotonic() - started) * 1000)
+            return check
+        check["engine_fallback"] = "plink_missing"
+
+    options = ssh_resolve.candidates()
+    selected = next(ssh_resolve.usable(options), None)
+    check["candidates"] = [str(candidate.path) for candidate in options]
+    if selected is not None:
+        candidate, _version = selected
+        check.update(
+            ok=True,
+            engine=check["engine"],
+            source=candidate.source,
+            path=str(candidate.path),
+            version=candidate.version,
+        )
+    else:
+        # 回退通道也没有任何候选时，reason 要能区分"找到了但跑不起来"和"根本没有"。
+        check["reason"] = "unusable" if options else "missing"
     if not ssh_resolve.IS_WINDOWS:
         # POSIX 侧只有一条口令通道：sshpass。两种失败要分开报——没装和装了但容器
         # 没有 /dev/ptmx，修法完全不同（装包 vs 挂 devpts）。
@@ -240,39 +247,31 @@ def _check_ssh(cache_root: Path, *, fix: bool) -> dict[str, object]:
         check["password_channel"] = "sshpass" if found is not None and pty_ok else None
         check["sshpass"] = str(found) if found is not None else None
         check["sshpass_pty"] = pty_ok
-    if fix:
-        check["repair"] = {
-            "source": repair.source if repair else source,
-            "duration_ms": int((time.monotonic() - started) * 1000),
-            "path": str(repair.path) if repair and repair.path is not None else path,
-            "version": version,
-            "detail": repair.detail if repair else None,
-        }
+    check["duration_ms"] = int((time.monotonic() - started) * 1000)
     return check
 
 
 def _ssh_check_lines(check: dict[str, object]) -> list[str]:
-    repair = check.get("repair")
-    source = repair.get("source") if isinstance(repair, dict) else check["source"]
-    path = repair.get("path") if isinstance(repair, dict) else check["path"]
     head = (
-        f"    source={source or 'none'} path={path or '—'}"
-        f" version={check['version'] or '—'}"
+        f"    engine={check.get('engine') or 'openssh'}"
+        f" source={check.get('source') or 'none'} path={check.get('path') or '—'}"
+        f" version={check.get('version') or '—'}"
     )
-    if ssh_resolve.IS_WINDOWS:
-        # Windows 的口令通道是 askpass，缺它才是真问题。
-        lines = [f"{head} askpass={'ok' if check['askpass'] else 'missing'}"]
-    else:
-        # POSIX 走 sshpass，askpass 已不是这条链路的组件，不该再报缺失。
+    lines = [head]
+    putty = check.get("putty")
+    if isinstance(putty, dict):
+        tools = " ".join(
+            f"{name}={'ok' if present else 'missing'}" for name, present in putty.items()
+        )
+        lines.append(f"    {tools}")
+    if check.get("engine_fallback"):
+        lines.append(f"    engine_fallback={check['engine_fallback']}")
+    if not ssh_resolve.IS_WINDOWS:
         channel = check.get("password_channel") or "—"
         sshpass = check.get("sshpass") or "null"
         pty = "ok" if check.get("sshpass_pty") else "missing"
-        lines = [f"{head} password_channel={channel} sshpass={sshpass} pty={pty}"]
-    if isinstance(repair, dict):
-        lines.append(f"    duration_ms={repair['duration_ms']}")
-        if repair.get("detail"):
-            lines.append(f"    {repair['detail']}")
-    if not check["ok"] or (ssh_resolve.IS_WINDOWS and not check["askpass"]):
+        lines.append(f"    password_channel={channel} sshpass={sshpass} pty={pty}")
+    if not check["ok"]:
         lines.append(f"    {check['fix_command']}")
     return lines
 
@@ -280,10 +279,11 @@ def _ssh_check_lines(check: dict[str, object]) -> list[str]:
 def _ssh_diag_check(cache_root: Path) -> dict[str, object]:
     """`doctor --ssh-diag`：判断口令通道**是否具备工作条件**。
 
-    这里刻意**不做真实网络连接**——那需要口令，而口令不能进 argv。动态证据靠
-    `COGLINK_SSH_DEBUG=1` 在真实 `ssh_exec` 调用里采集（`ssh -E` 落到 `diag/`）。
-    本子命令负责把「不改代码、不连网就能查到的」那部分一次问清。
+    刻意**不做真实网络连接**——那需要口令，而口令不能进 argv。动态证据靠
+    `COGLINK_SSH_DEBUG=1` 在真实 `ssh_exec` 调用里采集（落到 `diag/`）。
+    本子命令只把「不改代码、不连网就能查到的」那部分一次问清。
     """
+    del cache_root  # 诊断只依赖包内布局与环境变量，state 目录不再参与
     findings: list[str] = []
     result: dict[str, object] = {
         "id": "ssh_password_diag",
@@ -293,56 +293,37 @@ def _ssh_diag_check(cache_root: Path) -> dict[str, object]:
         "findings": findings,
     }
     if not ssh_resolve.IS_WINDOWS:
+        # POSIX 侧只有一条口令通道：sshpass。
         result.update(ok=True, reason="not_applicable")
         findings.append(
             "密码通道诊断只针对 Windows：POSIX 侧通过 sshpass -e 提供口令。"
         )
         return result
 
-    selected = next(ssh_resolve.usable(ssh_resolve.candidates(cache_root=cache_root)), None)
-    if selected is None:
-        result["reason"] = "ssh_missing"
-        findings.append("没有可用的 ssh 客户端；先跑 doctor --fix-ssh。")
+    tool = putty_resolve.plink()
+    if tool is None:
+        result["reason"] = "plink_missing"
+        findings.append(
+            "包内没有可用的 plink。Windows 会回退系统 OpenSSH，但回退通道不接受口令"
+            "（askpass 已删除）——需要口令时请先修好 putty\\plink.exe。"
+        )
         return result
 
-    candidate, _version = selected
-    result["ssh"] = {
-        "path": str(candidate.path),
-        "version": candidate.version,
-        "source": candidate.source,
-    }
-
-    askpass = ssh_resolve.askpass_for(ssh_resolve.exe_dir(), cache_root)
-    if askpass is None:
-        result["reason"] = "askpass_missing"
-        findings.append("找不到 coglink-askpass.exe；密码认证必然失败。")
-        return result
-
-    # 固定探测口令，绝不使用真实口令。
-    check = asyncio.run(ssh_diag.check_askpass(askpass, "coglink-diag-probe"))
-    non_ascii = ssh_diag.has_non_ascii(askpass)
-    result["askpass"] = {
-        "path": str(askpass),
+    non_ascii = ssh_diag.has_non_ascii(tool.path)
+    result["plink"] = {
+        "path": str(tool.path),
+        "version": tool.version,
+        "source": tool.source,
         "non_ascii": non_ascii,
-        "selfcheck": check.as_details(),
     }
-    if not check.ok:
-        result["reason"] = check.status
-        findings.append(f"askpass 自检失败（{check.status}）：{check.detail}")
     if non_ascii:
         findings.append(
-            "askpass 路径含非 ASCII 字符。Win32-OpenSSH 在部分版本用 ANSI 接口创建该子进程，"
-            "由 ssh 去起它必然失败，而从 Python（宽字符接口）起同一个文件是成功的——"
-            "与「口令从未送达」的现象一致，优先按这一条排查。"
+            "plink 路径含非 ASCII 字符。口令走 `-pwfile`，文件由 plink 自己打开；"
+            "若失败优先确认临时目录与包路径都不含中文。"
         )
     if ssh_diag.has_non_ascii(sys.executable):
         findings.append("edge 自身安装路径含非 ASCII 字符，同上。")
-    environment = ssh_diag.environment_snapshot()
-    # 只作为快照上报，不作结论：`_password_environment` 是从 `dict(os.environ)` 起手
-    # 再无条件覆盖这两个变量的，外面预设的值根本到不了 ssh。写成 finding 会把人
-    # 引到一个代码上不成立的方向。
-    result["environment"] = environment
-    result["ok"] = check.ok and not non_ascii
+    result["ok"] = bool(tool.version) and not non_ascii
     return result
 
 
@@ -354,21 +335,17 @@ def _ssh_diag_lines(check: dict[str, object]) -> list[str]:
     if isinstance(findings, list):
         for finding in findings:
             lines.append(f"    - {finding}")
-    askpass = check.get("askpass")
-    if isinstance(askpass, dict):
-        selfcheck = askpass.get("selfcheck")
-        status = selfcheck.get("status") if isinstance(selfcheck, dict) else "—"
+    plink = check.get("plink")
+    if isinstance(plink, dict):
         lines.append(
-            f"    askpass={askpass.get('path')} non_ascii={askpass.get('non_ascii')}"
-            f" selfcheck={status}"
+            f"    plink={plink.get('path')} version={plink.get('version') or '—'}"
+            f" non_ascii={plink.get('non_ascii')}"
         )
     return lines
 
 
-def doctor(
-    config: EdgeConfig, *, as_json: bool, fix_ssh: bool = False, diag: bool = False
-) -> int:
-    """Report registration checks and optionally repair the Windows SSH client."""
+def doctor(config: EdgeConfig, *, as_json: bool, diag: bool = False) -> int:
+    """逐项自检：device.json、连通性、注册、SSH 通道（Windows 为 plink）。"""
     state_dir = Path(config.agent.state_dir)
     device, device_check = _device_check(state_dir)
     checks: list[dict[str, object]] = [device_check]
@@ -382,7 +359,7 @@ def doctor(
     checks.append(outbound)
     checks.append(_check_registered(config, device, outbound_ok=outbound["ok"] is True))
 
-    ssh_check = _check_ssh(ssh_resolve.cache_root_for(config.agent.state_dir), fix=fix_ssh)
+    ssh_check = _check_ssh(ssh_resolve.cache_root_for(config.agent.state_dir))
     checks.append(ssh_check)
     # 诊断结论**不进 `checks`**：它只回答「口令通道能不能工作」，不该影响
     # `verdict` 与 `next_action` 的注册链路判定。
@@ -415,7 +392,7 @@ def doctor(
             *([f"next_action: {next_action}"] if next_action else []),
         ],
     )
-    return int(fix_ssh and ssh_check["ok"] is not True)
+    return 0
 
 
 def _config_sha256() -> str:

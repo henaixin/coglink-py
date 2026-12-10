@@ -44,7 +44,7 @@ from coglink.common.ids import new_request_id
 from coglink.common.licenses import print_licenses
 from coglink.common.log import configure_logging, get_logger
 from coglink.common.redact import redact_text
-from coglink.edge import ssh_fetch, ssh_resolve
+from coglink.edge import ssh_resolve
 from coglink.edge.commands import doctor as doctor_command
 from coglink.edge.commands import enroll as enroll_command
 from coglink.edge.commands import enroll as enroll_fn
@@ -524,66 +524,10 @@ async def run_forever(config: EdgeConfig) -> None:
         delay_ms = min(delay_ms * 2, config.center.reconnect_max_ms)
 
 
-_ssh_prefetch_started = False
-
-
-async def _prefetch_ssh(cache_root: Path) -> None:
-    def inspect_cache() -> tuple[bool, bool]:
-        options = ssh_resolve.candidates(cache_root=cache_root)
-        return (
-            next(ssh_resolve.usable(options), None) is not None,
-            any(candidate.source == "cache" for candidate in options),
-        )
-
-    try:
-        async with asyncio.timeout(ssh_fetch.PREFETCH_BUDGET) as budget:
-            available, refresh = await asyncio.to_thread(inspect_cache)
-            if available:
-                return
-            deadline = budget.when()
-            remaining = max(0.0, deadline - asyncio.get_running_loop().time()) if deadline else 0.0
-            result = await ssh_fetch.fetch(
-                cache_root,
-                budget=remaining,
-                refresh=refresh,
-                helpers=[ssh_resolve.exe_dir() / "ssh" / "coglink-askpass.exe"],
-            )
-            if not result.ok:
-                logger.warning("OpenSSH 预取失败", reason=result.reason, detail=result.detail)
-    except (OSError, RuntimeError, ValueError) as exc:
-        logger.warning("OpenSSH 预取失败", detail=str(exc) or type(exc).__name__)
-
-
-def _start_ssh_prefetch(config: EdgeConfig) -> asyncio.Task[None] | None:
-    global _ssh_prefetch_started
-    if (
-        _ssh_prefetch_started
-        or not ssh_resolve.IS_WINDOWS
-        or ssh_resolve.SSH_BINARY_ENV in os.environ
-        or os.environ.get("COGLINK_SSH_PREFETCH", "").strip().lower() == "off"
-    ):
-        return None
-    _ssh_prefetch_started = True
-    return asyncio.create_task(
-        _prefetch_ssh(ssh_resolve.cache_root_for(config.agent.state_dir)),
-        name="coglink-ssh-prefetch",
-    )
-
-
-async def _run_with_ssh_prefetch(config: EdgeConfig) -> None:
-    prefetch = _start_ssh_prefetch(config)
-    try:
-        await run_forever(config)
-    finally:
-        if prefetch is not None:
-            prefetch.cancel()
-            await asyncio.gather(prefetch, return_exceptions=True)
-
-
 def _serve_blocking(config: EdgeConfig) -> None:
     """后台线程里跑常驻服务；窗口关闭不影响它。"""
     try:
-        asyncio.run(_run_with_ssh_prefetch(config))
+        asyncio.run(run_forever(config))
     except KeyboardInterrupt:
         return
 
@@ -653,7 +597,7 @@ def _run_headless(config: EdgeConfig, *, qt_unavailable: bool = False) -> int:
     if qt_unavailable:
         _console_message("[edge] Qt 或其系统依赖不可用，转为无界面模式运行。")
     try:
-        asyncio.run(_run_with_ssh_prefetch(config))
+        asyncio.run(run_forever(config))
     except KeyboardInterrupt:
         return 0
     return 0
@@ -733,12 +677,11 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     doctor.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
-    doctor.add_argument("--fix-ssh", action="store_true", help="修复 Windows OpenSSH 客户端")
     doctor.add_argument(
         "--ssh-diag",
         dest="ssh_diag",
         action="store_true",
-        help="诊断密码认证通道：askpass 自检、路径编码、环境变量干扰（不连网、不传口令）",
+        help="诊断密码认证通道：plink 是否就位、路径编码、环境变量干扰（不连网、不传口令）",
     )
 
     status = sub.add_parser("status", help="查看注册状态与最近一次错误（只读）")
@@ -776,9 +719,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "enroll":
         return enroll_command(config, token=args.token, center=args.center, as_json=args.as_json)
     if args.command == "doctor":
-        return doctor_command(
-            config, as_json=args.as_json, fix_ssh=args.fix_ssh, diag=args.ssh_diag
-        )
+        return doctor_command(config, as_json=args.as_json, diag=args.ssh_diag)
     if args.command == "status":
         return status_command(config, as_json=args.as_json)
     configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)

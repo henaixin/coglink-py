@@ -149,11 +149,10 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
         return {
             "coglink-edge.exe": (b"MZwindowed", 0o755),
             "coglink-edge-console.exe": (b"MZconsole", 0o755),
-            "ssh/ssh.exe": (b"MZssh", 0o755),
-            "ssh/coglink-askpass.exe": (b"MZaskpass", 0o755),
-            "ssh/libcrypto.dll": (b"MZcrypto", 0o644),
-            "ssh/LICENSE.txt": (b"license", 0o644),
-            "ssh/NOTICE.txt": (b"notice", 0o644),
+            "putty/plink.exe": (b"MZplink", 0o755),
+            "putty/pscp.exe": (b"MZpscp", 0o755),
+            "putty/puttygen.exe": (b"MZputtygen", 0o755),
+            "putty/LICENSE.txt": (b"license", 0o644),
         }
     raise AssertionError(component)
 
@@ -696,10 +695,9 @@ def test_wrong_platform_binary_name_fails(
 
 
 @pytest.mark.parametrize("missing", [
-    "ssh/ssh.exe", "ssh/coglink-askpass.exe", "ssh/libcrypto.dll", "ssh/LICENSE.txt",
-    "ssh/NOTICE.txt",
+    "putty/plink.exe", "putty/pscp.exe", "putty/puttygen.exe", "putty/LICENSE.txt",
 ])
-def test_windows_edge_requires_each_bundled_ssh_file(
+def test_windows_edge_requires_each_bundled_putty_file(
     verifier: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], missing: str,
 ) -> None:
     payload = _payload("edge-windows")

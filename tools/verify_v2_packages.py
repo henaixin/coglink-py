@@ -61,13 +61,19 @@ _BINARY_PATHS: Final = {
     ("client-mcp", "windows-x86_64"): "bin/coglink-client.exe",
 }
 
-_EDGE_SSH_DATA: Final = {"ssh/libcrypto.dll", "ssh/LICENSE.txt", "ssh/NOTICE.txt"}
+#: Windows edge 包内置的 PuTTY 组件（`specs/R28-windows-plink.md`）：三个可执行文件
+#: 加一份 PuTTY 许可证。读取/校验规则与数据文件一致。
+_EDGE_PUTTY_DATA: Final = {"putty/LICENSE.txt"}
 _EDGE_BINARIES: Final = {
     "linux-x86_64": {"coglink-edge"},
     "linux-arm64": {"coglink-edge"},
     "windows-x86_64": {
-        "coglink-edge.exe", "coglink-edge-console.exe", "ssh/ssh.exe", "ssh/coglink-askpass.exe",
-        *_EDGE_SSH_DATA,
+        "coglink-edge.exe",
+        "coglink-edge-console.exe",
+        "putty/plink.exe",
+        "putty/pscp.exe",
+        "putty/puttygen.exe",
+        *_EDGE_PUTTY_DATA,
     },
 }
 
@@ -303,7 +309,7 @@ def _expected_mode(component: str, platform: str, relative: str) -> int:
             return 0o755
         return 0o644
     if component == "edge":
-        if relative in _EDGE_SSH_DATA:
+        if relative in _EDGE_PUTTY_DATA:
             return 0o644
         if relative in _EDGE_BINARIES[platform]:
             return 0o755

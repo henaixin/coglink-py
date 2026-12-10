@@ -101,12 +101,15 @@ ljb_connect(device_id="dev-01JXXXX", password="483920", purpose="排查 CRIP 报
 
 **`ssh_exec` 的前提**（写不清会误导决策）：
 
-- 官方 Windows edge 包已内置 OpenSSH 和 askpass。失败先看被控端 `doctor` 的 `ssh_client`，
-  再按 [`reason` / `failure_kind` 判定表](../SKILL.md#windows-ssh-排障)处理。
-- 主机密钥默认 `StrictHostKeyChecking=accept-new`：新主机可连并记入 known_hosts，
-  **密钥变化一律拒绝**（不存在"不校验就连"的开关）；`known_hosts` 可指定文件。
+- 官方 Windows edge 包已内置 PuTTY（`putty\plink.exe` 等），默认引擎是 `plink`；plink 不可用时
+  回退到系统 OpenSSH（PATH 上的 `ssh`），`details.engine_fallback` 会标明原因。
+- plink 用 `-batch` 非交互执行，主机密钥首连是**两段式**：第一次失败后从 stderr 取指纹，带
+  `-hostkey <指纹>` 重试一次；`known_hosts` 若给了文件，则先从文件里取该主机公钥算出
+  `SHA256:...` 指纹直接钉住。plink 本身**不读** `~/.ssh/known_hosts`（读 PuTTY 自己的注册表存储）。
 - 鉴权二选一：`auth.password` 或 `auth.private_key_path`，顶层 `password` 等价且不可与
-  `auth` 同用；密码经 `SSH_ASKPASS` 传递，不进 argv。
+  `auth` 同用。plink 的口令走临时口令文件（`-pwfile`），不进 argv；私钥只认 PPK，
+  运行时会用包内 `puttygen` 非交互转换并缓存。
+- Linux 恒为 OpenSSH（`details.engine=openssh`），密码只走 `sshpass -e` + `SSHPASS` 环境变量。
 
 ### `http_request` 与 `exec` + `curl` 的取舍
 
@@ -176,6 +179,48 @@ ljb_call(action="ssh_exec", args={
 - `port` 默认 22（1~65535）；`timeout_ms` 默认 30000、上限 600000（截断）。
 - 鉴权：`auth.password` 或 `auth.private_key_path` 二选一，顶层 `password` 等价；
   `known_hosts` 可选，指定后只认该文件里的主机密钥。结果字段与 `exec` 一致。
+- **引擎**：Windows 默认 `putty\plink.exe`（`engine=plink`）；plink 不可用时回退 PATH 上的系统
+  `ssh`（`engine=openssh`，并带 `engine_fallback=plink_missing` / `plink_unusable`）。Linux 恒为 OpenSSH。
+- **plink argv 语义**：`-batch`（禁止交互）、`-P <port>`、`-l <user>`（也接受 `user@host`）、
+  `-i <ppk>`、`-pwfile <临时口令文件>`；口令不写命令行，文件用后即删。首连失败后取 stderr 指纹，
+  带 `-hostkey <指纹>` 重试一次；调用方给了 `known_hosts` 时先从文件取公钥算 `SHA256:...` 指纹直接钉住。
+- **私钥**：plink 只认 PPK。给的是 OpenSSH 私钥时，运行时用包内 `puttygen` 非交互转换成 PPK，
+  按私钥哈希缓存，`details.ppk={"path": ..., "converted": true|false}`。
+
+`ssh_exec` 的 `details` 关键字段：
+
+| 字段 | 含义 |
+|---|---|
+| `engine` | `"plink"` / `"openssh"`；同组还有 `path`、`version`（plink 形如 `Release 0.85`）、`source` |
+| `engine_fallback` | 仅 Windows 回退时出现：`"plink_missing"` / `"plink_unusable"` |
+| `password_channel.kind` | `"pwfile"`（plink 临时口令文件，用后即删）/ `"sshpass"`（Linux）/ `"none"` |
+| `ppk` | 私钥认证时 `{"path": ..., "converted": true/false}` |
+| `hostkey_retry` | `true` 表示首连学习主机指纹后重试过一次 |
+| `known_hosts` | `"pinned"`（已从文件取指纹钉住）/ `"host_not_found"` / `"ignored"`（plink 下无法读取该文件） |
+| `failure_kind` | `handshake_failed` / `auth_failed` / `remote_failed` / `timeout` |
+| `reason` | 新增 `plink_missing`（Windows 上 plink 与系统 ssh 都不可用）、`puttygen_missing`、`ppk_failed`、`connect_probe_failed` |
+
+环境变量：`COGLINK_SSH_ENGINE`（`plink` / `openssh`；Linux 忽略，恒为 openssh）、
+`COGLINK_SSH_BIN`（OpenSSH 客户端路径）、`COGLINK_PLINK_BIN`、`COGLINK_PSCP_BIN`、
+`COGLINK_PUTTYGEN_BIN`（PuTTY 工具路径）、`COGLINK_SSHPASS_BIN`（Linux）、
+`COGLINK_SSH_CONNECT_PROBE=off`（关闭 plink 前置 TCP 预探测）。
+
+**`pscp`：没有专用工具，走 `exec`**
+
+CogLink 没有 scp 工具，也没有对应 action。传文件由 Agent 用 `ljb_call(action="exec", ...)`
+在 Windows 被控端执行包内 `pscp.exe`：
+
+```powershell
+& 'C:\Program Files\CogLink\edge\putty\pscp.exe' -batch -pwfile "$env:TEMP\coglink-pw.txt" `
+  -hostkey SHA256:xxxx user@host:"C:/data/a.log" "C:\Temp\a.log"
+```
+
+- `-batch` 禁止交互；`-pwfile` 从文件读口令（**不要把口令写进命令行**），临时文件只允许当前用户
+  读取，并在同一条 `exec` 末尾删除（`del` / `Remove-Item`）。
+- `-hostkey SHA256:...` 钉主机指纹；`-r` 递归、`-sftp` / `-scp` 选协议。
+- plink/pscp 都读 PuTTY 自己的主机密钥存储（注册表 `HKCU\Software\SimonTatham\PuTTY\SshHostKeys`），
+  **不读** `~/.ssh/known_hosts`；要钉指纹就用 `-hostkey`，不要期待文件已存在就自动生效。
+- 失败看 `exec` 的 `exit_code` 与 `stderr`：plink/pscp 的本地错误通常也返回 1，只能靠文本区分。
 
 **`http_request`**
 

@@ -1389,40 +1389,42 @@ try {
 
     # ================================================================= E. business
 
-    Invoke-Check 34 "E" "bundled OpenSSH and askpass smoke" {
+    Invoke-Check 34 "E" "bundled PuTTY smoke (plink/pscp/puttygen)" {
         $zip = if ($SshEdgeZip) { (Resolve-Path -LiteralPath $SshEdgeZip).Path } else { $script:EdgeZip }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $extract = Join-Path $script:TempRoot "pkg-edge-ssh"
+        $extract = Join-Path $script:TempRoot "pkg-edge-putty"
         [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $extract)
         $roots = @(Get-ChildItem -LiteralPath $extract -Directory)
         if ($roots.Count -ne 1) { throw "edge archive must contain one package directory" }
         $root = $roots[0].FullName
-        $sshDir = Join-Path $root "ssh"
-        if (-not (Test-Path -LiteralPath $sshDir -PathType Container)) {
-            $sshDir = Join-Path $root "bin\ssh"
+        $puttyDir = Join-Path $root "putty"
+        if (-not (Test-Path -LiteralPath $puttyDir -PathType Container)) {
+            $puttyDir = Join-Path $root "bin\putty"
         }
-        $ssh = Join-Path $sshDir "ssh.exe"
-        $helper = Join-Path $sshDir "coglink-askpass.exe"
-        foreach ($file in @($ssh, $helper)) {
+        # R28：Windows 包只带 PuTTY 三件套 + LICENSE，不再有 ssh/ 与 askpass。
+        $plink = Join-Path $puttyDir "plink.exe"
+        $pscp = Join-Path $puttyDir "pscp.exe"
+        $puttygen = Join-Path $puttyDir "puttygen.exe"
+        $licence = Join-Path $puttyDir "LICENSE.txt"
+        foreach ($file in @($plink, $pscp, $puttygen, $licence)) {
             if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "missing bundled file: $file" }
         }
-        $versionProbe = Invoke-Capture -FileName $ssh -Arguments @("-V") -TimeoutMs 5000
-        if ($versionProbe.TimedOut -or $versionProbe.ExitCode -ne 0 -or $versionProbe.StdErr -notmatch 'OpenSSH_for_Windows_10\.4p1') {
-            return New-CheckOutcome "FAIL" "bundled ssh.exe -V failed" @{ exit = $versionProbe.ExitCode } $versionProbe.StdErr
+        if ((Get-Item -LiteralPath $plink).Length -lt 100000) { throw "plink.exe looks truncated" }
+        $plinkVersion = Invoke-Capture -FileName $plink -Arguments @("-V") -TimeoutMs 5000
+        $pscpVersion = Invoke-Capture -FileName $pscp -Arguments @("-V") -TimeoutMs 5000
+        $plinkText = ([string]$plinkVersion.StdOut + [string]$plinkVersion.StdErr)
+        $pscpText = ([string]$pscpVersion.StdOut + [string]$pscpVersion.StdErr)
+        if ($plinkVersion.TimedOut -or $plinkText -notmatch 'Release 0\.85') {
+            return New-CheckOutcome "FAIL" "bundled plink.exe -V failed" @{ exit = $plinkVersion.ExitCode } $plinkText
         }
-
-        $synthetic = 'r25&|<>^%"' + [char]0x4E2D + ' '
-        $probe = Invoke-Capture -FileName $helper -TimeoutMs 5000 `
-            -Environment @{ COGLINK_SSH_PASSWORD = $synthetic }
-        $oversize = Invoke-Capture -FileName $helper -TimeoutMs 5000 `
-            -Environment @{ COGLINK_SSH_PASSWORD = ('x' * 1025) }
-        if ($probe.TimedOut -or $probe.ExitCode -ne 0 -or $probe.StdOut -cne ($synthetic + "`r`n") -or $probe.StdErr) {
-            return New-CheckOutcome "FAIL" "askpass UTF-8/CRLF check failed" @{ exit = $probe.ExitCode } $null
+        if ($pscpVersion.TimedOut -or $pscpText -notmatch 'Release 0\.85') {
+            return New-CheckOutcome "FAIL" "bundled pscp.exe -V failed" @{ exit = $pscpVersion.ExitCode } $pscpText
         }
-        if ($oversize.TimedOut -or $oversize.ExitCode -ne 2 -or $oversize.StdOut -or $oversize.StdErr -notmatch '^coglink-askpass:') {
-            return New-CheckOutcome "FAIL" "askpass oversize check failed" @{ exit = $oversize.ExitCode } $null
+        $sshDir = Join-Path $root "ssh"
+        if (Test-Path -LiteralPath $sshDir) {
+            return New-CheckOutcome "FAIL" "package still carries ssh/ (R25 payload should be gone)" @{} $null
         }
-        return New-CheckOutcome "OK" (One-Line $versionProbe.StdErr) @{ askpass = "UTF-8/CRLF and oversize OK" } $null
+        return New-CheckOutcome "OK" (One-Line $plinkText) @{ putty = "plink/pscp/puttygen present"; pscp = "Release 0.85" } $null
     }
 
     Invoke-Check 26 "E" "ssh_exec hostname && uname -a" {

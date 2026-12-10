@@ -472,29 +472,31 @@ jobs:
           path: downloaded-center-bundles/linux-arm64
           key: center-bundles-${{ github.run_id }}-${{ github.run_attempt }}-linux-arm64
 
-  build-askpass:
-    name: Build Windows askpass
+  build-putty:
+    name: Build Windows PuTTY
     if: ${{ inputs.platforms == 'all' || inputs.platforms == 'windows' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install MinGW
+      - name: Install MinGW and cmake
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64
-      - name: Cross-compile askpass
-        run: python tools/build_askpass.py
-      - name: Save Windows askpass
+          sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 cmake
+      # 源码包与校验和固定在 tools/putty.lock.json；构建脚本自己校验 sha256、按
+      # 目标平台检查 PE 头与导入表，所以这里不需要额外的版本断言步骤。
+      - name: Cross-compile plink/pscp/puttygen
+        run: python3 tools/build_putty.py
+      - name: Save Windows PuTTY
         uses: actions/cache/save@v4
         with:
-          path: build/askpass/win64/coglink-askpass.exe
-          key: coglink-askpass-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/putty/win64
+          key: coglink-putty-${{ github.run_id }}-${{ github.run_attempt }}
           enableCrossOsArchive: true
 
   windows-export:
     name: Export Windows bundles
     if: ${{ inputs.platforms == 'all' || inputs.platforms == 'windows' }}
-    needs: build-askpass
+    needs: build-putty
     runs-on: windows-2022
     environment: ${{ inputs.environment }}
     timeout-minutes: 90
@@ -634,20 +636,28 @@ jobs:
             --only edge \
             --edge-config "$EXPORT_DIR/edge.yaml"
 
-      - name: Restore Windows askpass
+      - name: Restore Windows PuTTY
         uses: actions/cache/restore@v4
         with:
-          path: build/askpass/win64/coglink-askpass.exe
-          key: coglink-askpass-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/putty/win64
+          key: coglink-putty-${{ github.run_id }}-${{ github.run_attempt }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
 
-      - name: Prepare Windows SSH payload
+      - name: Check Windows PuTTY payload
         run: |
           set -euo pipefail
-          uv run --frozen --no-sync python tools/fetch_openssh.py
-          uv run --frozen --no-sync python tools/fetch_openssh.py --check
-          cp build/askpass/win64/coglink-askpass.exe build/openssh/win64/
+          uv run --frozen --no-sync python - <<'PY'
+          import sys
+          from pathlib import Path
+
+          payload = Path("build/putty/win64")
+          required = ("plink.exe", "pscp.exe", "puttygen.exe", "LICENSE.txt")
+          missing = [name for name in required if not (payload / name).is_file()]
+          if missing:
+              raise SystemExit(f"Windows PuTTY payload is missing: {', '.join(missing)}")
+          print("putty payload:", ", ".join(sorted(required)))
+          PY
 
       - name: Export Windows packages
         run: |
@@ -664,7 +674,7 @@ jobs:
             --version "$VERSION" \
             --platform windows-x86_64 \
             --binary dist/coglink-edge.exe \
-            --ssh-dir build/openssh/win64 \
+            --putty-dir build/putty/win64 \
             --out "$EXPORT_DIR/packages" \
             --edge-name "$SITE"
 
@@ -727,7 +737,7 @@ jobs:
             sha256sum -c SHA256SUMS
           )
 
-      - name: Assert bundled SSH in Windows edge archive
+      - name: Assert bundled PuTTY in Windows edge archive
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python - "$EXPORT_DIR/packages" "$VERSION" <<'PY'
@@ -736,9 +746,20 @@ jobs:
           from zipfile import ZipFile
 
           stem = f"CogLink-Edge-{sys.argv[2]}-windows-x86_64"
+          required = {
+              f"{stem}/putty/plink.exe",
+              f"{stem}/putty/pscp.exe",
+              f"{stem}/putty/puttygen.exe",
+              f"{stem}/putty/LICENSE.txt",
+          }
           with ZipFile(Path(sys.argv[1]) / f"{stem}.zip") as archive:
-              if f"{stem}/ssh/ssh.exe" not in archive.namelist():
-                  raise SystemExit("Windows edge archive is missing ssh/ssh.exe")
+              names = set(archive.namelist())
+          missing = sorted(required - names)
+          if missing:
+              raise SystemExit(f"Windows edge archive is missing: {', '.join(missing)}")
+          leaked = sorted(name for name in names if name.startswith(f"{stem}/ssh/"))
+          if leaked:
+              raise SystemExit(f"Windows edge archive still carries OpenSSH: {', '.join(leaked)}")
           PY
 
       - name: Stage Windows bundles for cache

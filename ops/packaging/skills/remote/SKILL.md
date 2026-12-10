@@ -49,60 +49,61 @@ description: /remote 远程运维入口：发现设备、建立会话、选择�
 ## 最高风险失败场景
 
 1. `E_TASK_UNKNOWN` 表示任务已下发但结果未知：**禁止自动重试**，先 `ljb_session` 看状态并人工确认现场。
-2. `E_TASK_NOT_STARTED` 才能确定没执行；`E_BUSY` 表示未执行，二者重试也要有上限。
+2. `E_TASK_NOT_STARTED` 才能确定没执行，`E_BUSY` 表示未执行；两者重试也要有上限。
 3. 用 `exec` 去 ssh/curl 第三台主机属于绕路；目标不是被控端本机时优先 `ssh_exec`。
-4. 官方 Windows edge 包已内置 SSH。失败先看被控端 `doctor` 的 `ssh_client`，再按下表处理。
+4. 官方 Windows edge 包已内置 PuTTY，`ssh_exec` 默认走 `plink`。失败先看 `details.engine` 与被控端 `doctor` 的 `ssh_client`，再按下表处理。
 5. `tcp_probe` 只答三次握手；“端口通”不代表 SSH 能登录或 HTTP 健康。
 6. `http_request` 的 4xx/5xx 也是成功执行；要看 `status`，不能只看工具是否报错。
 7. 输出固定按 UTF-8 解码且各截断 64 KiB；乱码或截断不能当结论。
 8. 删除、重启、改配置、清日志等破坏性操作必须先说清影响与回滚并取得用户确认。
 
-## Windows SSH 排障
+## Windows SSH（内置 PuTTY / plink）
+
+官方 Windows edge 包在 `<解压目录>\putty\` 内置 `plink.exe`、`pscp.exe`、`puttygen.exe` 与
+`LICENSE.txt`（PuTTY 0.85，MIT），`ssh_exec` 默认走 `plink`；plink 不可用时回退系统 OpenSSH（PATH 上的 `ssh`）。
+Linux 恒为 OpenSSH、密码只走 `sshpass`，下述引擎开关在 Linux 上无意义。
 
 用 `exec` 在被控端运行 edge 的绝对路径。v2 用 `& '<解压目录>\coglink-edge-console.exe' doctor --json`，
-v1 开发包的可执行文件位于 `<解压目录>\bin\`。优先使用 `ssh_client.fix_command`，并核对它指向实际安装目录。
+v1 开发包的可执行文件位于 `<解压目录>\bin\`。先看 `ssh_client`，再看 `ssh_exec` 的 `details`：
+`engine`（`plink` / `openssh`）、`path`、`version`（plink 形如 `Release 0.85`）与 `source` 决定实际跑的是谁；
+`engine_fallback=plink_missing` / `plink_unusable` 表示 Windows 上 plink 不可用、已回退系统 OpenSSH。
 
-| `details.reason` / `details.failure_kind` | 下一步 |
+| 观察（`details.*` / stderr） | 下一步 |
 |---|---|
-| `reason=missing` / `reason=unusable` | `& '<解压目录>\coglink-edge-console.exe' doctor --fix-ssh`；修复成功后再试一次 `ssh_exec`。v1 用 `bin\coglink-edge.exe`。 |
-| `reason=download_failed` | `Get-WindowsCapability -Online -Name OpenSSH.Client*`。经授权且有管理员权限时用 `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0`；旧 edge 无 `--fix-ssh` 时可按下文预置缓存。 |
-| `reason=hash_mismatch` | **停止并报告**。保留诊断信息，不重试、不换源绕过。 |
-| `reason=not_executable` | 报告现场安全团队。获准后在启动 edge 的环境中设置 `$env:COGLINK_SSH_BIN = '<已放行 ssh.exe 的绝对路径>'`，再重启 edge。 |
-| `failure_kind=handshake_failed` | 检查 `$env:COGLINK_SSH_LEGACY` 是否为 `off`；需要切换时设置 `$env:COGLINK_SSH_BIN = 'C:\Windows\System32\OpenSSH\ssh.exe'` 指向已安装的系统 OpenSSH（如 7.7），再重启 edge。 |
-| `details.askpass_selfcheck.status` 不是 `ok` | askpass 通道有问题，先跑 `& '<解压目录>\coglink-edge-console.exe' doctor --ssh-diag --json` 看 `ssh_diag.findings`。`spawn_failed` + `details.askpass.non_ascii=true` → 把 edge 移到纯 ASCII 路径（如 `C:\CogLink`）后重启；`empty` → 看 `details.ssh_log` 里 askpass 相关的 `debug1:` 行；`exit_nonzero` → 看 `selfcheck.detail` 原文。 |
-| 现象是「口令从未被服务器问到」且上面几条都不命中 | 设 `$env:COGLINK_SSH_DEBUG = '1'` 后重启 edge，再跑一次 `ssh_exec`：`details.ssh_log` 会有 ssh 自己的 `debug1:`/`debug3:`，`details.diag.log` 指向完整日志（命令已脱敏为 `<command>`）。采完删掉该变量并重启。 |
+| `engine=plink`，`version=Release 0.85` | 正常路径；按 `failure_kind` 处理 |
+| `engine_fallback=plink_missing` / `plink_unusable` | 已回退系统 OpenSSH：`where ssh` 确认；也可用 `COGLINK_PLINK_BIN` 指回包内 `putty\plink.exe` |
+| `failure_kind=handshake_failed`，stderr `Host key is not cached` / `Cannot confirm a host key in batch mode` | 首连两段式已自动重试一次（`hostkey_retry=true`）；仍失败时看 `hostkey_retry` 与 stderr，区分算法协商失败和主机指纹确实变了 |
+| `failure_kind=auth_failed`（stderr `Access denied`） | 核对账号与口令/私钥；plink 只认 PPK，看 `ppk.converted`，转换失败会报 `reason=ppk_failed` |
+| `failure_kind=remote_failed`（`Unable to open connection` / `Network error` / `Connection refused` / `Host does not exist`） | 网络、端口或主机名问题；先用 `tcp_probe` 确认端口 |
+| `reason=plink_missing` | Windows 上 plink 与系统 `ssh` 都不可用：检查包内 `putty\` 是否被删、`where ssh`、`COGLINK_PLINK_BIN` |
+| `reason=puttygen_missing` / `reason=ppk_failed` | 私钥转换失败：确认包内 `puttygen.exe` 存在、私钥可读；必要时手工转成 PPK 后再试 |
+| `reason=connect_probe_failed` | plink 前置 TCP 预探测失败（端口不通或探测超时）；确认网络后重试，确需关闭预探测时设 `COGLINK_SSH_CONNECT_PROBE=off` 并重启 edge |
+| `known_hosts=host_not_found` | 指定的 `known_hosts` 里没有该主机：补条目，或去掉该参数走两段式学习 |
 
-旧 edge 缺少 `--fix-ssh` 且支持 R25 缓存布局时，从下列固定地址预置。先核对 `state_dir`，缓存落在
-其父目录下的 `ssh\10.4.0.0p1-Preview-win64\`。只复制 `ssh.exe` 与 `libcrypto.dll`，密码认证还需要已有的
-CogLink askpass。校验不符立即停止并报告，禁止另选下载源、版本或改写 PATH。
+口令通道看 `password_channel.kind`：`pwfile` 是 plink 的临时口令文件（用后即删，不进 argv），
+`sshpass` 是 Linux，`none` 表示本次没有口令通道。环境变量覆盖（改完要重启 edge）：
+`COGLINK_SSH_ENGINE`（`plink` / `openssh`）、`COGLINK_SSH_BIN`（OpenSSH 回退路径）、
+`COGLINK_PLINK_BIN` / `COGLINK_PSCP_BIN` / `COGLINK_PUTTYGEN_BIN`。
+
+### 用 pscp 传文件（没有专用 scp 工具）
+
+CogLink 没有 scp 工具，也没有对应 action。传文件是让 Agent 用 `ljb_call` 的 `action="exec"`
+在 Windows 被控端执行包内 `pscp.exe`（`pscp` 与被传主机之间建立 SSH）：
 
 ```powershell
-$url = 'https://gh-proxy.com/https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip'
-$work = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
-New-Item -ItemType Directory -Path $work | Out-Null
-try {
-    $zip = Join-Path $work 'OpenSSH-Win64.zip'
-    Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -ErrorAction Stop
-    if ((Get-Item $zip).Length -ne 6021393 -or
-        (Get-FileHash $zip -Algorithm SHA256).Hash -ine 'b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957') {
-        throw 'OpenSSH archive verification failed; stop and report.'
-    }
-    Expand-Archive -Path $zip -DestinationPath $work -ErrorAction Stop
-    $cache = 'C:\path\to\state-parent\ssh\10.4.0.0p1-Preview-win64'
-    New-Item -ItemType Directory -Force -Path $cache -ErrorAction Stop | Out-Null
-    Copy-Item (Join-Path $work 'OpenSSH-Win64\ssh.exe'), (Join-Path $work 'OpenSSH-Win64\libcrypto.dll') $cache -ErrorAction Stop
-} finally {
-    Remove-Item -LiteralPath $work -Recurse -Force
-}
+& 'C:\Program Files\CogLink\edge\putty\pscp.exe' -batch -pwfile "$env:TEMP\coglink-pw.txt" -hostkey SHA256:xxxx user@host:"C:/data/a.log" "C:\Temp\a.log"
 ```
+
+- `-batch` 禁止一切交互；`-pwfile` 从文件读口令，**不要把口令写进命令行**；临时口令文件只允许当前用户读取，并在同一条 `exec` 末尾删除（`del` / `Remove-Item`）。
+- `-hostkey SHA256:...` 钉主机指纹；`-r` 递归，`-sftp` / `-scp` 选协议。
+- plink/pscp 读 PuTTY 自己的主机密钥存储（注册表 `HKCU\Software\SimonTatham\PuTTY\SshHostKeys`），**不读** `~/.ssh/known_hosts`；要钉指纹就用 `-hostkey`。
 
 ## 详细参考
 
 - 5 个工具、会话语义，以及七个 action 的参数与边界：[`references/actions.md`](references/actions.md)
 - 结果解读、重试规则与完整错误表：[`references/errors.md`](references/errors.md)
 - 串口一次性语义、白名单与排障：[`references/serial.md`](references/serial.md)
-- 工具名、action 与跨域边界：[`_shared/tool-contract.md`](../_shared/tool-contract.md)
-- 共用远程方法论：[`_shared/remote-flow.md`](../_shared/remote-flow.md)
+- 工具名、action 与跨域边界：[`_shared/tool-contract.md`](../_shared/tool-contract.md)；共用远程方法论：[`_shared/remote-flow.md`](../_shared/remote-flow.md)
 
 ## 安全与边界
 
