@@ -573,3 +573,35 @@ def test_concurrent_replace_exits_before_contacting_center(
     monkeypatch.setattr(httpx.Client, "post", post)
     assert edge_main.main(args) == 0
     assert read_device(state_dir).device_id == "new-id"
+
+
+@pytest.mark.parametrize("identity_appears_during_lock", [False, True])
+def test_default_enroll_reports_existing_identity_without_network(
+    identity_appears_during_lock: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from contextlib import contextmanager
+
+    from coglink.edge import commands
+
+    _, config = write_edge_config(tmp_path)
+    state_dir = Path(config.agent.state_dir)
+
+    @contextmanager
+    def lock_with_existing_identity(path: Path):
+        assert identity_appears_during_lock, "已有身份的只读查询不能尝试锁定目录"
+        write_device(path)
+        yield
+
+    def unexpected_http(*args: object, **kwargs: object) -> None:
+        pytest.fail("回报现有身份时不得发送登记请求")
+
+    if not identity_appears_during_lock:
+        write_device(state_dir)
+    monkeypatch.setattr(commands, "lock_enrollment", lock_with_existing_identity)
+    monkeypatch.setattr(httpx, "Client", unexpected_http)
+    assert enroll(config, token=None, center=None, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["already_registered"] is True
+    assert sorted(path.name for path in state_dir.iterdir()) == ["device.json"]

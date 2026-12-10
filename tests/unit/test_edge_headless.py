@@ -227,4 +227,4 @@ def test_enroll_preserves_invalid_identity(
     assert after.st_mode == original.st_mode
     assert after.st_mtime_ns == original.st_mtime_ns
     assert contents() == original_content
-    assert set(state_dir.iterdir()) == {path, state_dir / ".enroll.lock"}
+    assert list(state_dir.iterdir()) == [path]

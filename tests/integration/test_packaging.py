@@ -194,6 +194,56 @@ def test_pkg_001_install_without_network(
     assert not (prefix / "config" / "edge.yaml").exists()
 
 
+@pytest.mark.parametrize("external_config", [False, True])
+def test_system_edge_receipt_uses_sudo(tmp_path: Path, external_config: bool) -> None:
+    source = (ROOT / "ops" / "packaging" / "install.sh").read_text(encoding="utf-8")
+    # 在临时目录执行真实的回执分支，用 sudo 桩检查传给提权命令的参数。
+    helpers = source[source.index("json_escape() {") : source.index("add_warning() {")]
+    start = source.index('    if [ "$KIND" = "edge" ]; then\n        _edge_cmd=')
+    steps_source = source[start : source.index("    printf '{\\n'", start)]
+    prefix = tmp_path / "edge install"
+    state = tmp_path / "system state"
+    config = tmp_path / "edge config.yaml"
+    env = {
+        **os.environ,
+        "KIND": "edge",
+        "PREFIX": str(prefix),
+        "BIN_REL": "bin/coglink-edge",
+        "CONFIG": str(config),
+        "_service_state": str(state),
+        "_service_installed": "true",
+        "_use_external_config": "1" if external_config else "0",
+        "UNIT_NAME": "coglink-edge.service",
+        "ENROLL_TOKEN": "test-enrollment-value",
+    }
+    result = subprocess.run(
+        ["sh", "-c", helpers + steps_source + '\nprintf "[%s]\\n" "$_next_steps"'],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    status, enroll, restart = json.loads(result.stdout)
+    args = ["--config", str(config)] if external_config else ["--state-dir", str(state)]
+    binary = str(prefix / "bin" / "coglink-edge")
+    for step, expected in (
+        (status, ["--", binary, "status", *args, "--json"]),
+        (enroll, ["--", binary, "enroll", *args, "--token", env["ENROLL_TOKEN"]]),
+        (restart, ["systemctl", "restart", env["UNIT_NAME"]]),
+    ):
+        command = step.split("：", 1)[1]
+        completed = subprocess.run(
+            ["sh", "-c", 'sudo() { printf "%s\\n" "$@"; }\n' + command],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        assert completed.stdout.splitlines() == expected
+
+
 def test_pkg_002_two_installs_are_idempotent(package_factory, tmp_path: Path) -> None:
     package = package_factory("edge")
     prefix = tmp_path / "install"

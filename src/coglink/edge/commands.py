@@ -87,6 +87,10 @@ def enroll(
         return fail(
             "--replace 需要原设备的状态目录，请核对 --state-dir", code=None, next_action=None
         )
+    if not replace:
+        existing = _report_existing_identity(state_dir, as_json=as_json, quiet=quiet)
+        if existing is not None:
+            return existing
     try:
         with lock_enrollment(state_dir):
             return _enroll_locked(
@@ -102,32 +106,15 @@ def enroll(
         return fail(f"无法完成登记操作：{exc}", code=None, next_action=None)
 
 
-def _enroll_locked(
-    config: EdgeConfig,
-    state_dir: Path,
-    *,
-    token: str | None,
-    center: str | None,
-    as_json: bool,
-    quiet: bool,
-    replace: bool,
-) -> int:
+def _report_existing_identity(state_dir: Path, *, as_json: bool, quiet: bool) -> int | None:
     fail = partial(_fail, as_json, quiet=quiet)
-    pending = state_dir / PENDING_DEVICE_FILENAME
-    if os.path.lexists(pending):
-        if not replace:
-            return fail(
-                "存在待提交的设备身份，请使用原登记命令加 --replace 恢复",
-                code=None,
-                next_action=None,
-            )
-        return _commit_replacement(state_dir, as_json=as_json, quiet=quiet)
-    replacing = replace and os.path.lexists(state_dir / DEVICE_FILENAME)
-    if replace and not replacing:
+    if os.path.lexists(state_dir / PENDING_DEVICE_FILENAME):
         return fail(
-            "--replace 需要原设备的状态目录，请核对 --state-dir", code=None, next_action=None
+            "存在待提交的设备身份，请使用原登记命令加 --replace 恢复",
+            code=None,
+            next_action=None,
         )
-    if not replace and os.path.lexists(state_dir / DEVICE_FILENAME):
+    if os.path.lexists(state_dir / DEVICE_FILENAME):
         try:
             existing = read_device(state_dir)
         except StateError:
@@ -157,6 +144,31 @@ def _enroll_locked(
         )
         return 0
 
+    return None
+
+
+def _enroll_locked(
+    config: EdgeConfig,
+    state_dir: Path,
+    *,
+    token: str | None,
+    center: str | None,
+    as_json: bool,
+    quiet: bool,
+    replace: bool,
+) -> int:
+    fail = partial(_fail, as_json, quiet=quiet)
+    if not replace:
+        existing = _report_existing_identity(state_dir, as_json=as_json, quiet=quiet)
+        if existing is not None:
+            return existing
+    elif os.path.lexists(state_dir / PENDING_DEVICE_FILENAME):
+        return _commit_replacement(state_dir, as_json=as_json, quiet=quiet)
+    replacing = replace and os.path.lexists(state_dir / DEVICE_FILENAME)
+    if replace and not replacing:
+        return fail(
+            "--replace 需要原设备的状态目录，请核对 --state-dir", code=None, next_action=None
+        )
     raw_token = token or ""
     if not raw_token and config.tokens is not None:
         raw_token = config.tokens.edge_token.get_secret_value()

@@ -917,6 +917,9 @@ do_install() {
         else
             _edge_args=" --state-dir $(shell_quote "$_service_state")"
         fi
+        if [ "$_service_installed" = true ]; then
+            _edge_cmd="sudo -- $_edge_cmd"
+        fi
         _next_step="已有身份可直接启动；首次安装请先显式登记，再确认设备上线。"
         _step_status="查看实际状态目录：$_prepare_state$_edge_cmd status$_edge_args --json"
         _token_arg='"${ENROLL_TOKEN:?请先设置管理员发放的登记令牌}"'
