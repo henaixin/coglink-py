@@ -80,6 +80,14 @@ CLIENT_VERSION: Final = __version__
 #: 注册超时兜底；配置里 `center.register_timeout_seconds` 有意覆盖它。
 DEFAULT_REGISTER_TIMEOUT_S: Final = 60
 
+_DEVICE_STOP_REASONS: Final = {
+    ErrorCode.E_DEVICE_RESET: (
+        "本设备已被注销，请向管理员索取新令牌，"
+        "然后运行 coglink-edge enroll --token <code> --replace"
+    ),
+    ErrorCode.E_DEVICE_EVICTED: "本设备已被禁用或清理，请联系管理员恢复设备。",
+}
+
 
 def program_dir() -> Path | None:
     """返回可执行文件解析软链后的目录。"""
@@ -503,14 +511,15 @@ async def run_forever(config: EdgeConfig) -> None:
         except asyncio.CancelledError:
             raise
         except (EdgeConnectionError, OSError, websockets.WebSocketException) as exc:
-            if isinstance(exc, EdgeConnectionError) and exc.error.code == ErrorCode.E_DEVICE_RESET:
-                reason = (
-                    "本设备已被注销，请向管理员索取新令牌，"
-                    "然后运行 coglink-edge enroll --token <code> --replace"
-                )
-                _record_runtime(config, connection="stopped", last_error=reason)
-                logger.warning(reason)
-                _console_message(f"[edge] {reason}")
+            stop_reason = (
+                _DEVICE_STOP_REASONS.get(exc.error.code)
+                if isinstance(exc, EdgeConnectionError)
+                else None
+            )
+            if stop_reason is not None:
+                _record_runtime(config, connection="stopped", last_error=stop_reason)
+                logger.warning(stop_reason)
+                _console_message(f"[edge] {stop_reason}")
                 return
             reason = str(exc)
             _record_runtime(config, connection="disconnected", last_error=reason)

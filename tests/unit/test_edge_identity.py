@@ -274,8 +274,20 @@ async def test_connection_retries_and_recovery_are_printed(
 
 
 @pytest.mark.parametrize("mode", ["headless", "gui"])
-def test_reset_stops_after_one_ws_attempt(
-    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (ErrorCode.E_DEVICE_RESET, "本设备已被注销，请向管理员索取新令牌"),
+        (ErrorCode.E_DEVICE_EVICTED, "本设备已被禁用或清理，请联系管理员恢复设备"),
+    ],
+)
+def test_device_state_rejection_stops_after_one_ws_attempt(
+    mode: str,
+    code: ErrorCode,
+    reason: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     _, config = write_edge_config(tmp_path)
     state_dir = Path(config.agent.state_dir)
@@ -284,10 +296,12 @@ def test_reset_stops_after_one_ws_attempt(
     attempts = []
 
     async def reject(config: EdgeConfig) -> None:
+        if attempts:
+            pytest.fail("终态错误后不得再次尝试连接")
         attempts.append(config)
         raise edge_main.EdgeConnectionError(
             ErrorObject(
-                code=ErrorCode.E_DEVICE_RESET,
+                code=code,
                 source=ErrorSource.CENTER,
                 message="reset",
                 retryable=False,
@@ -301,7 +315,7 @@ def test_reset_stops_after_one_ws_attempt(
     def show_reset(state: gui.GuiState, *, provider: Callable[[], gui.GuiState]) -> int:
         latest = provider()
         assert latest.stopped and not latest.online
-        assert "本设备已被注销" in latest.last_error
+        assert reason in latest.last_error
         return 0
 
     monkeypatch.setattr(httpx.Client, "post", unexpected_enroll)
@@ -312,7 +326,7 @@ def test_reset_stops_after_one_ws_attempt(
     run = edge_main._run_gui if mode == "gui" else edge_main._run_headless
     assert run(config) == 0
     assert attempts == [config]
-    assert "本设备已被注销，请向管理员索取新令牌" in capsys.readouterr().err
+    assert reason in capsys.readouterr().err
     assert identity.read_bytes() == original
 
 
