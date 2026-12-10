@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
+from coglink.common.redact import mask_center_url
+
 if TYPE_CHECKING:
     from PySide6.QtWidgets import (
         QApplication,
@@ -96,45 +98,6 @@ def xcb_available() -> bool:
     if extra := os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH"):
         folders.extend(Path(path) for path in extra.split(os.pathsep) if path)
     return any(QPluginLoader(str(folder / "libqxcb.so")).load() for folder in folders)
-
-
-def mask_center_url(url: str) -> str:
-    """中心地址只显示掩码：IP 中两段变 `***`，域名中间部分变 `***`，端口保留。"""
-    text = url.strip()
-    if not text:
-        return ""
-    prefix = ""
-    rest = text
-    if "://" in text:
-        scheme, _, remainder = text.partition("://")
-        prefix = f"{scheme}://"
-        rest = remainder
-    hostport, sep, tail = rest.partition("/")
-    suffix = f"/{tail}" if sep else ""
-    host, port = _split_port(hostport)
-    masked = _mask_host(host)
-    if port:
-        masked = f"{masked}:{port}"
-    return f"{prefix}{masked}{suffix}"
-
-
-def _split_port(hostport: str) -> tuple[str, str]:
-    if hostport.count(":") == 1:
-        host, port = hostport.rsplit(":", 1)
-        if port.isdigit():
-            return host, port
-    return hostport, ""
-
-
-def _mask_host(host: str) -> str:
-    labels = host.split(".")
-    if len(labels) == 4 and all(part.isdigit() for part in labels):
-        return f"{labels[0]}.***.***.{labels[3]}"
-    if len(labels) >= 2:
-        head = labels[0]
-        keep = head[:2] if len(head) > 2 else head[:1]
-        return f"{keep}***." + ".".join(labels[1:])
-    return f"{host[:2]}***" if host else "***"
 
 
 def _stylesheet(dark: bool) -> str:

@@ -22,7 +22,16 @@ from typing import Final
 
 from pydantic import SecretStr
 
-__all__ = ["MASK", "is_sensitive_key", "redact", "redact_text", "redact_values", "sanitize"]
+__all__ = [
+    "MASK",
+    "is_sensitive_key",
+    "mask_center_url",
+    "mask_center_url_in_text",
+    "redact",
+    "redact_text",
+    "redact_values",
+    "sanitize",
+]
 
 #: 掩码形态。选固定串而不是「保留前 4 位」：前缀本身也可能是凭据的一部分。
 MASK: Final = "******"
@@ -87,6 +96,72 @@ _KEY_VALUE = re.compile(
 _URL_CREDENTIAL = re.compile(
     r"(?P<prefix>[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@]+:)(?P<password>[^@\s/]+)@"
 )
+
+
+def _center_url_parts(url: str) -> tuple[str, str, str]:
+    # Split the authority directly so a masked IPv6 literal can be parsed again.
+    clean = re.split(r"[?#]", url.strip(), maxsplit=1)[0]
+    scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://|//", clean)
+    prefix = scheme.group() if scheme else ""
+    authority, separator, path = clean[len(prefix) :].partition("/")
+    return prefix, authority.rsplit("@", 1)[-1], separator + path
+
+
+def _split_port(authority: str) -> tuple[str, str]:
+    host, separator, port = authority.rpartition(":")
+    if separator and port.isdecimal() and (":" not in host or host.endswith("]")):
+        return host, separator + port
+    return authority, ""
+
+
+def _mask_host(host: str) -> str:
+    if "***" in host:
+        return host
+    if ":" in host:
+        bracketed = host.startswith("[") and host.endswith("]")
+        literal = host[1:-1] if bracketed else host
+        first = literal.split(":", 1)[0]
+        masked = f"{first}:***" if first else "::***"
+        return f"[{masked}]" if bracketed else masked
+    labels = host.split(".")
+    if len(labels) == 4 and all(part.isdecimal() for part in labels):
+        return f"{labels[0]}.***.***.{labels[3]}"
+    if len(labels) > 1:
+        first = labels[0]
+        labels[0] = first[: 2 if len(first) > 2 else 1] + "***"
+        return ".".join(labels)
+    return f"{host[:2]}***"
+
+
+def mask_center_url(url: str) -> str:
+    """Mask the host and omit userinfo, query and fragment from a display URL."""
+    if not url.strip():
+        return ""
+    prefix, authority, path = _center_url_parts(url)
+    host, port = _split_port(authority)
+    return f"{prefix}{_mask_host(host)}{port}{path}"
+
+
+def mask_center_url_in_text(text: str, *center_urls: str) -> str:
+    """Mask only configured center authorities in diagnostic text."""
+    for center_url in center_urls:
+        _, authority, _ = _center_url_parts(center_url)
+        host, port = _split_port(authority)
+        if not host or "***" in host:
+            continue
+        if host.startswith("[") and host.endswith("]"):
+            host_pattern = rf"(?:{re.escape(host)}|{re.escape(host[1:-1])})"
+        else:
+            host_pattern = re.escape(host)
+        port_pattern = rf"(?:{re.escape(port)})?" if port else ""
+        pattern = (
+            r"(?<![\w.:%*+@/-])(?:[A-Za-z][A-Za-z0-9+.-]*://|//)?"
+            r"(?:[^\s/@<>\"']+@)?"
+            rf"{host_pattern}{port_pattern}(?![\w%*+@:-]|\.[\w.-])"
+            r"(?:[/?#][^\s<>\"'(),;]*)?"
+        )
+        text = re.sub(pattern, lambda match: mask_center_url(match.group()), text, flags=re.I)
+    return text
 
 
 def is_sensitive_key(key: str) -> bool:
