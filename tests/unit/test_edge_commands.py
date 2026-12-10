@@ -383,6 +383,7 @@ def test_doctor_center_url_cli_contract(
         raise httpx.ConnectError(f"cannot reach {url}/?session=demo")
 
     monkeypatch.setattr(httpx.Client, "get", fail_get)
+    monkeypatch.setattr(commands, "_check_ssh", lambda root: {"id": "ssh_client", "ok": True})
     argv = ["doctor", "--config", str(config_path), "--json"]
     assert edge_main(argv) == 0
     output = capsys.readouterr()
