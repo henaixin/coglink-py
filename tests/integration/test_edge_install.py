@@ -343,7 +343,7 @@ def test_agt_002(
         assert receipt["result"] == "installed"
         assert_no_secret_value("安装回执", install.stdout, install.stderr)
         assert "首次安装请先显式登记" in receipt["next_step"]
-        assert '--state-dir "$CGL_STATE" --token "$ENROLL_TOKEN"' in receipt["next_steps"][1]
+        assert f"--state-dir '{prefix / 'bin' / 'state'}'" in receipt["next_steps"][1]
 
         bundle = write_bundle(tmp_path)
         enroll = run_edge(

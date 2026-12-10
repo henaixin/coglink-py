@@ -137,7 +137,7 @@ def test_pkg_001_install_without_network(
     assert "RestartPreventExitStatus=3" in install_sh
     assert "COGLINK__AGENT__STATE''_DIR=%s" in install_sh
 
-    prefix = tmp_path / "install"
+    prefix = tmp_path / "edge install's directory"
     result = run_installer(package, "--no-service", "--prefix", str(prefix))
     assert result.returncode == 0, result.stderr
     receipt = receipt_of(result.stdout)
@@ -147,10 +147,40 @@ def test_pkg_001_install_without_network(
     assert receipt["service"]["installed"] is False
     assert "首次安装请先显式登记" in receipt["next_step"]
     status, enroll, start = receipt["next_steps"]
-    assert "status --json" in status and "state_dir" in status
-    assert f'"{prefix}/bin/coglink-edge" enroll' in enroll
-    assert '--state-dir "$CGL_STATE" --token "$ENROLL_TOKEN"' in enroll
-    assert 'run --state-dir "$CGL_STATE"' in start
+    state = prefix / "bin" / "state"
+    binary = prefix / "bin" / "coglink-edge"
+    binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    steps = (
+        (status, ["status", "--state-dir", str(state), "--json"]),
+        (enroll, ["enroll", "--state-dir", str(state), "--token", "test-enrollment-value"]),
+        (start, ["run", "--state-dir", str(state)]),
+    )
+    for step, expected_args in steps:
+        command = step.split("：", 1)[1]
+        completed = subprocess.run(
+            ["sh", "-c", command],
+            cwd=tmp_path,
+            env={**os.environ, "ENROLL_TOKEN": "test-enrollment-value"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        assert completed.stdout.splitlines() == expected_args
+    assert state.is_dir()
+    assert not (tmp_path / "install_id").exists()
+    command = enroll.split("：", 1)[1]
+    missing_token = subprocess.run(
+        ["sh", "-c", command],
+        cwd=tmp_path,
+        env={**os.environ, "ENROLL_TOKEN": ""},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert missing_token.returncode != 0 and not missing_token.stdout
+    assert "请先设置管理员发放的登记令牌" in missing_token.stderr
     assert "sudo systemctl restart $UNIT_NAME" in install_sh
     for relative in (
         "bin/coglink-edge",

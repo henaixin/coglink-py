@@ -385,3 +385,23 @@ def test_explicit_state_path_must_exist_before_enroll(
     assert edge.main(["enroll", "--config", str(config_path), "--state-dir", str(missing)]) == 3
     assert "状态目录不存在或不可写" in capsys.readouterr().err
     assert not missing.exists()
+
+
+@pytest.mark.parametrize("state_dir", ["", "  "])
+def test_empty_state_dir_is_rejected_before_enroll(
+    state_dir: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def fail_if_called(*args: object, **kwargs: object) -> None:
+        pytest.fail("空状态目录必须在登记前拒绝")
+
+    monkeypatch.setattr(edge, "enroll_command", fail_if_called)
+    with pytest.raises(SystemExit) as exc:
+        edge.main(["enroll", "--state-dir", state_dir, "--token", "test-token"])
+    assert exc.value.code == 2
+    assert "状态目录不能为空" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())

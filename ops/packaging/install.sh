@@ -58,6 +58,12 @@ json_escape() {
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+shell_quote() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+
 add_warning() {
     _escaped=$(json_escape "$1")
     if [ -z "$WARN_JSON" ]; then
@@ -899,30 +905,27 @@ do_install() {
     fi
 
     if [ "$KIND" = "edge" ]; then
-        _edge_cmd="\"$PREFIX/$BIN_REL\""
-        _config_arg=""
-        _state_arg='--state-dir "$CGL_STATE"'
-        if [ "$_service_installed" = true ] && [ "$_use_external_config" = "1" ]; then
-            _config_arg=" --config \"$CONFIG\""
-        elif [ "$_service_installed" = true ]; then
-            _state_arg="--state-dir \"$_service_state\""
+        _edge_cmd=$(shell_quote "$PREFIX/$BIN_REL")
+        _edge_args=""
+        _prepare_state=""
+        if [ "$_service_installed" = false ]; then
+            _state_path=$(shell_quote "$PREFIX/$(dirname "$BIN_REL")/state")
+            _edge_args=" --state-dir $_state_path"
+            _prepare_state="mkdir -p -- $_state_path && "
+        elif [ "$_use_external_config" = "1" ]; then
+            _edge_args=" --config $(shell_quote "$CONFIG")"
+        else
+            _edge_args=" --state-dir $(shell_quote "$_service_state")"
         fi
         _next_step="已有身份可直接启动；首次安装请先显式登记，再确认设备上线。"
-        _step_status="查看实际状态目录：$_edge_cmd status$_config_arg --json"
-        _step_enroll="首次登记（ENROLL_TOKEN 为管理员发放的令牌）：$_edge_cmd enroll$_config_arg $_state_arg --token \"\$ENROLL_TOKEN\""
+        _step_status="查看实际状态目录：$_prepare_state$_edge_cmd status$_edge_args --json"
+        _token_arg='"${ENROLL_TOKEN:?请先设置管理员发放的登记令牌}"'
+        _step_enroll="首次登记：$_prepare_state$_edge_cmd enroll$_edge_args --token $_token_arg"
         if [ "$_service_installed" = true ]; then
             _step_start="登记成功后重启服务：sudo systemctl restart $UNIT_NAME"
         else
-            _step_start="登记成功后启动：$_edge_cmd run$_config_arg $_state_arg"
+            _step_start="登记成功后启动：$_edge_cmd run$_edge_args"
         fi
-        case $_state_arg in
-            *'"$CGL_STATE"'*)
-                _step_status="$_step_status；将 CGL_STATE 设为 state_dir，目录不存在时先创建。"
-                ;;
-            *)
-                _step_status="查看实际状态目录：$_edge_cmd status $_state_arg --json"
-                ;;
-        esac
         _next_steps="\"$(json_escape "$_step_status")\", \"$(json_escape "$_step_enroll")\", \"$(json_escape "$_step_start")\""
     elif [ "$KIND" = "admin" ]; then
         _next_step="读 $PREFIX/skills/coglink-admin/SKILL.md，并把 $CONFIG 的 api_base 改成实际 center 地址"

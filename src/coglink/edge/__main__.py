@@ -660,6 +660,12 @@ def _run_gui(config: EdgeConfig) -> int:
     return run_gui(state, provider=lambda: _gui_state(config))
 
 
+def _state_dir_argument(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("状态目录不能为空")
+    return Path(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coglink-edge", description="CogLink 被控端：注册、执行动作、回报进度与结果。"
@@ -703,7 +709,9 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
     for command in (run, enroll, doctor, status):
-        command.add_argument("--state-dir", type=Path, help="使用指定的现有设备状态目录")
+        command.add_argument(
+            "--state-dir", type=_state_dir_argument, help="使用指定的现有设备状态目录"
+        )
 
     licenses = sub.add_parser("licenses", help="列出内置第三方依赖及许可证（离线，读已安装元数据）")
     licenses.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
