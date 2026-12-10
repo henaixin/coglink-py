@@ -498,6 +498,8 @@ def test_tok_012(edge_binary: Path, build_module: ModuleType, tmp_path: Path) ->
     bundle.mkdir()
     (bundle / "edge_token.txt").write_text(TOK_EDGE_TOKEN, encoding="utf-8")
     env = _edge_env(home, bundle)
+    env["COGLINK__AGENT__STATE_DIR"] = str(state_dir)
+    env["COGLINK__LOGGING__DIR"] = config.logging.dir
 
     help_run = subprocess.run(
         [str(edge_binary), "--help"],
