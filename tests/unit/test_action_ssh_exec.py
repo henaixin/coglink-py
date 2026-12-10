@@ -6,7 +6,8 @@
 按任务书要求，本版本不引入 paramiko（`uv.lock` 里没有），走系统 `ssh` 子进程：
 
 - 主机密钥默认 `StrictHostKeyChecking=accept-new`，不允许无校验连接（`05` 的安全要求）；
-- 密码只能通过 `SSH_ASKPASS` 的环境变量传递，**绝不能出现在 argv 里**；
+- 密码进 argv 的路径被彻底堵死：plink 走 `-pwfile` 临时文件，OpenSSH 走 `SSHPASS` 环境变量；
+  askpass 机制在 R28 已删除，Windows 也不再随包 OpenSSH；
 - `known_hosts` / `private_key_path` 只作为 `-o UserKnownHostsFile=…` / `-i …` 的参数；
 - 超时杀整个进程组，输出各保留前 64 KiB。
 
@@ -23,13 +24,13 @@ import shlex
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
 from coglink.common.ids import new_conn_id, new_request_id, new_task_id
 from coglink.common.log import configure_logging
-from coglink.edge import ssh_diag, ssh_exec, ssh_resolve
+from coglink.edge import putty_resolve, ssh_exec, ssh_resolve
 from coglink.edge.process import StreamCapture
 from coglink.edge.runner import ProgressSink
 from coglink.edge.ssh_exec import (
@@ -264,7 +265,7 @@ async def test_password_is_delivered_through_the_environment(
 async def test_top_level_password_is_delivered_through_the_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, posix_sshpass: Path
 ) -> None:
-    """顶层 `password` 与 `auth.password` 走同一条 askpass 环境通道。"""
+    """顶层 `password` 与 `auth.password` 走同一条 SSHPASS 环境通道。"""
     secret = "P7-03-top-level-password-marker"
     script = _fake_ssh(
         tmp_path,
@@ -429,7 +430,7 @@ def _reset_logging() -> Iterator[None]:
         (255, b"", b"no matching cipher", "off", 1, "handshake_failed"),
     ],
 )
-async def test_legacy_retry_requires_an_unexecuted_remote_command(
+async def test_compat_retry_requires_an_unexecuted_remote_command(
     tmp_path,
     monkeypatch,
     code,
@@ -441,11 +442,13 @@ async def test_legacy_retry_requires_an_unexecuted_remote_command(
 ):
     first, second, third = (tmp_path / name for name in ("first", "second", "third"))
     _set_candidates(monkeypatch, first, second, third)
-    monkeypatch.setenv("COGLINK_SSH_LEGACY", setting)
+    monkeypatch.setenv("COGLINK_SSH_KEX_COMPAT", setting)
     calls = []
 
-    async def execute(params, ssh, engine, legacy_options, **kwargs):
-        calls.append((ssh, legacy_options))
+    async def execute(argv, *, password, use_sshpass, timeout, diag=None):
+        # 新契约只给拼好的 argv：ssh 可执行文件是 argv[0]，兼容选项通过 `-o` 传入。
+        compat = tuple(arg.partition("=")[2] and arg for arg in argv if "+ssh-rsa" in arg)
+        calls.append((Path(argv[0]), compat))
         return ssh_exec.SshOutcome(
             code,
             ssh_exec.StreamCapture(stdout, False),
@@ -463,9 +466,9 @@ async def test_legacy_retry_requires_an_unexecuted_remote_command(
     assert details["engine"] == "openssh" and details["version"] == "OpenSSH_9.6p1"
     assert details["candidates"] == list(map(str, (first, second, third)))
     assert len(details["attempts"]) == count and "reason" not in details
-    assert details["legacy_fallback"] == (count == 3)
+    assert details["handshake_relaxed"] == (count == 3)
     if count == 3:
-        assert calls[1] == (first, ssh_resolve.legacy_profile((9, 6)))
+        assert calls[1] == (first, ssh_resolve.compat_profile((9, 6)))
         assert calls[2] == (second, ())
         assert details["source"] == "path"
     if classification != "remote_failed":
@@ -473,7 +476,7 @@ async def test_legacy_retry_requires_an_unexecuted_remote_command(
         assert result.error.details["failure_kind"] == classification
 
 
-async def test_legacy_success_adds_options_to_argv(tmp_path, monkeypatch):
+async def test_compat_success_adds_options_to_argv(tmp_path, monkeypatch):
     script = _fake_ssh(
         tmp_path,
         body="""
@@ -484,13 +487,13 @@ echo 'no matching key exchange method found' >&2
 exit 255
 """,
     )
-    monkeypatch.delenv("COGLINK_SSH_LEGACY", raising=False)
+    monkeypatch.delenv("COGLINK_SSH_KEX_COMPAT", raising=False)
     _set_candidates(monkeypatch, script)
     result = await _run({"host": "target", "username": "u", "command": "id"})
     assert result.outcome is TaskOutcome.SUCCEEDED
     assert result.data["stdout"] == "success\n"
-    assert result.data["details"]["legacy_fallback"] is True
-    assert [item["legacy"] for item in result.data["details"]["attempts"]] == [False, True]
+    assert result.data["details"]["handshake_relaxed"] is True
+    assert [item["compat"] for item in result.data["details"]["attempts"]] == [False, True]
 
 
 @pytest.mark.parametrize("resolved", [False, True])
@@ -501,7 +504,7 @@ async def test_resolution_failures_have_a_fix_command(tmp_path, monkeypatch, res
     assert result.error.code is ErrorCode.E_TASK_FAILED
     assert result.error.details["reason"] == ("unusable" if resolved else "missing")
     assert "failure_kind" not in result.error.details
-    assert "doctor --fix-ssh" in result.error.hint
+    assert "doctor --json" in result.error.hint
 
 
 async def test_password_length_counts_utf8_bytes():
@@ -510,173 +513,6 @@ async def test_password_length_counts_utf8_bytes():
     )
     assert result.error.code is ErrorCode.E_INVALID_PARAMS
     assert "1024 B" in result.error.message
-
-
-@pytest.mark.parametrize(
-    "password", ["a&b%PATH%c", 'p@ss"word', "ends in a space ", "中文", "p" * 1024]
-)
-async def test_windows_uses_independent_askpass_exe(tmp_path, monkeypatch, password):
-    client = tmp_path / "System32" / "ssh.exe"
-    _set_candidates(monkeypatch, client)
-    monkeypatch.setattr(ssh_exec, "IS_WINDOWS", True)
-    monkeypatch.setattr(ssh_resolve, "IS_WINDOWS", True)
-    monkeypatch.setattr(ssh_resolve, "exe_dir", lambda: tmp_path / "bin")
-    helper = tmp_path / "bin" / "ssh" / "coglink-askpass.exe"
-    helper.parent.mkdir(parents=True)
-    helper.touch()
-    monkeypatch.delenv(ssh_exec.PASSWORD_ENV, raising=False)
-    monkeypatch.setattr(
-        ssh_diag, "check_askpass", AsyncMock(return_value=ssh_diag.AskpassCheck("ok", "", 0))
-    )
-
-    async def spawn(argv, *, env):
-        assert argv[0] == str(client)
-        assert password not in argv
-        assert env["SSH_ASKPASS"] == str(helper)
-        assert env["SSH_ASKPASS_REQUIRE"] == "force" and env[ssh_exec.PASSWORD_ENV] == password
-        raise PermissionError("simulated Windows spawn failure")
-
-    monkeypatch.setattr(ssh_exec, "spawn", spawn)
-    params = {"host": "target", "username": "u", "command": "id", "password": password}
-    result = await _run(params)
-    assert result.error.details["reason"] == "not_executable"
-    assert ssh_exec.PASSWORD_ENV not in os.environ
-    helper.unlink()
-    result = await _run(params)
-    assert result.error.details["reason"] == "missing"
-    assert "doctor --fix-ssh" in result.error.hint
-
-
-@pytest.fixture
-def windows_askpass(tmp_path, monkeypatch):
-    _set_candidates(monkeypatch, tmp_path / "ssh.exe")
-    monkeypatch.setattr(ssh_exec, "IS_WINDOWS", True)
-    monkeypatch.delenv("COGLINK_SSH_ASKPASS_CHECK", raising=False)
-    monkeypatch.delenv("COGLINK_SSH_DEBUG", raising=False)
-    helper = tmp_path / "coglink-askpass.exe"
-    helper.write_bytes(b"MZ\x00\xff")
-    monkeypatch.setattr(ssh_resolve, "askpass_for", lambda *_: helper)
-    check = AsyncMock(return_value=ssh_diag.AskpassCheck("ok", "matched", 0))
-    monkeypatch.setattr(ssh_diag, "check_askpass", check)
-    execute = AsyncMock(
-        return_value=ssh_exec.SshOutcome(
-            exit_code=0,
-            stdout=StreamCapture(data=b"output\n", truncated=False),
-            stderr=StreamCapture(data=b"", truncated=False),
-            duration_ms=1,
-            timed_out=False,
-        )
-    )
-    monkeypatch.setattr(ssh_exec, "_execute", execute)
-    return helper, check, execute
-
-
-@pytest.mark.parametrize("scenario", ["non_ascii", "ascii", "copy_failure", "non_ascii_temp"])
-async def test_windows_askpass_staging(tmp_path, monkeypatch, windows_askpass, scenario):
-    helper, check, execute = windows_askpass
-    if scenario != "ascii":
-        directory = tmp_path / "安装路径"
-        directory.mkdir()
-        helper = helper.rename(directory / helper.name)
-        monkeypatch.setattr(ssh_resolve, "askpass_for", lambda *_: helper)
-    temp = tmp_path / ("临时目录" if scenario == "non_ascii_temp" else "temp")
-    monkeypatch.setattr(ssh_exec.tempfile, "gettempdir", lambda: str(temp))
-    def staged_dir() -> Path:
-        # 目录名由 mkdtemp 生成（不可预测），不能写死。
-        found = list(temp.glob("coglink-askpass-*"))
-        assert found, "没有创建暂存目录"
-        return found[0]
-
-    if scenario == "copy_failure":
-        copy = Mock(side_effect=OSError("simulated copy failure"))
-        monkeypatch.setattr(ssh_exec.shutil, "copyfile", copy)
-
-    result = await _run({"host": "target", "username": "u", "command": "id", "password": "pw"})
-
-    staged = scenario == "non_ascii"
-    used = staged_dir() / "coglink-askpass.exe" if staged else helper
-    assert result.outcome is TaskOutcome.SUCCEEDED
-    check.assert_awaited_once_with(used, "pw")
-    execute.assert_awaited_once()
-    assert execute.await_args.kwargs["askpass"] == used
-    details = result.data["details"]
-    assert details["askpass"] == {
-        "path": str(helper),
-        "non_ascii": scenario != "ascii",
-        "used": str(used),
-        "staged": staged,
-    }
-    assert details["password_channel"] == {
-        "askpass": str(used),
-        "staged": staged,
-        "selfcheck": "ok",
-    }
-    if staged:
-        assert str(used).isascii()
-        assert used.read_bytes() == helper.read_bytes()
-    elif scenario == "copy_failure":
-        copy.assert_called_once()
-        # 暂存目录可能已建，但里面不该留下任何可执行文件。
-        assert not list(temp.glob("coglink-askpass-*/*"))
-    else:
-        assert not temp.exists()
-
-
-async def test_windows_askpass_selfcheck_failure_skips_ssh(windows_askpass):
-    helper, check, execute = windows_askpass
-    check.return_value = ssh_diag.AskpassCheck("empty", "no output", 0)
-
-    result = await _run({"host": "target", "username": "u", "command": "id", "password": "pw"})
-
-    check.assert_awaited_once_with(helper, "pw")
-    execute.assert_not_called()
-    assert result.outcome is TaskOutcome.FAILED
-    assert result.error.code is ErrorCode.E_TASK_FAILED
-    assert result.error.details["reason"] == "askpass_unusable"
-    assert result.error.details["askpass_selfcheck"] == {
-        "status": "empty",
-        "detail": "no output",
-        "exit_code": 0,
-    }
-    assert result.error.details["attempts"] == []
-
-
-@pytest.mark.parametrize("setting", ["off", "0", "FaLsE"])
-async def test_windows_askpass_selfcheck_failure_can_continue(
-    monkeypatch, windows_askpass, setting
-):
-    helper, check, execute = windows_askpass
-    check.return_value = ssh_diag.AskpassCheck("empty", "no output", 0)
-    monkeypatch.setenv("COGLINK_SSH_ASKPASS_CHECK", setting)
-
-    result = await _run({"host": "target", "username": "u", "command": "id", "password": "pw"})
-
-    check.assert_awaited_once_with(helper, "pw")
-    execute.assert_awaited_once()
-    assert result.outcome is TaskOutcome.SUCCEEDED
-    assert result.data["details"]["password_channel"]["selfcheck"] == "empty"
-
-
-async def test_windows_askpass_selfcheck_ok_on_ssh_auth_failure(windows_askpass):
-    helper, check, execute = windows_askpass
-    execute.return_value = ssh_exec.SshOutcome(
-        exit_code=255,
-        stdout=StreamCapture(data=b"", truncated=False),
-        stderr=StreamCapture(data=b"Permission denied (password).\n", truncated=False),
-        duration_ms=1,
-        timed_out=False,
-    )
-
-    result = await _run({"host": "target", "username": "u", "command": "id", "password": "pw"})
-
-    check.assert_awaited_once_with(helper, "pw")
-    execute.assert_awaited_once()
-    assert result.error.code is ErrorCode.E_TASK_FAILED
-    assert result.data["exit_code"] == 255
-    assert result.data["stdout"] == ""
-    assert result.data["stderr"] == "Permission denied (password).\n"
-    assert result.data["details"]["failure_kind"] == "auth_failed"
-    assert result.error.details["password_channel"]["selfcheck"] == "ok"
 
 
 # ------------------------------------------------------- POSIX：sshpass 优先
@@ -772,9 +608,9 @@ async def test_sshpass_local_failure_is_not_reported_as_a_remote_failure(
 
     assert result.error.code is ErrorCode.E_TASK_FAILED
     assert result.error.details["reason"] == "sshpass_failed"
-    # 关键：不能落成"远端命令失败"，也不能触发 legacy 放宽。
+    # 关键：不能落成"远端命令失败"，也不能为兼容旧设备而放宽握手算法。
     assert "failure_kind" not in (result.data or {}).get("details", {})
-    assert "legacy_fallback" not in (result.data or {}).get("details", {})
+    assert "handshake_relaxed" not in (result.data or {}).get("details", {})
 
 
 @pytest.mark.parametrize(
@@ -826,23 +662,6 @@ def test_host_key_rejection_on_255_is_a_handshake_failure() -> None:
     assert ssh_exec.OpenSSHEngine().classify(outcome) == "handshake_failed"
 
 
-def test_copy_helper_reuses_identical_staged_helper(tmp_path: Path) -> None:
-    """目标可能正被上一次 ssh 拉起的 askpass 占着，Windows 不允许替换运行中的镜像。
-
-    内容一致就直接复用，否则 `os.replace` 失败会让上层静默回退到非 ASCII 路径，
-    正好把 staging 的目的作废。
-    """
-    source = tmp_path / "src.exe"
-    source.write_bytes(b"MZ\x00helper")
-    staged = ssh_exec._copy_helper(source, tmp_path / "stage")
-    stamp = staged.stat().st_mtime_ns
-
-    again = ssh_exec._copy_helper(source, tmp_path / "stage")
-
-    assert again == staged
-    assert again.stat().st_mtime_ns == stamp
-
-
 def test_sshpass_classification_reads_the_pty_stream() -> None:
     """sshpass 把 pty 输出转到自己的 stdout，判定不能要求 stdout 为空。
 
@@ -866,13 +685,13 @@ def test_sshpass_classification_reads_the_pty_stream() -> None:
     ) == "handshake_failed"
 
 
-async def test_host_key_rejection_does_not_trigger_legacy_retry(
+async def test_host_key_rejection_does_not_trigger_compat_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """主机密钥被拒不是算法问题：放宽算法只会多烧两次连接，还可能把原因盖成超时。"""
     shim = _fake_ssh(tmp_path, 'echo "Host key verification failed." >&2\nexit 255\n')
     _set_candidates(monkeypatch, shim)
-    monkeypatch.setenv("COGLINK_SSH_LEGACY", "auto")
+    monkeypatch.setenv("COGLINK_SSH_KEX_COMPAT", "auto")
 
     result = await _run({"host": "h", "username": "u", "command": "id"})
 
@@ -881,4 +700,261 @@ async def test_host_key_rejection_does_not_trigger_legacy_retry(
     assert details["failure_kind"] == "handshake_failed"
     assert len(details["attempts"]) == 1
     # 该键默认就是 False，只关心有没有被置真。
-    assert details.get("legacy_fallback") is not True
+    assert details.get("handshake_relaxed") is not True
+
+
+# ------------------------------------------------------- Windows：内置 plink
+
+
+def _fingerprint(char: str = "A") -> str:
+    return "SHA256:" + char * 43
+
+
+def test_plink_argv_keeps_the_password_out_of_the_command_line() -> None:
+    params = parse_params({"host": "10.0.0.20", "username": "admin", "command": "id"})
+    argv = ssh_exec.PlinkEngine().build_argv(
+        params,
+        plink="C:\\Program Files\\coglink\\putty\\plink.exe",
+        password_file=Path("/tmp/pw.txt"),
+        hostkey=_fingerprint(),
+    )
+
+    assert argv == [
+        "C:\\Program Files\\coglink\\putty\\plink.exe",
+        "-batch",
+        "-ssh",
+        "-P",
+        "22",
+        "-l",
+        "admin",
+        "-pwfile",
+        "/tmp/pw.txt",
+        "-hostkey",
+        _fingerprint(),
+        "10.0.0.20",
+        "id",
+    ]
+    # 密码文件路径可以出现在 argv 里，密码本身不行；plink 也没有 sshpass 那种 -e 通道。
+    assert "-pw" not in argv and all("password" not in arg for arg in argv)
+
+
+def test_plink_argv_uses_the_private_key_when_given(tmp_path: Path) -> None:
+    key = tmp_path / "id.ppk"
+    key.write_text("PuTTY-User-Key-File-3: ssh-ed25519\n", encoding="utf-8")
+    params = parse_params(
+        {"host": "target", "username": "u", "command": "id", "auth": {"private_key_path": str(key)}}
+    )
+    argv = ssh_exec.PlinkEngine().build_argv(params, plink="plink", ppk=str(key))
+
+    assert argv[argv.index("-i") + 1] == str(key)
+    assert "-pwfile" not in argv
+
+
+def test_plink_rejects_openssh_only_compat_options() -> None:
+    """plink 没有 `-o HostKeyAlgorithms=` 这种开关，硬塞会失败在 argv 解析阶段。"""
+    params = parse_params({"host": "target", "username": "u", "command": "id"})
+    with pytest.raises(ValueError):
+        ssh_exec.PlinkEngine().build_argv(params, plink="plink", compat_options=("-o", "x"))
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr", "expected"),
+    [
+        (0, b"", None),
+        (1, b"Unable to open connection: Host does not exist", "remote_failed"),
+        (1, b"FATAL ERROR: Network error: Connection refused", "remote_failed"),
+        (1, b"Access denied", "auth_failed"),
+        (1, b"Authentication failed: no supported authentication method", "auth_failed"),
+        (1, b"FATAL ERROR: Cannot confirm a host key in batch mode", "handshake_failed"),
+        (1, b"WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", "handshake_failed"),
+        (255, b"some other failure", "remote_failed"),
+    ],
+)
+def test_plink_classification(code: int, stderr: bytes, expected: str | None) -> None:
+    outcome = ssh_exec.SshOutcome(
+        exit_code=code,
+        stdout=StreamCapture(data=b"", truncated=False),
+        stderr=StreamCapture(data=stderr, truncated=False),
+        duration_ms=1,
+        timed_out=False,
+    )
+    assert ssh_exec.PlinkEngine().classify(outcome) == expected
+
+
+def test_plink_timeout_is_its_own_failure() -> None:
+    outcome = ssh_exec.SshOutcome(
+        exit_code=None,
+        stdout=StreamCapture(data=b"", truncated=False),
+        stderr=StreamCapture(data=b"", truncated=False),
+        duration_ms=1,
+        timed_out=True,
+    )
+    assert ssh_exec.PlinkEngine().classify(outcome) == "timeout"
+
+
+@pytest.fixture
+def plink_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Windows 场景：包里有 plink，口令走 -pwfile。"""
+    monkeypatch.setattr(putty_resolve, "engine_choice", lambda **_: "plink")
+    monkeypatch.setattr(putty_resolve, "connect_probe_enabled", lambda: False)
+    tool = putty_resolve.PuttyTool(tmp_path / "putty" / "plink.exe", "bundled", "Release 0.85")
+    monkeypatch.setattr(putty_resolve, "plink_state", lambda **_: (tool, ""))
+    return tool.path
+
+
+def _ok_outcome() -> ssh_exec.SshOutcome:
+    return ssh_exec.SshOutcome(
+        exit_code=0,
+        stdout=StreamCapture(data=b"output\n", truncated=False),
+        stderr=StreamCapture(data=b"", truncated=False),
+        duration_ms=1,
+        timed_out=False,
+    )
+
+
+async def test_plink_delivers_the_password_through_a_deleted_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plink_env: Path
+) -> None:
+    execute = AsyncMock(return_value=_ok_outcome())
+    monkeypatch.setattr(ssh_exec, "_execute", execute)
+
+    result = await _run(
+        {
+            "host": "target",
+            "username": "u",
+            "command": "id",
+            "password": "pw-secret",
+            "ssh_cache_root": str(tmp_path / "state" / "ssh"),
+        }
+    )
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    argv = execute.await_args.args[0]
+    assert argv[0] == str(plink_env) and argv[1] == "-batch"
+    password_file = Path(argv[argv.index("-pwfile") + 1])
+    assert "pw-secret" not in argv and not password_file.exists()
+    details = result.data["details"]  # type: ignore[index]
+    assert details["engine"] == "plink" and details["source"] == "bundled"
+    assert details["version"] == "Release 0.85"
+    assert details["password_channel"]["kind"] == "pwfile"
+
+
+async def test_plink_retries_once_with_the_learned_host_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plink_env: Path
+) -> None:
+    """首连没有 -batch 可确认的主机密钥：从 stderr 取指纹再连一次，而不是直接失败。"""
+    rejected = ssh_exec.SshOutcome(
+        exit_code=1,
+        stdout=StreamCapture(data=b"", truncated=False),
+        stderr=StreamCapture(
+            data=(
+                b"The server's host key is not cached in the registry.\n"
+                + _fingerprint().encode()
+                + b"\nFATAL ERROR: Cannot confirm a host key in batch mode\n"
+            ),
+            truncated=False,
+        ),
+        duration_ms=1,
+        timed_out=False,
+    )
+    execute = AsyncMock(side_effect=[rejected, _ok_outcome()])
+    monkeypatch.setattr(ssh_exec, "_execute", execute)
+
+    result = await _run({"host": "target", "username": "u", "command": "id"})
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    assert execute.await_count == 2
+    first, second = (call.args[0] for call in execute.await_args_list)
+    assert "-hostkey" not in first
+    assert second[second.index("-hostkey") + 1] == _fingerprint()
+    assert result.data["details"]["hostkey_retry"] is True  # type: ignore[index]
+
+
+async def test_plink_missing_puttygen_fails_private_key_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plink_env: Path
+) -> None:
+    key = tmp_path / "id_ed25519"
+    key.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n", encoding="utf-8")
+    monkeypatch.setattr(putty_resolve, "puttygen", lambda **_: None)
+    execute = AsyncMock(return_value=_ok_outcome())
+    monkeypatch.setattr(ssh_exec, "_execute", execute)
+
+    result = await _run(
+        {"host": "target", "username": "u", "command": "id", "auth": {"private_key_path": str(key)}}
+    )
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error.details["reason"] == "puttygen_missing"  # type: ignore[index]
+    assert "puttygen.exe" in result.error.hint
+    execute.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["plink_missing", "plink_unusable"])
+async def test_plink_failure_falls_back_to_system_openssh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    script = _fake_ssh(tmp_path)
+    _set_candidates(monkeypatch, script)
+    monkeypatch.setattr(putty_resolve, "engine_choice", lambda **_: "plink")
+    monkeypatch.setattr(putty_resolve, "plink_state", lambda **_: (None, reason))
+
+    result = await _run({"host": "10.0.0.20", "username": "u", "command": "printf out"})
+
+    assert result.outcome is TaskOutcome.SUCCEEDED
+    details = result.data["details"]  # type: ignore[index]
+    assert details["engine"] == "openssh"
+    assert details["engine_fallback"] == reason
+
+
+@pytest.mark.parametrize("reason", ["plink_missing", "plink_unusable"])
+async def test_windows_password_auth_without_plink_refuses_to_fall_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """Windows 回退的 OpenSSH 没有口令通道（askpass 已删），不能假装能连。"""
+    monkeypatch.setattr(putty_resolve, "engine_choice", lambda **_: "plink")
+    monkeypatch.setattr(putty_resolve, "plink_state", lambda **_: (None, reason))
+    monkeypatch.setattr(ssh_exec, "IS_WINDOWS", True)
+    monkeypatch.setattr(ssh_resolve, "IS_WINDOWS", True)
+    _set_candidates(monkeypatch, tmp_path / "ssh.exe")
+
+    result = await _run({"host": "target", "username": "u", "command": "id", "password": "pw"})
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error.details["reason"] == reason  # type: ignore[index]
+    # 回退说明要给出可行路径：装/带 plink，或显式改用 PATH 里的 OpenSSH。
+    assert "plink" in result.error.hint and "COGLINK_SSH_ENGINE=openssh" in result.error.hint
+
+
+@pytest.mark.parametrize(
+    ("spawn_error", "reason"),
+    [(PermissionError, "plink_unusable"), (FileNotFoundError, "plink_missing")],
+)
+async def test_plink_spawn_oserror_is_reported_and_cleans_up_password_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plink_env: Path,
+    spawn_error: type[OSError],
+    reason: str,
+) -> None:
+    if spawn_error is PermissionError:
+        plink_env.parent.mkdir()
+        plink_env.touch()
+    execute = AsyncMock(side_effect=spawn_error())
+    monkeypatch.setattr(ssh_exec, "_execute", execute)
+
+    result = await _run(
+        {
+            "host": "target",
+            "username": "u",
+            "command": "id",
+            "password": "pw-secret",
+            "ssh_cache_root": str(tmp_path / "state" / "ssh"),
+        }
+    )
+
+    assert result.outcome is TaskOutcome.FAILED
+    assert result.error.details["reason"] == reason  # type: ignore[index]
+    assert result.error.details["attempts"][0]["reason"] == reason  # type: ignore[index]
+    assert "COGLINK_PLINK_BIN" in result.error.hint
+    argv = execute.await_args.args[0]
+    assert not Path(argv[argv.index("-pwfile") + 1]).exists()

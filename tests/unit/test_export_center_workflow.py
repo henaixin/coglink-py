@@ -89,7 +89,7 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
 def test_build_jobs_use_environment_and_expected_runners() -> None:
     workflow = _load_workflow()
     assert set(workflow["jobs"]) == {
-        "linux-export", "linux-arm-export", "build-askpass", "windows-export",
+        "linux-export", "linux-arm-export", "build-putty", "windows-export",
         "publish",
     }
 
@@ -186,34 +186,36 @@ def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
     assert '.venv/Scripts/python.exe' in runs
 
 
-def test_windows_ssh_payload_is_required_in_ci() -> None:
+def test_windows_putty_payload_is_required_in_ci() -> None:
     workflow = _load_workflow()
-    askpass = _job(workflow, "build-askpass")
+    putty = _job(workflow, "build-putty")
     windows = _job(workflow, "windows-export")
-    assert askpass["runs-on"] == "ubuntu-latest"
-    assert askpass["if"] == windows["if"]
-    assert windows["needs"] == "build-askpass"
-    assert "apt-get install -y gcc-mingw-w64-x86-64" in _run_text(askpass)
-    assert "python tools/build_askpass.py" in _run_text(askpass)
-    save = _step_using(askpass, "actions/cache/save")
+    assert putty["runs-on"] == "ubuntu-latest"
+    assert putty["if"] == windows["if"]
+    assert windows["needs"] == "build-putty"
+    assert "gcc-mingw-w64-x86-64" in _run_text(putty)
+    assert "python3 tools/build_putty.py" in _run_text(putty)
+    save = _step_using(putty, "actions/cache/save")
     restore = _step_using(windows, "actions/cache/restore")
-    assert (save["name"], save["uses"]) == ("Save Windows askpass", "actions/cache/save@v4")
+    assert (save["name"], save["uses"]) == ("Save Windows PuTTY", "actions/cache/save@v4")
     assert (restore["name"], restore["uses"]) == (
-        "Restore Windows askpass", "actions/cache/restore@v4",
+        "Restore Windows PuTTY", "actions/cache/restore@v4",
     )
     assert save["with"] == {
-        "path": "build/askpass/win64/coglink-askpass.exe",
-        "key": "coglink-askpass-${{ github.run_id }}-${{ github.run_attempt }}",
+        "path": "build/putty/win64",
+        "key": "coglink-putty-${{ github.run_id }}-${{ github.run_attempt }}",
         "enableCrossOsArchive": True,
     }
     assert restore["with"] == {**save["with"], "fail-on-cache-miss": True}
     windows_steps = [step["name"] for step in _steps(windows)]
-    assert windows_steps.index(restore["name"]) < windows_steps.index("Prepare Windows SSH payload")
+    assert windows_steps.index(restore["name"]) < windows_steps.index(
+        "Check Windows PuTTY payload"
+    )
     runs = _run_text(windows)
-    assert "python tools/fetch_openssh.py --check" in runs
-    assert "--ssh-dir build/openssh/win64" in runs
-    assert runs.index("cp build/askpass/win64/") < runs.index("--ssh-dir")
-    assert runs.index("--ssh-dir") < runs.index("archive.namelist()")
+    assert "tools/fetch_openssh.py" not in runs
+    assert "--ssh-dir" not in runs
+    assert "--putty-dir build/putty/win64" in runs
+    assert runs.index("--putty-dir") < runs.index("archive.namelist()")
 
 
 def test_linux_arm64_builds_and_verifies_only_edge() -> None:

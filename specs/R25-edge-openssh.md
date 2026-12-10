@@ -1,8 +1,11 @@
 # R25 · Windows edge 的 ssh 可用性收口（内置 + 按需修复 + skill 编排）
 
+> **Windows 部分已被 `specs/R28-windows-plink.md` 取代（2026-12-10）**：Windows 包不再内置
+> OpenSSH/askpass，改内置 PuTTY（plink/pscp/puttygen）。本文的 Linux 与历史结论仍然有效。
+>
 > 触发：现场 `ljb_call(action="ssh_exec", …)` 返回 `E_TASK_FAILED`，message `ssh 无法启动`，
 > `details.reason = FileNotFoundError`、`source = edge_agent`。
-> 状态：**规格稿，未实现**（代码与文档均未落地；实现前先跑 §13 探针）
+> 状态：**已实现（R25 交付）；Windows 部分自 R28 起由内置 PuTTY 取代**，§13 探针仍可用于排查
 > 基线：1.4.2.6（R26 macOS 首发）· 目标版本 **1.4.2.6 同版一起出**（§10）· 日期 2026-12-08
 
 ## 〇、决策记录（2026-12-08，负责人已定）

@@ -67,8 +67,8 @@ def _notices_source() -> Path:
     """把当前环境的依赖清单写成包内 `THIRD-PARTY-NOTICES.md`（同一份数据供 CLI）。"""
     rc.BUILD.mkdir(parents=True, exist_ok=True)
     path = rc.BUILD / "THIRD-PARTY-NOTICES.md"
-    ssh_dir = os.environ.get("COGLINK_BUNDLED_SSH_DIR")
-    path.write_text(render_notices(ssh_dir=ssh_dir), encoding="utf-8")
+    putty_dir = os.environ.get("COGLINK_BUNDLED_PUTTY_DIR")
+    path.write_text(render_notices(putty_dir=putty_dir), encoding="utf-8")
     return path
 
 

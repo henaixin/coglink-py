@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from coglink.edge import ssh_fetch, ssh_resolve
+from coglink.edge import ssh_resolve
 
 
 def _file(path: Path) -> Path:
@@ -21,7 +21,6 @@ def test_candidate_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fro
     bundled = _file(tmp_path / "bin" / "ssh" / "ssh.exe")
     extracted = _file(tmp_path / "bundle" / "ssh" / "ssh.exe")
     on_path = _file(tmp_path / "path" / "ssh.exe")
-    cache = _file(tmp_path / "cache" / ssh_fetch.CACHE_NAME / "ssh.exe")
     monkeypatch.setenv(ssh_resolve.SSH_BINARY_ENV, str(override))
     monkeypatch.setattr(sys, "frozen", frozen, raising=False)
     if meipass:
@@ -29,7 +28,6 @@ def test_candidate_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fro
     else:
         monkeypatch.delattr(sys, "_MEIPASS", raising=False)
     options = ssh_resolve.candidates(
-        cache_root=tmp_path / "cache",
         exe_dir=tmp_path / "bin",
         windows=True,
         which=lambda name: str(on_path) if name == "ssh.exe" else str(tmp_path / "missing"),
@@ -37,7 +35,8 @@ def test_candidate_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fro
     expected = [(override, "env"), (bundled, "bundled")]
     if frozen and meipass:
         expected.append((extracted, "meipass"))
-    expected.extend([(on_path, "path"), (cache, "cache")])
+    # R28 起 Windows 包内不再有 OpenSSH，候选里也就没有"下载缓存"这一档。
+    expected.append((on_path, "path"))
     assert [(candidate.path, candidate.source) for candidate in options] == expected
 
 
@@ -50,9 +49,9 @@ def test_posix_candidate_and_missing_override(tmp_path: Path, monkeypatch: pytes
         calls.append(name)
         return str(bundled)
 
-    assert ssh_resolve.candidates(
-        cache_root=None, exe_dir=tmp_path, windows=False, which=which
-    ) == [ssh_resolve.Candidate(bundled, "bundled")]
+    assert ssh_resolve.candidates(exe_dir=tmp_path, windows=False, which=which) == [
+        ssh_resolve.Candidate(bundled, "bundled")
+    ]
     assert calls == ["ssh"]
 
 
@@ -92,19 +91,17 @@ def test_probe_timeout(tmp_path: Path):
     assert ssh_resolve.probe(path, run=run) == ssh_resolve.SshProbe(False, None, "")
 
 
-def test_askpass_resolves_independently(tmp_path: Path):
-    cache = tmp_path / "cache"
-    installed = _file(cache / ssh_fetch.CACHE_NAME / "coglink-askpass.exe")
-    assert ssh_resolve.askpass_for(tmp_path, cache, windows=True) == installed
-    bundled = _file(tmp_path / "ssh" / "coglink-askpass.exe")
-    assert ssh_resolve.askpass_for(tmp_path, cache, windows=True) == bundled
-    assert ssh_resolve.askpass_for(tmp_path, cache, windows=False) is None
-    assert ssh_resolve.askpass_for(tmp_path / "missing", None, windows=True) is None
+def test_cache_root_is_only_runtime_scratch(tmp_path: Path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    assert ssh_resolve.cache_root_for(str(state_dir)) == tmp_path / "ssh"
+    # fix_command 不再指向已删除的 --fix-ssh（Windows 包内置 PuTTY，没有"下载修复"）。
+    assert "--fix-ssh" not in ssh_resolve.fix_command()
 
 
-def test_legacy_and_askpass_capabilities():
-    assert ssh_resolve.legacy_profile((7, 7)) == ssh_resolve.legacy_profile((8, 4)) == ()
-    assert ssh_resolve.legacy_profile((8, 8)) == (
+def test_compat_profile():
+    assert ssh_resolve.compat_profile((7, 7)) == ssh_resolve.compat_profile((8, 4)) == ()
+    assert ssh_resolve.compat_profile((8, 8)) == (
         "HostKeyAlgorithms=+ssh-rsa",
         "PubkeyAcceptedAlgorithms=+ssh-rsa",
     )

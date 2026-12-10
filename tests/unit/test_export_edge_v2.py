@@ -211,14 +211,14 @@ def test_zip_name_and_exact_tree(
     center_info: Path,
     tmp_path: Path,
     platform: str,
-    ssh_payload: Path,
+    putty_payload: Path,
 ) -> None:
     assert platform in exporter.PLATFORMS
     assert exporter._PLATFORM_SETTINGS[platform]["binary"] == PLATFORM[platform]["binary"]
     binary = _binary(tmp_path, platform)
     archive = _export(
         exporter, center_info, tmp_path / "out",
-        platform=platform, binary=binary, ssh_dir=ssh_payload,
+        platform=platform, binary=binary, putty_dir=putty_payload,
     )
 
     assert archive.name == f"CogLink-Edge-{VERSION}-{platform}.zip"
@@ -227,7 +227,7 @@ def test_zip_name_and_exact_tree(
         assert stat.S_IMODE(archive.stat().st_mode) == 0o644
     expected = _expected_zip_entries(archive.stem, platform)
     if platform == "windows-x86_64":
-        expected.update(f"{archive.stem}/ssh/{file.name}" for file in ssh_payload.iterdir())
+        expected.update(f"{archive.stem}/putty/{file.name}" for file in putty_payload.iterdir())
     _assert_zip_shape(archive, expected)
 
     prefix = f"{archive.stem}/"
@@ -636,28 +636,28 @@ def test_cli_prints_zip_path_only_and_does_not_leak_secrets(
 
 
 @pytest.fixture
-def ssh_payload(tmp_path: Path) -> Path:
-    directory = tmp_path / "ssh-payload"
+def putty_payload(tmp_path: Path) -> Path:
+    directory = tmp_path / "putty-payload"
     directory.mkdir()
-    for name in ("ssh.exe", "libcrypto.dll", "coglink-askpass.exe", "LICENSE.txt", "NOTICE.txt"):
+    for name in ("plink.exe", "pscp.exe", "puttygen.exe", "LICENSE.txt"):
         (directory / name).write_bytes(f"MZ{name}".encode())
     return directory
 
 
-def test_windows_ssh_dir_sets_zip_and_manifest_modes(
-    exporter: ModuleType, center_info: Path, tmp_path: Path, ssh_payload: Path,
+def test_windows_putty_dir_sets_zip_and_manifest_modes(
+    exporter: ModuleType, center_info: Path, tmp_path: Path, putty_payload: Path,
 ) -> None:
     platform = "windows-x86_64"
     binary = _binary(tmp_path, platform)
     out = tmp_path / "out"
     assert exporter.main([
         "--center-info", str(center_info), "--version", VERSION, "--platform", platform,
-        "--binary", str(binary), "--out", str(out), "--ssh-dir", str(ssh_payload),
+        "--binary", str(binary), "--out", str(out), "--putty-dir", str(putty_payload),
     ]) == 0
     [archive] = out.glob("*.zip")
     modes = {
-        "ssh/ssh.exe": 0o755, "ssh/coglink-askpass.exe": 0o755, "ssh/libcrypto.dll": 0o644,
-        "ssh/LICENSE.txt": 0o644, "ssh/NOTICE.txt": 0o644,
+        "putty/plink.exe": 0o755, "putty/pscp.exe": 0o755, "putty/puttygen.exe": 0o755,
+        "putty/LICENSE.txt": 0o644,
     }
     prefix = f"{archive.stem}/"
     _assert_zip_shape(archive, _expected_zip_entries(archive.stem, platform) | {
@@ -670,29 +670,29 @@ def test_windows_ssh_dir_sets_zip_and_manifest_modes(
         assert zip_modes[prefix + relative] == mode
         assert manifest_modes[relative] == f"{mode:04o}"
         assert _zip_read(archive, prefix + relative) == (
-            ssh_payload / Path(relative).name
+            putty_payload / Path(relative).name
         ).read_bytes()
 
 
-@pytest.mark.parametrize("invalid", ["NOTICE.txt", "ssh.exe"])
-def test_invalid_windows_ssh_payload_produces_no_zip(
-    exporter: ModuleType, center_info: Path, tmp_path: Path, ssh_payload: Path, invalid: str,
+@pytest.mark.parametrize("invalid", ["LICENSE.txt", "plink.exe"])
+def test_invalid_windows_putty_payload_produces_no_zip(
+    exporter: ModuleType, center_info: Path, tmp_path: Path, putty_payload: Path, invalid: str,
 ) -> None:
     binary = _binary(tmp_path, "windows-x86_64")
-    if invalid == "ssh.exe":
-        (ssh_payload / invalid).write_bytes(b"not PE")
+    if invalid == "plink.exe":
+        (putty_payload / invalid).write_bytes(b"not PE")
         message = "PE/MZ"
     else:
-        (ssh_payload / invalid).unlink()
-        message = "NOTICE.txt"
+        (putty_payload / invalid).unlink()
+        message = "LICENSE.txt"
     out = tmp_path / "out"
     with pytest.raises(exporter.ExportError, match=message):
         _export(exporter, center_info, out, platform="windows-x86_64", binary=binary,
-                ssh_dir=ssh_payload)
+                putty_dir=putty_payload)
     assert not list(out.glob("*.zip"))
 
 
-def test_windows_development_export_without_ssh_keeps_previous_tree(
+def test_windows_development_export_without_putty_keeps_previous_tree(
     exporter: ModuleType, center_info: Path, tmp_path: Path,
 ) -> None:
     platform = "windows-x86_64"

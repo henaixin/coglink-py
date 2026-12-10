@@ -10,9 +10,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -20,7 +18,7 @@ import yaml
 
 from coglink.common.config import EdgeConfig
 from coglink.edge import __main__ as edge_entry
-from coglink.edge import commands, ssh_fetch, ssh_resolve
+from coglink.edge import commands, putty_resolve, ssh_resolve
 from coglink.edge.__main__ import build_registry, capabilities
 from coglink.edge.__main__ import main as edge_main
 from coglink.edge.state import write_runtime
@@ -214,8 +212,7 @@ def test_capabilities_match_registry() -> None:
     assert any(item.startswith("agent_version=") for item in reported)
 
 
-@pytest.mark.parametrize("fix", [False, True])
-def test_missing_ssh_does_not_change_registration_verdict(tmp_path, monkeypatch, capsys, fix):
+def test_missing_ssh_does_not_change_registration_verdict(tmp_path, monkeypatch, capsys):
     config_path, config = write_edge_config(
         tmp_path,
         ws_url="ws://example.test/ws/v1/edge",
@@ -231,107 +228,97 @@ def test_missing_ssh_does_not_change_registration_verdict(tmp_path, monkeypatch,
         commands, "_check_registered", lambda *a, **kw: {"id": "registered", "ok": True}
     )
     monkeypatch.setattr(ssh_resolve, "IS_WINDOWS", False)
-    args = ["doctor", "--config", str(config_path), "--json"]
-    assert edge_main(args + (["--fix-ssh"] if fix else [])) == int(fix)
+    assert edge_main(["doctor", "--config", str(config_path), "--json"]) == 0
     payload = load_json(capsys.readouterr().out)
     assert payload["status"] == "ok" and payload["next_action"] is None
     ssh = next(item for item in payload["checks"] if item["id"] == "ssh_client")
-    assert not ssh["ok"] and not ssh["askpass"]
-    assert "askpass=missing" not in "\n".join(commands._ssh_check_lines(ssh))
-    assert ssh["source"] == "none" and "doctor --fix-ssh" in ssh["fix_command"]
+    assert not ssh["ok"] and ssh["engine"] == "openssh"
+    assert "--fix-ssh" not in ssh["fix_command"]
+    assert ssh["source"] is None and ssh["path"] is None
+    # POSIX 侧只报 sshpass 这条口令通道，askpass 已经不存在。
+    assert "askpass" not in ssh
+    assert ssh["password_channel"] in {None, "sshpass"}
+    assert "sshpass" in ssh and "sshpass_pty" in ssh
     assert edge_main(["status", "--config", str(config_path), "--json"]) == 0
     assert load_json(capsys.readouterr().out)["status"] == "ok"
 
 
-def test_fix_ssh_dispatches_download_and_reports_new_client(tmp_path, monkeypatch, capsys):
-    config_path, config = write_edge_config(
+def _windows_doctor(tmp_path, monkeypatch, capsys):
+    config_path, _config = write_edge_config(
         tmp_path,
         ws_url="ws://example.test/ws/v1/edge",
         enroll_url="http://example.test/api/v1/edge/enroll",
     )
-    cache = ssh_resolve.cache_root_for(config.agent.state_dir)
-    candidate = ssh_resolve.Candidate(cache / ssh_fetch.CACHE_NAME / "ssh.exe", "cache")
-    options = []
-    calls = []
+    write_device(Path(_config.agent.state_dir))
+    monkeypatch.setattr(
+        commands, "_check_outbound", lambda *args: {"id": "outbound_center", "ok": True}
+    )
+    monkeypatch.setattr(
+        commands, "_check_registered", lambda *a, **kw: {"id": "registered", "ok": True}
+    )
+    monkeypatch.setattr(putty_resolve, "engine_choice", lambda **_: "plink")
     monkeypatch.setattr(ssh_resolve, "IS_WINDOWS", True)
-    monkeypatch.setattr(ssh_resolve, "askpass_for", lambda *a: None)
-    monkeypatch.setattr(ssh_resolve, "candidates", lambda **kwargs: options)
-    monkeypatch.setattr(
-        ssh_resolve,
-        "probe",
-        lambda path: ssh_resolve.SshProbe(True, (10, 4), "OpenSSH_for_Windows_10.4p1, LibreSSL"),
-    )
-    monkeypatch.setattr(
-        commands, "_check_outbound", lambda *args: {"id": "outbound_center", "ok": False}
-    )
+    return config_path
 
-    async def fetch(root, *, budget, refresh, helpers):
-        assert helpers == [ssh_resolve.exe_dir() / "ssh" / "coglink-askpass.exe"]
-        calls.append((root, budget, refresh))
-        options.append(candidate)
-        return ssh_fetch.FetchResult(
-            True, path=candidate.path, source="https://mirror.example/test"
-        )
 
-    monkeypatch.setattr(ssh_fetch, "fetch", fetch)
-    assert edge_main(["doctor", "--config", str(config_path), "--json", "--fix-ssh"]) == 0
-    assert calls == [(cache, 120, False)]
+def _ssh_check(capsys):
     payload = load_json(capsys.readouterr().out)
-    ssh = next(item for item in payload["checks"] if item["id"] == "ssh_client")
-    assert ssh["ok"] and ssh["source"] == "cache" and not ssh["askpass"]
-    assert ssh["version"] == "OpenSSH_for_Windows_10.4p1"
+    return next(item for item in payload["checks"] if item["id"] == "ssh_client")
+
+
+def test_windows_doctor_reports_bundled_plink(tmp_path, monkeypatch, capsys):
+    config_path = _windows_doctor(tmp_path, monkeypatch, capsys)
+    plink = putty_resolve.PuttyTool(tmp_path / "putty" / "plink.exe", "bundled", "Release 0.85")
+    monkeypatch.setattr(putty_resolve, "plink_state", lambda **_: (plink, ""))
+    monkeypatch.setattr(putty_resolve, "pscp", lambda **_: plink)
+    monkeypatch.setattr(putty_resolve, "puttygen", lambda **_: None)
+
+    assert edge_main(["doctor", "--config", str(config_path), "--json"]) == 0
+    ssh = _ssh_check(capsys)
+    assert ssh["ok"] is True
+    assert ssh["engine"] == "plink" and ssh["source"] == "bundled"
+    assert ssh["path"] == str(plink.path) and ssh["version"] == "Release 0.85"
+    assert ssh["putty"] == {"plink": True, "pscp": True, "puttygen": False}
+    assert "engine_fallback" not in ssh
+
+
+@pytest.mark.parametrize("found", [False, True], ids=["missing", "unusable"])
+def test_windows_doctor_reports_system_openssh_fallback(tmp_path, monkeypatch, capsys, found):
+    config_path = _windows_doctor(tmp_path, monkeypatch, capsys)
+    plink = tmp_path / "putty" / "plink.exe"
+    tool = putty_resolve.PuttyTool(plink, "bundled") if found else None
+    monkeypatch.setattr(putty_resolve, "_find", lambda *a, **kw: tool)
+    failed_probe = putty_resolve.ToolProbe(False, None, "")
+    monkeypatch.setattr(putty_resolve, "probe", lambda _path: failed_probe)
+    monkeypatch.setattr(putty_resolve, "pscp", lambda **_: None)
+    monkeypatch.setattr(putty_resolve, "puttygen", lambda **_: None)
+    candidate = ssh_resolve.Candidate(tmp_path / "ssh.exe", "path")
+    monkeypatch.setattr(ssh_resolve, "candidates", lambda **_: [candidate])
+    monkeypatch.setattr(
+        ssh_resolve, "probe", lambda path: ssh_resolve.SshProbe(True, (9, 6), "OpenSSH_9.6p1")
+    )
+
+    assert edge_main(["doctor", "--config", str(config_path), "--json"]) == 0
+    ssh = _ssh_check(capsys)
+    assert ssh["ok"] is True and ssh["engine"] == "openssh"
+    assert ssh["engine_fallback"] == ("plink_unusable" if found else "plink_missing")
     assert ssh["path"] == str(candidate.path)
-    assert ssh["repair"]["source"] == "https://mirror.example/test"
-    assert ssh["repair"]["path"] == str(candidate.path)
-    assert ssh["repair"]["duration_ms"] >= 0
+    assert "password_channel" not in ssh
 
 
-@pytest.mark.parametrize("condition", ["missing", "resolved", "override", "disabled", "posix"])
-async def test_startup_prefetch_runs_in_background_once(tmp_path, monkeypatch, condition):
-    _, config = write_edge_config(
+def test_ssh_diag_reports_plink_on_windows(tmp_path, monkeypatch):
+    _config_path, config = write_edge_config(
         tmp_path,
         ws_url="ws://example.test/ws/v1/edge",
         enroll_url="http://example.test/api/v1/edge/enroll",
     )
-    cache = ssh_resolve.cache_root_for(config.agent.state_dir)
-    monkeypatch.setattr(edge_entry, "_ssh_prefetch_started", False)
-    monkeypatch.setattr(ssh_resolve, "IS_WINDOWS", condition != "posix")
-    monkeypatch.delenv(ssh_resolve.SSH_BINARY_ENV, raising=False)
-    monkeypatch.delenv("COGLINK_SSH_PREFETCH", raising=False)
-    if condition == "override":
-        monkeypatch.setenv(ssh_resolve.SSH_BINARY_ENV, "")
-    if condition == "disabled":
-        monkeypatch.setenv("COGLINK_SSH_PREFETCH", "  OfF  ")
-    if condition == "resolved":
-        candidate = ssh_resolve.Candidate(tmp_path / "ssh.exe", "path")
-        monkeypatch.setattr(ssh_resolve, "candidates", lambda **kwargs: [candidate])
-        monkeypatch.setattr(
-            ssh_resolve,
-            "usable",
-            lambda options: iter(
-                [
-                    (replace(candidate, version="OpenSSH_9.6p1"), (9, 6)),
-                ]
-            ),
-        )
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def fetch(root, *, budget, refresh, helpers):
-        assert helpers == [ssh_resolve.exe_dir() / "ssh" / "coglink-askpass.exe"]
-        assert root == cache and 0 < budget <= 20 and not refresh
-        entered.set()
-        await release.wait()
-        return ssh_fetch.FetchResult(True)
-
-    monkeypatch.setattr(ssh_fetch, "fetch", fetch)
-    task = edge_entry._start_ssh_prefetch(config)
-    if condition in {"override", "disabled", "posix"}:
-        assert task is None
-        return
-    assert task is not None and edge_entry._start_ssh_prefetch(config) is None
-    if condition == "missing":
-        await asyncio.wait_for(entered.wait(), timeout=2)
-        assert not task.done()
-        release.set()
-    await task
-    assert entered.is_set() == (condition == "missing")
+    monkeypatch.setattr(ssh_resolve, "IS_WINDOWS", True)
+    plink = putty_resolve.PuttyTool(tmp_path / "putty" / "plink.exe", "bundled", "Release 0.85")
+    monkeypatch.setattr(putty_resolve, "plink_state", lambda **_: (plink, ""))
+    check = commands._ssh_diag_check(ssh_resolve.cache_root_for(config.agent.state_dir))
+    assert check["ok"] is True
+    plink_info = check["plink"]
+    assert isinstance(plink_info, dict)
+    assert plink_info["version"] == "Release 0.85"
+    assert plink_info["non_ascii"] is False
+    assert "askpass" not in check

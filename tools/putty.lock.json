@@ -1,0 +1,12 @@
+{
+  "version": "0.85",
+  "url": "https://the.earth.li/~sgtatham/putty/0.85/putty-0.85.tar.gz",
+  "sha256": "13fd4db2936d03b73812a7bcc2a658e4dd29cc776a56c3670a7fc6f1a0ee8af8",
+  "licence": "MIT",
+  "targets": ["plink", "pscp", "puttygen"],
+  "notes": [
+    "PuTTY 0.85 固定版本；升级必须同时更新 version / url / sha256。",
+    "sha256 是本仓库实测值（2026-12-10 从 the.earth.li 下载 3,023,114 字节）。",
+    "产物只依赖系统 DLL：ADVAPI32/KERNEL32/msvcrt/USER32（puttygen 另加 comdlg32/GDI32/SHELL32）。"
+  ]
+}

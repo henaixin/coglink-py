@@ -260,17 +260,17 @@ def test_windows_edge_assembles_both_binaries(
         assert f"{_md5(source)}  {relative}" in checksums
 
 
-def test_v1_assembly_renders_bundled_ssh_notices(
+def test_v1_assembly_renders_bundled_putty_notices(
     assemble_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(assemble_module.rc, "BUILD", tmp_path)
-    monkeypatch.delenv("COGLINK_BUNDLED_SSH_DIR", raising=False)
+    monkeypatch.delenv("COGLINK_BUNDLED_PUTTY_DIR", raising=False)
     assert "随包分发的非 Python 组件" not in assemble_module._notices_source().read_text()
-    monkeypatch.setenv("COGLINK_BUNDLED_SSH_DIR", "bin/ssh")
+    monkeypatch.setenv("COGLINK_BUNDLED_PUTTY_DIR", "bin/putty")
     notice = assemble_module._notices_source().read_text(encoding="utf-8")
     for expected in (
-        "随包分发的非 Python 组件", "OpenSSH `10.4.0.0p1-Preview`（BSD）", "OpenSSL/libcrypto",
-        "bin/ssh/LICENSE.txt", "bin/ssh/NOTICE.txt",
+        "随包分发的非 Python 组件", "PuTTY `0.85`（MIT）", "plink", "pscp", "puttygen",
+        "bin/putty/LICENSE.txt",
     ):
         assert expected in notice
 

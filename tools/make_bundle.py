@@ -121,21 +121,26 @@ def _run(label: str, command: list[str], env: dict[str, str]) -> None:
         raise SystemExit(f"{label} 失败（exit {result.returncode}）")
 
 
-def _ssh_payload(kind: str, platform: str) -> dict[str, Path]:
-    if kind != "edge" or platform != "windows-x86_64" or (ROOT / "openssh-skipped.txt").is_file():
+def _putty_payload(kind: str, platform: str) -> dict[str, Path]:
+    """Windows edge 开发包内置的 PuTTY 组件（`specs/R28-windows-plink.md`）。
+
+    产物由 `tools/build_putty.py` 生成；缺产物时返回空字典，调用方只警告不中断，
+    便于在没跑过 MinGW 构建的机器上做无 Windows 的打包含成测试。
+    """
+    if kind != "edge" or platform != "windows-x86_64":
         return {}
-    openssh = ROOT / "build" / "openssh" / "win64"
-    askpass = ROOT / "build" / "askpass" / "win64" / "coglink-askpass.exe"
-    if not (openssh.is_dir() and askpass.is_file()):
+    putty = ROOT / "build" / "putty" / "win64"
+    if not putty.is_dir():
         return {}
-    names = ("ssh.exe", "libcrypto.dll", "LICENSE.txt", "NOTICE.txt")
-    return {**{name: openssh / name for name in names}, askpass.name: askpass}
+    names = ("plink.exe", "pscp.exe", "puttygen.exe", "LICENSE.txt")
+    payload = {name: putty / name for name in names}
+    return payload if all(source.is_file() for source in payload.values()) else {}
 
 
 def _build(kind: str, platform: str, *, skip_build: bool) -> Path:
     env = os.environ.copy()
     env["COGLINK_BUILD_PLATFORM"] = platform
-    env["COGLINK_BUNDLED_SSH_DIR"] = "bin/ssh" if _ssh_payload(kind, platform) else ""
+    env["COGLINK_BUNDLED_PUTTY_DIR"] = "bin/putty" if _putty_payload(kind, platform) else ""
 
     if skip_build:
         # 复用已有二进制时只重装 packs/；`build.py --assemble-only` 在 Windows 上
@@ -243,17 +248,18 @@ def _populate(kind: str, platform: str, version: str, binary: Path) -> Path:
     else:
         (pkg / "edge.yaml").write_text(_edge_yaml(), encoding="utf-8")
         if platform == "windows-x86_64":
-            payload = _ssh_payload(kind, platform)
+            payload = _putty_payload(kind, platform)
             if payload:
-                ssh_dir = pkg / "bin" / "ssh"
-                ssh_dir.mkdir()
+                putty_dir = pkg / "bin" / "putty"
+                putty_dir.mkdir()
                 for name, source in payload.items():
                     if not source.is_file():
-                        raise SystemExit(f"Windows edge SSH payload 缺少文件：{source}")
-                    shutil.copy2(source, ssh_dir / name)
+                        raise SystemExit(f"Windows edge PuTTY payload 缺少文件：{source}")
+                    shutil.copy2(source, putty_dir / name)
             else:
                 print(
-                    "[bundle] warning: v1 Windows edge 开发包未内置 OpenSSH/askpass",
+                    "[bundle] warning: v1 Windows edge 开发包未内置 PuTTY"
+                    "（先跑 tools/build_putty.py）",
                     file=sys.stderr,
                 )
 
@@ -313,7 +319,7 @@ def _required(kind: str, platform: str) -> tuple[str, ...]:
         "edge.yaml",
         "start-edge.sh",
         "start-edge.cmd",
-        *(f"bin/ssh/{name}" for name in _ssh_payload(kind, platform)),
+        *(f"bin/putty/{name}" for name in _putty_payload(kind, platform)),
     )
 
 

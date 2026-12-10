@@ -63,9 +63,29 @@ jobs:
           uv run --frozen pytest -q tests/unit
           --deselect=tests/unit/test_bundle_config.py::test_doctor_reports_config_origin
 
+  build-putty:
+    name: Build Windows PuTTY
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW and cmake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 cmake make
+      - name: Cross-compile plink/pscp/puttygen
+        run: python3 tools/build_putty.py
+      - name: Save Windows PuTTY
+        uses: actions/cache/save@v4
+        with:
+          path: build/putty/win64
+          key: coglink-putty-${{ github.run_id }}-${{ github.run_attempt }}
+          enableCrossOsArchive: true
+
   packaging-matrix:
     name: Packaging tests (${{ matrix.os }})
     if: github.event_name == 'pull_request'
+    needs: build-putty
     strategy:
       fail-fast: false
       matrix:
@@ -82,6 +102,14 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - run: uv sync --frozen --all-extras
+      - name: Restore Windows PuTTY
+        if: matrix.os == 'windows-latest'
+        uses: actions/cache/restore@v4
+        with:
+          path: build/putty/win64
+          key: coglink-putty-${{ github.run_id }}-${{ github.run_attempt }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
       - run: uv run --frozen pytest -q tests/unit/test_export_client_mcp_v2.py tests/unit/test_export_edge_v2.py tests/unit/test_verify_v2_packages.py
       - name: Real Windows v2 build validation
         if: matrix.os == 'windows-latest'
@@ -100,7 +128,7 @@ jobs:
           umask 077
 
           client_token="client-$(uv run --frozen --all-extras python -c 'import secrets; print(secrets.token_hex(32))')"
-          edge_enroll_token="edge_enroll-$(uv run --frozen --all-extras python -c 'import secrets; print(secrets.token_hex(32))')"
+          edge_enroll_token="edge_enroll-$(uv run --frozen --all-extras python -c 'import secrets; print(secrets.token_hex(16))')"
 
           cat > "$tmp/center.yaml" <<YAML
           tokens:
@@ -111,13 +139,17 @@ jobs:
 
           uv run --frozen --all-extras python -c "import secrets; print(secrets.token_hex(32))" > "$tmp/admin.token"
           chmod 600 "$tmp/center.yaml" "$tmp/admin.token"
+          # 导出与校验都必须用 release.yaml 的版本，否则产物名与清单对不上。
+          version="$(uv run --frozen --all-extras python -c "import pathlib, yaml; print(yaml.safe_load(pathlib.Path('release.yaml').read_text(encoding='utf-8'))['version'])")"
+          # 这里的校验走 tools/build.py 进程内的 verify_pack，拿不到 COGLINK_EDGE_TOKEN，
+          # edge_token 一项按设计报 skipped；要单独扫 token 用 tools/verify_pack.py 的 CLI。
 
           uv run --frozen --all-extras python tools/build_center_info.py \
             --center-yaml "$tmp/center.yaml" \
             --public-url https://center.example.com \
             --ca-file ops/packaging/certs/coglink-center-ca.crt \
             --admin-token-file "$tmp/admin.token" \
-            --version 1.4.1 \
+            --version "$version" \
             --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
             --out "$tmp/center-info.yaml"
 
@@ -126,7 +158,7 @@ jobs:
           mkdir -p "$tmp/edge-config-only"
           uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.1 \
+            --version "$version" \
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
             --edge-config-out "$tmp/edge.yaml" \
@@ -137,22 +169,23 @@ jobs:
           mkdir -p "$tmp/packages"
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.1 \
+            --version "$version" \
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
             --out "$tmp/packages" \
             --client-name ci-windows-client
           uv run --frozen --all-extras python tools/export_skills_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.1 \
+            --version "$version" \
             --out "$tmp/packages"
           uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.1 \
+            --version "$version" \
             --platform windows-x86_64 \
             --binary dist/coglink-edge.exe \
             --out "$tmp/packages" \
-            --edge-name ci-windows-edge
+            --edge-name ci-windows-edge \
+            --putty-dir build/putty/win64
 
           uv run --frozen --all-extras python - "$tmp/release-subset.yaml" <<'PY'
           from pathlib import Path

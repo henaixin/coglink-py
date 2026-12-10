@@ -25,7 +25,6 @@ ssh 自己的 ANSI 文件接口可能打不开——而那正是我们要诊断�
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import hashlib
 import os
@@ -34,24 +33,15 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final
 
 from coglink.common.redact import redact_text
-from coglink.edge.process import capture, decode, kill_process_group, spawn
+from coglink.edge.process import decode
 
 #: 打开后才会采集诊断材料。值只要不是 ``"0"`` / ``"false"`` / ``""`` 即视为开启。
 DEBUG_ENV: Final = "COGLINK_SSH_DEBUG"
 #: 进 `details` 的日志尾部长度。够看到 `debug1: ... askpass` 那几行。
 TAIL_CHARS: Final = 4096
-#: askpass 自检的超时。它只读环境变量写 stdout，正常在 50 ms 内结束。
-CHECK_TIMEOUT_S: Final = 5.0
-#: 口令传给 helper 用的环境变量名。必须与 `tools/askpass/askpass.c` 里的字面量一致；
-#: `ssh_exec.PASSWORD_ENV` 是同一个名字的另一份定义，由单测锁住两者相等。
-PASSWORD_ENV: Final = "COGLINK_SSH_PASSWORD"
-
-AskpassStatus = Literal["ok", "spawn_failed", "exit_nonzero", "empty", "mismatch", "timeout"]
-
-
 def enabled() -> bool:
     """诊断开关是否打开。默认关闭，只有显式设置才采集。"""
     raw = os.environ.get(DEBUG_ENV, "")
@@ -110,74 +100,6 @@ def split_debug(data: bytes) -> tuple[bytes, str]:
         else:
             visible.append(line)
     return b"\n".join(visible), "\n".join(debug_lines)
-
-
-@dataclass(frozen=True, slots=True)
-class AskpassCheck:
-    """askpass 自检结论。"""
-
-    status: AskpassStatus
-    detail: str
-    exit_code: int | None = None
-
-    @property
-    def ok(self) -> bool:
-        return self.status == "ok"
-
-    def as_details(self) -> dict[str, object]:
-        return {"status": self.status, "detail": self.detail, "exit_code": self.exit_code}
-
-
-async def check_askpass(
-    askpass: Path, password: str, *, timeout: float = CHECK_TIMEOUT_S
-) -> AskpassCheck:
-    """用**生产同款**的启动方式跑一次 askpass，比对它吐出的字节。
-
-    `tools/askpass/askpass.c` 的入口是 ``wmain(void)``——不接参数、只读
-    ``COGLINK_SSH_PASSWORD`` 环境变量、把口令以 UTF-8+CRLF 写 stdout。所以这里
-    拉起它的方式与 ``ssh`` 拉起它时**没有场景差异**，结论可以直接采信。
-    """
-    env = dict(os.environ)
-    env[PASSWORD_ENV] = password
-    try:
-        process = await spawn([str(askpass)], env=env)
-    except OSError as exc:
-        # 这个分支对「路径含中文 → CreateProcess 失败」是决定性的证据。
-        return AskpassCheck("spawn_failed", f"{type(exc).__name__}: {exc}", None)
-
-    stdout_task = asyncio.create_task(capture(process.stdout, 4096), name="coglink-askpass-out")
-    stderr_task = asyncio.create_task(capture(process.stderr, 4096), name="coglink-askpass-err")
-    try:
-        await asyncio.wait_for(process.wait(), timeout=timeout)
-    except TimeoutError:
-        await kill_process_group(process)
-        with contextlib.suppress(ProcessLookupError):
-            await process.wait()
-        stdout_task.cancel()
-        stderr_task.cancel()
-        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
-        return AskpassCheck("timeout", f"{timeout:.1f}s 内未结束", None)
-
-    stdout = await stdout_task
-    stderr = await stderr_task
-    code = process.returncode if process.returncode is not None else -1
-    if code != 0:
-        message = decode(stderr.data).strip()[:200] or "（无 stderr）"
-        return AskpassCheck("exit_nonzero", message, code)
-
-    expected = password.encode("utf-8")
-    # askpass 固定写 CRLF；这里容忍换行差异，因为它不影响 ssh 取口令。
-    if stdout.data in (expected + b"\r\n", expected + b"\n"):
-        return AskpassCheck("ok", "", code)
-    if not stdout.data:
-        # 这一条是「管道拿不到输出」那个候选根因的直接证据。
-        return AskpassCheck("empty", "stdout 为空：进程起来了但没吐出任何字节", code)
-    return AskpassCheck(
-        "mismatch",
-        f"输出 {len(stdout.data)} 字节，与口令（{len(expected)} 字节）不符；"
-        f"期望 {fingerprint(password)}",
-        code,
-    )
 
 
 # --------------------------------------------------------------------- 日志会话
@@ -285,7 +207,7 @@ _ENV_OF_INTEREST: Final = (
     "SSH_AUTH_SOCK",
     "SSH_ASKPASS_PROMPT",
     "COGLINK_SSH_BIN",
-    "COGLINK_SSH_LEGACY",
+    "COGLINK_SSH_KEX_COMPAT",
 )
 
 

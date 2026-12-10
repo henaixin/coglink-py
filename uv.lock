@@ -307,7 +307,7 @@ wheels = [
 
 [[package]]
 name = "coglink"
-version = "1.4.2.4"
+version = "1.4.2.8"
 source = { editable = "." }
 dependencies = [
     { name = "argon2-cffi" },

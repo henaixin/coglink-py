@@ -28,6 +28,7 @@ FILES
   start-edge.cmd         launcher
   state\device.json      identity file (0600). DO NOT DELETE unless resetting.
   logs\                  logs
+  putty\                 PuTTY 0.85 tools used by ssh_exec (see below)
 
 TROUBLESHOOTING
   一直连接中 / stuck connecting
@@ -39,15 +40,28 @@ TROUBLESHOOTING
   端口/证书错误
       edge.yaml has tls_verify: false for the self-signed center certificate.
 
-BUNDLED SSH
-  The package ships OpenSSH under bin\ssh\ (ssh.exe, libcrypto.dll,
-  coglink-askpass.exe, LICENSE.txt, NOTICE.txt). ssh_exec uses it, so this
-  machine does not need the Windows OpenSSH optional feature.
+BUNDLED SSH (PuTTY / plink)
+  The package ships PuTTY 0.85 under putty\: plink.exe, pscp.exe,
+  puttygen.exe and LICENSE.txt (MIT). ssh_exec uses plink by default, so
+  this machine does not need the Windows OpenSSH optional feature.
+  If plink is missing or cannot run, ssh_exec falls back to the system
+  OpenSSH client on PATH (ssh.exe).
   Check:    bin\coglink-edge-console.exe doctor --json   (see ssh_client)
-  Repair:   bin\coglink-edge-console.exe doctor --fix-ssh
-  Offline:  ssh_exec returns E_TASK_FAILED with reason=missing and points to
-            the repair command; edge never downloads while handling a task.
-  Override: set COGLINK_SSH_BIN to use a specific ssh.exe instead.
+  Version:  putty\plink.exe -V     ->     Release 0.85
+  Password: read from a temporary file (-pwfile), deleted right after.
+  Keys:     plink only reads PPK; the bundled puttygen converts and caches.
+
+  Transfer files with pscp through "exec" (there is no scp tool):
+    putty\pscp.exe -batch -pwfile "%TEMP%\coglink-pw.txt" ^
+      -hostkey SHA256:xxxx user@host:C:/data/a.log C:\Temp\a.log
+  Put the password in a temp file readable only by the current user and
+  delete it in the same command. plink/pscp read PuTTY's own host-key
+  store (HKCU\Software\SimonTatham\PuTTY\SshHostKeys), NOT
+  ~/.ssh/known_hosts; pin a fingerprint with -hostkey instead.
+
+  Override: COGLINK_SSH_ENGINE=openssh forces the system OpenSSH client;
+            COGLINK_SSH_BIN, COGLINK_PLINK_BIN, COGLINK_PSCP_BIN and
+            COGLINK_PUTTYGEN_BIN point at specific binaries.
 
 KNOWN LIMITATIONS (1.0)
   - The connect password is NOT verified yet; the device code alone is enough.
