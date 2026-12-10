@@ -40,6 +40,7 @@ from coglink.common.credentials import fingerprint_secret
 from coglink.common.db import SingleWriter
 from coglink.common.errors import CogLinkError
 from coglink.common.ids import new_ulid
+from coglink.common.limits import BUNDLED_TOKEN_MAX_USES
 from coglink.common.time import to_rfc3339, utc_now, utc_now_rfc3339
 from coglink.protocol.errors import ErrorCode
 from coglink.protocol.routes import (
@@ -54,7 +55,9 @@ TOKEN_PURPOSE = "edge_enroll"
 
 #: 批次默认值：一次签发够用一个交付批次，365 天后自然过期，避免永久有效。
 DEFAULT_EXPIRES_DAYS = 365
-DEFAULT_MAX_USES = 1000
+#: 默认额度与内嵌登记令牌同源（R30）；`le=1_000_000` 是既有 API 取值上界，不随之收窄，
+#: 存量批次仍可显式放宽。
+DEFAULT_MAX_USES = BUNDLED_TOKEN_MAX_USES
 
 
 def new_enroll_token() -> str:

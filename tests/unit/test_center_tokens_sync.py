@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import uuid
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from coglink.center.tokens_sync import sync_tokens
 from coglink.common.config import CenterConfig, load_center_config
 from coglink.common.credentials import fingerprint_secret, verify_secret
 from coglink.common.db import Database, SingleWriter, default_migrations_dir
+from coglink.common.limits import BUNDLED_TOKEN_MAX_USES
 
 CLIENT_TOKEN = "client-a" * 5  # 40 字符，足够长
 EDGE_TOKEN = "edge_enroll-" + "a" * 32
@@ -121,7 +123,7 @@ def test_edge_only_writes_enroll_token_and_leaves_principal(tmp_path: Path) -> N
             assert row is not None
             assert row["batch_label"] == "config"
             assert row["enabled"] == 1
-            assert row["max_uses"] == 1000000
+            assert row["max_uses"] == BUNDLED_TOKEN_MAX_USES
             assert row["used_count"] == 0
             assert row["expires_at"] is None
             assert row["token_hash"] == fingerprint_secret(EDGE_TOKEN)
@@ -152,8 +154,9 @@ def test_config_edge_enroll_token_round_trip(
         yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
+    config = load_center_config(config_path)
 
-    with TestClient(create_app(load_center_config(config_path))) as center:
+    with TestClient(create_app(config)) as center:
         accepted = center.post(
             "/api/v1/edge/enroll",
             json={
@@ -164,6 +167,9 @@ def test_config_edge_enroll_token_round_trip(
         )
         assert accepted.status_code == 201, accepted.text
         assert accepted.json()["status"] == "registered"
+        # R30：5000 以内正常放行，额度按成功登记递增。
+        _, used_count, _ = _enroll_row(Path(config.storage.forward_db))
+        assert used_count == 1
 
         rejected = center.post(
             "/api/v1/edge/enroll",
@@ -212,6 +218,197 @@ def test_unchanged_token_is_not_rewritten(tmp_path: Path) -> None:
         await _with_writers(tmp_path, work)
 
     asyncio.run(run())
+
+
+def _enroll_row(forward_db: Path) -> tuple[int, int, str]:
+    """直接读库：`max_uses` / `used_count` / `created_at`。"""
+    conn = sqlite3.connect(forward_db, isolation_level=None)
+    try:
+        row = conn.execute(
+            "SELECT max_uses, used_count, created_at FROM edge_enroll_token"
+            " WHERE enroll_id = 'config-edge-enroll'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None, "内嵌登记令牌没有落库"
+    return int(row[0]), int(row[1]), str(row[2])
+
+
+def test_bundled_token_limit_is_5000() -> None:
+    """R30：5000 只定义一处，改动必须是有意的。"""
+    assert BUNDLED_TOKEN_MAX_USES == 5000
+
+
+def test_legacy_unlimited_row_migrates_keeping_usage(tmp_path: Path) -> None:
+    """R30 迁移：旧行 `max_uses=1000000, used_count=7` → `5000, 7`，剩余 4993。"""
+    config = _config(tmp_path, client=None, edge_enroll=EDGE_TOKEN)
+    created_at = "2026-01-01T00:00:00Z"
+
+    async def run() -> None:
+        async def work(forward: SingleWriter, knowledge: SingleWriter) -> None:
+            await forward.execute(
+                "INSERT INTO edge_enroll_token (enroll_id, token_hash, batch_label, enabled,"
+                " max_uses, used_count, expires_at, created_at)"
+                " VALUES ('config-edge-enroll', ?, 'config', 1, 1000000, 7, NULL, ?)",
+                (fingerprint_secret(EDGE_TOKEN), created_at),
+            )
+            await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
+
+            row = await forward.fetch_one(
+                "SELECT max_uses, used_count, created_at FROM edge_enroll_token"
+                " WHERE enroll_id = 'config-edge-enroll'"
+            )
+            assert row is not None
+            assert row["max_uses"] == BUNDLED_TOKEN_MAX_USES
+            assert row["used_count"] == 7
+            assert BUNDLED_TOKEN_MAX_USES - row["used_count"] == 4993
+            # 就地迁移：不删行重建，创建时间保持不变。
+            assert row["created_at"] == created_at
+
+        await _with_writers(tmp_path, work)
+
+    asyncio.run(run())
+
+
+def test_sync_after_enroll_keeps_used_count(tmp_path: Path) -> None:
+    """R30：已消耗的额度不能被启动同步清零。"""
+    config = _config(tmp_path, client=None, edge_enroll=EDGE_TOKEN)
+
+    async def run() -> None:
+        async def work(forward: SingleWriter, knowledge: SingleWriter) -> None:
+            await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
+            await forward.execute(
+                "UPDATE edge_enroll_token SET used_count = 42"
+                " WHERE enroll_id = 'config-edge-enroll'"
+            )
+
+            await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
+
+            row = await forward.fetch_one(
+                "SELECT max_uses, used_count FROM edge_enroll_token"
+                " WHERE enroll_id = 'config-edge-enroll'"
+            )
+            assert row is not None
+            assert row["max_uses"] == BUNDLED_TOKEN_MAX_USES
+            assert row["used_count"] == 42
+
+        await _with_writers(tmp_path, work)
+
+    asyncio.run(run())
+
+
+def test_repeated_restarts_do_not_rewrite_row(tmp_path: Path) -> None:
+    """R30：`token_hash` / `max_uses` 未变时，同步不得触发整行 UPDATE。"""
+    config = _config(tmp_path, client=None, edge_enroll=EDGE_TOKEN)
+
+    async def run() -> None:
+        async def work(forward: SingleWriter, knowledge: SingleWriter) -> None:
+            await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
+            await forward.execute(
+                "UPDATE edge_enroll_token SET used_count = 42"
+                " WHERE enroll_id = 'config-edge-enroll'"
+            )
+            # 任何 UPDATE 都会撞上触发器：用来证明「重启」没有产生无意义重写。
+            await forward.execute(
+                "CREATE TRIGGER edge_enroll_token_no_rewrite BEFORE UPDATE ON edge_enroll_token"
+                " BEGIN SELECT RAISE(ABORT, 'unexpected rewrite'); END"
+            )
+            for _ in range(3):
+                await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
+
+            row = await forward.fetch_one(
+                "SELECT used_count FROM edge_enroll_token WHERE enroll_id = 'config-edge-enroll'"
+            )
+            assert row is not None
+            assert row["used_count"] == 42
+
+        await _with_writers(tmp_path, work)
+
+    asyncio.run(run())
+
+
+def test_token_rotation_keeps_used_count(tmp_path: Path) -> None:
+    """R30：换 `tokens.edge_enroll` 只换哈希，已用额度随行保留。"""
+    rotated_token = "edge_enroll-" + "d" * 32
+    config = _config(tmp_path, client=None, edge_enroll=EDGE_TOKEN)
+    rotated = _config(tmp_path, client=None, edge_enroll=rotated_token)
+
+    async def run() -> None:
+        async def work(forward: SingleWriter, knowledge: SingleWriter) -> None:
+            await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
+            await forward.execute(
+                "UPDATE edge_enroll_token SET used_count = 42"
+                " WHERE enroll_id = 'config-edge-enroll'"
+            )
+
+            await sync_tokens(rotated, forward_db=forward, knowledge_db=knowledge)
+
+            row = await forward.fetch_one(
+                "SELECT token_hash, used_count FROM edge_enroll_token"
+                " WHERE enroll_id = 'config-edge-enroll'"
+            )
+            assert row is not None
+            assert row["token_hash"] == fingerprint_secret(rotated_token)
+            assert row["used_count"] == 42
+
+        await _with_writers(tmp_path, work)
+
+    asyncio.run(run())
+
+
+def test_exhausted_embedded_token_rejects_enroll(
+    tmp_path: Path, center_config_model: CenterConfig
+) -> None:
+    """R30：第 5001 次 enroll 被拒，且留一行 `result='rejected'` 可审计。"""
+    payload = center_config_model.model_dump(mode="json")
+    payload["tokens"] = {
+        "client_id": "config-client",
+        "client": "client-" + "c" * 32,
+        "edge_enroll": EDGE_TOKEN,
+    }
+    config_path = tmp_path / "exhausted.yaml"
+    config_path.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    config = load_center_config(config_path)
+
+    with TestClient(create_app(config)) as center:
+        forward_db = Path(config.storage.forward_db)
+        conn = sqlite3.connect(forward_db, isolation_level=None)
+        try:
+            # 直置额度水位，不真跑 5000 次 enroll。
+            conn.execute(
+                "UPDATE edge_enroll_token SET used_count = ?"
+                " WHERE enroll_id = 'config-edge-enroll'",
+                (BUNDLED_TOKEN_MAX_USES,),
+            )
+        finally:
+            conn.close()
+
+        rejected = center.post(
+            "/api/v1/edge/enroll",
+            json={
+                "edge_token": EDGE_TOKEN,
+                "install_id": str(uuid.uuid4()),
+                "client_version": "1.0.0",
+            },
+        )
+        assert rejected.status_code == 401, rejected.text
+        assert rejected.json()["error"]["code"] == "E_EDGE_TOKEN"
+
+        max_uses, used_count, _ = _enroll_row(forward_db)
+        assert max_uses == BUNDLED_TOKEN_MAX_USES
+        assert used_count == BUNDLED_TOKEN_MAX_USES  # 拒绝不消耗额度
+
+        conn = sqlite3.connect(forward_db, isolation_level=None)
+        try:
+            events = conn.execute(
+                "SELECT result FROM edge_enroll_event WHERE enroll_id = 'config-edge-enroll'"
+            ).fetchall()
+        finally:
+            conn.close()
+        assert [row[0] for row in events] == ["rejected"], "拒绝必须留一行可审计事件"
 
 
 def _config_with_client_id(tmp_path: Path, client_id: str) -> CenterConfig:
