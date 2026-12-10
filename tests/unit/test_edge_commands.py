@@ -455,3 +455,63 @@ def test_status_masks_diagnostic_url_with_explicit_default_port(
     assert payload["last_error"] == 'failed at "https://CE***.example.net.:443/api"'
     assert "private-part" not in output.out + output.err
     assert "hidden" not in output.out + output.err
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid_url", "env_override", "show_url", "expected"),
+    [
+        (
+            "ws_url",
+            "https://review-user:review-pass@private.example.net/edge?key=review-query",
+            False,
+            False,
+            "ws:// 或 wss://",
+        ),
+        (
+            "enroll_url",
+            "ftp://review-user:review-pass@private.example.net/enroll#review-fragment",
+            True,
+            True,
+            "http:// 或 https://",
+        ),
+    ],
+)
+def test_status_does_not_disclose_invalid_center_url(
+    field: str,
+    invalid_url: str,
+    env_override: bool,
+    show_url: bool,
+    expected: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path, _ = write_edge_config(
+        tmp_path, ws_url="wss://example.net/ws", enroll_url="https://example.net/enroll"
+    )
+    if env_override:
+        monkeypatch.setenv(f"COGLINK__CENTER__{field.upper()}", invalid_url)
+    else:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        center = config["center"]
+        assert isinstance(center, dict)
+        center[field] = invalid_url
+        config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    args = ["status", "--config", str(config_path), "--json"]
+    if show_url:
+        args.append("--show-center-url")
+    assert edge_main(args) == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert f"center.{field}" in output.err
+    for private in (
+        invalid_url,
+        "private.example.net",
+        "review-user",
+        "review-pass",
+        "review-query",
+        "review-fragment",
+    ):
+        assert private not in output.err
+    assert expected in output.err

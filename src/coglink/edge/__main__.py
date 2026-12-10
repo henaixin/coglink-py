@@ -82,6 +82,12 @@ CLIENT_VERSION: Final = __version__
 #: 注册超时兜底；配置里 `center.register_timeout_seconds` 有意覆盖它。
 DEFAULT_REGISTER_TIMEOUT_S: Final = 60
 
+# 校验异常可能包含未经验证的 URL，显示时仅保留字段和配置要求。
+_CENTER_URL_CONFIG_HINTS: Final = {
+    "center.ws_url": "请输入带主机名的 ws:// 或 wss:// URL",
+    "center.enroll_url": "请输入带主机名的 http:// 或 https:// URL",
+}
+
 _DEVICE_STOP_REASONS: Final = {
     ErrorCode.E_DEVICE_RESET: "本设备已被注销，请向管理员索取新令牌。",
     ErrorCode.E_DEVICE_EVICTED: "本设备已被禁用或清理，请联系管理员恢复设备。",
@@ -754,7 +760,8 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"配置无效：{config_path}", file=sys.stderr)
         for field, reason in exc.errors:
-            print(f"  {field}: {reason}", file=sys.stderr)
+            detail = _CENTER_URL_CONFIG_HINTS.get(field, reason)
+            print(f"  {field}: {detail}", file=sys.stderr)
         return 2
 
     state_dir = args.state_dir
