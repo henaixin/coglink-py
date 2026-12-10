@@ -210,7 +210,7 @@ ljb_call(action="ssh_exec", args={
 把对应整行作为 `ljb_call(action="exec", args={"command": ...})` 的 `command`（默认 `shell=true`）。
 Windows 被控端用 `cmd.exe /c` 启动 PowerShell，再由 PowerShell 执行包内 `pscp.exe`。
 把示例中的 PuTTY 安装目录、口令文件绝对路径、账号、主机、文件路径和主机指纹换成实际值。
-每次调用前带外准备单独的临时口令文件，权限仅允许 edge 运行账号访问，口令正文只放在文件里。
+每次调用前由用户或前置的安全步骤在带外创建一次性临时口令文件，权限仅允许 edge 运行账号访问。模板只使用和删除文件，口令正文只放在文件里。
 
 上传（被控端 → SSH 目标机）
 
@@ -228,6 +228,7 @@ powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'
   模板由 `finally` 执行删除。若 `exec` 超时或进程被强制终止，应检查残留并立即清理。
 - `-hostkey` 使用从可信渠道核验过的主机 `SHA256:` 指纹。首次连接可先用不含 `-hostkey` 和 `-pwfile` 的
   `-batch` 调用，从未缓存主机的拒连 `stderr` 取得待核验指纹。核验一致后再用模板传输。
+  `pscp` 调用没有 `ssh_exec` 的自动主机指纹重试，取指纹和重新执行模板是两次独立调用。
   plink/pscp 的主机密钥缓存位于 `HKCU\Software\SimonTatham\PuTTY\SshHostKeys`，不读取 `~/.ssh/known_hosts`。
 - `-r` 用于递归，`-sftp` / `-scp` 用于选择协议。检查 `exec` 的 `exit_code` 与 `stderr`。
   清理成功时模板返回 `pscp` 的退出码。清理失败时 PowerShell 报错并返回非零退出码。
