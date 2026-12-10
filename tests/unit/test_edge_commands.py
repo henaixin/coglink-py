@@ -429,3 +429,29 @@ def test_enroll_success_center_url_is_masked(
         assert load_json(output.out)["center_url"] == "http://127.***.***.1:1"
     else:
         assert "center: http://127.***.***.1:1" in output.out.splitlines()
+
+
+def test_status_masks_diagnostic_url_with_explicit_default_port(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, config = write_edge_config(
+        tmp_path,
+        ws_url="wss://center.example.net/ws/v1/edge",
+        enroll_url="https://center.example.net/api/v1/edge/enroll",
+    )
+    state_dir = Path(config.agent.state_dir)
+    path = write_device(state_dir)
+    device = load_json(path.read_text(encoding="utf-8"))
+    device["center_url"] = "https://center.example.net"
+    path.write_text(json.dumps(device), encoding="utf-8")
+    detail = 'failed at "https://CENTER.example.net.:443/api?session=a,private-part#hidden;value"'
+    write_runtime(state_dir, connection="disconnected", last_error=detail)
+
+    assert edge_main(["status", "--config", str(config_path), "--json"]) == 0
+    output = capsys.readouterr()
+    payload = load_json(output.out)
+    assert payload["center_url"] == "https://ce***.example.net"
+    assert payload["center_url_masked"] is True
+    assert payload["last_error"] == 'failed at "https://CE***.example.net.:443/api"'
+    assert "private-part" not in output.out + output.err
+    assert "hidden" not in output.out + output.err

@@ -246,7 +246,7 @@ async def test_runtime_masks_center_in_banner_and_log_file(
     config = config.model_copy(
         update={"center": config.center.model_copy(update={"reconnect_min_ms": 1})}
     )
-    base = "http://127.0.0.1:1"
+    base = "http://127.0.0.1"
     device_path = Path(config.agent.state_dir) / DEVICE_FILENAME
     device_path.write_text(
         json.dumps(
@@ -275,7 +275,7 @@ async def test_runtime_masks_center_in_banner_and_log_file(
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise OSError(f"cannot reach {base}/?session=demo")
+            raise OSError(f'cannot reach "{base}:80/?session=demo,private-part#hidden;value"')
         if attempts == 2:
             raise RuntimeError(f"unexpected response from {base}")
         raise asyncio.CancelledError
@@ -298,10 +298,10 @@ async def test_runtime_masks_center_in_banner_and_log_file(
 
     console = capsys.readouterr().err
     log = log_path.read_text(encoding="utf-8")
-    assert "中心地址：http://127.***.***.1:1" in console
+    assert "中心地址：http://127.***.***.1  日志目录：" in console
     assert "127.0.0.1" not in console + log
-    assert "session=demo" not in console + log
+    assert all(value not in console + log for value in ("session=demo", "private-part", "hidden"))
     records = [json.loads(line) for line in log.splitlines()]
     assert records[0]["ws_url"] == "ws://127.***.***.1:1/ws"
-    assert records[1]["detail"] == "cannot reach http://127.***.***.1:1/"
-    assert "RuntimeError: unexpected response from http://127.***.***.1:1" in records[3]["error"]
+    assert records[1]["detail"] == 'cannot reach "http://127.***.***.1:80/"'
+    assert "RuntimeError: unexpected response from http://127.***.***.1" in records[3]["error"]

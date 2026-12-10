@@ -28,13 +28,13 @@ def test_center_url_masking(url: str, masked: str) -> None:
 
 def test_center_url_masking_in_diagnostics() -> None:
     text = (
-        "Failed wss://demo-user:demo-pass@CENTER.example.net:8443/ws?session=abc#f; "
+        'Failed "wss://demo-user:demo-pass@CENTER.example.net:8443/ws?session=abc#f"; '
         "center.example.net, https://center.example.net:8444/ and "
         "https://other-center.example.net:8443/ remain available"
     )
     masked = mask_center_url_in_text(text, "https://center.example.net:8443/api")
     assert masked == (
-        "Failed wss://CE***.example.net:8443/ws; "
+        'Failed "wss://CE***.example.net:8443/ws"; '
         "ce***.example.net, https://center.example.net:8444/ and "
         "https://other-center.example.net:8443/ remain available"
     )
@@ -47,4 +47,46 @@ def test_center_ipv6_in_diagnostics() -> None:
             "connect [2001:db8::1]:443 or 2001:db8::1", "https://[2001:db8::1]:443/"
         )
         == "connect [2001:***]:443 or 2001:***"
+    )
+
+
+@pytest.mark.parametrize(
+    ("center", "url", "display"),
+    [
+        ("http://center.example", "http://center.example:080/a", "http://ce***.example:080/a"),
+        ("https://center.example:443", "wss://CENTER.example./a", "wss://CE***.example./a"),
+        ("ws://center.example", "http://center.example:80/a", "http://ce***.example:80/a"),
+        ("wss://center.example", "center.example:443/a", "ce***.example:443/a"),
+        ("https://center.example", "http://center.example/a", "http://center.example/a"),
+        (
+            "https://center.example",
+            "https://center.example:8443/a",
+            "https://center.example:8443/a",
+        ),
+        ("https://[2001:db8::1]", "https://[2001:0db8:0:0::1]:443/", "https://[2001:***]:443/"),
+    ],
+)
+def test_center_matching_uses_normalized_host_and_effective_port(
+    center: str, url: str, display: str
+) -> None:
+    assert mask_center_url_in_text(f'failed at "{url}"', center) == f'failed at "{display}"'
+
+
+def test_center_diagnostic_removes_entire_query_and_fragment() -> None:
+    text = (
+        'failed at "https://center.example/a,b;c(d)?key=first,second;third(4)!\'five#six,seven" '
+        'while "https://other.example/?keep=yes,no" is reachable'
+    )
+    assert mask_center_url_in_text(text, "https://center.example") == (
+        'failed at "https://ce***.example/a,b;c(d)" '
+        'while "https://other.example/?keep=yes,no" is reachable'
+    )
+
+
+def test_center_diagnostic_preserves_single_quotes_around_url() -> None:
+    assert (
+        mask_center_url_in_text(
+            "failed at 'https://center.example/a?key=first,second'", "https://center.example"
+        )
+        == "failed at 'https://ce***.example/a'"
     )

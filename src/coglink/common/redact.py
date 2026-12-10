@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from ipaddress import IPv6Address
 from typing import Final
 
 from pydantic import SecretStr
@@ -96,6 +97,8 @@ _KEY_VALUE = re.compile(
 _URL_CREDENTIAL = re.compile(
     r"(?P<prefix>[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@]+:)(?P<password>[^@\s/]+)@"
 )
+_DEFAULT_URL_PORTS = {"http": "80", "https": "443", "ws": "80", "wss": "443"}
+_IPV6_LITERAL = r"[0-9a-f.]*:[0-9a-f:.]*(?:%[\w.~-]+)?"
 
 
 def _center_url_parts(url: str) -> tuple[str, str, str]:
@@ -142,25 +145,63 @@ def mask_center_url(url: str) -> str:
     return f"{prefix}{_mask_host(host)}{port}{path}"
 
 
+def _effective_port(scheme: str, port: str) -> str | None:
+    if port:
+        return port.lstrip(":0") or "0"
+    return _DEFAULT_URL_PORTS.get(scheme.lower())
+
+
+def _normalized_host(host: str) -> str:
+    host = host.removeprefix("[").removesuffix("]")
+    if ":" in host:
+        try:
+            return IPv6Address(host).compressed
+        except ValueError:
+            return host.lower()
+    return host.removesuffix(".").lower()
+
+
 def mask_center_url_in_text(text: str, *center_urls: str) -> str:
     """Mask only configured center authorities in diagnostic text."""
     for center_url in center_urls:
-        _, authority, _ = _center_url_parts(center_url)
+        prefix, authority, _ = _center_url_parts(center_url)
         host, port = _split_port(authority)
         if not host or "***" in host:
             continue
-        if host.startswith("[") and host.endswith("]"):
-            host_pattern = rf"(?:{re.escape(host)}|{re.escape(host[1:-1])})"
+        normalized_host = _normalized_host(host)
+        effective_port = _effective_port(prefix.removesuffix("://"), port)
+        if ":" in host:
+            host_pattern = rf"(?:\[{_IPV6_LITERAL}\]|{_IPV6_LITERAL})"
         else:
-            host_pattern = re.escape(host)
-        port_pattern = rf"(?:{re.escape(port)})?" if port else ""
+            host_pattern = rf"{re.escape(normalized_host)}\.?"
         pattern = (
-            r"(?<![\w.:%*+@/-])(?:[A-Za-z][A-Za-z0-9+.-]*://|//)?"
-            r"(?:[^\s/@<>\"']+@)?"
-            rf"{host_pattern}{port_pattern}(?![\w%*+@:-]|\.[\w.-])"
-            r"(?:[/?#][^\s<>\"'(),;]*)?"
+            r"(?<![\w.:%*+@/-])(?!')(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://|//)?"
+            r"(?:[^\s/@?#<>\"]+@)?"
+            rf"(?P<host>{host_pattern})(?P<port>:[0-9]+)?(?![\w%*+@:-]|\.[\w.-])"
+            # Commas, semicolons and parentheses can be part of a URL token.
+            r"(?:[/?#][^\s<>\"`]*)?"
         )
-        text = re.sub(pattern, lambda match: mask_center_url(match.group()), text, flags=re.I)
+
+        def replace(
+            match: re.Match[str],
+            expected_port: str | None = effective_port,
+            expected_host: str = normalized_host,
+        ) -> str:
+            scheme = match["scheme"]
+            explicit_port = match["port"]
+            candidate_port = (
+                _effective_port(scheme or "", explicit_port or "")
+                if scheme or explicit_port
+                else expected_port
+            )
+            if candidate_port != expected_port or _normalized_host(match["host"]) != expected_host:
+                return match.group()
+            url = match.group()
+            if match.start() and match.string[match.start() - 1] == "'" and url.endswith("'"):
+                return mask_center_url(url[:-1]) + "'"
+            return mask_center_url(url)
+
+        text = re.sub(pattern, replace, text, flags=re.I)
     return text
 
 
