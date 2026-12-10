@@ -100,7 +100,9 @@ def _has_device(state_dir: Path) -> bool:
     return os.path.lexists(state_dir / DEVICE_FILENAME)
 
 
-def apply_portable_defaults(config: EdgeConfig, *, state_dir: Path | None = None) -> EdgeConfig:
+def apply_portable_defaults(
+    config: EdgeConfig, *, state_dir: Path | None = None, external_config: bool = False
+) -> EdgeConfig:
     """应用命令行覆盖和冻结产物的目录默认值。"""
     directory = program_dir() if getattr(sys, "frozen", False) else None
     updates: dict[str, object] = {}
@@ -109,7 +111,14 @@ def apply_portable_defaults(config: EdgeConfig, *, state_dir: Path | None = None
         and directory is not None
         and "COGLINK__AGENT__STATE_DIR" not in os.environ
     ):
-        state_dir = directory / "state"
+        portable_state = directory / "state"
+        if (
+            external_config
+            and not _has_device(portable_state)
+            and _has_device(Path(config.agent.state_dir))
+        ):
+            return config
+        state_dir = portable_state
     if state_dir is not None:
         updates["agent"] = config.agent.model_copy(update={"state_dir": str(state_dir.absolute())})
     if directory is not None and "COGLINK__LOGGING__DIR" not in os.environ:
@@ -700,7 +709,12 @@ def main(argv: list[str] | None = None) -> int:
     if state_dir is not None and not (state_dir.is_dir() and os.access(state_dir, os.W_OK)):
         print(f"状态目录不存在或不可写：{state_dir}", file=sys.stderr)
         return 3
-    config = apply_portable_defaults(config, state_dir=state_dir)
+    config = apply_portable_defaults(
+        config,
+        state_dir=state_dir,
+        external_config=args.config is not None
+        or bool(os.environ.get(CONFIG_PATH_ENV, "").strip()),
+    )
 
     if args.command == "enroll":
         return enroll_command(

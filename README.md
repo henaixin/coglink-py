@@ -90,7 +90,9 @@ python -m coglink.edge run --config ./edge.yaml
 都会显示实际使用的目录。`--state-dir` 放在子命令后，指向已存在且可写的目录。
 
 搬迁设备时一起复制 exe 与完整 `state/`。如旧版将状态写在其他目录，升级时用
-`run --state-dir <旧目录>` 或环境变量继续使用旧状态。`run` 缺少设备身份时会给出指引。
+`run --state-dir <旧目录>` 或环境变量可指定旧状态。显式加载外部配置时，若 exe 同级目录
+没有设备身份，打包版会沿用配置中已有 `device.json` 的目录。Linux systemd 安装默认沿用系统
+状态目录，并在注销或缺少身份时停止自动重启。`run` 缺少设备身份时会给出指引。
 首次登记使用 `coglink-agent enroll --token <code>`。后台注销后，向管理员索取新令牌并用
 `coglink-agent enroll --token <code> --replace` 显式替换身份。同一 `install_id` 换码不增加令牌用量。
 打包版用 `coglink-edge` 执行同样的子命令。

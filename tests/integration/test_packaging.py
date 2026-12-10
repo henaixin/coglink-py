@@ -133,6 +133,9 @@ def test_pkg_001_install_without_network(
     assert not re.search(r"\b(curl|wget)\b", install_sh)
     assert "pip install" not in install_sh
     assert "uv install" not in install_sh
+    assert "Restart=on-failure" in install_sh
+    assert "RestartPreventExitStatus=3" in install_sh
+    assert "COGLINK__AGENT__STATE_DIR=%s" in install_sh
 
     prefix = tmp_path / "install"
     result = run_installer(package, "--no-service", "--prefix", str(prefix))

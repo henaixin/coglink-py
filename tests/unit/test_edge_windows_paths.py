@@ -225,10 +225,18 @@ def test_portable_defaults_preserve_legacy_identity_for_explicit_selection(
     identity.write_text("{}", encoding="utf-8")
 
     assert edge.apply_portable_defaults(config).agent.state_dir == str(program / "state")
+    assert edge.apply_portable_defaults(config, external_config=True) is config
     assert edge.apply_portable_defaults(config, state_dir=old_state).agent.state_dir == str(
         old_state
     )
     assert identity.read_text(encoding="utf-8") == "{}"
+
+    portable_state = program / "state"
+    portable_state.mkdir()
+    (portable_state / "device.json").touch()
+    assert edge.apply_portable_defaults(config, external_config=True).agent.state_dir == str(
+        portable_state
+    )
 
 
 @pytest.mark.parametrize(
