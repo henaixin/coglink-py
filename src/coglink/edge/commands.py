@@ -506,7 +506,7 @@ def doctor(
     if not show_center_url:
         payload.update(center_url=displayed_base, center_url_masked=True)
     elif as_json:
-        # The legacy doctor JSON has no URL field. Keep stdout machine-readable.
+        # The previous doctor JSON schema has no URL field. Keep stdout machine-readable.
         print(f"中心地址：{displayed_base}", file=sys.stderr)
     _print(
         as_json,
