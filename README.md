@@ -92,7 +92,8 @@ python -m coglink.edge run --config ./edge.yaml
 搬迁设备时一起复制 exe 与完整 `state/`。如旧版将状态写在其他目录，升级时用
 `run --state-dir <旧目录>` 或环境变量继续使用旧状态。`run` 缺少设备身份时会给出指引。
 首次登记使用 `coglink-agent enroll --token <code>`。后台注销后，向管理员索取新令牌并用
-`coglink-agent enroll --token <code> --replace` 显式替换身份。打包版用 `coglink-edge` 执行同样的子命令。
+`coglink-agent enroll --token <code> --replace` 显式替换身份。同一 `install_id` 换码不增加令牌用量。
+打包版用 `coglink-edge` 执行同样的子命令。
 
 `--config` 默认 `/etc/coglink-agent/config.yaml`。断线后按 `center.reconnect_min_ms` /
 `center.reconnect_max_ms` 做指数退避重连（`08` §六）。**不补传**：断线期间的任务不缓存（`outbox` 属 P5）。

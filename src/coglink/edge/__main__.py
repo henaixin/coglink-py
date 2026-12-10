@@ -499,7 +499,7 @@ async def run_forever(config: EdgeConfig) -> None:
                     "本设备已被注销，请向管理员索取新令牌，"
                     "然后运行 coglink-edge enroll --token <code> --replace"
                 )
-                _record_runtime(config, connection="disconnected", last_error=reason)
+                _record_runtime(config, connection="stopped", last_error=reason)
                 logger.warning(reason)
                 _console_message(f"[edge] {reason}")
                 return
@@ -534,7 +534,7 @@ def _gui_state(config: EdgeConfig, device: DeviceIdentity | None = None) -> GuiS
         if device is None:
             device = _startup_device(config)
     except StateError as exc:
-        return GuiState("", "", config.center.enroll_url, False, "", str(exc))
+        return GuiState("", "", config.center.enroll_url, False, "", str(exc), stopped=True)
     try:
         runtime = read_runtime(state_dir)
     except StateError:
@@ -546,6 +546,7 @@ def _gui_state(config: EdgeConfig, device: DeviceIdentity | None = None) -> GuiS
         online=runtime is not None and runtime.connection == "connected",
         enrolled_at=device.enrolled_at or "",
         last_error="" if runtime is None else (runtime.last_error or ""),
+        stopped=runtime is not None and runtime.connection == "stopped",
     )
 
 
@@ -612,7 +613,7 @@ def _run_gui(config: EdgeConfig) -> int:
     except StateError as exc:
         _console_message(f"[edge] {exc}")
         run_gui(
-            GuiState("", "", config.center.enroll_url, False, "", str(exc)),
+            GuiState("", "", config.center.enroll_url, False, "", str(exc), stopped=True),
             provider=lambda: _gui_state(config),
         )
         return 3

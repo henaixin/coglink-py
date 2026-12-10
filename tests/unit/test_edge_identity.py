@@ -8,14 +8,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import sys
 import threading
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
 import httpx
 import pytest
 import yaml
+from starlette.testclient import TestClient
 
 from coglink.common.config import EdgeConfig
 from coglink.edge import __main__ as edge_main
@@ -295,8 +298,10 @@ def test_reset_stops_after_one_ws_attempt(
     def unexpected_enroll(*args: object, **kwargs: object) -> None:
         pytest.fail("reset must never enroll automatically")
 
-    def show_reset(state: gui.GuiState, *, provider: object) -> int:
-        assert "本设备已被注销" in edge_main._gui_state(config).last_error
+    def show_reset(state: gui.GuiState, *, provider: Callable[[], gui.GuiState]) -> int:
+        latest = provider()
+        assert latest.stopped and not latest.online
+        assert "本设备已被注销" in latest.last_error
         return 0
 
     monkeypatch.setattr(httpx.Client, "post", unexpected_enroll)
@@ -357,3 +362,49 @@ def test_explicit_replace_backs_up_identity_and_sends_one_request(
     else:
         assert identity.read_bytes() == original
         assert read_runtime(state_dir) is not None
+
+
+def test_replace_at_batch_limit_preserves_used_count(
+    tmp_path: Path,
+    center: TestClient,
+    creds: dict[str, str],
+    enroll_batch: Callable[..., str],
+    forward_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_path, config = write_edge_config(tmp_path)
+    state_dir = Path(config.agent.state_dir)
+    token = creds["edge_token"]
+    enroll_id = enroll_batch(raw_token=token, max_uses=1)
+    requests: list[dict[str, object]] = []
+
+    def post(client: httpx.Client, url: str, *, json: dict[str, object]) -> httpx.Response:
+        requests.append(json)
+        return center.request("POST", "/api/v1/edge/enroll", json=json)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx.Client, "post", post)
+        args = ["enroll", "--config", str(config_path), "--token", token, "--json"]
+        assert edge_main.main(args) == 0
+        original = read_device(state_dir)
+        identity = (state_dir / "device.json").read_bytes()
+        assert edge_main.main([*args, "--replace"]) == 0
+        assert edge_main.main([*args, "--state-dir", str(tmp_path)]) == 1
+
+    replacement = read_device(state_dir)
+    assert (state_dir / "device.json.bak").read_bytes() == identity
+    assert requests[0]["install_id"] == requests[1]["install_id"]
+    assert [request["rotate_identity"] for request in requests] == [False, True, False]
+    assert original.device_id != replacement.device_id
+    with closing(sqlite3.connect(forward_db)) as db:
+        assert db.execute(
+            "SELECT used_count FROM edge_enroll_token WHERE enroll_id = ?", (enroll_id,)
+        ).fetchone() == (1,)
+        assert db.execute(
+            "SELECT enabled, superseded_by FROM principal WHERE entity_id = ?",
+            (original.device_id,),
+        ).fetchone() == (0, replacement.device_id)
+        assert db.execute(
+            "SELECT result, COUNT(*) FROM edge_enroll_event WHERE enroll_id = ? GROUP BY result",
+            (enroll_id,),
+        ).fetchall() == [("registered", 2), ("rejected", 1)]
