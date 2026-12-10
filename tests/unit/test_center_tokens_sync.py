@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 import yaml
@@ -13,10 +14,10 @@ from starlette.testclient import TestClient
 from coglink.center.__main__ import render_center_config
 from coglink.center.app import create_app
 from coglink.center.tokens_sync import sync_tokens
-from coglink.common.config import CenterConfig, load_center_config
+from coglink.common.config import CenterConfig, CenterTokens, load_center_config
 from coglink.common.credentials import fingerprint_secret, verify_secret
 from coglink.common.db import Database, SingleWriter, default_migrations_dir
-from coglink.common.limits import BUNDLED_TOKEN_MAX_USES
+from coglink.common.enrollment import DEFAULT_MAX_USES
 
 CLIENT_TOKEN = "client-a" * 5  # 40 字符，足够长
 EDGE_TOKEN = "edge_enroll-" + "a" * 32
@@ -123,7 +124,7 @@ def test_edge_only_writes_enroll_token_and_leaves_principal(tmp_path: Path) -> N
             assert row is not None
             assert row["batch_label"] == "config"
             assert row["enabled"] == 1
-            assert row["max_uses"] == BUNDLED_TOKEN_MAX_USES
+            assert row["max_uses"] == 5000
             assert row["used_count"] == 0
             assert row["expires_at"] is None
             assert row["token_hash"] == fingerprint_secret(EDGE_TOKEN)
@@ -154,9 +155,8 @@ def test_config_edge_enroll_token_round_trip(
         yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
-    config = load_center_config(config_path)
 
-    with TestClient(create_app(config)) as center:
+    with TestClient(create_app(load_center_config(config_path))) as center:
         accepted = center.post(
             "/api/v1/edge/enroll",
             json={
@@ -167,9 +167,6 @@ def test_config_edge_enroll_token_round_trip(
         )
         assert accepted.status_code == 201, accepted.text
         assert accepted.json()["status"] == "registered"
-        # R30：5000 以内正常放行，额度按成功登记递增。
-        _, used_count, _ = _enroll_row(Path(config.storage.forward_db))
-        assert used_count == 1
 
         rejected = center.post(
             "/api/v1/edge/enroll",
@@ -236,7 +233,7 @@ def _enroll_row(forward_db: Path) -> tuple[int, int, str]:
 
 def test_bundled_token_limit_is_5000() -> None:
     """R30：5000 只定义一处，改动必须是有意的。"""
-    assert BUNDLED_TOKEN_MAX_USES == 5000
+    assert DEFAULT_MAX_USES == 5000
 
 
 def test_legacy_unlimited_row_migrates_keeping_usage(tmp_path: Path) -> None:
@@ -259,9 +256,9 @@ def test_legacy_unlimited_row_migrates_keeping_usage(tmp_path: Path) -> None:
                 " WHERE enroll_id = 'config-edge-enroll'"
             )
             assert row is not None
-            assert row["max_uses"] == BUNDLED_TOKEN_MAX_USES
+            assert row["max_uses"] == DEFAULT_MAX_USES
             assert row["used_count"] == 7
-            assert BUNDLED_TOKEN_MAX_USES - row["used_count"] == 4993
+            assert DEFAULT_MAX_USES - row["used_count"] == 4993
             # 就地迁移：不删行重建，创建时间保持不变。
             assert row["created_at"] == created_at
 
@@ -270,31 +267,41 @@ def test_legacy_unlimited_row_migrates_keeping_usage(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-def test_sync_after_enroll_keeps_used_count(tmp_path: Path) -> None:
-    """R30：已消耗的额度不能被启动同步清零。"""
-    config = _config(tmp_path, client=None, edge_enroll=EDGE_TOKEN)
+def test_sync_after_enroll_keeps_used_count(
+    center_config_model: CenterConfig,
+) -> None:
+    """真实登记产生的用量在同一数据库重启后保留，并继续递增。"""
+    config = center_config_model.model_copy(
+        update={"tokens": CenterTokens(edge_enroll=EDGE_TOKEN)}
+    )
+    forward_db = Path(config.storage.forward_db)
 
-    async def run() -> None:
-        async def work(forward: SingleWriter, knowledge: SingleWriter) -> None:
-            await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
-            await forward.execute(
-                "UPDATE edge_enroll_token SET used_count = 42"
-                " WHERE enroll_id = 'config-edge-enroll'"
+    with TestClient(create_app(config)) as center:
+        for expected in (1, 2):
+            response = center.post(
+                "/api/v1/edge/enroll",
+                json={
+                    "edge_token": EDGE_TOKEN,
+                    "install_id": str(uuid.uuid4()),
+                    "client_version": "1.0.0",
+                },
             )
+            assert response.status_code == 201, response.text
+            assert _enroll_row(forward_db)[:2] == (DEFAULT_MAX_USES, expected)
 
-            await sync_tokens(config, forward_db=forward, knowledge_db=knowledge)
-
-            row = await forward.fetch_one(
-                "SELECT max_uses, used_count FROM edge_enroll_token"
-                " WHERE enroll_id = 'config-edge-enroll'"
-            )
-            assert row is not None
-            assert row["max_uses"] == BUNDLED_TOKEN_MAX_USES
-            assert row["used_count"] == 42
-
-        await _with_writers(tmp_path, work)
-
-    asyncio.run(run())
+    original_row = _enroll_row(forward_db)
+    with TestClient(create_app(config)) as center:
+        assert _enroll_row(forward_db) == original_row
+        response = center.post(
+            "/api/v1/edge/enroll",
+            json={
+                "edge_token": EDGE_TOKEN,
+                "install_id": str(uuid.uuid4()),
+                "client_version": "1.0.0",
+            },
+        )
+        assert response.status_code == 201, response.text
+        assert _enroll_row(forward_db)[:2] == (DEFAULT_MAX_USES, 3)
 
 
 def test_repeated_restarts_do_not_rewrite_row(tmp_path: Path) -> None:
@@ -381,7 +388,7 @@ def test_exhausted_embedded_token_rejects_enroll(
             conn.execute(
                 "UPDATE edge_enroll_token SET used_count = ?"
                 " WHERE enroll_id = 'config-edge-enroll'",
-                (BUNDLED_TOKEN_MAX_USES,),
+                (DEFAULT_MAX_USES,),
             )
         finally:
             conn.close()
@@ -398,8 +405,8 @@ def test_exhausted_embedded_token_rejects_enroll(
         assert rejected.json()["error"]["code"] == "E_EDGE_TOKEN"
 
         max_uses, used_count, _ = _enroll_row(forward_db)
-        assert max_uses == BUNDLED_TOKEN_MAX_USES
-        assert used_count == BUNDLED_TOKEN_MAX_USES  # 拒绝不消耗额度
+        assert max_uses == DEFAULT_MAX_USES
+        assert used_count == DEFAULT_MAX_USES  # 拒绝不消耗额度
 
         conn = sqlite3.connect(forward_db, isolation_level=None)
         try:
@@ -409,6 +416,50 @@ def test_exhausted_embedded_token_rejects_enroll(
         finally:
             conn.close()
         assert [row[0] for row in events] == ["rejected"], "拒绝必须留一行可审计事件"
+
+
+def test_reset_exhausted_bundled_token_keeps_audit_history(
+    center_config_model: CenterConfig,
+) -> None:
+    config = center_config_model.model_copy(update={"tokens": CenterTokens(edge_enroll=EDGE_TOKEN)})
+    forward_db = Path(config.storage.forward_db)
+    enroll_sql = "SELECT * FROM edge_enroll_event WHERE enroll_id = 'config-edge-enroll'"
+    payload = {
+        "edge_token": EDGE_TOKEN,
+        "install_id": str(uuid.uuid4()),
+        "client_version": "1.0.0",
+    }
+    with TestClient(create_app(config)) as center:
+        response = center.post("/api/v1/edge/enroll", json=payload)
+        assert response.status_code == 201, response.text
+
+    with closing(sqlite3.connect(forward_db, isolation_level=None)) as conn:
+        original_events = conn.execute(enroll_sql).fetchall()
+        assert len(original_events) == 1
+        _, _, created_at = _enroll_row(forward_db)
+        conn.execute(
+            "UPDATE edge_enroll_token SET used_count = ? WHERE enroll_id = 'config-edge-enroll'",
+            (DEFAULT_MAX_USES + 1,),
+        )
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        updated = conn.execute(
+            "UPDATE edge_enroll_token SET used_count = 0"
+            " WHERE enroll_id = 'config-edge-enroll' AND used_count >= max_uses"
+        )
+        assert updated.rowcount == 1
+        conn.execute("COMMIT")
+
+    with TestClient(create_app(config)) as center:
+        assert _enroll_row(forward_db) == (DEFAULT_MAX_USES, 0, created_at)
+        with closing(sqlite3.connect(forward_db)) as conn:
+            assert conn.execute(enroll_sql).fetchall() == original_events
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        response = center.post(
+            "/api/v1/edge/enroll", json={**payload, "install_id": str(uuid.uuid4())}
+        )
+        assert response.status_code == 201, response.text
+        assert _enroll_row(forward_db) == (DEFAULT_MAX_USES, 1, created_at)
 
 
 def _config_with_client_id(tmp_path: Path, client_id: str) -> CenterConfig:

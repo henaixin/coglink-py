@@ -8,7 +8,6 @@ import pytest
 from pydantic import ValidationError
 
 from coglink.center.admin.enroll_tokens import EnrollTokenCreateRequest
-from coglink.common.limits import BUNDLED_TOKEN_MAX_USES
 from coglink.protocol.admin import (
     ClientCreateRequest,
     ClientUpdateRequest,
@@ -101,8 +100,7 @@ def test_minimal_device_bodies_validate() -> None:
 
 def test_minimal_enroll_token_body_validates() -> None:
     parsed = EnrollTokenCreateRequest.model_validate({"batch": "site-a"})
-    # R30：默认额度与内嵌登记令牌同源（`common/limits.py` 单点定义）。
-    assert parsed.max_uses == BUNDLED_TOKEN_MAX_USES
+    assert parsed.max_uses == 5000
     assert parsed.expires_days is None
 
     with pytest.raises(ValidationError):
