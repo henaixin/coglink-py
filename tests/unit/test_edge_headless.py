@@ -185,7 +185,7 @@ def test_run_falls_back_before_starting_worker(
     assert steps == ["serve"]
     lines = capsys.readouterr().err.splitlines()
     assert (
-        f"[edge] 设备码：TEST-EDGE-CODE  中心地址：{config.center.enroll_url}  "
+        f"[edge] 设备码：TEST-EDGE-CODE  中心地址：http://127.***.***.1:1  "
         f"日志目录：{config.logging.dir}"
     ) in lines
     if mode == "xcb-plugin":
