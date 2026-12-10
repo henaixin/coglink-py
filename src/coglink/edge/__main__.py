@@ -575,7 +575,7 @@ def _startup_device(config: EdgeConfig) -> DeviceIdentity:
         if _has_device(state_dir):
             raise StateError("无法读取现有 device.json，请先备份后重新登记") from exc
         raise StateError(
-            "未找到设备身份：请一并拷贝 state/ 目录，或使用新令牌运行 "
+            "未找到设备身份：缺少 device.json，请一并拷贝 state/ 目录，或使用新令牌运行 "
             "coglink-edge enroll --token <code>"
         ) from exc
 
