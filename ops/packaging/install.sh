@@ -898,16 +898,32 @@ do_install() {
         add_warning "未提供 --token-file：client_token 未初始化，请运行 $PREFIX/$BIN_REL init --token-file <f>"
     fi
 
-    if [ "$KIND" = "edge" ] && [ "$_service_installed" = false ]; then
-        _next_step="安装已完成（未装服务）。稍后手动运行：$PREFIX/$BIN_REL doctor --json"
-        _next_steps="\"手动自检：$PREFIX/$BIN_REL doctor --json\", \"需要常驻时自行创建 systemd 单元并指向 $CONFIG\""
-    elif [ "$KIND" = "edge" ]; then
-        _next_step="在 center 管理页面确认设备上线"
-        if [ "$_use_external_config" = "1" ]; then
-            _next_steps="\"查看状态：$PREFIX/$BIN_REL status --config $CONFIG --json\""
-        else
-            _next_steps="\"查看状态：$PREFIX/$BIN_REL status --state-dir $_service_state --json\""
+    if [ "$KIND" = "edge" ]; then
+        _edge_cmd="\"$PREFIX/$BIN_REL\""
+        _config_arg=""
+        _state_arg='--state-dir "$CGL_STATE"'
+        if [ "$_service_installed" = true ] && [ "$_use_external_config" = "1" ]; then
+            _config_arg=" --config \"$CONFIG\""
+        elif [ "$_service_installed" = true ]; then
+            _state_arg="--state-dir \"$_service_state\""
         fi
+        _next_step="已有身份可直接启动；首次安装请先显式登记，再确认设备上线。"
+        _step_status="查看实际状态目录：$_edge_cmd status$_config_arg --json"
+        _step_enroll="首次登记（ENROLL_TOKEN 为管理员发放的令牌）：$_edge_cmd enroll$_config_arg $_state_arg --token \"\$ENROLL_TOKEN\""
+        if [ "$_service_installed" = true ]; then
+            _step_start="登记成功后重启服务：sudo systemctl restart $UNIT_NAME"
+        else
+            _step_start="登记成功后启动：$_edge_cmd run$_config_arg $_state_arg"
+        fi
+        case $_state_arg in
+            *'"$CGL_STATE"'*)
+                _step_status="$_step_status；将 CGL_STATE 设为 state_dir，目录不存在时先创建。"
+                ;;
+            *)
+                _step_status="查看实际状态目录：$_edge_cmd status $_state_arg --json"
+                ;;
+        esac
+        _next_steps="\"$(json_escape "$_step_status")\", \"$(json_escape "$_step_enroll")\", \"$(json_escape "$_step_start")\""
     elif [ "$KIND" = "admin" ]; then
         _next_step="读 $PREFIX/skills/coglink-admin/SKILL.md，并把 $CONFIG 的 api_base 改成实际 center 地址"
         _next_steps="\"读 Skill：$PREFIX/skills/coglink-admin/SKILL.md\", \"改连接配置：$CONFIG\""

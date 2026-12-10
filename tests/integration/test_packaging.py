@@ -145,7 +145,13 @@ def test_pkg_001_install_without_network(
     assert receipt["prefix"] == str(prefix)
     assert receipt["mcp"] == "not_installed"
     assert receipt["service"]["installed"] is False
-    assert receipt["next_step"]
+    assert "首次安装请先显式登记" in receipt["next_step"]
+    status, enroll, start = receipt["next_steps"]
+    assert "status --json" in status and "state_dir" in status
+    assert f'"{prefix}/bin/coglink-edge" enroll' in enroll
+    assert '--state-dir "$CGL_STATE" --token "$ENROLL_TOKEN"' in enroll
+    assert 'run --state-dir "$CGL_STATE"' in start
+    assert "sudo systemctl restart $UNIT_NAME" in install_sh
     for relative in (
         "bin/coglink-edge",
         "install.json",

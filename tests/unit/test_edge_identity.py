@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import subprocess
 import sys
 import threading
 from collections.abc import Callable
@@ -527,4 +528,48 @@ def test_replace_in_empty_state_directory_does_not_enroll(
         == 1
     )
     assert "需要原设备的状态目录" in capsys.readouterr().err
-    assert list(state_dir.iterdir()) == []
+    assert not (state_dir / "install_id").exists()
+    assert not (state_dir / "device.json").exists()
+
+
+def test_concurrent_replace_exits_before_contacting_center(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_path, config = write_edge_config(tmp_path)
+    state_dir = Path(config.agent.state_dir)
+    write_device(state_dir)
+    load_or_create_install_id(state_dir)
+    args = [
+        "enroll",
+        "--config",
+        str(config_path),
+        "--state-dir",
+        str(state_dir),
+        "--token",
+        "test-token",
+        "--replace",
+    ]
+
+    def post(client: httpx.Client, url: str, *, json: dict[str, object]) -> httpx.Response:
+        concurrent = subprocess.run(
+            [sys.executable, "-m", "coglink.edge", *args],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert concurrent.returncode == 1
+        assert "该状态目录已有登记操作" in concurrent.stderr
+        return httpx.Response(
+            201,
+            json={
+                "device_id": "new-id",
+                "device_code": "NEW1-2222-3333",
+                "device_secret": "new-secret",
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    assert edge_main.main(args) == 0
+    assert read_device(state_dir).device_id == "new-id"

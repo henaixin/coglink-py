@@ -16,17 +16,25 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import secrets
 import stat
+import sys
 import tempfile
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from coglink.common.credentials import Secret
 from coglink.common.time import utc_now_rfc3339
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 __all__ = [
     "DEVICE_FILENAME",
@@ -60,6 +68,27 @@ STATE_DIR_MODE = 0o700
 
 class StateError(Exception):
     """本地身份文件缺失、不可读或结构不对。启动期错误，不套统一错误对象。"""
+
+
+@contextlib.contextmanager
+def lock_enrollment(state_dir: Path) -> Iterator[None]:
+    """同一状态目录只有一个登记者；进程退出时操作系统释放锁。"""
+    state_dir.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
+    # 保留锁文件，避免删除后另一个进程锁上不同的 inode。
+    fd = os.open(state_dir / ".enroll.lock", os.O_RDWR | os.O_CREAT, STATE_FILE_MODE)
+    try:
+        try:
+            if sys.platform == "win32":
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise StateError("该状态目录已有登记操作，请等待其完成后查看 status") from exc
+            raise
+        yield
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True, slots=True)

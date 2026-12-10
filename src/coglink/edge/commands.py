@@ -48,6 +48,7 @@ from coglink.edge.state import (
     file_mode,
     generate_local_password,
     load_or_create_install_id,
+    lock_enrollment,
     mask_device_code,
     read_device,
     read_runtime,
@@ -82,6 +83,36 @@ def enroll(
     state_dir = Path(config.agent.state_dir)
     if replace and not (token and token.strip()):
         return fail("--replace 需要显式指定 --token", code="E_EDGE_TOKEN", next_action=None)
+    if replace and not state_dir.is_dir():
+        return fail(
+            "--replace 需要原设备的状态目录，请核对 --state-dir", code=None, next_action=None
+        )
+    try:
+        with lock_enrollment(state_dir):
+            return _enroll_locked(
+                config,
+                state_dir,
+                token=token,
+                center=center,
+                as_json=as_json,
+                quiet=quiet,
+                replace=replace,
+            )
+    except (OSError, StateError) as exc:
+        return fail(f"无法完成登记操作：{exc}", code=None, next_action=None)
+
+
+def _enroll_locked(
+    config: EdgeConfig,
+    state_dir: Path,
+    *,
+    token: str | None,
+    center: str | None,
+    as_json: bool,
+    quiet: bool,
+    replace: bool,
+) -> int:
+    fail = partial(_fail, as_json, quiet=quiet)
     pending = state_dir / PENDING_DEVICE_FILENAME
     if os.path.lexists(pending):
         if not replace:

@@ -342,7 +342,8 @@ def test_agt_002(
         receipt = receipt_of(install.stdout)
         assert receipt["result"] == "installed"
         assert_no_secret_value("安装回执", install.stdout, install.stderr)
-        assert_does_not_ask_for_token("安装回执", install.stdout, install.stderr)
+        assert "首次安装请先显式登记" in receipt["next_step"]
+        assert '--state-dir "$CGL_STATE" --token "$ENROLL_TOKEN"' in receipt["next_steps"][1]
 
         bundle = write_bundle(tmp_path)
         enroll = run_edge(
@@ -399,7 +400,7 @@ def test_agt_008(
         assert install.returncode == 0, install.stderr
         assert (prefix / "bin" / "coglink-edge").is_file()
         assert_no_secret_value("吊销场景的安装回执", install.stdout, install.stderr)
-        assert_does_not_ask_for_token("吊销场景的安装回执", install.stdout, install.stderr)
+        assert "首次安装请先显式登记" in receipt_of(install.stdout)["next_step"]
 
         bundle = write_bundle(tmp_path)
         enroll = run_edge(
