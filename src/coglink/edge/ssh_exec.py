@@ -240,8 +240,8 @@ def build_argv(
     params: SshParams,
     *,
     ssh: str = "ssh",
-    legacy: bool = False,
-    legacy_options: tuple[str, ...] = (),
+    compat: bool = False,
+    compat_options: tuple[str, ...] = (),
     debug: bool = False,
 ) -> list[str]:
     """把参数转成 `ssh` 的 argv。**密码永远不进这里。**
@@ -285,8 +285,8 @@ def build_argv(
         argv += ["-o", "BatchMode=yes"]
     if params.private_key_path is not None:
         argv += ["-i", params.private_key_path, "-o", "IdentitiesOnly=yes"]
-    if legacy:
-        for option in legacy_options:
+    if compat:
+        for option in compat_options:
             argv += ["-o", option]
     argv += ["-p", str(params.port), f"{params.username}@{params.host}", params.command]
     return argv
@@ -340,8 +340,8 @@ class Engine(Protocol):
         params: SshParams,
         *,
         ssh: str,
-        legacy: bool,
-        legacy_options: tuple[str, ...],
+        compat: bool,
+        compat_options: tuple[str, ...],
         debug: bool = False,
     ) -> list[str]: ...
 
@@ -412,11 +412,11 @@ class PlinkEngine:
         ppk: Path | None = None,
         password_file: Path | None = None,
         hostkey: str | None = None,
-        legacy: bool = False,
-        legacy_options: tuple[str, ...] = (),
+        compat: bool = False,
+        compat_options: tuple[str, ...] = (),
         debug: bool = False,
     ) -> list[str]:
-        if legacy or legacy_options:
+        if compat or compat_options:
             # plink 没有 `HostKeyAlgorithms=+ssh-rsa` 这类逐算法开关（它自己协商），
             # 传了就是无声丢参，所以直接拒绝而不是假装支持。
             raise ValueError("plink 不支持 OpenSSH 风格的握手降级选项")
@@ -638,7 +638,7 @@ async def ssh_exec_action(task: TaskMessage, sink: ProgressSink) -> ResultMessag
         "candidates": [],
         "cache_dir": str(cache_root) if cache_root is not None else None,
         "fix_command": ssh_resolve.fix_command(),
-        "legacy_fallback": False,
+        "handshake_relaxed": False,
         "attempts": [],
         "debug": tracing,
     }
@@ -719,8 +719,8 @@ async def _openssh_flow(
 
     attempts: list[dict[str, object]] = details["attempts"]  # type: ignore[assignment]
     deadline = time.monotonic() + params.timeout_ms / 1000
-    legacy_enabled = os.environ.get("COGLINK_SSH_LEGACY") != "off"
-    legacy_options: tuple[str, ...] = ()
+    compat_enabled = os.environ.get("COGLINK_SSH_KEX_COMPAT") != "off"
+    compat_options: tuple[str, ...] = ()
     switched = False
     outcome: SshOutcome | None = None
     failure: FailureKind | None = None
@@ -738,14 +738,14 @@ async def _openssh_flow(
             "path": str(candidate.path),
             "source": candidate.source,
             "version": candidate.version,
-            "legacy": bool(legacy_options),
+            "compat": bool(compat_options),
         }
         attempts.append(attempt)
         argv = build_argv(
             params,
             ssh=str(candidate.path),
-            legacy=bool(legacy_options),
-            legacy_options=legacy_options,
+            compat=bool(compat_options),
+            compat_options=compat_options,
             debug=diag is not None,
         )
         if sshpass is not None:
@@ -774,7 +774,7 @@ async def _openssh_flow(
         attempt["exit_code"] = outcome.exit_code
         if sshpass is not None and _sshpass_failed(outcome):
             # ssh 一次都没跑起来：这是本地故障，不能算成"远端命令失败"，更不能
-            # 触发 legacy 放宽（那会把本地问题引导成算法误判）。
+            # 为兼容旧设备而放宽握手算法（那会把本地问题误判为算法问题）。
             attempt["reason"] = "sshpass_failed"
             return _resolution_failure(
                 task, details, "sshpass_failed", "sshpass 未能把口令送进 ssh"
@@ -788,17 +788,17 @@ async def _openssh_flow(
         if (
             failure != "handshake_failed"
             or details.get("host_key_rejected")
-            or not legacy_enabled
+            or not compat_enabled
             or switched
         ):
             break
         if (
             len(attempts) == 1
             and time.monotonic() < deadline
-            and (legacy_options := ssh_resolve.legacy_profile(version))
+            and (compat_options := ssh_resolve.compat_profile(version))
         ):
-            details["legacy_fallback"] = True
-            logger.info("ssh_exec 放宽握手算法", path=str(candidate.path), options=legacy_options)
+            details["handshake_relaxed"] = True
+            logger.info("ssh_exec 放宽握手算法", path=str(candidate.path), options=compat_options)
             continue
         if time.monotonic() >= deadline:
             break
@@ -807,7 +807,7 @@ async def _openssh_flow(
             break
         selected = fallback
         switched = True
-        legacy_options = ()
+        compat_options = ()
 
     assert outcome is not None  # 循环至少跑一次；断言只是为了 mypy 收窄类型
     return _execution_result(task, params, outcome, failure, details)
@@ -1070,9 +1070,9 @@ def _execution_result(
     elif failure == "handshake_failed":
         hint = (
             "plink 通道会把首连指纹写进 details.hostkey_retry；仍失败时请检查主机密钥是否变更，"
-            "或用 known_hosts 预钉指纹。OpenSSH 通道可用 COGLINK_SSH_LEGACY 放宽握手算法。"
+            "或用 known_hosts 预钉指纹。OpenSSH 通道可用 COGLINK_SSH_KEX_COMPAT 放宽握手算法。"
             if details.get("engine") == "plink"
-            else "可用 COGLINK_SSH_BIN 指向兼容的系统 OpenSSH，并检查 COGLINK_SSH_LEGACY。"
+            else "可用 COGLINK_SSH_BIN 指向兼容的系统 OpenSSH，并检查 COGLINK_SSH_KEX_COMPAT。"
         )
         error = task_failed_error(
             task.request_id, "ssh 握手协商失败", details=details, hint=hint

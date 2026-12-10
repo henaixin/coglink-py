@@ -430,7 +430,7 @@ def _reset_logging() -> Iterator[None]:
         (255, b"", b"no matching cipher", "off", 1, "handshake_failed"),
     ],
 )
-async def test_legacy_retry_requires_an_unexecuted_remote_command(
+async def test_compat_retry_requires_an_unexecuted_remote_command(
     tmp_path,
     monkeypatch,
     code,
@@ -442,13 +442,13 @@ async def test_legacy_retry_requires_an_unexecuted_remote_command(
 ):
     first, second, third = (tmp_path / name for name in ("first", "second", "third"))
     _set_candidates(monkeypatch, first, second, third)
-    monkeypatch.setenv("COGLINK_SSH_LEGACY", setting)
+    monkeypatch.setenv("COGLINK_SSH_KEX_COMPAT", setting)
     calls = []
 
     async def execute(argv, *, password, use_sshpass, timeout, diag=None):
-        # 新契约只给拼好的 argv：ssh 可执行文件是 argv[0]，legacy 参数以 `-o` 出现。
-        legacy = tuple(arg.partition("=")[2] and arg for arg in argv if "+ssh-rsa" in arg)
-        calls.append((Path(argv[0]), legacy))
+        # 新契约只给拼好的 argv：ssh 可执行文件是 argv[0]，兼容选项通过 `-o` 传入。
+        compat = tuple(arg.partition("=")[2] and arg for arg in argv if "+ssh-rsa" in arg)
+        calls.append((Path(argv[0]), compat))
         return ssh_exec.SshOutcome(
             code,
             ssh_exec.StreamCapture(stdout, False),
@@ -466,9 +466,9 @@ async def test_legacy_retry_requires_an_unexecuted_remote_command(
     assert details["engine"] == "openssh" and details["version"] == "OpenSSH_9.6p1"
     assert details["candidates"] == list(map(str, (first, second, third)))
     assert len(details["attempts"]) == count and "reason" not in details
-    assert details["legacy_fallback"] == (count == 3)
+    assert details["handshake_relaxed"] == (count == 3)
     if count == 3:
-        assert calls[1] == (first, ssh_resolve.legacy_profile((9, 6)))
+        assert calls[1] == (first, ssh_resolve.compat_profile((9, 6)))
         assert calls[2] == (second, ())
         assert details["source"] == "path"
     if classification != "remote_failed":
@@ -476,7 +476,7 @@ async def test_legacy_retry_requires_an_unexecuted_remote_command(
         assert result.error.details["failure_kind"] == classification
 
 
-async def test_legacy_success_adds_options_to_argv(tmp_path, monkeypatch):
+async def test_compat_success_adds_options_to_argv(tmp_path, monkeypatch):
     script = _fake_ssh(
         tmp_path,
         body="""
@@ -487,13 +487,13 @@ echo 'no matching key exchange method found' >&2
 exit 255
 """,
     )
-    monkeypatch.delenv("COGLINK_SSH_LEGACY", raising=False)
+    monkeypatch.delenv("COGLINK_SSH_KEX_COMPAT", raising=False)
     _set_candidates(monkeypatch, script)
     result = await _run({"host": "target", "username": "u", "command": "id"})
     assert result.outcome is TaskOutcome.SUCCEEDED
     assert result.data["stdout"] == "success\n"
-    assert result.data["details"]["legacy_fallback"] is True
-    assert [item["legacy"] for item in result.data["details"]["attempts"]] == [False, True]
+    assert result.data["details"]["handshake_relaxed"] is True
+    assert [item["compat"] for item in result.data["details"]["attempts"]] == [False, True]
 
 
 @pytest.mark.parametrize("resolved", [False, True])
@@ -608,9 +608,9 @@ async def test_sshpass_local_failure_is_not_reported_as_a_remote_failure(
 
     assert result.error.code is ErrorCode.E_TASK_FAILED
     assert result.error.details["reason"] == "sshpass_failed"
-    # 关键：不能落成"远端命令失败"，也不能触发 legacy 放宽。
+    # 关键：不能落成"远端命令失败"，也不能为兼容旧设备而放宽握手算法。
     assert "failure_kind" not in (result.data or {}).get("details", {})
-    assert "legacy_fallback" not in (result.data or {}).get("details", {})
+    assert "handshake_relaxed" not in (result.data or {}).get("details", {})
 
 
 @pytest.mark.parametrize(
@@ -685,13 +685,13 @@ def test_sshpass_classification_reads_the_pty_stream() -> None:
     ) == "handshake_failed"
 
 
-async def test_host_key_rejection_does_not_trigger_legacy_retry(
+async def test_host_key_rejection_does_not_trigger_compat_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """主机密钥被拒不是算法问题：放宽算法只会多烧两次连接，还可能把原因盖成超时。"""
     shim = _fake_ssh(tmp_path, 'echo "Host key verification failed." >&2\nexit 255\n')
     _set_candidates(monkeypatch, shim)
-    monkeypatch.setenv("COGLINK_SSH_LEGACY", "auto")
+    monkeypatch.setenv("COGLINK_SSH_KEX_COMPAT", "auto")
 
     result = await _run({"host": "h", "username": "u", "command": "id"})
 
@@ -700,7 +700,7 @@ async def test_host_key_rejection_does_not_trigger_legacy_retry(
     assert details["failure_kind"] == "handshake_failed"
     assert len(details["attempts"]) == 1
     # 该键默认就是 False，只关心有没有被置真。
-    assert details.get("legacy_fallback") is not True
+    assert details.get("handshake_relaxed") is not True
 
 
 # ------------------------------------------------------- Windows：内置 plink
@@ -750,11 +750,11 @@ def test_plink_argv_uses_the_private_key_when_given(tmp_path: Path) -> None:
     assert "-pwfile" not in argv
 
 
-def test_plink_rejects_openssh_only_legacy_options() -> None:
+def test_plink_rejects_openssh_only_compat_options() -> None:
     """plink 没有 `-o HostKeyAlgorithms=` 这种开关，硬塞会失败在 argv 解析阶段。"""
     params = parse_params({"host": "target", "username": "u", "command": "id"})
     with pytest.raises(ValueError):
-        ssh_exec.PlinkEngine().build_argv(params, plink="plink", legacy_options=("-o", "x"))
+        ssh_exec.PlinkEngine().build_argv(params, plink="plink", compat_options=("-o", "x"))
 
 
 @pytest.mark.parametrize(

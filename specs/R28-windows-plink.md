@@ -74,7 +74,7 @@ plink -batch -ssh -P <port> -l <user> [-i <ppk>] [-pwfile <file>] [-hostkey <SHA
   （`COGLINK_SSH_CONNECT_PROBE=off` 可关），失败直接报 `connect_probe_failed`，不浪费一个任务超时；
 * 失败归类（`PlinkEngine.classify`）：超时 → `timeout`；主机密钥 → `handshake_failed`；
   `Access denied` / `No supported authentication method` → `auth_failed`；其余 → `remote_failed`。
-  plink 不支持 `-o HostKeyAlgorithms=...` 这类 OpenSSH 方言，legacy 重试只发生在 OpenSSH 引擎。
+  plink 不支持 `-o HostKeyAlgorithms=...` 这类 OpenSSH 方言，放宽握手算法的兼容重试仅由 OpenSSH 引擎执行。
 
 Windows 上有口令但 plink 不可用 → 直接失败（`reason=plink_missing`）：回退的 OpenSSH 没有口令通道，
 不能把「ssh.exe 存在」当成「口令能用」。

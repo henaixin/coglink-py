@@ -589,7 +589,11 @@ def _startup_device(config: EdgeConfig) -> DeviceIdentity | None:
         except StateError:
             _console_message("[edge] 自动注册后无法读取 device.json")
             return None
-    _console_message("[edge] 自动注册失败，请检查中心地址/证书配置")
+    # 没有 device.json 时不允许用其它来源的身份继续：注册失败就把原因说清楚，
+    # 否则现场只会看到一句"自动注册失败"，不知道缺的是设备身份文件。
+    _console_message(
+        "[edge] 自动注册失败：未找到 device.json，请检查中心地址/证书配置，或用登记令牌重新注册"
+    )
     return None
 
 

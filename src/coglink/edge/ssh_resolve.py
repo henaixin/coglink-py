@@ -142,7 +142,7 @@ def usable(options: list[Candidate]) -> Iterator[tuple[Candidate, tuple[int, int
             yield replace(candidate, version=match[0] if match else result.raw), result.version
 
 
-def legacy_profile(version: tuple[int, int]) -> tuple[str, ...]:
+def compat_profile(version: tuple[int, int]) -> tuple[str, ...]:
     if version >= (8, 8):
         return ("HostKeyAlgorithms=+ssh-rsa", "PubkeyAcceptedAlgorithms=+ssh-rsa")
     return ()

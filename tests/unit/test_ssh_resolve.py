@@ -99,9 +99,9 @@ def test_cache_root_is_only_runtime_scratch(tmp_path: Path):
     assert "--fix-ssh" not in ssh_resolve.fix_command()
 
 
-def test_legacy_profile():
-    assert ssh_resolve.legacy_profile((7, 7)) == ssh_resolve.legacy_profile((8, 4)) == ()
-    assert ssh_resolve.legacy_profile((8, 8)) == (
+def test_compat_profile():
+    assert ssh_resolve.compat_profile((7, 7)) == ssh_resolve.compat_profile((8, 4)) == ()
+    assert ssh_resolve.compat_profile((8, 8)) == (
         "HostKeyAlgorithms=+ssh-rsa",
         "PubkeyAcceptedAlgorithms=+ssh-rsa",
     )
