@@ -128,13 +128,8 @@ def test_run_falls_back_before_starting_worker(
     steps: list[str] = []
     identity_path = Path(config.agent.state_dir) / DEVICE_FILENAME
 
-    def enroll_for_startup(effective: EdgeConfig, **kwargs: object) -> int:
-        assert effective == config
-        assert kwargs == {"token": None, "center": None, "as_json": False, "quiet": True}
-        assert not identity_path.exists()
-        steps.append("enroll")
-        identity_path.touch()
-        return 0
+    identity_path.parent.mkdir(parents=True, exist_ok=True)
+    identity_path.touch()
 
     def read_device(state_dir: Path) -> SimpleNamespace:
         if not (state_dir / DEVICE_FILENAME).exists():
@@ -149,7 +144,7 @@ def test_run_falls_back_before_starting_worker(
     monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
     monkeypatch.setattr(edge, "load_edge_config", lambda path: config)
     monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
-    monkeypatch.setattr(edge, "enroll_fn", enroll_for_startup)
+    monkeypatch.setattr(edge, "enroll_command", unexpected)
     monkeypatch.setattr(edge, "read_device", read_device)
     monkeypatch.setattr(edge, "serve_once", serve_once)
     monkeypatch.setattr(threading.Thread, "start", unexpected)
@@ -188,10 +183,11 @@ def test_run_falls_back_before_starting_worker(
             monkeypatch.setenv(gui.NO_GUI_ENV, " YES ")
 
     assert edge.main(args) == 0
-    assert steps == ["enroll", "serve"]
+    assert steps == ["serve"]
     lines = capsys.readouterr().err.splitlines()
     assert (
-        f"[edge] 设备码：TEST-EDGE-CODE  中心地址：{config.center.enroll_url}  "
+        "[edge] 设备码：TEST-EDGE-CODE  "
+        f"中心地址：{gui.mask_center_url(config.center.enroll_url)}  "
         f"日志目录：{config.logging.dir}"
     ) in lines
     if mode == "xcb-plugin":

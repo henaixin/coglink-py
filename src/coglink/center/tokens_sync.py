@@ -14,6 +14,7 @@ from __future__ import annotations
 from coglink.common.config import CenterConfig
 from coglink.common.credentials import fingerprint_secret, hash_secret
 from coglink.common.db import SingleWriter
+from coglink.common.enrollment import DEFAULT_MAX_USES
 from coglink.common.time import utc_now_rfc3339
 
 #: 配置驱动的固定 principal 行；`entity_id` 可由 `tokens.client_id` 覆盖。
@@ -99,7 +100,7 @@ async def _sync_client(
 async def _sync_edge_enroll(forward_db: SingleWriter, token: str) -> None:
     digest = fingerprint_secret(token)
     row = await forward_db.fetch_one(
-        "SELECT token_hash, batch_label, enabled, max_uses, used_count, expires_at"
+        "SELECT token_hash, batch_label, enabled, max_uses, expires_at"
         " FROM edge_enroll_token WHERE enroll_id = ?",
         (ENROLL_ID,),
     )
@@ -108,20 +109,19 @@ async def _sync_edge_enroll(forward_db: SingleWriter, token: str) -> None:
             "INSERT INTO edge_enroll_token"
             " (enroll_id, token_hash, batch_label, enabled, max_uses, used_count,"
             " expires_at, created_at)"
-            " VALUES (?, ?, 'config', 1, 1000000, 0, NULL, ?)",
-            (ENROLL_ID, digest, utc_now_rfc3339()),
+            " VALUES (?, ?, 'config', 1, ?, 0, NULL, ?)",
+            (ENROLL_ID, digest, DEFAULT_MAX_USES, utc_now_rfc3339()),
         )
     elif (
         row["token_hash"] != digest
         or row["batch_label"] != "config"
         or row["enabled"] != 1
-        or row["max_uses"] != 1000000
-        or row["used_count"] != 0
+        or row["max_uses"] != DEFAULT_MAX_USES
         or row["expires_at"] is not None
     ):
         await forward_db.execute(
             "UPDATE edge_enroll_token SET token_hash = ?, batch_label = 'config',"
-            " enabled = 1, max_uses = 1000000, used_count = 0, expires_at = NULL"
+            " enabled = 1, max_uses = ?, expires_at = NULL"
             " WHERE enroll_id = ?",
-            (digest, ENROLL_ID),
+            (digest, DEFAULT_MAX_USES, ENROLL_ID),
         )

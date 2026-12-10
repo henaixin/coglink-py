@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -212,10 +213,9 @@ def test_portable_defaults_handle_inaccessible_legacy_directory(
     assert effective.logging.dir == str(program / "logs")
 
 
-def test_portable_defaults_keep_loaded_paths_and_leave_old_identity_untouched(
+def test_portable_defaults_use_sibling_state_and_leave_old_identity_untouched(
     portable_install: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     config_path, program = portable_install
     config_path.write_text(EDGE_YAML, encoding="utf-8")
@@ -229,28 +229,15 @@ def test_portable_defaults_keep_loaded_paths_and_leave_old_identity_untouched(
     identity.write_bytes(payload)
     mtime = identity.stat().st_mtime_ns
 
-    caplog.clear()
-    assert edge.apply_portable_defaults(config) is config
+    effective = edge.apply_portable_defaults(config)
+    assert effective.agent.state_dir == str(program / "state")
+    assert effective.logging.dir == str(program / "logs")
 
     assert old_state == program.parent / "appdata" / "CogLink" / "edge" / "state"
     assert identity.read_bytes() == payload
     assert identity.stat().st_mtime_ns == mtime
     assert not (program / "state").exists()
     assert not (program / "logs").exists()
-    assert len(caplog.records) == 1
-    assert caplog.records[0].levelname == "WARNING"
-    for path in (old_state, config.logging.dir, program / "state"):
-        assert str(path) in caplog.text
-    assert config.tokens is not None
-    for private_text in (
-        "token",
-        "device_secret",
-        "local_password",
-        "test-device-value",
-        "test-local-value",
-        config.tokens.edge_token.get_secret_value(),
-    ):
-        assert private_text not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -295,8 +282,9 @@ def test_edge_entry_points_share_portable_paths(
         received.append(config)
         return 0
 
-    async def run_forever(config: cfg.EdgeConfig) -> None:
+    async def run_forever(config: cfg.EdgeConfig) -> int:
         received.append(config)
+        return 0
 
     def configure_logging(*, log_dir: str, **kwargs: object) -> None:
         log_dirs.append(log_dir)
@@ -326,3 +314,32 @@ def test_edge_entry_points_share_portable_paths(
     assert effective.agent.state_dir == str(program / "state")
     assert effective.logging.dir == str(program / "logs")
     assert log_dirs == ([effective.logging.dir] if entry in {"cli", "gui"} else [])
+
+
+@pytest.mark.parametrize("before_command", [True, False])
+def test_explicit_state_dir_overrides_environment_in_status(
+    portable_install: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    before_command: bool,
+) -> None:
+    config, program = portable_install
+    override = program.parent / "old state"
+    override.mkdir()
+    monkeypatch.setenv("COGLINK__AGENT__STATE_DIR", str(program / "env-state"))
+    state_args = ["--state-dir", str(override)]
+    args = [*state_args, "status"] if before_command else ["status", *state_args]
+    assert edge.main([*args, "--config", str(config), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["state_dir"] == str(override)
+
+
+def test_nonexistent_explicit_state_dir_is_rejected(
+    portable_install: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, program = portable_install
+    missing = program / "missing"
+    with pytest.raises(SystemExit) as error:
+        edge.main(["enroll", "--config", str(config), "--state-dir", str(missing)])
+    assert error.value.code == 2
+    assert "--state-dir 必须指向已存在的目录" in capsys.readouterr().err
+    assert not missing.exists()

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import shutil
 import socket
 import sqlite3
 import threading
@@ -28,8 +29,10 @@ import yaml
 from coglink.center.__main__ import main as center_main
 from coglink.center.app import create_app
 from coglink.common.config import CenterConfig, EdgeConfig
+from coglink.edge import __main__ as edge_entry
 from coglink.edge.__main__ import main as edge_main
 from coglink.edge.__main__ import serve_once
+from coglink.edge.state import read_device
 
 CENTER_TIMEOUT_S = 15.0
 DISPLAY_NAME = "现场显示名-不是身份"
@@ -284,3 +287,94 @@ def test_enroll_then_run_registers_with_device_id(
     assert entity_id == device["device_id"], "entity_id 必须取 device.json 的 device_id"
     assert entity_id != DISPLAY_NAME, "显示名不得被当成身份"
     assert last_seen is not None
+
+
+def test_portable_identity_and_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    center_path, center_config = write_center_config(tmp_path)
+    tokens = []
+    for label in ("first", "replacement"):
+        assert (
+            center_main(
+                [
+                    "create-enroll-token",
+                    "--config",
+                    str(center_path),
+                    "--batch",
+                    label,
+                    "--max-uses",
+                    "5",
+                    "--expires-days",
+                    "1",
+                ]
+            )
+            == 0
+        )
+        tokens.append(parse_token(capsys.readouterr().out))
+
+    original = tmp_path / "original"
+    original.mkdir()
+    executable = original / "coglink-edge"
+    executable.touch()
+    monkeypatch.setattr(edge_entry.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(edge_entry, "program_dir", lambda: executable.parent)
+    monkeypatch.delenv("COGLINK__AGENT__STATE_DIR", raising=False)
+    db_path = Path(center_config.storage.forward_db)
+
+    def enrollment_counts() -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
+        return (
+            query(db_path, "SELECT count(*) FROM edge_enroll_event"),
+            query(db_path, "SELECT used_count FROM edge_enroll_token ORDER BY batch_label"),
+        )
+
+    with RunningCenter(center_config, free_port()) as base:
+        config_path, config = write_edge_config(tmp_path, base)
+        config_args = ["--config", str(config_path)]
+        assert edge_main(["enroll", *config_args, "--token", tokens[0]]) == 0
+        original_identity = read_device(original / "state")
+        counts = enrollment_counts()
+        assert counts == ([(1,)], [(1,), (0,)])
+
+        # Replace the executable in place, then copy it on its own and with the state directory.
+        executable.write_bytes(b"new release")
+        effective = edge_entry.apply_portable_defaults(config)
+        asyncio.run(serve_until_registered(effective, db_path, original_identity.device_id))
+        assert read_device(original / "state") == original_identity
+        assert enrollment_counts() == counts
+        relocated = tmp_path / "relocated"
+        relocated.mkdir()
+        executable = Path(shutil.copy2(executable, relocated))
+        assert edge_main(["run", *config_args, "--no-gui"]) == 3
+        error = capsys.readouterr().err
+        assert "一并拷贝 state/ 目录" in error and "enroll --token" in error
+        assert enrollment_counts() == counts
+
+        state_dir = relocated / "state"
+        shutil.copytree(original / "state", state_dir)
+        assert read_device(state_dir) == original_identity
+        query(
+            db_path,
+            "UPDATE principal SET last_seen_at=NULL WHERE entity_id=?",
+            (original_identity.device_id,),
+        )
+        effective = edge_entry.apply_portable_defaults(config)
+        asyncio.run(serve_until_registered(effective, db_path, original_identity.device_id))
+        assert enrollment_counts() == counts
+
+        # Exercise the real WS reset response from a principal in the admin reset state.
+        query(
+            db_path,
+            "UPDATE principal SET enabled=0, reenroll_required_at=? WHERE entity_id=?",
+            ("2026-12-11T00:00:00Z", original_identity.device_id),
+        )
+        assert asyncio.run(asyncio.wait_for(edge_entry.run_forever(effective), 3)) == 3
+        assert "本设备已被注销，请向管理员索取新令牌" in capsys.readouterr().err
+        assert edge_entry._gui_state(effective).stopped
+        assert enrollment_counts() == counts
+        assert edge_main(["enroll", *config_args, "--replace"]) == 1
+        assert read_device(state_dir) == original_identity
+        assert edge_main(["enroll", *config_args, "--replace", "--token", tokens[1]]) == 0
+        replacement = read_device(state_dir)
+        assert replacement.device_id != original_identity.device_id
+        asyncio.run(serve_until_registered(effective, db_path, replacement.device_id))

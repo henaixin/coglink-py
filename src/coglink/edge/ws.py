@@ -201,7 +201,8 @@ class EdgeWs:
             logger.info("收到控制帧", op=frame.get("op"), task_id=frame.get("task_id"))
             return
         if frame_type == WsMessageType.ERROR:
-            logger.warning("edge 收到错误帧", error=frame.get("error"))
+            error = _error_from_frame(frame, "运行期错误")
+            logger.warning("edge 收到错误帧", code=error.code.value)
 
     # ---------------------------------------------------------------- 应答
 

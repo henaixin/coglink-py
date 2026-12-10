@@ -272,6 +272,12 @@ def run_installer(
     )
 
 
+def edge_env(home: Path, *, resource_root: Path) -> dict[str, str]:
+    env = base_env(home, resource_root=resource_root)
+    env["COGLINK__AGENT__STATE_DIR"] = str(home / ".local" / "state" / "coglink-edge")
+    return env
+
+
 def run_edge(
     binary: Path,
     home: Path,
@@ -281,7 +287,7 @@ def run_edge(
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(binary), *args],
-        env=base_env(home, resource_root=resource_root),
+        env=edge_env(home, resource_root=resource_root),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -416,7 +422,7 @@ def test_agt_008(
         assert payload["error"]["code"] == "E_EDGE_TOKEN"
         assert payload["next_action"] == "abort_contact_vendor"
         assert_no_secret_value("吊销后的申领回执", enroll.stdout, enroll.stderr)
-        assert_does_not_ask_for_token("吊销后的申领回执", enroll.stdout, enroll.stderr)
+        assert "请向管理员索取新令牌" in payload["error"]["message"]
 
         status = run_edge(
             edge_binary,
@@ -470,6 +476,7 @@ def test_agt_009(
         device_before = device_file_of(config).read_bytes()
         events_after_first = count(forward_db, "SELECT COUNT(*) FROM edge_enroll_event")
         assert events_after_first == 1
+        used_after_first = query(forward_db, "SELECT used_count FROM edge_enroll_token")
 
         second_install = run_installer(package, home, prefix=prefix)
         assert second_install.returncode == 0, second_install.stderr
@@ -489,7 +496,7 @@ def test_agt_009(
         assert second["already_registered"] is True
         assert second["device_code"] == first["device_code"]
         assert device_file_of(config).read_bytes() == device_before
-        assert not (second_bundle / "edge_token.txt").exists(), "已有 device.json 时不应读取令牌"
+        assert query(forward_db, "SELECT used_count FROM edge_enroll_token") == used_after_first
         assert count(forward_db, "SELECT COUNT(*) FROM edge_enroll_event") == events_after_first
         assert count(forward_db, "SELECT COUNT(*) FROM principal WHERE role = 'edge'") == 1
 
@@ -569,7 +576,7 @@ def test_agt_010(
         for index in range(3):
             process = subprocess.Popen(
                 [str(edge_binary), "run", "--config", str(config_path)],
-                env=base_env(home, resource_root=write_bundle(tmp_path)),
+                env=edge_env(home, resource_root=write_bundle(tmp_path)),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

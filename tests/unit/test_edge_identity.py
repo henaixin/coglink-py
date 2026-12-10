@@ -1,6 +1,6 @@
 """R5-06：edge 身份只能来自 `<state_dir>/device.json`（`06` S19、`05` §3.2）。
 
-自动登记失败时不建立 WS 连接。环境变量不能提供身份，也不能绕开落盘。
+没有设备身份时不建立 WS 连接。环境变量不能提供身份，也不能绕开落盘。
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ def test_credentials_come_from_device_file(tmp_path: Path) -> None:
     assert edge_main.agent_credentials(config) == (DEVICE_ID, DEVICE_SECRET)
 
 
-def test_run_after_enroll_failure_does_not_connect(
+def test_run_without_identity_does_not_connect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config_path, _ = write_edge_config(tmp_path)
@@ -86,9 +86,7 @@ def test_run_after_enroll_failure_does_not_connect(
 
     monkeypatch.setattr(edge_main.websockets, "connect", forbidden_connect)
 
-    with pytest.raises(SystemExit) as excinfo:
-        edge_main.main(["run", "--no-gui", "--config", str(config_path)])
-    assert excinfo.value.code not in (0, None)
+    assert edge_main.main(["run", "--no-gui", "--config", str(config_path)]) == 3
     assert connects == []
 
 
@@ -104,9 +102,7 @@ def test_env_cannot_supply_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(edge_main.websockets, "connect", forbidden_connect)
 
-    with pytest.raises(SystemExit) as excinfo:
-        edge_main.main(["run", "--no-gui", "--config", str(config_path)])
-    assert excinfo.value.code not in (0, None)
+    assert edge_main.main(["run", "--no-gui", "--config", str(config_path)]) == 3
     assert connects == []
 
 
@@ -138,7 +134,7 @@ def test_run_reads_and_prints_startup_information_each_time(
         pytest.fail("已有身份时无需重新登记")
 
     monkeypatch.setattr(edge_main, "serve_once", stop_service)
-    monkeypatch.setattr(edge_main, "enroll_fn", unexpected_enroll)
+    monkeypatch.setattr(edge_main, "enroll_command", unexpected_enroll)
     monkeypatch.setattr(gui, "xcb_available", lambda: True)
     monkeypatch.setattr(gui, "run_gui", lambda state, *, provider: 0)
     monkeypatch.setattr(threading.Thread, "start", threading.Thread.run)
@@ -151,7 +147,7 @@ def test_run_reads_and_prints_startup_information_each_time(
 
     captured = capsys.readouterr()
     assert captured.err.splitlines() == [
-        f"[edge] 设备码：{code}  中心地址：http://127.0.0.1:1  日志目录：{config.logging.dir}"
+        f"[edge] 设备码：{code}  中心地址：http://127.***.***.1:1  日志目录：{config.logging.dir}"
         for code in codes
     ]
     assert captured.out == ""

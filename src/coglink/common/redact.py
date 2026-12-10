@@ -18,11 +18,22 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from ipaddress import IPv6Address
 from typing import Final
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr
 
-__all__ = ["MASK", "is_sensitive_key", "redact", "redact_text", "redact_values", "sanitize"]
+__all__ = [
+    "MASK",
+    "is_sensitive_key",
+    "mask_center_url",
+    "mask_center_urls_in_text",
+    "redact",
+    "redact_text",
+    "redact_values",
+    "sanitize",
+]
 
 #: 掩码形态。选固定串而不是「保留前 4 位」：前缀本身也可能是凭据的一部分。
 MASK: Final = "******"
@@ -87,6 +98,54 @@ _KEY_VALUE = re.compile(
 _URL_CREDENTIAL = re.compile(
     r"(?P<prefix>[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@]+:)(?P<password>[^@\s/]+)@"
 )
+
+
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"']+", re.IGNORECASE)
+_IP_MASK = re.compile(r"\d+\.\*\*\*\.\*\*\*\.\d+\Z")
+
+
+def mask_center_url(url: str) -> str:
+    """Mask the host, keep the path and port, and drop credentials, query and fragment."""
+    text = url.strip()
+    if not text:
+        return ""
+    scheme, sep, rest = text.partition("://")
+    address = rest if sep else text
+    if not sep and address.count(":") >= 2 and not address.startswith("["):
+        try:
+            IPv6Address(address)
+        except ValueError:
+            pass
+        else:
+            return "[***]"
+    try:
+        address = re.sub(r"\[\*\*\*\](?=[:/?#]|$)", "[::]", address, count=1)
+        parsed = urlsplit(f"//{address}")
+        host = parsed.hostname or ""
+        port = parsed.port
+    except ValueError:
+        return "***"
+    labels = host.split(".")
+    if ":" in host or parsed.netloc.rsplit("@", 1)[-1].startswith("["):
+        masked = "[***]"
+    elif _IP_MASK.fullmatch(host) or labels[0].endswith("***"):
+        masked = host
+    elif len(labels) == 4 and all(part.isdigit() for part in labels):
+        masked = f"{labels[0]}.***.***.{labels[3]}"
+    elif len(labels) >= 2:
+        head = labels[0]
+        keep = head[:2] if len(head) > 2 else head[:1]
+        masked = f"{keep}***." + ".".join(labels[1:])
+    else:
+        masked = f"{host[:2]}***"
+    prefix = f"{scheme}://" if sep else ""
+    port_text = f":{port}" if port is not None else ""
+    return f"{prefix}{masked}{port_text}{parsed.path}"
+
+
+def mask_center_urls_in_text(text: str) -> str:
+    """Mask URLs in errors displayed by edge, including saved runtime status text."""
+    return _URL_IN_TEXT.sub(lambda match: mask_center_url(match[0]), text)
 
 
 def is_sensitive_key(key: str) -> bool:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import uuid
 from pathlib import Path
 
@@ -121,7 +122,7 @@ def test_edge_only_writes_enroll_token_and_leaves_principal(tmp_path: Path) -> N
             assert row is not None
             assert row["batch_label"] == "config"
             assert row["enabled"] == 1
-            assert row["max_uses"] == 1000000
+            assert row["max_uses"] == 5000
             assert row["used_count"] == 0
             assert row["expires_at"] is None
             assert row["token_hash"] == fingerprint_secret(EDGE_TOKEN)
@@ -153,7 +154,16 @@ def test_config_edge_enroll_token_round_trip(
         encoding="utf-8",
     )
 
-    with TestClient(create_app(load_center_config(config_path))) as center:
+    config = load_center_config(config_path)
+    # Model an old deployment just before it reaches the new ceiling.
+    with TestClient(create_app(config)), sqlite3.connect(config.storage.forward_db) as conn:
+        conn.execute("UPDATE edge_enroll_token SET max_uses = 1000000, used_count = 4999")
+
+    with TestClient(create_app(config)) as center:
+        with sqlite3.connect(config.storage.forward_db) as conn:
+            assert conn.execute(
+                "SELECT max_uses, used_count FROM edge_enroll_token"
+            ).fetchone() == (5000, 4999)
         accepted = center.post(
             "/api/v1/edge/enroll",
             json={
@@ -165,16 +175,27 @@ def test_config_edge_enroll_token_round_trip(
         assert accepted.status_code == 201, accepted.text
         assert accepted.json()["status"] == "registered"
 
+    with TestClient(create_app(config)) as center:
         rejected = center.post(
             "/api/v1/edge/enroll",
             json={
-                "edge_token": "edge_enroll-" + "b" * 32,
+                "edge_token": EDGE_TOKEN,
                 "install_id": str(uuid.uuid4()),
                 "client_version": "1.0.0",
             },
         )
         assert rejected.status_code == 401, rejected.text
         assert rejected.json()["error"]["code"] == "E_EDGE_TOKEN"
+        with sqlite3.connect(config.storage.forward_db) as conn:
+            assert conn.execute(
+                "SELECT max_uses, used_count FROM edge_enroll_token"
+            ).fetchone() == (5000, 5000)
+            assert conn.execute(
+                "SELECT COUNT(*) FROM edge_enroll_event WHERE result = 'rejected'"
+            ).fetchone() == (1,)
+            assert conn.execute(
+                "SELECT COUNT(*) FROM principal WHERE role = 'edge'"
+            ).fetchone() == (1,)
 
 
 def test_unchanged_token_is_not_rewritten(tmp_path: Path) -> None:

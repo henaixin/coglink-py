@@ -18,7 +18,7 @@ import yaml
 
 from coglink.common.config import EdgeConfig
 from coglink.edge import __main__ as edge_entry
-from coglink.edge import commands, putty_resolve, ssh_resolve
+from coglink.edge import commands, gui, putty_resolve, ssh_resolve
 from coglink.edge.__main__ import build_registry, capabilities
 from coglink.edge.__main__ import main as edge_main
 from coglink.edge.state import write_runtime
@@ -322,3 +322,89 @@ def test_ssh_diag_reports_plink_on_windows(tmp_path, monkeypatch):
     assert plink_info["version"] == "Release 0.85"
     assert plink_info["non_ascii"] is False
     assert "askpass" not in check
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://172.19.11.152:8081/api", "http://172.***.***.152:8081/api"),
+        ("https://[2001:db8:5::8]:9443/api", "https://[***]:9443/api"),
+        ("coglink.example.com", "co***.example.com"),
+        ("172.19.11.152:8081", "172.***.***.152:8081"),
+        (
+            "https://user:pass@coglink.example.com/api?key=value#fragment",
+            "https://co***.example.com/api",
+        ),
+        ("", ""),
+    ],
+)
+def test_center_mask_is_shared_and_idempotent(url: str, expected: str) -> None:
+    assert commands.mask_center_url(url) == gui.mask_center_url(url) == expected
+    assert commands.mask_center_url(expected) == expected
+
+
+@pytest.mark.parametrize("command", ["status", "doctor", "enroll"])
+@pytest.mark.parametrize("registered", [False, True])
+def test_center_address_output(
+    command: str,
+    registered: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    url = "http://172.19.11.152:8081"
+    config_path, config = write_edge_config(
+        tmp_path,
+        ws_url="ws://172.19.11.152:8081/ws/v1/edge",
+        enroll_url=f"{url}/api/v1/edge/enroll",
+    )
+    state_dir = Path(config.agent.state_dir)
+    if registered:
+        device_file = write_device(state_dir)
+        identity = json.loads(device_file.read_text(encoding="utf-8"))
+        identity["center_url"] = url
+        device_file.write_text(json.dumps(identity), encoding="utf-8")
+
+    def check_outbound(base: str, _config: EdgeConfig) -> dict[str, object]:
+        assert base == url
+        return {"id": "outbound_center", "ok": False, "reason": "offline"}
+
+    class EnrollClient:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def __enter__(self) -> EnrollClient:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def post(self, enroll_url: str, **_: object) -> commands.httpx.Response:
+            assert enroll_url == f"{url}/api/v1/edge/enroll"
+            return commands.httpx.Response(
+                201,
+                json={
+                    "device_id": DEVICE_ID,
+                    "device_code": DEVICE_CODE,
+                    "device_secret": DEVICE_SECRET,
+                },
+            )
+
+    monkeypatch.setattr(commands, "_check_outbound", check_outbound)
+    monkeypatch.setattr(commands.httpx, "Client", EnrollClient)
+    args = [command, "--config", str(config_path), "--json"]
+    if command == "enroll":
+        args.extend(["--token", "test-token"])
+    assert edge_main(args) == 0
+    output = capsys.readouterr().out
+    masked = load_json(output)
+    assert masked["center_url"] == gui.mask_center_url(url) == "http://172.***.***.152:8081"
+    assert url not in output
+    if command == "enroll":
+        assert json.loads((state_dir / "device.json").read_text())["center_url"] == url
+    else:
+        assert masked["center_url_masked"] is True
+        assert edge_main([*args, "--show-center-url"]) == 0
+        shown = load_json(capsys.readouterr().out)
+        assert shown["center_url"] == url
+        assert shown.keys() == masked.keys() - {"center_url_masked"}

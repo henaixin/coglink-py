@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
+from coglink.common.redact import mask_center_url, mask_center_urls_in_text
+
 if TYPE_CHECKING:
     from PySide6.QtWidgets import (
         QApplication,
@@ -64,6 +66,7 @@ class GuiState:
     #: 最近一次连接/注册失败的原因（来自 `runtime.json`）。窗口直接显示，
     #: 否则用户只能看到“正在重连”，没有任何可排查的信息。
     last_error: str = ""
+    stopped: bool = False
 
 
 def gui_disabled_by_env() -> bool:
@@ -95,45 +98,6 @@ def xcb_available() -> bool:
     if extra := os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH"):
         folders.extend(Path(path) for path in extra.split(os.pathsep) if path)
     return any(QPluginLoader(str(folder / "libqxcb.so")).load() for folder in folders)
-
-
-def mask_center_url(url: str) -> str:
-    """中心地址只显示掩码：IP 中两段变 `***`，域名中间部分变 `***`，端口保留。"""
-    text = url.strip()
-    if not text:
-        return ""
-    prefix = ""
-    rest = text
-    if "://" in text:
-        scheme, _, remainder = text.partition("://")
-        prefix = f"{scheme}://"
-        rest = remainder
-    hostport, sep, tail = rest.partition("/")
-    suffix = f"/{tail}" if sep else ""
-    host, port = _split_port(hostport)
-    masked = _mask_host(host)
-    if port:
-        masked = f"{masked}:{port}"
-    return f"{prefix}{masked}{suffix}"
-
-
-def _split_port(hostport: str) -> tuple[str, str]:
-    if hostport.count(":") == 1:
-        host, port = hostport.rsplit(":", 1)
-        if port.isdigit():
-            return host, port
-    return hostport, ""
-
-
-def _mask_host(host: str) -> str:
-    labels = host.split(".")
-    if len(labels) == 4 and all(part.isdigit() for part in labels):
-        return f"{labels[0]}.***.***.{labels[3]}"
-    if len(labels) >= 2:
-        head = labels[0]
-        keep = head[:2] if len(head) > 2 else head[:1]
-        return f"{keep}***." + ".".join(labels[1:])
-    return f"{host[:2]}***" if host else "***"
 
 
 def _stylesheet(dark: bool) -> str:
@@ -300,36 +264,19 @@ def build_window(state: GuiState) -> QMainWindow:
         center.setObjectName("centerAddress")
         device_layout.addWidget(center)
     else:
-        progress = QProgressBar()
-        progress.setObjectName("enrollProgress")
-        progress.setRange(0, 0)
-        device_layout.addWidget(progress)
-        hint = QLabel(
-            "正在自动注册；完成后这里会显示设备码与连接密码。"
-            if not state.last_error
-            else f"注册未完成：{state.last_error}\n请检查控制中心地址与证书，日志见 edge.log。"
-        )
+        if not state.stopped:
+            progress = QProgressBar()
+            progress.setObjectName("enrollProgress")
+            progress.setRange(0, 0)
+            device_layout.addWidget(progress)
+        hint = QLabel(mask_center_urls_in_text(state.last_error) or "请先登记设备。")
         hint.setObjectName("hintText")
         hint.setWordWrap(True)
         device_layout.addWidget(hint)
     outer.addWidget(device_card)
 
     status_card, status_layout = _card("运行状态", "cardStatus")
-    if state.online:
-        status_text = "已连接，等待控制中心指令"
-        detail = "设备在线；关闭本窗口将断开连接。"
-    elif state.device_code:
-        status_text = "当前离线：正在自动重连"
-        if state.last_error:
-            detail = (
-                f"最近一次连接失败：{state.last_error}\n"
-                "请检查控制中心地址与证书；恢复后会自动回到在线。"
-            )
-        else:
-            detail = "请检查网络连接与控制中心地址；恢复后会自动回到在线。"
-    else:
-        status_text = "等待首次注册"
-        detail = "完成注册后，这里会显示在线状态与设备信息。"
+    status_text, detail = _status_text(state)
     # R15：状态必须是活的。此前窗口只在启动时拍一次快照，连上以后仍显示「当前离线」。
     # 注意只能建一次标签：早先这里还额外加过一对，导致界面上每个状态显示两遍。
     status_title = QLabel(status_text)
@@ -349,6 +296,28 @@ def build_window(state: GuiState) -> QMainWindow:
 
     window.setCentralWidget(root)
     return window
+
+
+def _status_text(state: GuiState) -> tuple[str, str]:
+    if state.online:
+        text = "已连接，等待控制中心指令"
+        detail = "设备在线；关闭本窗口将断开连接。"
+    elif state.stopped:
+        text = "设备连接已停止"
+        detail = mask_center_urls_in_text(state.last_error)
+    elif state.device_code:
+        text = "当前离线：正在自动重连"
+        if state.last_error:
+            detail = (
+                f"最近一次连接失败：{mask_center_urls_in_text(state.last_error)}\n"
+                "请检查控制中心地址与证书；恢复后会自动回到在线。"
+            )
+        else:
+            detail = "请检查网络连接与控制中心地址；恢复后会自动回到在线。"
+    else:
+        text = "等待首次注册"
+        detail = "完成注册后，这里会显示在线状态与设备信息。"
+    return text, detail
 
 
 def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> int:
@@ -381,16 +350,7 @@ def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> 
         detail = window.findChild(QLabel, "statusDetail")
 
         def _refresh() -> None:
-            latest = provider()
-            if latest.online:
-                text = "已连接，等待控制中心指令"
-                note = "设备在线；关闭本窗口将断开连接。"
-            elif latest.device_code:
-                text = "当前离线：正在自动重连"
-                note = "请检查网络连接与控制中心地址；恢复后会自动回到在线。"
-            else:
-                text = "尚未注册"
-                note = "正在尝试自动注册，请稍候。"
+            text, note = _status_text(provider())
             if title is not None:
                 title.setText(text)
             if detail is not None:

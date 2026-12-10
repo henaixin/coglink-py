@@ -34,6 +34,7 @@ from coglink.common.certs import https_verify_for, ssl_context_for
 from coglink.common.config import EdgeConfig
 from coglink.common.credentials import Secret
 from coglink.common.ids import new_request_id
+from coglink.common.redact import mask_center_url, mask_center_urls_in_text
 from coglink.common.time import utc_now_rfc3339
 from coglink.edge import putty_resolve, ssh_diag, ssh_resolve
 from coglink.edge.state import (
@@ -61,16 +62,27 @@ DEVICE_FILE_MODE = 0o600
 
 
 def enroll(
-    config: EdgeConfig, *, token: str | None, center: str | None, as_json: bool, quiet: bool = False
+    config: EdgeConfig,
+    *,
+    token: str | None,
+    center: str | None,
+    as_json: bool,
+    quiet: bool = False,
+    replace: bool = False,
 ) -> int:
     """申领身份并写 `device.json`。
 
-    已有 `device.json` 时不发请求（`12` §4.2「已有 device.json 时不发请求」）。
-    自动登记使用 `quiet`，由启动入口统一显示运行信息。
+    已有身份默认只回显。显式替换必须提供令牌，成功后原子写入新身份。
     """
     fail = partial(_fail, as_json, quiet=quiet)
     state_dir = Path(config.agent.state_dir)
-    if os.path.lexists(state_dir / DEVICE_FILENAME):
+    if replace and not (token and token.strip()):
+        return fail(
+            "--replace 需要显式 --token，请向管理员索取新令牌",
+            code="E_EDGE_TOKEN",
+            next_action="abort_contact_vendor",
+        )
+    if not replace and os.path.lexists(state_dir / DEVICE_FILENAME):
         try:
             existing = read_device(state_dir)
         except StateError:
@@ -81,6 +93,7 @@ def enroll(
             )
         if quiet:
             return 0
+        display_url = mask_center_url(existing.center_url or _center_base(config.center.enroll_url))
         _print(
             as_json,
             {
@@ -88,13 +101,14 @@ def enroll(
                 "registered": True,
                 "already_registered": True,
                 "device_code": existing.device_code,
-                "center_url": existing.center_url,
+                "center_url": display_url,
                 "device_file": str(state_dir / DEVICE_FILENAME),
                 "next_action": None,
             },
             lines=[
                 f"设备码：{existing.device_code}",
                 _existing_password_line(existing),
+                f"center: {display_url}",
                 f"device.json: {state_dir / DEVICE_FILENAME}（已存在，本次未发请求）",
             ],
         )
@@ -122,7 +136,7 @@ def enroll(
         "edge_token": raw_token,
         "install_id": install_id,
         "client_version": __version__,
-        "rotate_identity": False,
+        "rotate_identity": replace,
     }
     try:
         with httpx.Client(
@@ -130,9 +144,9 @@ def enroll(
             timeout=PROBE_TIMEOUT_S,
         ) as client:
             response = client.post(enroll_url, json=request)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
         return fail(
-            f"无法连接 center：{exc}",
+            f"无法连接 center：{mask_center_urls_in_text(str(exc))}",
             code="E_EDGE_NET",
             next_action="open_outbound",
         )
@@ -140,6 +154,8 @@ def enroll(
     body = _json_object_or_none(response.text)
     if response.status_code not in (200, 201) or body is None:
         code, message = _error_from_body(body, fallback="center 拒绝了登记请求")
+        if code == "E_EDGE_TOKEN":
+            message = f"{message}。请向管理员索取新令牌。"
         return fail(message, code=code, next_action=_next_action_for(code))
 
     try:
@@ -173,14 +189,14 @@ def enroll(
             "registered": True,
             "already_registered": False,
             "device_code": device_code,
-            "center_url": base,
+            "center_url": mask_center_url(base),
             "device_file": str(device_file),
             "next_action": None,
         },
         lines=[
             f"设备码：{device_code}",
             f"本地密码：{local_password.reveal()}",
-            f"center: {base}",
+            f"center: {mask_center_url(base)}",
             f"device.json: {device_file}（0600）",
         ],
     )
@@ -295,9 +311,7 @@ def _ssh_diag_check(cache_root: Path) -> dict[str, object]:
     if not ssh_resolve.IS_WINDOWS:
         # POSIX 侧只有一条口令通道：sshpass。
         result.update(ok=True, reason="not_applicable")
-        findings.append(
-            "密码通道诊断只针对 Windows：POSIX 侧通过 sshpass -e 提供口令。"
-        )
+        findings.append("密码通道诊断只针对 Windows：POSIX 侧通过 sshpass -e 提供口令。")
         return result
 
     tool, plink_failure = putty_resolve.plink_state()
@@ -344,7 +358,9 @@ def _ssh_diag_lines(check: dict[str, object]) -> list[str]:
     return lines
 
 
-def doctor(config: EdgeConfig, *, as_json: bool, diag: bool = False) -> int:
+def doctor(
+    config: EdgeConfig, *, as_json: bool, diag: bool = False, show_center_url: bool = False
+) -> int:
     """逐项自检：device.json、连通性、注册、SSH 通道（Windows 为 plink）。"""
     state_dir = Path(config.agent.state_dir)
     device, device_check = _device_check(state_dir)
@@ -375,6 +391,9 @@ def doctor(config: EdgeConfig, *, as_json: bool, diag: bool = False) -> int:
         "checks": checks,
         "next_action": next_action,
     }
+    payload["center_url"] = base if show_center_url else mask_center_url(base)
+    if not show_center_url:
+        payload["center_url_masked"] = True
     if diag_check is not None:
         payload["ssh_diag"] = diag_check
     _print(
@@ -382,6 +401,7 @@ def doctor(config: EdgeConfig, *, as_json: bool, diag: bool = False) -> int:
         payload,
         lines=[
             f"自检：{verdict}",
+            f"中心地址：{base if show_center_url else mask_center_url(base)}",
             *(
                 f"  {item['id']}: {'ok' if item['ok'] else 'FAIL'}"
                 + (f"（{item['reason']}）" if item.get("reason") else "")
@@ -401,14 +421,20 @@ def _config_sha256() -> str:
 
     try:
         return config_sha256()[:12]
-    except Exception:  # noqa: BLE001 - 指纹取不到不该让 status 失败
+    except SystemExit:  # 源码运行可使用外部配置，没有内嵌配置也能查状态
         return ""
 
 
-def status(config: EdgeConfig, *, as_json: bool) -> int:
+def status(config: EdgeConfig, *, as_json: bool, show_center_url: bool = False) -> int:
     """只读状态：掩码 `device_code`、连接状态、最近一次错误。不输出 `device_secret`。"""
     state_dir = Path(config.agent.state_dir)
     device, device_check = _device_check(state_dir)
+    base = (device.center_url if device else None) or _center_base(config.center.enroll_url)
+    display_url = base if show_center_url else mask_center_url(base)
+    center_fields: dict[str, object] = {"center_url": display_url, "state_dir": str(state_dir)}
+    if not show_center_url:
+        center_fields["center_url_masked"] = True
+    location_lines = [f"中心地址：{display_url}", f"状态目录：{state_dir}"]
     if device is None:
         reason = str(device_check.get("reason") or "device.json 不可用")
         payload: dict[str, object] = {
@@ -417,7 +443,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             "registered": False,
             "device_code": None,
             "config_sha256": _config_sha256(),
-            "center_url": _center_base(config.center.enroll_url),
+            **center_fields,
             "connection": "unregistered",
             "last_error": reason,
             "next_action": "run_enroll",
@@ -427,6 +453,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             payload,
             lines=[
                 f"状态：blocked（{reason}）",
+                *location_lines,
                 "next_action: run_enroll",
             ],
         )
@@ -441,18 +468,20 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
     else:
         if runtime is not None:
             connection = runtime.connection
-            last_error = runtime.last_error
+            last_error = (
+                mask_center_urls_in_text(runtime.last_error) if runtime.last_error else None
+            )
 
-    verdict = "ok" if connection == "connected" else "degraded"
+    verdict = {"connected": "ok", "blocked": "blocked"}.get(connection, "degraded")
     payload = {
         "status": verdict,
         "version": __version__,
         "registered": True,
         "device_code": mask_device_code(device.device_code),
-        "center_url": device.center_url or _center_base(config.center.enroll_url),
+        **center_fields,
         "connection": connection,
         "last_error": last_error,
-        "next_action": None,
+        "next_action": "contact_vendor" if connection == "blocked" else None,
     }
     _print(
         as_json,
@@ -460,6 +489,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
         lines=[
             f"状态：{verdict}",
             f"设备码：{payload['device_code']}",
+            *location_lines,
             f"连接：{connection}",
             f"最近错误：{last_error or '无'}",
         ],
@@ -511,8 +541,8 @@ def _check_outbound(base: str, config: EdgeConfig) -> dict[str, object]:
             timeout=PROBE_TIMEOUT_S,
         ) as client:
             client.get(base)
-    except httpx.HTTPError as exc:
-        return {"id": "outbound_center", "ok": False, "reason": str(exc)}
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        return {"id": "outbound_center", "ok": False, "reason": mask_center_urls_in_text(str(exc))}
     latency_ms = int((time.monotonic() - started) * 1000)
     return {"id": "outbound_center", "ok": True, "latency_ms": latency_ms}
 
@@ -602,8 +632,8 @@ async def _probe_register(
         async with websockets.connect(ws_url, **connect_kwargs) as socket:
             await socket.send(json.dumps(frame, ensure_ascii=False))
             raw = await asyncio.wait_for(socket.recv(), timeout=PROBE_TIMEOUT_S)
-    except (OSError, TimeoutError, WebSocketException) as exc:
-        return False, f"{type(exc).__name__}: {exc}"
+    except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
+        return False, f"{type(exc).__name__}: {mask_center_urls_in_text(str(exc))}"
     text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
     payload = _json_object_or_none(text)
     if payload is None:
@@ -630,6 +660,7 @@ def _fail(
 ) -> int:
     if quiet:
         return 1
+    message = mask_center_urls_in_text(message)
     if as_json:
         print(
             json.dumps(
