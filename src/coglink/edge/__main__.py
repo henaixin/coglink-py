@@ -55,6 +55,7 @@ from coglink.edge.runner import Runner as EdgeRunner
 from coglink.edge.ssh_exec import ssh_exec_action
 from coglink.edge.state import (
     DEVICE_FILENAME,
+    PENDING_DEVICE_FILENAME,
     DeviceIdentity,
     StateError,
     read_device,
@@ -81,10 +82,7 @@ CLIENT_VERSION: Final = __version__
 DEFAULT_REGISTER_TIMEOUT_S: Final = 60
 
 _DEVICE_STOP_REASONS: Final = {
-    ErrorCode.E_DEVICE_RESET: (
-        "本设备已被注销，请向管理员索取新令牌，"
-        "然后运行 coglink-edge enroll --token <code> --replace"
-    ),
+    ErrorCode.E_DEVICE_RESET: "本设备已被注销，请向管理员索取新令牌。",
     ErrorCode.E_DEVICE_EVICTED: "本设备已被禁用或清理，请联系管理员恢复设备。",
 }
 
@@ -517,6 +515,11 @@ async def run_forever(config: EdgeConfig) -> None:
                 else None
             )
             if stop_reason is not None:
+                if (
+                    isinstance(exc, EdgeConnectionError)
+                    and exc.error.code == ErrorCode.E_DEVICE_RESET
+                ):
+                    stop_reason += _enroll_guidance(config, replace=True)
                 _record_runtime(config, connection="stopped", last_error=stop_reason)
                 logger.warning(stop_reason)
                 _console_message(f"[edge] {stop_reason}")
@@ -586,16 +589,30 @@ def _console_message(message: str) -> None:
             print(" ".join(redact_text(message).splitlines()), file=stream, flush=True)
 
 
+def _enroll_guidance(config: EdgeConfig, *, replace: bool = False) -> str:
+    state_dir = Path(config.agent.state_dir)
+    command = "coglink-edge enroll --token <code>"
+    if replace:
+        command += " --replace"
+    return (
+        f'当前状态目录为 {state_dir}。请使用 {command} --state-dir "<当前状态目录>"，'
+        "并沿用启动时的外部 --config（如有）。"
+        "使用 systemd 时，登记成功后运行 sudo systemctl restart coglink-edge.service。"
+    )
+
+
 def _startup_device(config: EdgeConfig) -> DeviceIdentity:
     state_dir = Path(config.agent.state_dir)
+    if os.path.lexists(state_dir / PENDING_DEVICE_FILENAME):
+        raise StateError("存在待提交的设备身份。" + _enroll_guidance(config, replace=True))
     try:
         return read_device(state_dir)
     except StateError as exc:
         if _has_device(state_dir):
             raise StateError("无法读取现有 device.json，请先备份后重新登记") from exc
         raise StateError(
-            "未找到设备身份：缺少 device.json，请一并拷贝 state/ 目录，或使用新令牌运行 "
-            "coglink-edge enroll --token <code>"
+            "未找到设备身份：缺少 device.json，请一并拷贝 state/ 目录，或创建状态目录后使用新令牌。"
+            + _enroll_guidance(config)
         ) from exc
 
 

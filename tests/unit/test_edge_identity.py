@@ -326,7 +326,12 @@ def test_device_state_rejection_stops_after_one_ws_attempt(
     run = edge_main._run_gui if mode == "gui" else edge_main._run_headless
     assert run(config) == 0
     assert attempts == [config]
-    assert reason in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert reason in err
+    if code == ErrorCode.E_DEVICE_RESET:
+        assert f"当前状态目录为 {state_dir}" in err
+        assert '--state-dir "<当前状态目录>"' in err
+        assert "--config" in err and "systemctl restart coglink-edge.service" in err
     assert identity.read_bytes() == original
 
 
@@ -422,3 +427,104 @@ def test_replace_at_batch_limit_preserves_used_count(
             "SELECT result, COUNT(*) FROM edge_enroll_event WHERE enroll_id = ? GROUP BY result",
             (enroll_id,),
         ).fetchall() == [("registered", 2), ("rejected", 1)]
+
+
+@pytest.mark.parametrize("failure", ["invalid-runtime", "local-commit"])
+def test_replacement_can_recover_without_second_request(
+    failure: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path, config = write_edge_config(tmp_path)
+    state_dir = Path(config.agent.state_dir)
+    identity = write_device(state_dir)
+    original = identity.read_bytes()
+    install_id = load_or_create_install_id(state_dir)
+    runtime = state_dir / "runtime.json"
+    if failure == "invalid-runtime":
+        runtime.mkdir()
+    requests = []
+
+    def post(client: httpx.Client, url: str, *, json: dict[str, object]) -> httpx.Response:
+        requests.append(json)
+        assert json["install_id"] == install_id
+        if failure == "local-commit":
+            runtime.mkdir()
+        return httpx.Response(
+            201,
+            json={
+                "device_id": "new-id",
+                "device_code": "NEW1-2222-3333",
+                "device_secret": "new-secret",
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    args = [
+        "enroll",
+        "--config",
+        str(config_path),
+        "--state-dir",
+        str(state_dir),
+        "--token",
+        "test-token",
+        "--replace",
+    ]
+    assert edge_main.main(args) == 1
+    assert identity.read_bytes() == original
+    pending = state_dir / "device.json.pending"
+    if failure == "invalid-runtime":
+        assert not requests and not pending.exists()
+        assert "runtime.json 必须为普通文件" in capsys.readouterr().err
+        return
+
+    assert len(requests) == 1 and pending.is_file()
+    assert pending.stat().st_mode & 0o777 == 0o600
+    assert "中心已完成登记，但本地提交失败" in capsys.readouterr().err
+    with pytest.raises(edge_main.StateError, match="待提交"):
+        edge_main._startup_device(config)
+    runtime.rmdir()
+    assert edge_main.main(args) == 0
+    assert len(requests) == 1 and not pending.exists()
+    assert read_device(state_dir).device_id == "new-id"
+    assert (state_dir / "device.json.bak").read_bytes() == original
+
+
+def test_first_enroll_guidance_uses_effective_state_dir(tmp_path: Path) -> None:
+    _, config = write_edge_config(tmp_path)
+    with pytest.raises(edge_main.StateError) as error:
+        edge_main._startup_device(config)
+    assert f"当前状态目录为 {config.agent.state_dir}" in str(error.value)
+    assert 'enroll --token <code> --state-dir "<当前状态目录>"' in str(error.value)
+    assert "--config" in str(error.value) and "systemctl restart" in str(error.value)
+
+
+def test_replace_in_empty_state_directory_does_not_enroll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, config = write_edge_config(tmp_path)
+    state_dir = Path(config.agent.state_dir)
+    state_dir.mkdir()
+
+    def unexpected_post(*args: object, **kwargs: object) -> None:
+        pytest.fail("换码不能在错误目录发起新登记")
+
+    monkeypatch.setattr(httpx.Client, "post", unexpected_post)
+    assert (
+        edge_main.main(
+            [
+                "enroll",
+                "--config",
+                str(config_path),
+                "--state-dir",
+                str(state_dir),
+                "--token",
+                "test-token",
+                "--replace",
+            ]
+        )
+        == 1
+    )
+    assert "需要原设备的状态目录" in capsys.readouterr().err
+    assert list(state_dir.iterdir()) == []

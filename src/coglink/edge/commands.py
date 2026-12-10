@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import ssl
+import stat
 import sys
 import time
 from functools import partial
@@ -38,6 +39,8 @@ from coglink.common.time import utc_now_rfc3339
 from coglink.edge import putty_resolve, ssh_diag, ssh_resolve
 from coglink.edge.state import (
     DEVICE_FILENAME,
+    INSTALL_ID_FILENAME,
+    PENDING_DEVICE_FILENAME,
     RUNTIME_FILENAME,
     DeviceIdentity,
     StateError,
@@ -79,7 +82,20 @@ def enroll(
     state_dir = Path(config.agent.state_dir)
     if replace and not (token and token.strip()):
         return fail("--replace 需要显式指定 --token", code="E_EDGE_TOKEN", next_action=None)
+    pending = state_dir / PENDING_DEVICE_FILENAME
+    if os.path.lexists(pending):
+        if not replace:
+            return fail(
+                "存在待提交的设备身份，请使用原登记命令加 --replace 恢复",
+                code=None,
+                next_action=None,
+            )
+        return _commit_replacement(state_dir, as_json=as_json, quiet=quiet)
     replacing = replace and os.path.lexists(state_dir / DEVICE_FILENAME)
+    if replace and not replacing:
+        return fail(
+            "--replace 需要原设备的状态目录，请核对 --state-dir", code=None, next_action=None
+        )
     if not replace and os.path.lexists(state_dir / DEVICE_FILENAME):
         try:
             existing = read_device(state_dir)
@@ -123,9 +139,14 @@ def enroll(
         )
 
     try:
-        install_id = load_or_create_install_id(state_dir)
         if replacing:
+            if not (state_dir / INSTALL_ID_FILENAME).is_file():
+                raise StateError("缺少原设备的 install_id，请核对 --state-dir")
+            runtime = state_dir / RUNTIME_FILENAME
+            if os.path.lexists(runtime) and not stat.S_ISREG(runtime.lstat().st_mode):
+                raise StateError("runtime.json 必须为普通文件，请修正路径后重试")
             backup_device(state_dir)
+        install_id = load_or_create_install_id(state_dir)
     except (OSError, StateError) as exc:
         return fail(f"无法准备 state_dir：{exc}", code=None, next_action="rerun_as_root")
 
@@ -164,8 +185,6 @@ def enroll(
     enrolled_at = _optional_text(body, "center_time") or utc_now_rfc3339()
     local_password = generate_local_password()
     try:
-        if replacing:
-            (state_dir / RUNTIME_FILENAME).unlink(missing_ok=True)
         device_file = write_device(
             state_dir,
             device_id=device_id,
@@ -174,9 +193,50 @@ def enroll(
             local_password=local_password,
             center_url=base,
             enrolled_at=enrolled_at,
+            filename=PENDING_DEVICE_FILENAME if replacing else DEVICE_FILENAME,
         )
     except OSError as exc:
-        return fail(f"写入 device.json 失败：{exc}", code=None, next_action="rerun_as_root")
+        return fail(
+            f"中心已完成登记，但写入新身份失败：{exc}。修复状态目录后用同一命令重试",
+            code=None,
+            next_action="retry_later",
+        )
+
+    if replacing:
+        return _commit_replacement(state_dir, as_json=as_json, quiet=quiet)
+    return _print_enrolled(device_file, device_code, local_password, base, as_json, quiet)
+
+
+def _commit_replacement(state_dir: Path, *, as_json: bool, quiet: bool) -> int:
+    pending_file = state_dir / PENDING_DEVICE_FILENAME
+    device_file = state_dir / DEVICE_FILENAME
+    try:
+        if not stat.S_ISREG(pending_file.lstat().st_mode):
+            raise StateError("待提交身份必须为普通文件")
+        device = read_device(state_dir, filename=PENDING_DEVICE_FILENAME)
+        (state_dir / RUNTIME_FILENAME).unlink(missing_ok=True)
+        pending_file.replace(device_file)
+    except (OSError, StateError) as exc:
+        return _fail(
+            as_json,
+            f"中心已完成登记，但本地提交失败：{exc}。修复状态目录后用同一命令恢复",
+            code=None,
+            next_action="retry_later",
+            quiet=quiet,
+        )
+    return _print_enrolled(
+        device_file, device.device_code, device.local_password, device.center_url, as_json, quiet
+    )
+
+
+def _print_enrolled(
+    device_file: Path,
+    device_code: str,
+    local_password: Secret | None,
+    base: str | None,
+    as_json: bool,
+    quiet: bool,
+) -> int:
 
     if quiet:
         return 0
@@ -193,7 +253,7 @@ def enroll(
         },
         lines=[
             f"设备码：{device_code}",
-            f"本地密码：{local_password.reveal()}",
+            f"本地密码：{local_password.reveal() if local_password else '（未设置）'}",
             f"center: {base}",
             f"device.json: {device_file}（0600）",
         ],

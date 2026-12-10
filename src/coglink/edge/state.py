@@ -32,6 +32,7 @@ __all__ = [
     "DEVICE_FILENAME",
     "INSTALL_ID_FILENAME",
     "RUNTIME_FILENAME",
+    "PENDING_DEVICE_FILENAME",
     "STATE_FILE_MODE",
     "DeviceIdentity",
     "RuntimeState",
@@ -50,6 +51,7 @@ __all__ = [
 DEVICE_FILENAME = "device.json"
 INSTALL_ID_FILENAME = "install_id"
 RUNTIME_FILENAME = "runtime.json"
+PENDING_DEVICE_FILENAME = "device.json.pending"
 #: `12` §4.5.1：身份文件与 install_id 都必须是 0600。
 STATE_FILE_MODE = 0o600
 #: state_dir 本身收窄到 0700（新建时生效；既有目录不改权）。
@@ -107,9 +109,9 @@ def file_mode(path: Path) -> int | None:
         return None
 
 
-def read_device(state_dir: Path) -> DeviceIdentity:
+def read_device(state_dir: Path, *, filename: str = DEVICE_FILENAME) -> DeviceIdentity:
     """读并校验 `device.json`；任何结构问题都抛 `StateError`（带可读原因）。"""
-    payload = _read_object(state_dir / DEVICE_FILENAME, label=DEVICE_FILENAME)
+    payload = _read_object(state_dir / filename, label=filename)
     return DeviceIdentity(
         device_id=_required_text(payload, "device_id"),
         # `device_code` 只用于展示（掩码后进 status/回执），缺失不影响注册；
@@ -131,9 +133,10 @@ def write_device(
     local_password: Secret,
     center_url: str,
     enrolled_at: str,
+    filename: str = DEVICE_FILENAME,
 ) -> Path:
     """原子写 `device.json`（0600）。两个凭据都只在这里落盘一次。"""
-    path = state_dir / DEVICE_FILENAME
+    path = state_dir / filename
     _write_private(
         path,
         {
@@ -253,12 +256,12 @@ def _write_private(path: Path, payload: dict[str, object]) -> None:
             json.dump(payload, handle, ensure_ascii=False, sort_keys=True)
             handle.flush()
             os.fsync(handle.fileno())
+        # 在发布前完成权限设置；发布后一条可失败的写操作也没有。
+        tmp.chmod(STATE_FILE_MODE)
         os.replace(tmp, path)
     finally:
         with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
-    # umask 只削位不加位，这里显式确权一次，避免某些 umask 下落到 0600 以外。
-    path.chmod(STATE_FILE_MODE)
 
 
 def _write_text_private(path: Path, value: str) -> None:

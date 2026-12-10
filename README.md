@@ -97,6 +97,24 @@ python -m coglink.edge run --config ./edge.yaml
 `coglink-agent enroll --token <code> --replace` 显式替换身份。同一 `install_id` 换码不增加令牌用量。
 打包版用 `coglink-edge` 执行同样的子命令。
 
+#### systemd 首次登记与注销恢复
+
+先执行 `sudo systemctl cat coglink-edge.service`。使用单元 `ExecStart` 中的二进制和外部
+`--config` 参数（如果有），状态目录取单元的 `COGLINK__AGENT__STATE_DIR` 或启动日志所提示的
+实际目录。以下例子使用 `/var/lib/coglink-edge`，请替换为服务的实际路径。首次安装后先登记，
+再启动服务。将 `$EDGE_BINARY` 设为单元中二进制的绝对路径，`$ENROLL_TOKEN` 设为管理员发放的令牌。
+如果单元使用外部配置，在登记命令后加同一份 `--config`。
+
+```bash
+sudo "$EDGE_BINARY" enroll --token "$ENROLL_TOKEN" --state-dir /var/lib/coglink-edge
+sudo systemctl restart coglink-edge.service
+```
+
+后台注销后先停止服务，换用管理员发放的新令牌，在同一登记命令后加 `--replace`。保留原目录里的
+`install_id` 和 `device.json`，登记成功后再重启服务。如果中心签发成功但本地提交失败，先修复
+状态目录，再重跑原 `--replace` 命令。若 `device.json.pending` 已落盘，重试直接提交该文件。
+待提交文件尚未落盘时，重试仍使用原 `install_id` 向中心请求换码。
+
 `--config` 默认 `/etc/coglink-agent/config.yaml`。断线后按 `center.reconnect_min_ms` /
 `center.reconnect_max_ms` 做指数退避重连（`08` §六）。**不补传**：断线期间的任务不缓存（`outbox` 属 P5）。
 
