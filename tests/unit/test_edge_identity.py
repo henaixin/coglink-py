@@ -1,6 +1,6 @@
 """R5-06：edge 身份只能来自 `<state_dir>/device.json`（`06` S19、`05` §3.2）。
 
-自动登记失败时不建立 WS 连接。环境变量不能提供身份，也不能绕开落盘。
+没有身份时不建立 WS 连接。环境变量不能提供身份，也不能绕开落盘。
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import threading
 from contextlib import closing
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
 
@@ -20,6 +21,8 @@ from coglink.common.config import EdgeConfig
 from coglink.edge import __main__ as edge_main
 from coglink.edge import gui
 from coglink.edge.commands import enroll
+from coglink.edge.state import load_or_create_install_id, read_device, read_runtime, write_runtime
+from coglink.protocol.errors import ErrorCode, ErrorObject, ErrorSource
 
 DEVICE_ID = "dev-0123456789abcdef0123456789abcdef"
 DEVICE_SECRET = "device-secret-from-file"
@@ -134,11 +137,7 @@ def test_run_reads_and_prints_startup_information_each_time(
     async def stop_service(_config: EdgeConfig) -> None:
         raise KeyboardInterrupt
 
-    def unexpected_enroll(*args: object, **kwargs: object) -> int:
-        pytest.fail("已有身份时无需重新登记")
-
     monkeypatch.setattr(edge_main, "serve_once", stop_service)
-    monkeypatch.setattr(edge_main, "enroll_fn", unexpected_enroll)
     monkeypatch.setattr(gui, "xcb_available", lambda: True)
     monkeypatch.setattr(gui, "run_gui", lambda state, *, provider: 0)
     monkeypatch.setattr(threading.Thread, "start", threading.Thread.run)
@@ -269,3 +268,92 @@ async def test_connection_retries_and_recovery_are_printed(
         "[edge] 连接失败：连接超时",
         "[edge] 已连接",
     ]
+
+
+@pytest.mark.parametrize("mode", ["headless", "gui"])
+def test_reset_stops_after_one_ws_attempt(
+    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, config = write_edge_config(tmp_path)
+    state_dir = Path(config.agent.state_dir)
+    identity = write_device(state_dir)
+    original = identity.read_bytes()
+    attempts = []
+
+    async def reject(config: EdgeConfig) -> None:
+        attempts.append(config)
+        raise edge_main.EdgeConnectionError(
+            ErrorObject(
+                code=ErrorCode.E_DEVICE_RESET,
+                source=ErrorSource.CENTER,
+                message="reset",
+                retryable=False,
+                request_id="test-reset",
+            )
+        )
+
+    def unexpected_enroll(*args: object, **kwargs: object) -> None:
+        pytest.fail("reset must never enroll automatically")
+
+    def show_reset(state: gui.GuiState, *, provider: object) -> int:
+        assert "本设备已被注销" in edge_main._gui_state(config).last_error
+        return 0
+
+    monkeypatch.setattr(httpx.Client, "post", unexpected_enroll)
+    monkeypatch.setattr(edge_main, "serve_once", reject)
+    monkeypatch.setattr(gui, "xcb_available", lambda: True)
+    monkeypatch.setattr(gui, "run_gui", show_reset)
+    monkeypatch.setattr(threading.Thread, "start", threading.Thread.run)
+    run = edge_main._run_gui if mode == "gui" else edge_main._run_headless
+    assert run(config) == 0
+    assert attempts == [config]
+    assert "本设备已被注销，请向管理员索取新令牌" in capsys.readouterr().err
+    assert identity.read_bytes() == original
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_explicit_replace_backs_up_identity_and_sends_one_request(
+    allowed: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, config = write_edge_config(tmp_path)
+    state_dir = Path(config.agent.state_dir)
+    identity = write_device(state_dir)
+    original = identity.read_bytes()
+    install_id = load_or_create_install_id(state_dir)
+    write_runtime(state_dir, connection="connected", last_error=None)
+    requests = []
+
+    def post(client: httpx.Client, url: str, *, json: dict[str, object]) -> httpx.Response:
+        requests.append(json)
+        assert json["install_id"] == install_id
+        assert json["rotate_identity"] is True
+        assert identity.read_bytes() == original
+        if not allowed:
+            return httpx.Response(403, json={"error": {"code": "E_EDGE_TOKEN"}})
+        return httpx.Response(
+            201,
+            json={
+                "device_id": "new-id",
+                "device_code": "NEW1-2222-3333",
+                "device_secret": "new-secret",
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    assert enroll(config, token="new-token", center=None, as_json=False) == 0
+    assert enroll(config, token=None, center=None, as_json=False, replace=True) == 1
+    assert requests == []
+    assert enroll(config, token="new-token", center=None, as_json=False, replace=True) == (
+        0 if allowed else 1
+    )
+    assert len(requests) == 1
+    assert (state_dir / "device.json.bak").read_bytes() == original
+    assert load_or_create_install_id(state_dir) == install_id
+    if allowed:
+        assert read_device(state_dir).device_id == "new-id"
+        assert read_runtime(state_dir) is None
+    else:
+        assert identity.read_bytes() == original
+        assert read_runtime(state_dir) is not None

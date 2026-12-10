@@ -126,19 +126,9 @@ def test_run_falls_back_before_starting_worker(
         pytest.fail("无界面运行不应打开窗口或启动服务线程")
 
     steps: list[str] = []
-    identity_path = Path(config.agent.state_dir) / DEVICE_FILENAME
-
-    def enroll_for_startup(effective: EdgeConfig, **kwargs: object) -> int:
-        assert effective == config
-        assert kwargs == {"token": None, "center": None, "as_json": False, "quiet": True}
-        assert not identity_path.exists()
-        steps.append("enroll")
-        identity_path.touch()
-        return 0
 
     def read_device(state_dir: Path) -> SimpleNamespace:
-        if not (state_dir / DEVICE_FILENAME).exists():
-            raise edge.StateError("没有身份文件")
+        assert state_dir == Path(config.agent.state_dir)
         return SimpleNamespace(device_code="TEST-EDGE-CODE", center_url=None, local_password=None)
 
     async def serve_once(effective: EdgeConfig) -> None:
@@ -149,7 +139,6 @@ def test_run_falls_back_before_starting_worker(
     monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
     monkeypatch.setattr(edge, "load_edge_config", lambda path: config)
     monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
-    monkeypatch.setattr(edge, "enroll_fn", enroll_for_startup)
     monkeypatch.setattr(edge, "read_device", read_device)
     monkeypatch.setattr(edge, "serve_once", serve_once)
     monkeypatch.setattr(threading.Thread, "start", unexpected)
@@ -188,7 +177,7 @@ def test_run_falls_back_before_starting_worker(
             monkeypatch.setenv(gui.NO_GUI_ENV, " YES ")
 
     assert edge.main(args) == 0
-    assert steps == ["enroll", "serve"]
+    assert steps == ["serve"]
     lines = capsys.readouterr().err.splitlines()
     assert (
         f"[edge] 设备码：TEST-EDGE-CODE  中心地址：{config.center.enroll_url}  "

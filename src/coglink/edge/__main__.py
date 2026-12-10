@@ -47,7 +47,6 @@ from coglink.common.redact import redact_text
 from coglink.edge import ssh_resolve
 from coglink.edge.commands import doctor as doctor_command
 from coglink.edge.commands import enroll as enroll_command
-from coglink.edge.commands import enroll as enroll_fn
 from coglink.edge.commands import status as status_command
 from coglink.edge.exec import exec_action
 from coglink.edge.http_request import http_request_action
@@ -101,36 +100,19 @@ def _has_device(state_dir: Path) -> bool:
     return os.path.lexists(state_dir / DEVICE_FILENAME)
 
 
-def apply_portable_defaults(config: EdgeConfig) -> EdgeConfig:
-    """为冻结产物选择状态和日志目录，仅检查身份文件是否存在。"""
-    if not getattr(sys, "frozen", False):
-        return config
-    directory = program_dir()
-    if directory is None:
-        return config
-
-    state_overridden = "COGLINK__AGENT__STATE_DIR" in os.environ
-    logs_overridden = "COGLINK__LOGGING__DIR" in os.environ
-    portable_state = directory / "state"
-    loaded_state = Path(config.agent.state_dir)
-    if (
-        not state_overridden
-        and loaded_state != portable_state
-        and _has_device(loaded_state)
-        and not _has_device(portable_state)
-    ):
-        logger.warning(
-            f"沿用已有设备的状态目录 {loaded_state} 和日志目录 {config.logging.dir}"
-            f"（便携状态目录 {portable_state}）"
-        )
-        return config
-
-    # 配置文件里显式指定的非默认目录如果没有 device.json，也会采用便携目录。
-    # 回退到旧版本时，旧版读取原有配置路径，读不到新版写在 <exe>/state 的数据。
+def apply_portable_defaults(config: EdgeConfig, *, state_dir: Path | None = None) -> EdgeConfig:
+    """应用命令行覆盖和冻结产物的目录默认值。"""
+    directory = program_dir() if getattr(sys, "frozen", False) else None
     updates: dict[str, object] = {}
-    if not state_overridden:
-        updates["agent"] = config.agent.model_copy(update={"state_dir": str(portable_state)})
-    if not logs_overridden:
+    if (
+        state_dir is None
+        and directory is not None
+        and "COGLINK__AGENT__STATE_DIR" not in os.environ
+    ):
+        state_dir = directory / "state"
+    if state_dir is not None:
+        updates["agent"] = config.agent.model_copy(update={"state_dir": str(state_dir.absolute())})
+    if directory is not None and "COGLINK__LOGGING__DIR" not in os.environ:
         updates["logging"] = config.logging.model_copy(update={"dir": str(directory / "logs")})
     return config.model_copy(update=updates) if updates else config
 
@@ -490,9 +472,11 @@ def capabilities() -> list[str]:
 
 async def run_forever(config: EdgeConfig) -> None:
     """按 `08` §六 的指数退避重连，直到进程被终止。"""
-    device = _startup_device(config)
-    if device is None:
-        raise SystemExit(1)
+    try:
+        device = _startup_device(config)
+    except StateError as exc:
+        _console_message(f"[edge] {exc}")
+        raise SystemExit(3) from None
     _console_message(
         f"[edge] 设备码：{device.device_code}  "
         f"中心地址：{device.center_url or config.center.enroll_url}  "
@@ -510,6 +494,15 @@ async def run_forever(config: EdgeConfig) -> None:
         except asyncio.CancelledError:
             raise
         except (EdgeConnectionError, OSError, websockets.WebSocketException) as exc:
+            if isinstance(exc, EdgeConnectionError) and exc.error.code == ErrorCode.E_DEVICE_RESET:
+                reason = (
+                    "本设备已被注销，请向管理员索取新令牌，"
+                    "然后运行 coglink-edge enroll --token <code> --replace"
+                )
+                _record_runtime(config, connection="disconnected", last_error=reason)
+                logger.warning(reason)
+                _console_message(f"[edge] {reason}")
+                return
             reason = str(exc)
             _record_runtime(config, connection="disconnected", last_error=reason)
             logger.warning("edge 连接结束，准备重连", detail=reason)
@@ -532,15 +525,16 @@ def _serve_blocking(config: EdgeConfig) -> None:
         return
 
 
-def _gui_state(config: EdgeConfig) -> GuiState:
+def _gui_state(config: EdgeConfig, device: DeviceIdentity | None = None) -> GuiState:
     """供窗口定时刷新用：重新读一次设备与运行态。"""
     from coglink.edge.gui import GuiState
 
     state_dir = Path(config.agent.state_dir)
     try:
-        device = read_device(state_dir)
-    except StateError:
-        return GuiState("", "", config.center.enroll_url, False, "")
+        if device is None:
+            device = _startup_device(config)
+    except StateError as exc:
+        return GuiState("", "", config.center.enroll_url, False, "", str(exc))
     try:
         runtime = read_runtime(state_dir)
     except StateError:
@@ -573,28 +567,17 @@ def _console_message(message: str) -> None:
             print(" ".join(redact_text(message).splitlines()), file=stream, flush=True)
 
 
-def _startup_device(config: EdgeConfig) -> DeviceIdentity | None:
+def _startup_device(config: EdgeConfig) -> DeviceIdentity:
     state_dir = Path(config.agent.state_dir)
     try:
         return read_device(state_dir)
-    except StateError:
+    except StateError as exc:
         if _has_device(state_dir):
-            _console_message("[edge] 无法读取现有 device.json，请先备份后重新登记")
-            return None
-
-    _console_message("[edge] 尚未注册，正在自动注册…")
-    if enroll_fn(config, token=None, center=None, as_json=False, quiet=True) == 0:
-        try:
-            return read_device(state_dir)
-        except StateError:
-            _console_message("[edge] 自动注册后无法读取 device.json")
-            return None
-    # 没有 device.json 时不允许用其它来源的身份继续：注册失败就把原因说清楚，
-    # 否则现场只会看到一句"自动注册失败"，不知道缺的是设备身份文件。
-    _console_message(
-        "[edge] 自动注册失败：未找到 device.json，请检查中心地址/证书配置，或用登记令牌重新注册"
-    )
-    return None
+            raise StateError("无法读取现有 device.json，请先备份后重新登记") from exc
+        raise StateError(
+            "未找到设备身份：请一并拷贝 state/ 目录，或使用新令牌运行 "
+            "coglink-edge enroll --token <code>"
+        ) from exc
 
 
 def _run_headless(config: EdgeConfig, *, qt_unavailable: bool = False) -> int:
@@ -624,26 +607,16 @@ def _run_gui(config: EdgeConfig) -> int:
     if not platform_available:
         return _run_headless(config, qt_unavailable=True)
 
-    state_dir = Path(config.agent.state_dir)
-    device = _startup_device(config)
-    if device is None:
-        return run_gui(
-            GuiState("", "", config.center.enroll_url, False, "", "设备身份不可用，请检查登记配置"),
+    try:
+        device = _startup_device(config)
+    except StateError as exc:
+        _console_message(f"[edge] {exc}")
+        run_gui(
+            GuiState("", "", config.center.enroll_url, False, "", str(exc)),
             provider=lambda: _gui_state(config),
         )
-    try:
-        runtime = read_runtime(state_dir)
-    except StateError:
-        runtime = None
-    password = "" if device.local_password is None else device.local_password.reveal()
-    state = GuiState(
-        device_code=device.device_code,
-        device_secret=password,
-        center_url=device.center_url or config.center.enroll_url,
-        online=runtime is not None and runtime.connection == "connected",
-        enrolled_at=device.enrolled_at or "",
-        last_error="" if runtime is None else (runtime.last_error or ""),
-    )
+        return 3
+    state = _gui_state(config, device)
     worker = threading.Thread(
         target=_serve_blocking, args=(config,), daemon=True, name="edge-service"
     )
@@ -674,6 +647,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="注册令牌明文；不传则读构建期内置令牌",
     )
+    enroll.add_argument("--replace", action="store_true", help="使用显式令牌替换既有设备身份")
     enroll.add_argument("--center", default=None, help="center 基址（默认取 center.enroll_url）")
     enroll.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
@@ -692,13 +666,16 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     status.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
+    for command in (run, enroll, doctor, status):
+        command.add_argument("--state-dir", type=Path, help="使用指定的现有设备状态目录")
+
     licenses = sub.add_parser("licenses", help="列出内置第三方依赖及许可证（离线，读已安装元数据）")
     licenses.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Windows 窗口版没有命令行：双击 exe 时 argv 为空，默认按 run 启动（内部会先注册）。
+    # Windows 窗口版没有命令行：双击 exe 时 argv 为空，默认按 run 启动。
     if argv is None and len(sys.argv) == 1:
         argv = ["run"]
     # 注意：CA 安装**不能**放在最前面——`--version` 这类纯本地命令不该碰 SSL/
@@ -718,10 +695,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {field}: {reason}", file=sys.stderr)
         return 2
 
-    config = apply_portable_defaults(config)
+    state_dir = args.state_dir
+    if state_dir is not None and not (state_dir.is_dir() and os.access(state_dir, os.W_OK)):
+        print(f"状态目录不存在或不可写：{state_dir}", file=sys.stderr)
+        return 3
+    config = apply_portable_defaults(config, state_dir=state_dir)
 
     if args.command == "enroll":
-        return enroll_command(config, token=args.token, center=args.center, as_json=args.as_json)
+        return enroll_command(
+            config, token=args.token, center=args.center, as_json=args.as_json, replace=args.replace
+        )
     if args.command == "doctor":
         return doctor_command(config, as_json=args.as_json, diag=args.ssh_diag)
     if args.command == "status":

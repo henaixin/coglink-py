@@ -8,7 +8,7 @@
 | `device.json` | 身份与本地密码（`device_secret` / `local_password` 均 0600） | 0600 |
 | `runtime.json` | `{connection, last_error, updated_at}`，供 `status` 读 | 0600 |
 
-**`device_secret` 与 `local_password` 只允许存在于 `device.json` 的内存副本里**：
+**`device_secret` 与 `local_password` 仅写入身份文件及其显式替换时的私有备份**。
 本模块的 `DeviceIdentity` 把它们都包成 `Secret`（`repr` 打码），写文件走
 `tmp` → `rename`，不进日志、不进回执、不出现在 `status` / `doctor` 的任何字段里。
 """
@@ -20,6 +20,7 @@ import json
 import os
 import secrets
 import stat
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ __all__ = [
     "DeviceIdentity",
     "RuntimeState",
     "StateError",
+    "backup_device",
     "file_mode",
     "generate_local_password",
     "load_or_create_install_id",
@@ -144,6 +146,24 @@ def write_device(
         },
     )
     return path
+
+
+def backup_device(state_dir: Path) -> None:
+    """将旧身份以私有权限备份，完成后再替换已有备份。"""
+    path = state_dir / DEVICE_FILENAME
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise StateError("device.json 必须为普通文件才能替换")
+    contents = path.read_bytes()
+    descriptor, name = tempfile.mkstemp(prefix=".device.json.bak-", dir=state_dir)
+    backup = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(contents)
+            handle.flush()
+            os.fsync(handle.fileno())
+        backup.replace(path.with_suffix(".json.bak"))
+    finally:
+        backup.unlink(missing_ok=True)
 
 
 def load_or_create_install_id(state_dir: Path) -> str:

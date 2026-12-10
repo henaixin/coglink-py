@@ -38,8 +38,10 @@ from coglink.common.time import utc_now_rfc3339
 from coglink.edge import putty_resolve, ssh_diag, ssh_resolve
 from coglink.edge.state import (
     DEVICE_FILENAME,
+    RUNTIME_FILENAME,
     DeviceIdentity,
     StateError,
+    backup_device,
     file_mode,
     generate_local_password,
     load_or_create_install_id,
@@ -61,16 +63,24 @@ DEVICE_FILE_MODE = 0o600
 
 
 def enroll(
-    config: EdgeConfig, *, token: str | None, center: str | None, as_json: bool, quiet: bool = False
+    config: EdgeConfig,
+    *,
+    token: str | None,
+    center: str | None,
+    as_json: bool,
+    quiet: bool = False,
+    replace: bool = False,
 ) -> int:
     """申领身份并写 `device.json`。
 
-    已有 `device.json` 时不发请求（`12` §4.2「已有 device.json 时不发请求」）。
-    自动登记使用 `quiet`，由启动入口统一显示运行信息。
+    已有身份时，仅在显式指定替换和令牌后发登记请求。
     """
     fail = partial(_fail, as_json, quiet=quiet)
     state_dir = Path(config.agent.state_dir)
-    if os.path.lexists(state_dir / DEVICE_FILENAME):
+    if replace and not (token and token.strip()):
+        return fail("--replace 需要显式指定 --token", code="E_EDGE_TOKEN", next_action=None)
+    replacing = replace and os.path.lexists(state_dir / DEVICE_FILENAME)
+    if not replace and os.path.lexists(state_dir / DEVICE_FILENAME):
         try:
             existing = read_device(state_dir)
         except StateError:
@@ -114,6 +124,8 @@ def enroll(
 
     try:
         install_id = load_or_create_install_id(state_dir)
+        if replacing:
+            backup_device(state_dir)
     except (OSError, StateError) as exc:
         return fail(f"无法准备 state_dir：{exc}", code=None, next_action="rerun_as_root")
 
@@ -122,7 +134,7 @@ def enroll(
         "edge_token": raw_token,
         "install_id": install_id,
         "client_version": __version__,
-        "rotate_identity": False,
+        "rotate_identity": replace,
     }
     try:
         with httpx.Client(
@@ -152,6 +164,8 @@ def enroll(
     enrolled_at = _optional_text(body, "center_time") or utc_now_rfc3339()
     local_password = generate_local_password()
     try:
+        if replacing:
+            (state_dir / RUNTIME_FILENAME).unlink(missing_ok=True)
         device_file = write_device(
             state_dir,
             device_id=device_id,
@@ -295,9 +309,7 @@ def _ssh_diag_check(cache_root: Path) -> dict[str, object]:
     if not ssh_resolve.IS_WINDOWS:
         # POSIX 侧只有一条口令通道：sshpass。
         result.update(ok=True, reason="not_applicable")
-        findings.append(
-            "密码通道诊断只针对 Windows：POSIX 侧通过 sshpass -e 提供口令。"
-        )
+        findings.append("密码通道诊断只针对 Windows：POSIX 侧通过 sshpass -e 提供口令。")
         return result
 
     tool, plink_failure = putty_resolve.plink_state()
@@ -418,6 +430,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             "device_code": None,
             "config_sha256": _config_sha256(),
             "center_url": _center_base(config.center.enroll_url),
+            "state_dir": str(state_dir),
             "connection": "unregistered",
             "last_error": reason,
             "next_action": "run_enroll",
@@ -427,6 +440,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             payload,
             lines=[
                 f"状态：blocked（{reason}）",
+                f"状态目录：{state_dir}",
                 "next_action: run_enroll",
             ],
         )
@@ -450,6 +464,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
         "registered": True,
         "device_code": mask_device_code(device.device_code),
         "center_url": device.center_url or _center_base(config.center.enroll_url),
+        "state_dir": str(state_dir),
         "connection": connection,
         "last_error": last_error,
         "next_action": None,
@@ -461,6 +476,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             f"状态：{verdict}",
             f"设备码：{payload['device_code']}",
             f"连接：{connection}",
+            f"状态目录：{state_dir}",
             f"最近错误：{last_error or '无'}",
         ],
     )

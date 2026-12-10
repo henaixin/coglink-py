@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -212,45 +214,21 @@ def test_portable_defaults_handle_inaccessible_legacy_directory(
     assert effective.logging.dir == str(program / "logs")
 
 
-def test_portable_defaults_keep_loaded_paths_and_leave_old_identity_untouched(
+def test_portable_defaults_preserve_legacy_identity_for_explicit_selection(
     portable_install: tuple[Path, Path],
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     config_path, program = portable_install
-    config_path.write_text(EDGE_YAML, encoding="utf-8")
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setenv("LOCALAPPDATA", str(program.parent / "appdata"))
     config = cfg.load_edge_config(config_path)
     old_state = Path(config.agent.state_dir)
-    old_state.mkdir(parents=True)
+    old_state.mkdir()
     identity = old_state / "device.json"
-    payload = b'{"device_secret": "test-device-value", "local_password": "test-local-value"}'
-    identity.write_bytes(payload)
-    mtime = identity.stat().st_mtime_ns
+    identity.write_text("{}", encoding="utf-8")
 
-    caplog.clear()
-    assert edge.apply_portable_defaults(config) is config
-
-    assert old_state == program.parent / "appdata" / "CogLink" / "edge" / "state"
-    assert identity.read_bytes() == payload
-    assert identity.stat().st_mtime_ns == mtime
-    assert not (program / "state").exists()
-    assert not (program / "logs").exists()
-    assert len(caplog.records) == 1
-    assert caplog.records[0].levelname == "WARNING"
-    for path in (old_state, config.logging.dir, program / "state"):
-        assert str(path) in caplog.text
-    assert config.tokens is not None
-    for private_text in (
-        "token",
-        "device_secret",
-        "local_password",
-        "test-device-value",
-        "test-local-value",
-        config.tokens.edge_token.get_secret_value(),
-    ):
-        assert private_text not in caplog.text
+    assert edge.apply_portable_defaults(config).agent.state_dir == str(program / "state")
+    assert edge.apply_portable_defaults(config, state_dir=old_state).agent.state_dir == str(
+        old_state
+    )
+    assert identity.read_text(encoding="utf-8") == "{}"
 
 
 @pytest.mark.parametrize(
@@ -326,3 +304,76 @@ def test_edge_entry_points_share_portable_paths(
     assert effective.agent.state_dir == str(program / "state")
     assert effective.logging.dir == str(program / "logs")
     assert log_dirs == ([effective.logging.dir] if entry in {"cli", "gui"} else [])
+
+
+@pytest.mark.parametrize("mode", ["copy", "exe-only", "upgrade", "override"])
+def test_packaged_startup_uses_existing_identity(
+    mode: str,
+    portable_install: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path, program = portable_install
+    monkeypatch.setattr(sys, "_MEIPASS", str(config_path.parent), raising=False)
+    original = program / "state"
+    original.mkdir()
+    (original / "device.json").write_text(
+        json.dumps(
+            {
+                "device_id": "original-id",
+                "device_secret": "original-secret",
+                "device_code": "OLD1-2222-3333",
+                "local_password": "000013",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (original / "device.json").chmod(0o600)
+    new_program = program if mode == "upgrade" else program.parent / "new folder"
+    new_program.mkdir(exist_ok=True)
+    executable = new_program / "edge.exe"
+    executable.write_bytes(b"upgrade" if mode == "upgrade" else b"edge")
+    monkeypatch.setattr(sys, "executable", str(executable))
+    if mode == "copy":
+        shutil.copytree(original, new_program / "state")
+
+    async def serve_once(config: cfg.EdgeConfig) -> None:
+        assert edge.agent_credentials(config) == ("original-id", "original-secret")
+        device = edge.read_device(Path(config.agent.state_dir))
+        assert device.device_code == "OLD1-2222-3333"
+        assert device.local_password is not None and device.local_password.reveal() == "000013"
+        raise KeyboardInterrupt
+
+    def unexpected_enroll(*args: object, **kwargs: object) -> None:
+        pytest.fail("run must not send enroll requests")
+
+    monkeypatch.setattr("httpx.Client.post", unexpected_enroll)
+    monkeypatch.setattr(edge, "serve_once", serve_once)
+    monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
+    monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
+    args = ["--config", str(config_path)]
+    if mode == "override":
+        monkeypatch.setenv("COGLINK__AGENT__STATE_DIR", str(new_program / "unused"))
+        args.extend(["--state-dir", str(original)])
+    for _ in range(3):
+        if mode == "exe-only":
+            with pytest.raises(SystemExit, match="3"):
+                edge.main(["run", "--no-gui", *args])
+            output = capsys.readouterr().err
+            assert "一并拷贝 state/" in output and "使用新令牌" in output
+        else:
+            assert edge.main(["run", "--no-gui", *args]) == 0
+    assert edge.main(["status", "--json", *args]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["state_dir"] == str(original if mode == "override" else new_program / "state")
+    assert status["registered"] == (mode != "exe-only")
+
+
+def test_explicit_state_path_must_exist_before_enroll(
+    portable_install: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, program = portable_install
+    missing = program / "missing-state"
+    assert edge.main(["enroll", "--config", str(config_path), "--state-dir", str(missing)]) == 3
+    assert "状态目录不存在或不可写" in capsys.readouterr().err
+    assert not missing.exists()
