@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
 
@@ -322,3 +323,108 @@ def test_ssh_diag_reports_plink_on_windows(tmp_path, monkeypatch):
     assert plink_info["version"] == "Release 0.85"
     assert plink_info["non_ascii"] is False
     assert "askpass" not in check
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_status_center_url_cli_contract(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], registered: bool
+) -> None:
+    config_path, config = write_edge_config(
+        tmp_path,
+        ws_url="ws://127.0.0.1:1/ws/v1/edge",
+        enroll_url="http://127.0.0.1:1/api/v1/edge/enroll",
+    )
+    if registered:
+        state_dir = Path(config.agent.state_dir)
+        write_device(state_dir)
+        write_runtime(
+            state_dir, connection="disconnected", last_error="failed at http://127.0.0.1:1"
+        )
+    argv = ["status", "--config", str(config_path), "--json"]
+    assert edge_main(argv) == 0
+    output = capsys.readouterr()
+    default = load_json(output.out)
+    assert "127.0.0.1" not in output.out + output.err
+    assert default["center_url"] == "http://127.***.***.1:1"
+    assert default["center_url_masked"] is True
+    assert edge_main([*argv, "--show-center-url"]) == 0
+    explicit = load_json(capsys.readouterr().out)
+    keys = {
+        "status",
+        "version",
+        "registered",
+        "device_code",
+        "center_url",
+        "state_dir",
+        "connection",
+        "last_error",
+        "next_action",
+    }
+    if not registered:
+        keys.add("config_sha256")
+    assert set(explicit) == keys
+    assert set(default) == keys | {"center_url_masked"}
+    assert explicit["center_url"] == "http://127.0.0.1:1"
+    if registered:
+        assert explicit["last_error"] == "failed at http://127.***.***.1:1"
+
+
+def test_doctor_center_url_cli_contract(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, _ = write_edge_config(
+        tmp_path,
+        ws_url="ws://127.0.0.1:1/ws/v1/edge",
+        enroll_url="http://127.0.0.1:1/api/v1/edge/enroll",
+    )
+
+    def fail_get(self: httpx.Client, url: str) -> httpx.Response:
+        assert url == "http://127.0.0.1:1"
+        raise httpx.ConnectError(f"cannot reach {url}/?session=demo")
+
+    monkeypatch.setattr(httpx.Client, "get", fail_get)
+    argv = ["doctor", "--config", str(config_path), "--json"]
+    assert edge_main(argv) == 0
+    output = capsys.readouterr()
+    default = load_json(output.out)
+    assert "127.0.0.1" not in output.out + output.err
+    assert "session=demo" not in output.out + output.err
+    assert default["center_url"] == "http://127.***.***.1:1"
+    assert default["center_url_masked"] is True
+    assert edge_main([*argv, "--show-center-url"]) == 0
+    output = capsys.readouterr()
+    explicit = load_json(output.out)
+    assert set(explicit) == {"status", "version", "platform", "checks", "next_action"}
+    assert explicit["checks"] == default["checks"]
+    assert output.err.strip() == "中心地址：http://127.0.0.1:1"
+
+
+def test_enroll_existing_center_url_is_masked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, config = write_edge_config(
+        tmp_path, ws_url="ws://127.0.0.1:1/ws", enroll_url="http://127.0.0.1:1"
+    )
+    write_device(Path(config.agent.state_dir))
+    assert commands.enroll(config, token=None, center=None, as_json=True) == 0
+    output = capsys.readouterr()
+    assert load_json(output.out)["center_url"] == "http://127.***.***.1:1"
+    assert "127.0.0.1" not in output.out + output.err
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_enroll_success_center_url_is_masked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], as_json: bool
+) -> None:
+    assert (
+        commands._print_enrolled(
+            tmp_path / "device.json", DEVICE_CODE, None, "http://127.0.0.1:1", as_json, False
+        )
+        == 0
+    )
+    output = capsys.readouterr()
+    assert "127.0.0.1" not in output.out + output.err
+    if as_json:
+        assert load_json(output.out)["center_url"] == "http://127.***.***.1:1"
+    else:
+        assert "center: http://127.***.***.1:1" in output.out.splitlines()
