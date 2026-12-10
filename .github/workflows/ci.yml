@@ -139,13 +139,17 @@ jobs:
 
           uv run --frozen --all-extras python -c "import secrets; print(secrets.token_hex(32))" > "$tmp/admin.token"
           chmod 600 "$tmp/center.yaml" "$tmp/admin.token"
+          # 导出与校验都必须用 release.yaml 的版本，否则产物名与清单对不上。
+          version="$(uv run --frozen --all-extras python -c "import pathlib, yaml; print(yaml.safe_load(pathlib.Path('release.yaml').read_text(encoding='utf-8'))['version'])")"
+          # 让 verify_pack 能扫描 token 泄漏，而不是跳过整项检查。
+          export COGLINK_EDGE_TOKEN="$edge_enroll_token"
 
           uv run --frozen --all-extras python tools/build_center_info.py \
             --center-yaml "$tmp/center.yaml" \
             --public-url https://center.example.com \
             --ca-file ops/packaging/certs/coglink-center-ca.crt \
             --admin-token-file "$tmp/admin.token" \
-            --version 1.4.1 \
+            --version "$version" \
             --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
             --out "$tmp/center-info.yaml"
 
@@ -154,7 +158,7 @@ jobs:
           mkdir -p "$tmp/edge-config-only"
           uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.1 \
+            --version "$version" \
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
             --edge-config-out "$tmp/edge.yaml" \
@@ -165,18 +169,18 @@ jobs:
           mkdir -p "$tmp/packages"
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.1 \
+            --version "$version" \
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
             --out "$tmp/packages" \
             --client-name ci-windows-client
           uv run --frozen --all-extras python tools/export_skills_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.1 \
+            --version "$version" \
             --out "$tmp/packages"
           uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version 1.4.1 \
+            --version "$version" \
             --platform windows-x86_64 \
             --binary dist/coglink-edge.exe \
             --out "$tmp/packages" \
