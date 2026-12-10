@@ -77,15 +77,30 @@ putty\plink.exe -V
 
 ## 七、pscp 经 `exec` 传文件
 
-```powershell
-ljb_call(action="exec", args={"command": "C:\\Program Files\\CogLink\\edge\\putty\\pscp.exe -batch -pwfile \"%TEMP%\\coglink-pw.txt\" -hostkey SHA256:xxxx user@host:C:/data/a.log C:\\Temp\\a.log"})
-```
+逐项记录 OK 或失败。以下调用沿用默认 `shell=true`，由 Windows 被控端的 `cmd.exe /c` 启动 PowerShell。按现场环境替换 PuTTY 安装目录、账号、主机和文件路径。
 
-- [ ] `pscp` 下载成功（远端 → 本地），文件大小与哈希一致
-- [ ] `pscp` 上传成功（本地 → 远端）
-- [ ] `-hostkey` 钉住的指纹与目标机一致；错误指纹被拒绝
-- [ ] 口令只出现在临时文件，命令结束后临时文件已删除
-- [ ] 失败时 `exec` 的 `exit_code`/`stderr` 能看出是哪一类错误（见 errors.md）
+- [ ] 首连探测选用 PuTTY 尚未缓存主机密钥的验收目标。执行下方探测命令，仅用 `-batch`，省略 `-hostkey` 和 `-pwfile`。预期 `exit_code` 非零，从 `stderr` 记录待核对的 `SHA256:` 指纹。若未出现主机密钥拒连和指纹，本项记失败。
+
+  ```python
+  ljb_call(action="exec", args={"command": r"powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'; Set-Location -LiteralPath 'C:\Program Files\CogLink\edge\putty'; .\pscp.exe -batch 'user@host:C:/data/a.log' 'C:\Temp\a.log'; exit $LASTEXITCODE"})
+  ```
+
+- [ ] 通过目标机管理员等可信渠道核对探测指纹，记录核对结果。仅在指纹一致后，将下方命令中的 `SHA256:xxxx` 替换成核验值，然后发起独立的 `exec` 重跑。禁止使用 `-hostkey *` 或跳过主机密钥校验。
+- [ ] 每次带 `-pwfile` 调用前，由验收人带外预置一次性口令文件，ACL 仅允许当前执行 `exec` 的 Windows 用户读取。将命令中 `$pw` 的值替换为该文件的绝对路径，每次调用都使用唯一文件名。口令正文只写入该文件。命令在同一次 `exec` 中使用文件并由 `finally` 删除，`pscp` 返回失败时也执行删除。
+- [ ] 下载成功（SSH 目标机 → 被控端）。记录 `exit_code=0`，核对并记录文件大小与哈希，确认本次 `$pw` 对应的文件已删除。
+
+  ```python
+  ljb_call(action="exec", args={"command": r"powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'; $pw='C:\Temp\coglink-pw-6f9e5843b78a4ae1a4db262598316233.txt'; try { Set-Location -LiteralPath 'C:\Program Files\CogLink\edge\putty'; .\pscp.exe -batch -pwfile $pw -hostkey 'SHA256:xxxx' 'user@host:C:/data/a.log' 'C:\Temp\a.log'; $code=$LASTEXITCODE } finally { Remove-Item -LiteralPath $pw -Force }; exit $code"})
+  ```
+
+- [ ] 上传成功（被控端 → SSH 目标机）。记录 `exit_code=0`，核对并记录文件大小与哈希，确认本次 `$pw` 对应的文件已删除。
+
+  ```python
+  ljb_call(action="exec", args={"command": r"powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'; $pw='C:\Temp\coglink-pw-1db3b2ba5f44459ba8df4e3674a53abd.txt'; try { Set-Location -LiteralPath 'C:\Program Files\CogLink\edge\putty'; .\pscp.exe -batch -pwfile $pw -hostkey 'SHA256:xxxx' 'C:\Temp\a.log' 'user@host:C:/data/a.log'; $code=$LASTEXITCODE } finally { Remove-Item -LiteralPath $pw -Force }; exit $code"})
+  ```
+
+- [ ] 在验收目标上另用新的 `$pw` 文件与格式有效的错误指纹重跑。确认主机密钥校验拒绝传输、`exit_code` 非零、`stderr` 有拒绝原因，且口令文件已删除。
+- [ ] 失败项留存脱敏后的 `exit_code`、`stderr` 和口令文件清理结果，按错误文档判断原因。若 `exec` 超时或进程被强制终止，检查口令文件是否残留，有残留立即清理并记录。
 
 ## 八、回退与故障注入
 
