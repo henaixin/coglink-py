@@ -86,17 +86,17 @@ v1 开发包的可执行文件位于 `<解压目录>\bin\`。先看 `ssh_client`
 `COGLINK_PLINK_BIN` / `COGLINK_PSCP_BIN` / `COGLINK_PUTTYGEN_BIN`。
 
 ### 用 pscp 传文件（没有专用 scp 工具）
-
-CogLink 没有 scp 工具，也没有对应 action。传文件是让 Agent 用 `ljb_call` 的 `action="exec"`
-在 Windows 被控端执行包内 `pscp.exe`（`pscp` 与被传主机之间建立 SSH）：
-
-```powershell
-& 'C:\Program Files\CogLink\edge\putty\pscp.exe' -batch -pwfile "$env:TEMP\coglink-pw.txt" -hostkey SHA256:xxxx user@host:"C:/data/a.log" "C:\Temp\a.log"
+将对应整行作为 `ljb_call(action="exec", args={"command": ...})` 的 `command`，在 Windows 被控端执行。
+每次调用前带外准备仅 edge 运行账号可读的一次性临时口令文件，替换示例路径、目标和已核验的 `SHA256:xxxx`。口令正文只能放在文件里。
+上传（被控端 → SSH 目标机）
+```cmd
+powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'; $pw='C:\Temp\coglink-pw.txt'; try { Set-Location -LiteralPath 'C:\Program Files\CogLink\edge\putty'; .\pscp.exe -batch -pwfile $pw -hostkey 'SHA256:xxxx' 'C:\Temp\a.log' 'user@host:C:/data/a.log'; $code=$LASTEXITCODE } finally { Remove-Item -LiteralPath $pw -Force }; exit $code
 ```
-
-- `-batch` 禁止一切交互；`-pwfile` 从文件读口令，**不要把口令写进命令行**；临时口令文件只允许当前用户读取，并在同一条 `exec` 末尾删除（`del` / `Remove-Item`）。
-- `-hostkey SHA256:...` 钉主机指纹；`-r` 递归，`-sftp` / `-scp` 选协议。
-- plink/pscp 读 PuTTY 自己的主机密钥存储（注册表 `HKCU\Software\SimonTatham\PuTTY\SshHostKeys`），**不读** `~/.ssh/known_hosts`；要钉指纹就用 `-hostkey`。
+下载（SSH 目标机 → 被控端）
+```cmd
+powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'; $pw='C:\Temp\coglink-pw.txt'; try { Set-Location -LiteralPath 'C:\Program Files\CogLink\edge\putty'; .\pscp.exe -batch -pwfile $pw -hostkey 'SHA256:xxxx' 'user@host:C:/data/a.log' 'C:\Temp\a.log'; $code=$LASTEXITCODE } finally { Remove-Item -LiteralPath $pw -Force }; exit $code
+```
+传输成功或失败都必须在同一次 `exec` 内删除口令文件。指纹核验及异常终止见 [`references/actions.md`](references/actions.md)。
 
 ## 详细参考
 
