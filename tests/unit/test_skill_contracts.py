@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 from pathlib import Path
 
@@ -51,6 +52,33 @@ def _scenario_rows(text: str) -> list[list[str]]:
 
 def test_current_tree_passes() -> None:
     assert lint_skills.lint() == []
+
+
+def _assert_pscp_transfer_examples(text: str) -> None:
+    examples = re.findall(r"^```cmd\n[^\n]*\.\\pscp\.exe ([^;\n]+);[^\n]*\n```$", text, re.M)
+    assert len(examples) == 2, "expected one pscp upload and one download"
+
+    directions = []
+    for invocation in examples:
+        args = shlex.split(invocation)
+        for flag in ("-batch", "-pwfile", "-hostkey"):
+            assert flag in args, f"pscp example is missing {flag}"
+        directions.append(tuple("@" in operand for operand in args[-2:]))
+    assert sorted(directions) == [(False, True), (True, False)]
+
+
+@pytest.mark.parametrize("document", ["SKILL.md", "references/actions.md"])
+def test_remote_skill_documents_pscp_transfer(document: str) -> None:
+    text = (SKILLS / "remote" / document).read_text(encoding="utf-8")
+    _assert_pscp_transfer_examples(text)
+
+
+def test_pscp_transfer_example_requires_batch() -> None:
+    text = (SKILLS / "remote" / "SKILL.md").read_text(encoding="utf-8")
+    without_batch = text.replace(" -batch ", " ", 1)
+
+    with pytest.raises(AssertionError, match="pscp example is missing -batch"):
+        _assert_pscp_transfer_examples(without_batch)
 
 
 def test_coglink_crip_handoff_is_required(tmp_path: Path) -> None:

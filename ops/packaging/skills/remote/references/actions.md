@@ -207,20 +207,31 @@ ljb_call(action="ssh_exec", args={
 
 **`pscp`：没有专用工具，走 `exec`**
 
-CogLink 没有 scp 工具，也没有对应 action。传文件由 Agent 用 `ljb_call(action="exec", ...)`
-在 Windows 被控端执行包内 `pscp.exe`：
+把对应整行作为 `ljb_call(action="exec", args={"command": ...})` 的 `command`（默认 `shell=true`）。
+Windows 被控端用 `cmd.exe /c` 启动 PowerShell，再由 PowerShell 执行包内 `pscp.exe`。
+把示例中的 PuTTY 安装目录、口令文件绝对路径、账号、主机、文件路径和主机指纹换成实际值。
+每次调用前由用户或前置的安全步骤在带外创建一次性临时口令文件，权限仅允许 edge 运行账号访问。模板只使用和删除文件，口令正文只放在文件里。
 
-```powershell
-& 'C:\Program Files\CogLink\edge\putty\pscp.exe' -batch -pwfile "$env:TEMP\coglink-pw.txt" `
-  -hostkey SHA256:xxxx user@host:"C:/data/a.log" "C:\Temp\a.log"
+上传（被控端 → SSH 目标机）
+
+```cmd
+powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'; $pw='C:\Temp\coglink-pw.txt'; try { Set-Location -LiteralPath 'C:\Program Files\CogLink\edge\putty'; .\pscp.exe -batch -pwfile $pw -hostkey 'SHA256:xxxx' 'C:\Temp\a.log' 'user@host:C:/data/a.log'; $code=$LASTEXITCODE } finally { Remove-Item -LiteralPath $pw -Force }; exit $code
 ```
 
-- `-batch` 禁止交互；`-pwfile` 从文件读口令（**不要把口令写进命令行**），临时文件只允许当前用户
-  读取，并在同一条 `exec` 末尾删除（`del` / `Remove-Item`）。
-- `-hostkey SHA256:...` 钉主机指纹；`-r` 递归、`-sftp` / `-scp` 选协议。
-- plink/pscp 都读 PuTTY 自己的主机密钥存储（注册表 `HKCU\Software\SimonTatham\PuTTY\SshHostKeys`），
-  **不读** `~/.ssh/known_hosts`；要钉指纹就用 `-hostkey`，不要期待文件已存在就自动生效。
-- 失败看 `exec` 的 `exit_code` 与 `stderr`：plink/pscp 的本地错误通常也返回 1，只能靠文本区分。
+下载（SSH 目标机 → 被控端）
+
+```cmd
+powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'; $pw='C:\Temp\coglink-pw.txt'; try { Set-Location -LiteralPath 'C:\Program Files\CogLink\edge\putty'; .\pscp.exe -batch -pwfile $pw -hostkey 'SHA256:xxxx' 'user@host:C:/data/a.log' 'C:\Temp\a.log'; $code=$LASTEXITCODE } finally { Remove-Item -LiteralPath $pw -Force }; exit $code
+```
+
+- `-batch` 禁止交互，`-pwfile` 从临时文件读取口令。传输成功或失败都必须在同一次 `exec` 内删除口令文件。
+  模板由 `finally` 执行删除。若 `exec` 超时或进程被强制终止，应检查残留并立即清理。
+- `-hostkey` 使用从可信渠道核验过的主机 `SHA256:` 指纹。首次连接可先用不含 `-hostkey` 和 `-pwfile` 的
+  `-batch` 调用，从未缓存主机的拒连 `stderr` 取得待核验指纹。核验一致后再用模板传输。
+  `pscp` 调用没有 `ssh_exec` 的自动主机指纹重试，取指纹和重新执行模板是两次独立调用。
+  plink/pscp 的主机密钥缓存位于 `HKCU\Software\SimonTatham\PuTTY\SshHostKeys`，不读取 `~/.ssh/known_hosts`。
+- `-r` 用于递归，`-sftp` / `-scp` 用于选择协议。检查 `exec` 的 `exit_code` 与 `stderr`。
+  清理成功时模板返回 `pscp` 的退出码。清理失败时 PowerShell 报错并返回非零退出码。
 
 **`http_request`**
 
