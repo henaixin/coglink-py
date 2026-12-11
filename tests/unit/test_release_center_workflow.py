@@ -68,25 +68,15 @@ def test_release_center_workflow_inputs_and_job() -> None:
     assert inputs["release_tag"]["required"] is False
 
     assert workflow["permissions"] == {"contents": "write"}
-    assert set(workflow["jobs"]) == {"release-center", "build-skills"}
+    assert set(workflow["jobs"]) == {"release-center"}
     job = _job(workflow)
     assert job["runs-on"] == "ubuntu-latest"
 
     text = WORKFLOW.read_text(encoding="utf-8").lower()
     assert "tools/build_center_package.py" in text
     assert "softprops/action-gh-release" in text
-    admin = workflow["jobs"]["build-skills"]
-    assert admin["if"] == "inputs.arch == 'amd64'"
-    assert admin["name"].endswith("(amd64)")
-    assert admin["environment"] == "center-delivery"
-    assert job["needs"] == "build-skills"
-    assert "needs.build-skills.result == 'success'" in job["if"]
-    assert "inputs.arch == 'arm64' && needs.build-skills.result == 'skipped'" in job["if"]
-    assert _step_named(admin, "Export and verify admin skill")["env"]["CENTER_INFO_B64"] == (
-        "${{ secrets.CENTER_INFO_B64 }}"
-    )
-    assert "--only admin" in _step_named(admin, "Export and verify admin skill")["run"]
-    assert _step_named(job, "Download admin skill")["if"] == "inputs.arch == 'amd64'"
+    for forbidden in ("client", "admin", "edge"):
+        assert forbidden not in text
 
 
 def test_release_action_uploads_only_the_new_zip() -> None:
@@ -111,17 +101,19 @@ def test_release_action_uploads_only_the_new_zip() -> None:
 
 def test_aggregation_downloads_and_combines_all_center_zips() -> None:
     run = str(
-        _step_named(_job(_load_workflow()), "Aggregate release checksums and build report")["run"]
+        _step_named(_job(_load_workflow()), "Aggregate release checksums and build report")[
+            "run"
+        ]
     )
 
     assert 'gh release download "$RELEASE_TAG_VALUE"' in run
     assert "--pattern 'CogLink-Center-*.zip'" in run
-    assert "--pattern 'CogLink-Admin-*.zip'" in run
+    assert "find \"$release_dir\" -maxdepth 1 -type f -name 'CogLink-Center-*.zip'" in run
     assert "mapfile -d '' -t zips" in run
     assert 'current_zip="CogLink-Center-${VERSION}-linux-${ARCH}.zip"' in run
     assert 'sha256sum "$release_dir/$name"' in run
     assert 'sha256sum "${zips[@]}" BUILD-REPORT.md | LC_ALL=C sort -k2,2 > SHA256SUMS' in run
-    assert "sha256sum -c SHA256SUMS" in run
+    assert 'sha256sum -c SHA256SUMS' in run
 
     for field in ("version:", "release_tag:", "public_url:", "commit:", "platforms:", "SHA-256"):
         assert field in run
@@ -138,34 +130,23 @@ def test_aggregation_downloads_and_combines_all_center_zips() -> None:
     not sys.platform.startswith("linux"),
     reason="aggregation shell uses Linux sha256sum/find behavior",
 )
-@pytest.mark.parametrize(
-    ("arch", "has_admin"), [("arm64", False), ("arm64", True), ("amd64", True)]
-)
-def test_aggregation_shell_builds_combined_manifests(
-    tmp_path: Path, arch: str, has_admin: bool
-) -> None:
+def test_aggregation_shell_builds_combined_manifests(tmp_path: Path) -> None:
     run = str(
-        _step_named(_job(_load_workflow()), "Aggregate release checksums and build report")["run"]
+        _step_named(_job(_load_workflow()), "Aggregate release checksums and build report")[
+            "run"
+        ]
     )
 
     assets = tmp_path / "assets"
     assets.mkdir()
     amd64_name = "CogLink-Center-1.4.0-linux-amd64.zip"
     arm64_name = "CogLink-Center-1.4.0-linux-arm64.zip"
-    admin_name = "CogLink-Admin-1.4.0.zip"
     payloads = {
         amd64_name: b"amd64 package payload\n",
         arm64_name: b"arm64 package payload\n",
     }
-    if has_admin:
-        payloads[admin_name] = b"admin package payload\n"
     for name, payload in payloads.items():
-        if arch == "amd64" and name == admin_name:
-            admin_delivery = tmp_path / "admin-delivery"
-            admin_delivery.mkdir()
-            (admin_delivery / name).write_bytes(payload)
-        else:
-            (assets / name).write_bytes(payload)
+        (assets / name).write_bytes(payload)
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -216,11 +197,7 @@ case "$action" in
           shift
           ;;
         *)
-          if [[ "$1" == *.zip ]]; then
-            cp "$1" "$FAKE_RELEASE_ASSETS"/
-          else
-            cp "$1" "$FAKE_UPLOAD_DIR"/
-          fi
+          cp "$1" "$FAKE_UPLOAD_DIR"/
           files+=("$(basename "$1")")
           shift
           ;;
@@ -250,7 +227,7 @@ esac
             "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
             "RUNNER_TEMP": str(runner_temp),
             "VERSION": "1.4.0",
-            "ARCH": arch,
+            "ARCH": "arm64",
             "PUBLIC_URL": "https://center.example.com:10443",
             "RELEASE_TAG_VALUE": "v1.4.0",
             "GITHUB_SHA": "a" * 40,
@@ -268,7 +245,6 @@ esac
         capture_output=True,
         check=False,
         env=env,
-        cwd=tmp_path,
     )
     assert result.returncode == 0, result.stderr
 
@@ -276,21 +252,15 @@ esac
     sums = (uploads / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
     assert [line.split("  ", 1)[1] for line in sums] == [
         "BUILD-REPORT.md",
-        *([admin_name] if has_admin else []),
         amd64_name,
         arm64_name,
     ]
     hashes = {name: digest for digest, name in (line.split("  ", 1) for line in sums)}
-    if has_admin:
-        assert hashes[admin_name] == hashlib.sha256(payloads[admin_name]).hexdigest()
-    else:
-        assert admin_name not in hashes
     assert hashes[amd64_name] == hashlib.sha256(payloads[amd64_name]).hexdigest()
     assert hashes[arm64_name] == hashlib.sha256(payloads[arm64_name]).hexdigest()
-    assert (
-        hashes["BUILD-REPORT.md"]
-        == hashlib.sha256((uploads / "BUILD-REPORT.md").read_bytes()).hexdigest()
-    )
+    assert hashes["BUILD-REPORT.md"] == hashlib.sha256(
+        (uploads / "BUILD-REPORT.md").read_bytes()
+    ).hexdigest()
 
     report = (uploads / "BUILD-REPORT.md").read_text(encoding="utf-8")
     assert "- version: `1.4.0`" in report
@@ -304,7 +274,6 @@ esac
     assert "ca_cert_b64" not in report.lower()
 
     gh_log = log.read_text(encoding="utf-8")
-    assert (f"upload v1.4.0 clobber=1 files={admin_name}" in gh_log) == (arch == "amd64")
     assert "download v1.4.0" in gh_log
     assert "upload v1.4.0 clobber=1 files=SHA256SUMS BUILD-REPORT.md" in gh_log
 
@@ -313,7 +282,9 @@ def test_workflow_does_not_echo_secret_material() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     lowered = text.lower()
     aggregation = str(
-        _step_named(_job(_load_workflow()), "Aggregate release checksums and build report")["run"]
+        _step_named(_job(_load_workflow()), "Aggregate release checksums and build report")[
+            "run"
+        ]
     ).lower()
 
     assert "set -x" not in lowered

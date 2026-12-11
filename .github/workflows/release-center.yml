@@ -32,84 +32,10 @@ permissions:
   contents: write
 
 jobs:
-  build-skills:
-    name: Build admin skill ${{ inputs.version }} (amd64)
-    if: inputs.arch == 'amd64'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    environment: center-delivery
-    permissions:
-      contents: read
-    steps:
-      - name: Require a private repository for admin delivery
-        env:
-          PRIVATE_REPO: ${{ github.event.repository.private }}
-        run: |
-          [[ "$PRIVATE_REPO" == true ]] || { echo 'A private repository is required' >&2; exit 1; }
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-          python-version: "3.12"
-      - run: uv sync --frozen
-      - name: Export and verify admin skill
-        env:
-          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
-          VERSION: ${{ inputs.version }}
-          PUBLIC_URL: ${{ inputs.public_url }}
-        run: |
-          set -euo pipefail
-          umask 077
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_B64" ]] || { echo 'CENTER_INFO_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
-          unset CENTER_INFO_B64
-          uv run --frozen --no-sync python - "$tmp" <<'PY'
-          import os
-          import sys
-          from pathlib import Path
-
-          import yaml
-
-          directory = Path(sys.argv[1])
-          try:
-              center_info = yaml.safe_load((directory / "center-info.yaml").read_text(encoding="utf-8"))
-              public_url = center_info["server"]["public_url"].strip().rstrip("/")
-          except (yaml.YAMLError, TypeError, KeyError, AttributeError, UnicodeError):
-              raise SystemExit("Invalid center-info public URL") from None
-          if public_url != os.environ["PUBLIC_URL"].strip().rstrip("/"):
-              raise SystemExit("center-info public URL does not match dispatch")
-          release = yaml.safe_load(Path("release.yaml").read_text(encoding="utf-8"))
-          release["version"] = os.environ["VERSION"]
-          release["components"] = {"admin": release["components"]["admin"]}
-          (directory / "admin-release.yaml").write_text(yaml.safe_dump(release), encoding="utf-8")
-          PY
-          uv run --frozen --no-sync python tools/export_skills_v2.py \
-            --center-info "$tmp/center-info.yaml" --version "$VERSION" --out packages --only admin
-          uv run --frozen --no-sync python tools/verify_v2_packages.py \
-            --release "$tmp/admin-release.yaml" --packages packages
-      - uses: actions/upload-artifact@v4
-        with:
-          name: delivery-admin
-          path: packages/CogLink-Admin-${{ inputs.version }}.zip
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
-
   release-center:
     name: Build center ${{ inputs.version }} (${{ inputs.arch }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    needs: build-skills
-    if: >-
-      ${{ !cancelled() && (needs.build-skills.result == 'success' ||
-      (inputs.arch == 'arm64' && needs.build-skills.result == 'skipped')) }}
-    concurrency:
-      group: clients-release-${{ inputs.release_tag || format('v{0}', inputs.version) }}
-      queue: max
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -216,13 +142,6 @@ jobs:
             --release "$RUNNER_TEMP/center-release.yaml" \
             --packages "dist/$VERSION"
 
-      - name: Download admin skill
-        if: inputs.arch == 'amd64'
-        uses: actions/download-artifact@v4
-        with:
-          name: delivery-admin
-          path: admin-delivery
-
       - name: Publish private GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -233,8 +152,9 @@ jobs:
           body: |
             CogLink center package for version `${{ inputs.version }}` (`${{ inputs.arch }}`).
 
-            The amd64 run also publishes the admin skill for private delivery.
-            `SHA256SUMS` and `BUILD-REPORT.md` cover the center and admin packages attached to this tag.
+            This release lives in the private repository. Additional component packages are
+            delivered by the phase 2 workflow. `SHA256SUMS` and `BUILD-REPORT.md` are
+            regenerated from all center packages attached to this tag after each run.
           files: |
             dist/${{ inputs.version }}/CogLink-Center-${{ inputs.version }}-linux-${{ inputs.arch }}.zip
           fail_on_unmatched_files: true
@@ -254,19 +174,13 @@ jobs:
           release_dir="$(mktemp -d "$RUNNER_TEMP/coglink-center-release.XXXXXX")"
           trap 'rm -rf "$release_dir"' EXIT
 
-          if [[ "$ARCH" == amd64 ]]; then
-            admin_zip="admin-delivery/CogLink-Admin-${VERSION}.zip"
-            gh release upload "$RELEASE_TAG_VALUE" "$admin_zip" --repo "$GITHUB_REPOSITORY" --clobber
-          fi
-
           gh release download "$RELEASE_TAG_VALUE" \
             --repo "$GITHUB_REPOSITORY" \
             --pattern 'CogLink-Center-*.zip' \
-            --pattern 'CogLink-Admin-*.zip' \
             --dir "$release_dir"
 
           mapfile -d '' -t zips < <(
-            find "$release_dir" -maxdepth 1 -type f \( -name 'CogLink-Center-*.zip' -o -name 'CogLink-Admin-*.zip' \) -printf '%f\0' |
+            find "$release_dir" -maxdepth 1 -type f -name 'CogLink-Center-*.zip' -printf '%f\0' |
               LC_ALL=C sort -z
           )
           if (( ${#zips[@]} == 0 )); then
@@ -279,15 +193,12 @@ jobs:
             exit 1
           fi
 
-          if [[ "$ARCH" == amd64 && ! -f "$release_dir/CogLink-Admin-${VERSION}.zip" ]]; then
-            echo 'Missing uploaded admin package' >&2
-            exit 1
-          fi
-
           platforms=()
           for name in "${zips[@]}"; do
             if [[ "$name" =~ ^CogLink-Center-(.+)-(linux-[^.]+)\.zip$ ]]; then
               platforms+=("${BASH_REMATCH[2]}")
+            else
+              platforms+=("unknown")
             fi
           done
           platform_list="$(printf '%s\n' "${platforms[@]}" | LC_ALL=C sort -u | paste -sd ',' -)"
@@ -309,7 +220,7 @@ jobs:
           |---|---|---|
           EOF
           for name in "${zips[@]}"; do
-            platform="any"
+            platform="unknown"
             if [[ "$name" =~ ^CogLink-Center-(.+)-(linux-[^.]+)\.zip$ ]]; then
               platform="${BASH_REMATCH[2]}"
             fi
@@ -318,7 +229,7 @@ jobs:
           done
           cat >> "$release_dir/BUILD-REPORT.md" <<'EOF'
 
-          This report covers every center and admin package currently attached to the release.
+          This report covers every center package currently attached to the release.
           The CA certificate and all token material are intentionally omitted.
           EOF
 

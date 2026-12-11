@@ -568,63 +568,39 @@ def export_skills(
     force: bool = False,
 ) -> tuple[Path, Path]:
     """Build the client-skill and admin zip archives; return their paths."""
-    archives = _export_selected_skills(
-        center_info=center_info,
-        version=version,
-        out=out,
-        client_skills_source=client_skills_source,
-        admin_skill_source=admin_skill_source,
-        force=force,
-    )
-    return archives["client-skill"], archives["admin"]
-
-
-def _export_selected_skills(
-    *,
-    center_info: Path,
-    version: str,
-    out: Path,
-    client_skills_source: Path,
-    admin_skill_source: Path,
-    force: bool,
-    only: str | None = None,
-) -> dict[str, Path]:
     version = _validate_version(version)
     info = _load_center_info(center_info, version)
+
+    client_source = client_skills_source.expanduser()
+    admin_source = admin_skill_source.expanduser()
+    client_files = _source_files(client_source)
+    admin_files = _source_files(admin_source)
+    _assert_client_source(client_source, client_files, info.token_values)
+    _assert_admin_source(admin_source, admin_files, info.token_values)
+
     destination_root = out.expanduser()
-    packages = {
-        "client-skill": (
-            "Client-Skill",
-            client_skills_source,
-            _assert_client_source,
-            _build_client_skill,
-        ),
-        "admin": ("Admin", admin_skill_source, _assert_admin_source, _build_admin),
-    }
-    selected = (only,) if only else tuple(packages)
-    destinations = {
-        name: destination_root / f"CogLink-{packages[name][0]}-{version}.zip" for name in selected
-    }
-    for path in destinations.values():
+    destination_root.mkdir(parents=True, exist_ok=True)
+    client_stem = f"CogLink-Client-Skill-{version}"
+    admin_stem = f"CogLink-Admin-{version}"
+    client_final = destination_root / f"{client_stem}.zip"
+    admin_final = destination_root / f"{admin_stem}.zip"
+    for path in (client_final, admin_final):
         if (path.exists() or path.is_symlink()) and not force:
             raise ExportError(f"输出文件已存在；如需覆盖请加 --force：{path}")
 
-    destination_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".coglink-skills-", dir=destination_root) as temporary:
         staging = Path(temporary)
-        for name, final in destinations.items():
-            _, source, validate, build = packages[name]
-            source = source.expanduser()
-            files = _source_files(source)
-            validate(source, files, info.token_values)
-            package = staging / final.stem
-            build(package, source, files, info)
-            _zip_package(package, staging / final.name)
-        for final in destinations.values():
-            if final.exists() or final.is_symlink():
-                _remove_existing(final)
-            shutil.move(str(staging / final.name), str(final))
-    return destinations
+        client_package = staging / client_stem
+        admin_package = staging / admin_stem
+        _build_client_skill(client_package, client_source, client_files, info)
+        _build_admin(admin_package, admin_source, admin_files, info)
+        client_archive = _zip_package(client_package, staging / client_final.name)
+        admin_archive = _zip_package(admin_package, staging / admin_final.name)
+        for source, target in ((client_archive, client_final), (admin_archive, admin_final)):
+            if target.exists() or target.is_symlink():
+                _remove_existing(target)
+            shutil.move(str(source), str(target))
+    return client_final, admin_final
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -643,24 +619,22 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_ADMIN_SKILL_SOURCE,
     )
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出目录")
-    parser.add_argument("--only", choices=("client-skill", "admin"))
     args = parser.parse_args(argv)
 
     try:
-        archives = _export_selected_skills(
+        client, admin = export_skills(
             center_info=args.center_info,
             version=args.version,
             out=args.out,
             client_skills_source=args.client_skills_source,
             admin_skill_source=args.admin_skill_source,
             force=args.force,
-            only=args.only,
         )
     except ExportError as exc:
         print(f"xx {exc}", file=sys.stderr)
         return 1
-    for name, archive in archives.items():
-        print(f"{name}: {archive}")
+    print(f"client-skill: {client}")
+    print(f"admin: {admin}")
     return 0
 
 

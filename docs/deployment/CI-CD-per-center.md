@@ -56,7 +56,7 @@ done
 
 ## 4. 构建和发布
 
-- `client.yml` 构建 Linux x86_64 和 Windows x86_64 client MCP，并导出 `client-skill`。`admin` 随 [center](CI-CD-center.md) 的 amd64 派发发布。
+- `client.yml` 构建 Linux x86_64 和 Windows x86_64 client MCP，并导出 `client-skill` 与 `admin`。
 - `edge.yml` 构建 Linux x86_64、Linux ARM64 和 Windows x86_64 edge。ARM64 为无 Qt 版本，Windows 内置 PuTTY。
 - Linux 二进制在 manylinux_2_28 容器构建，通过 glibc ABI 门禁并执行 `--version`。Windows 原生构建。
 - 发布前按本次组件截取 `release.yaml`，使用 `tools/verify_v2_packages.py` 校验全部 ZIP 和目标 `center_id`。
@@ -71,6 +71,7 @@ done
 ```text
 CogLink-Client-MCP-<version>-linux-x86_64.zip
 CogLink-Client-Skill-<version>.zip
+CogLink-Admin-<version>.zip
 CogLink-Edge-<version>-linux-x86_64.zip
 CogLink-Edge-<version>-linux-arm64.zip
 CogLink-Client-MCP-<version>-windows-x86_64.zip
@@ -126,7 +127,8 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 - 通用 client MCP 包不嵌入固定 client token。轮换某个已登记终端的 token 不需要重发
   client 包；需要重置身份时，由管理员签发新 code，在该终端用 `--force` 重新 `init`。
 - URL、CA 或版本变化仍会使旧 client 包失效，必须重新导出两个平台的通用包。
-- edge 配置嵌入二进制，任何 URL / 令牌 / CA 变化都必须重新构建 edge。admin 轮换后更新 `center-delivery` 中的 secret，并重新派发 center amd64。通用 client 包的终端专属身份由 `init`
+- edge 配置嵌入二进制，任何 URL / 令牌 / CA 变化都必须重新构建 edge。admin 可以现场
+  改 `admin.yaml`，但 CI 交付仍应重新导出。通用 client 包的终端专属身份由 `init`
   写入，后续不要用 CI 包覆盖该终端的 `config/client.yaml`。
 - 轮换后旧 tag 下的包整体失效。建议发布新的 `release_tag`，并删除或明确标记旧
   Release；不要同时分发新旧两套 per-center 包。

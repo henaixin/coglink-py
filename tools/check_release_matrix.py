@@ -68,25 +68,21 @@ def workflow_outputs(workflow, jobs, inputs):
                 for row in matrix["include"]
             ]
         elif workflow == "release-center.yml":
-            arch_options = inputs["arch"]["options"]
-            if job_id == "build-skills":
-                condition = re.fullmatch(r"inputs\.arch == '([^']+)'", job.get("if", ""))
-                if condition is None or condition[1] not in arch_options:
-                    raise ValueError(f"{job_id}: expected a single valid dispatch architecture")
-                arch_options = [condition[1]]
-            selectors = [({"arch": arch}, {"inputs.arch": arch}) for arch in arch_options]
+            selectors = [
+                ({"arch": arch}, {"inputs.arch": arch}) for arch in inputs["arch"]["options"]
+            ]
         else:
             selectors = [({}, {})]
 
         for (selector, namespace), (step_id, path) in product(selectors, uploads):
             namespace = {**namespace, "inputs.version": "<version>"}
-            if len(uploads) > 1 or (workflow == "client.yml" and job_id == "build-skills"):
+            if len(uploads) > 1:
                 if not step_id:
                     raise ValueError(f"{job_id}: ZIP upload requires an id")
                 selector = {**selector, "step": step_id}
             platform = (
                 f"linux-{selector['arch']}"
-                if workflow == "release-center.yml" and job_id == "release-center"
+                if "arch" in selector
                 else render(job.get("env", {}).get("TARGET", "any"), namespace)
             )
             yield (

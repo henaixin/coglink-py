@@ -1,6 +1,7 @@
-# Center CI/CD（site-b-center-v<version>）
+# Center CI/CD（阶段 1：site-<site>-center-v<version>）
 
-> `release-center.yml` 发布 center 基础包，并在 amd64 派发时一并发布 admin skill。
+> 范围：只构建并发布 center。client、admin、edge 不在本工作流内；Windows
+> client/edge 由阶段 2 提供。
 
 ## 触发方式
 
@@ -30,11 +31,7 @@ base64 -w0 ops/packaging/certs/coglink-center-ca.crt | wl-copy
 ```
 
 工作流只在 temp 目录解码该值，权限设为 `0600`；日志和 `BUILD-REPORT.md` 不打印 CA
-内容。center 基础包本身不含 token。
-
-amd64 派发前，在私有仓库的 `center-delivery` Environment 写入 `CENTER_INFO_B64`，
-其版本和公网地址须匹配本次派发。已有目标 center 时可先跑 amd64、再跑 arm64。
-全新站点可先跑 arm64，在匹配的主机上部署并生成 center-info，再配置 secret 和派发 amd64。
+内容。center 包本身不含 token，工作流也不使用 Docker secrets。
 
 ## 产物
 
@@ -47,15 +44,16 @@ Release assets：
 
 ```text
 CogLink-Center-<version>-linux-<arch>.zip
-CogLink-Admin-<version>.zip
 SHA256SUMS
 BUILD-REPORT.md
 ```
 
-同一 `release_tag` 下，amd64 派发同时上传 admin ZIP，arm64 派发只上传对应的 center ZIP。
-每次都会下载当前全部 `CogLink-Center-*.zip` 和 `CogLink-Admin-*.zip`，重算聚合
-`SHA256SUMS` 与 `BUILD-REPORT.md`，并通过 `gh release upload --clobber` 更新清单。
-聚合报告含版本、公网地址、构建提交、平台和每个 ZIP 的 SHA-256。
+同一 `release_tag` 下，每次运行只上传本次架构的 zip，然后从该 Release 下载当前
+全部 `CogLink-Center-*.zip`，重新生成聚合 `SHA256SUMS` 与 `BUILD-REPORT.md`，
+并通过 `gh release upload --clobber` 只替换这两个清单文件。因此先跑 amd64、
+再跑 arm64（顺序反过来也可以）后，最终清单覆盖两个 zip；只跑一个架构时也仍然
+生成可用的单包清单。聚合清单按文件名排序，报告包含版本、release tag、public URL、
+commit、全部 platform 以及每个 zip 的 SHA-256，不包含 CA 或 token 内容。
 
 zip 内另有 center 包自己的 `manifest.json` 和 `SHA256SUMS`，并保持
 `package-contract-v2.md` §3.1 的精确文件树：
@@ -88,7 +86,6 @@ release_dir="release-$tag"
 mkdir -p "$release_dir"
 gh release download "$tag" --dir "$release_dir" \
   --pattern 'CogLink-Center-*.zip' \
-  --pattern 'CogLink-Admin-*.zip' \
   --pattern 'SHA256SUMS' \
   --pattern 'BUILD-REPORT.md'
 (
@@ -97,7 +94,7 @@ gh release download "$tag" --dir "$release_dir" \
 )
 ```
 
-聚合清单可能同时列出 amd64、arm64 与 admin，因此校验前必须下载清单中列出的全部 ZIP。
+聚合清单可能同时列出 amd64 与 arm64，因此校验前必须下载清单中列出的全部 zip；
 只下载单个架构时 `sha256sum -c SHA256SUMS` 会报告缺少文件。随后可按架构逐包校验
 包内清单：
 
@@ -114,7 +111,7 @@ ARM64 只需把上面的 `amd64` 换成 `arm64`。解压后的包按 center 交�
 
 ## 阶段边界
 
-- admin 包含部署凭据，仅随私有 center Release 交付。client 与 edge 各自发布。
+- 阶段 1 只发布 center；工作流不构建 client、admin 或 edge。
 - Windows client/edge 的构建、签名/打包与发布放到阶段 2。
 - 同一 `release_tag` 重跑会替换同名架构 zip，并重算两个聚合清单；不会删除或替换
   其它架构 zip 或其它 assets。发布前仍应先确认版本与 tag。

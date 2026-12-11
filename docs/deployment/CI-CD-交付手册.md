@@ -14,17 +14,17 @@
 ## 1. 固定两段式模型
 
 交付固定为“center 基础包 → center 部署 → per-center 导出”两段式流程，执行上拆成
-A、B、C 三个阶段。已有 center 时，amd64 派发可以同时交付绑定该实例的 admin 包。
+A、B、C 三个阶段。阶段边界不能交换：
 
 | 阶段 | 动作 | 入口 | 输出 | 关键约束 |
 |---|---|---|---|---|
-| A | 构建 center 基础包及 admin | `release-center.yml` | `CogLink-Center-<version>-linux-<arch>.zip`、`CogLink-Admin-<version>.zip`（仅 amd64 派发）、`SHA256SUMS`、`BUILD-REPORT.md` | 基础包不含凭据。admin 包绑定目标 center |
+| A | 构建 center 基础包 | `release-center.yml` | `CogLink-Center-<version>-linux-<arch>.zip`、`SHA256SUMS`、`BUILD-REPORT.md` | 包内不含 token、admin 密码或 CA 私钥 |
 | B | 部署 center | 包内 `install.sh` | 运行中的 center、`data/center-info.yaml` | 部署时生成 token、admin、`center_id`；`center-info.yaml` 权限 `0600` |
-| C | 按 center 导出下游包 | `client.yml`、`edge.yml` | 通用 client MCP、client skill、edge 的私有 Release | 只使用目标 center 的 `center-info.yaml`，不得跨 center 复用 |
+| C | 按 center 导出下游包 | `client.yml`、`edge.yml` | 通用 client MCP、client skill、admin、edge 的私有 Release | 只使用目标 center 的 `center-info.yaml`，不得跨 center 复用 |
 
 **center 与下游组件独立验收。** 发布 center 时，同一站点的 center Release 必须
-齐备 `release.yaml` 定义的 `center-amd64` 与 `center-arm64` 两套 v2 基础包及 admin，并按 §4.1
-校验。发布 edge 或 client 时，在对应站点的 `clients` Release 中按本次发布
+齐备 `release.yaml` 定义的 `center-amd64` 与 `center-arm64` 两套 v2 资产，并按 §4.1
+校验。发布 edge、client 或 admin 时，在对应站点的 `clients` Release 中按本次发布
 组件核齐其在 `release.yaml` 中定义的平台和资产。下游发布可复用同站点已验收的
 center 及其 `center-info.yaml`，直接执行阶段 C。
 
@@ -33,7 +33,7 @@ center 及其 `center-info.yaml`，直接执行阶段 C。
 | `linux-x86_64` | client MCP、edge |
 | `linux-arm64` | edge |
 | `windows-x86_64` | client MCP、edge |
-| `any` | client Skill |
+| `any` | client Skill、admin，由 Linux job 导出 |
 
 **构建期禁止预定义**：
 
@@ -44,7 +44,8 @@ center 及其 `center-info.yaml`，直接执行阶段 C。
 - CA private key
 
 这些值由 center 首次部署时的 `install.sh` / `gen-secrets.sh` 生成，随后由
-`gen-center-info.sh` 汇总到 `data/center-info.yaml`。center 基础包构建只接收公开证书。admin 构建从私有 `center-delivery` Environment 读取 `CENTER_INFO_B64`。
+`gen-center-info.sh` 汇总到 `data/center-info.yaml`。构建工作流只接收公开证书，
+不接收任何令牌或私钥。
 
 **client MCP 已是通用包**：CI 用 `--enrollment-template` 导出，包内
 `config/client.yaml` 的身份是 `__enroll__`、token 为空；同一个 center 的终端共用
@@ -114,8 +115,6 @@ gh workflow run release-center.yml \
 ```
 
 两个架构使用同一 `site-b-center-v<version>` tag，下载时选择匹配架构的 ZIP。
-amd64 派发前须在私有仓库的 `center-delivery` Environment 配置与派发版本及公网地址一致的
-`CENTER_INFO_B64`。全新站点可先发布、部署 ARM64 基础包生成该文件，再派发 amd64。
 
 查看运行结果：
 
@@ -142,7 +141,6 @@ gh release download "$tag" \
   --repo "$REPO" \
   --dir "release-$tag" \
   --pattern 'CogLink-Center-*.zip' \
-  --pattern 'CogLink-Admin-*.zip' \
   --pattern 'SHA256SUMS' \
   --pattern 'BUILD-REPORT.md'
 
@@ -152,8 +150,8 @@ gh release download "$tag" \
 )
 ```
 
-center 的 `SHA256SUMS` 覆盖该 tag 下全部 center 和 admin ZIP 及 `BUILD-REPORT.md`。发布验收先
-确认两个架构的基础包及 admin ZIP 均存在并列入清单，再下载全部文件校验。部署时选用
+center 的 `SHA256SUMS` 覆盖该 tag 下全部 center zip 和 `BUILD-REPORT.md`。发布验收先
+确认 `amd64` 与 `arm64` 两个 zip 均存在并列入清单，再下载全部文件校验。部署时选用
 与主机架构匹配的包。
 
 ### 4.2 配置并安装
@@ -239,7 +237,6 @@ gh release download "$tag" \
   --repo "$REPO" \
   --dir "release-$tag" \
   --pattern 'CogLink-Center-*.zip' \
-  --pattern 'CogLink-Admin-*.zip' \
   --pattern 'SHA256SUMS' \
   --pattern 'BUILD-REPORT.md'
 
@@ -314,7 +311,7 @@ coglink-client doctor --config config/client.yaml
 | 规则 | 要求 |
 |---|---|
 | 证书边界 | 构建输入只允许公开证书 PEM；CA/Nginx 私钥只留在 Nginx 主机 |
-| 凭据边界 | client token、edge enroll token、admin token、admin password 不作为基础包的构建输入。admin 和 edge 从对应 GitHub Environment 获取导出凭据 |
+| 凭据边界 | client token、edge enroll token、admin token、admin password 一律不在构建期提供 |
 | Secret 边界 | `CENTER_INFO_B64` 只放在对应站点的 GitHub Environment |
 | 产物边界 | 通用 client MCP 含 center 地址/CA 但不含固定 client token；edge/admin 仍含各自凭据。整个 Release 只发布到 private GitHub Release |
 | 站点边界 | 不共享 center、`center_id`、token、CA、Release 或 per-center 包 |
@@ -323,7 +320,7 @@ coglink-client doctor --config config/client.yaml
 | 仓库边界 | 不提交 `center-info.yaml`、真实 `client.yaml`、`admin.yaml`、`credentials.txt` 或任何私钥 |
 
 admin token 由 `install.sh` 以 `--expires-days 90` 签发。到期前必须按受控流程轮换
-admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新派发 center amd64；
+admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执行阶段 C；
 不要把已过期的 admin 包继续分发给现场。
 
 ## 8. 故障排查
@@ -353,7 +350,7 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新派�
 - [ ] 使用 site-b 独立公开证书
 - [ ] `ca_cert_b64` 只含公开 PEM，不含 `PRIVATE KEY`
 - [ ] `release_tag` 使用 `site-b-center-v<version>`
-- [ ] 同一站点的 center Release 含 amd64 与 arm64 两个 v2 基础包、admin ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`
+- [ ] 同一站点的 center Release 含 amd64 与 arm64 两个 v2 zip、`SHA256SUMS` 和 `BUILD-REPORT.md`
 - [ ] `sha256sum -c SHA256SUMS` 通过
 
 ### site-b
