@@ -154,7 +154,7 @@ def test_run_reads_and_prints_startup_information_each_time(
 
     captured = capsys.readouterr()
     assert captured.err.splitlines() == [
-        f"[edge] 设备码：{code}  中心地址：http://127.0.0.1:1  日志目录：{config.logging.dir}"
+        f"[edge] 设备码：{code}  中心地址：http://127.***.***.1:1  日志目录：{config.logging.dir}"
         for code in codes
     ]
     assert captured.out == ""
