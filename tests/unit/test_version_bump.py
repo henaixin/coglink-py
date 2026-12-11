@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 import tomllib
 from pathlib import Path
 
@@ -15,6 +16,48 @@ FILES = ("release.yaml", "release-v1.yaml", "pyproject.toml", "uv.lock")
 
 def _snapshot(root: Path) -> dict[str, bytes]:
     return {name: (root / name).read_bytes() for name in FILES}
+
+
+@pytest.fixture
+def legacy_repo(tmp_path: Path) -> Path:
+    root = Path(__file__).resolve().parents[2]
+    for name in FILES:
+        shutil.copyfile(root / name, tmp_path / name)
+    return tmp_path
+
+
+def test_initialize_previews_then_stamps_all_nine_entries(
+    legacy_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(version_bump, "ROOT", legacy_repo)
+    before = _snapshot(legacy_repo)
+    assert version_bump.main(["--initialize", "2.0.0", "--dry-run"]) == 0
+    assert capsys.readouterr().out == "dry run: center=2.0.0 client=2.0.0 edge=2.0.0\n"
+    assert _snapshot(legacy_repo) == before
+
+    assert version_bump.main(["--initialize", "2.0.0"]) == 0
+    after = _snapshot(legacy_repo)
+    manifest = yaml.safe_load(after["release.yaml"])
+    assert manifest["version"] == "2.0.0"
+    assert len(manifest["components"]) == 9
+    assert {spec.pop("version") for spec in manifest["components"].values()} == {"2.0.0"}
+    assert manifest["components"] == yaml.safe_load(before["release.yaml"])["components"]
+    assert before["release-v1.yaml"] == after["release-v1.yaml"]
+    assert tomllib.loads(after["pyproject.toml"].decode())["project"]["version"] == "2.0.0"
+    lock = tomllib.loads(after["uv.lock"].decode())
+    locked = next(entry for entry in lock["package"] if entry["name"] == "coglink")
+    assert locked["version"] == "2.0.0"
+
+    with pytest.raises(ValueError, match="legacy four-part release"):
+        version_bump.initialize(legacy_repo, "2.0.0")
+    assert _snapshot(legacy_repo) == after
+
+
+def test_initialize_rejects_four_parts_without_writes(legacy_repo: Path) -> None:
+    before = _snapshot(legacy_repo)
+    with pytest.raises(ValueError, match="initial version must be a three-part numeric version"):
+        version_bump.initialize(legacy_repo, "2.0.0" + ".1", dry_run=True)
+    assert _snapshot(legacy_repo) == before
 
 
 @pytest.fixture

@@ -6,6 +6,7 @@ import argparse
 import re
 import shutil
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 
 import yaml
@@ -54,13 +55,43 @@ def _bump(value: str, digit: int) -> str:
     return ".".join(map(str, parts))
 
 
-def _update_release(text: str, target: str, impact: str) -> tuple[str, dict[str, str], str]:
+def _release_fields(text: str) -> tuple[dict[str, Node], dict[str, Node]]:
     release = _mapping(yaml.compose(text, Loader=yaml.SafeLoader), "release.yaml")
     schema = release.get("schema")
     if not isinstance(schema, ScalarNode) or schema.value != "coglink.release/v2":
         raise ValueError("release.yaml must be a v2 delivery manifest")
+    return release, _mapping(release.get("components"), "release.components")
+
+
+def _initialize_release(text: str, version: str) -> tuple[str, dict[str, str], str]:
+    if SEMVER.fullmatch(version) is None:
+        raise ValueError("initial version must be a three-part numeric version")
+    release, components = _release_fields(text)
+    old = release.get("version")
+    if not isinstance(old, ScalarNode) or re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", old.value) is None:
+        raise ValueError("initialization requires a legacy four-part release")
+
+    edits = [(old.start_mark.index, old.end_mark.index, f'"{version}"')]
+    for key, item in components.items():
+        fields = _mapping(item, key)
+        if "version" in fields:
+            raise ValueError(f"{key} already defines a version")
+        if not isinstance(item, MappingNode) or item.flow_style or not item.value:
+            raise ValueError(f"{key} must use a nonempty block mapping")
+        first_key = item.value[0][0]
+        start = first_key.start_mark.index
+        indent = " " * first_key.start_mark.column
+        eol = "\r\n" if "\r\n" in text else "\n"
+        edits.append((start, start, f'version: "{version}"{eol}{indent}'))
+    for start, end, replacement in sorted(edits, reverse=True):
+        text = text[:start] + replacement + text[end:]
+    _update_release(text, "center", "patch")
+    return text, dict.fromkeys(("center", "client", "edge"), version), old.value
+
+
+def _update_release(text: str, target: str, impact: str) -> tuple[str, dict[str, str], str]:
+    release, components = _release_fields(text)
     top = _version(release.get("version"), "release.version")
-    components = _mapping(release.get("components"), "release.components")
     versions: dict[str, str] = {}
     entries: list[tuple[str, ScalarNode]] = []
     for key, item in components.items():
@@ -106,16 +137,28 @@ def _update_toml(text: str, section: str, old: str, new: str) -> str:
     return text[: body.start()] + updated + text[body.end() :]
 
 
-def bump(root: Path, component: str, impact: str) -> dict[str, str]:
+def bump(root: Path, component: str, impact: str, *, dry_run: bool = False) -> dict[str, str]:
     if component not in TARGETS or impact not in IMPACTS:
         raise ValueError("unknown component or impact")
+    return _apply(root, lambda text: _update_release(text, TARGETS[component], impact), dry_run)
 
+
+def initialize(root: Path, version: str, *, dry_run: bool = False) -> dict[str, str]:
+    return _apply(root, lambda text: _initialize_release(text, version), dry_run)
+
+
+def _apply(
+    root: Path,
+    update_release: Callable[[str], tuple[str, dict[str, str], str]],
+    dry_run: bool,
+) -> dict[str, str]:
     staging = root / ".version-bump.lock"
-    staging.mkdir()
+    if not dry_run:
+        staging.mkdir()
     try:
         paths = [root / name for name in ("release.yaml", "pyproject.toml", "uv.lock")]
         release, project, lock = [path.read_bytes().decode("utf-8") for path in paths]
-        new_release, versions, old_center = _update_release(release, TARGETS[component], impact)
+        new_release, versions, old_center = update_release(release)
         center = versions["center"]
         metadata = tomllib.loads(project).get("project", {})
         package = [entry for entry in tomllib.loads(lock)["package"] if entry["name"] == "coglink"]
@@ -137,6 +180,8 @@ def bump(root: Path, component: str, impact: str) -> dict[str, str]:
             replacements[paths[1]] = (project, new_project)
             replacements[paths[2]] = (lock, new_lock)
 
+        if dry_run:
+            return versions
         for path, (original, updated) in replacements.items():
             for suffix, content in (("old", original), ("new", updated)):
                 staged = staging / f"{path.name}.{suffix}"
@@ -152,20 +197,30 @@ def bump(root: Path, component: str, impact: str) -> dict[str, str]:
                 (staging / f"{path.name}.old").replace(path)
             raise
     finally:
-        shutil.rmtree(staging)
+        if not dry_run:
+            shutil.rmtree(staging)
     return versions
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--component", choices=TARGETS, required=True)
-    parser.add_argument("--impact", choices=IMPACTS, required=True)
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--component", choices=TARGETS)
+    choice.add_argument("--initialize", metavar="VERSION", help="migrate the legacy v2 manifest")
+    parser.add_argument("--impact", choices=IMPACTS)
+    parser.add_argument("--dry-run", action="store_true", help="preview without writing any files")
     args = parser.parse_args(argv)
+    if (args.component is None) != (args.impact is None):
+        parser.error("--component and --impact must be used together")
     try:
-        versions = bump(ROOT, args.component, args.impact)
+        if args.initialize is None:
+            versions = bump(ROOT, args.component, args.impact, dry_run=args.dry_run)
+        else:
+            versions = initialize(ROOT, args.initialize, dry_run=args.dry_run)
     except (KeyError, OSError, ValueError, yaml.YAMLError) as exc:
         parser.error(str(exc))
-    print(" ".join(f"{group}={version}" for group, version in versions.items()))
+    prefix = "dry run: " if args.dry_run else ""
+    print(prefix + " ".join(f"{group}={version}" for group, version in versions.items()))
     return 0
 
 
