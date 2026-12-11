@@ -94,11 +94,12 @@ ONEFILE_EXCLUDES: Final[tuple[str, ...]] = (
     "idlelib",
     "lib2to3",
     "pydoc",
-    "distutils",
     "ensurepip",
-    "setuptools",
     "pip",
 )
+# On Windows PyInstaller aliases distutils to setuptools._distutils during analysis.
+# Excluding the alias target there can leave a conflicting ExcludedModule in the graph.
+NON_WINDOWS_ONEFILE_EXCLUDES: Final[tuple[str, ...]] = ("distutils", "setuptools")
 
 #: 需要 PyInstaller 的包 → 入口模块。包清单来自 release-v1.yaml，入口是构建层信息。
 ENTRYPOINTS: Final[dict[str, str]] = {
@@ -218,6 +219,9 @@ def build_one(
     ]
     for module in ONEFILE_EXCLUDES:
         command.extend(["--exclude-module", module])
+    if sys.platform != "win32":
+        for module in NON_WINDOWS_ONEFILE_EXCLUDES:
+            command.extend(["--exclude-module", module])
 
     if target == "edge" and sys.platform == "win32" and not console:
         command.append("--windowed")
