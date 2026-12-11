@@ -19,7 +19,9 @@ def test_linux_edge_qt_excludes(monkeypatch, tmp_path, no_gui):
     def fake_pyinstaller(command, **kwargs):
         excludes = [command[index + 1] for index, arg in enumerate(command)
                     if arg == "--exclude-module"]
-        assert tuple(excludes) == (("PySide6", "shiboken6") if no_gui else build.EDGE_QT_EXCLUDES)
+        qt_excludes = ("PySide6", "shiboken6") if no_gui else build.EDGE_QT_EXCLUDES
+        assert tuple(excludes) == build.ONEFILE_EXCLUDES + ("distutils", "setuptools") + qt_excludes
+        assert "--noupx" in command
         assert "--strip" in command
         (build.DIST / "coglink-edge").touch()
         return subprocess.CompletedProcess(command, 0, "", "")

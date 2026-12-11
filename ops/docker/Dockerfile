@@ -15,7 +15,7 @@ COPY src ./src
 COPY migrations ./migrations
 
 # 可编辑安装：保住 `src/` 布局，`common/db.py` 的 parents[3] 才能解析到 /app/migrations
-RUN pip install -e ".[center]" \
+RUN pip install --no-compile -e ".[center]" \
  && mkdir -p /data/logs \
  && chmod 0777 /data
 

@@ -83,19 +83,30 @@ def test_build_one_uses_custom_edge_config(
     assert f"{build_module.EDGE_CONFIG}{os.pathsep}." not in add_data
 
 
+@pytest.mark.parametrize("platform, suffix", [("linux", ""), ("win32", ".exe")])
 def test_build_client_excludes_edge_only_modules(
-    build_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    build_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    platform: str, suffix: str,
 ) -> None:
     dist = tmp_path / "dist"
     monkeypatch.setattr(build_module, "DIST", dist)
     monkeypatch.setattr(build_module, "BUILD", tmp_path / "build")
     commands: list[list[str]] = []
-    monkeypatch.setattr(build_module.subprocess, "run", _fake_run(commands, dist))
+    monkeypatch.setattr(build_module, "EXE_SUFFIX", suffix)
+    monkeypatch.setattr(build_module, "sys", SimpleNamespace(
+        platform=platform, executable=sys.executable, base_prefix=sys.base_prefix,
+    ))
+    monkeypatch.setattr(build_module.subprocess, "run", _fake_run(commands, dist, suffix))
     build_module.build_one("client")
     command = commands[0]
-    assert "--exclude-module" in command
-    assert "PySide6" in command and "shiboken6" in command
-    assert "PySide6.QtWebEngineCore" not in command
+    excludes = {
+        command[index + 1] for index, item in enumerate(command) if item == "--exclude-module"
+    }
+    expected = {*build_module.ONEFILE_EXCLUDES, "PySide6", "shiboken6"}
+    if platform == "linux":
+        expected.update({"distutils", "setuptools"})
+    assert excludes == expected
+    assert "--noupx" in command
     assert "--strip" not in command
 
 
@@ -145,8 +156,13 @@ def test_build_windows_edge_variants(
     assert "--windowed" not in console_command
     for command in commands:
         assert "--onefile" in command
+        assert "--noupx" in command
         assert "--strip" not in command
-        assert "PySide6.QtWebEngineCore" in command
+        excludes = {
+            command[index + 1] for index, item in enumerate(command) if item == "--exclude-module"
+        }
+        assert excludes == {*build_module.ONEFILE_EXCLUDES, *build_module.EDGE_QT_EXCLUDES}
+        assert excludes.isdisjoint({"distutils", "setuptools"})
         assert command[-1] == str(ROOT / "src/coglink/edge/__main__.py")
         assert f"{custom.resolve()}{os.pathsep}." in _add_data_args(command)
 
