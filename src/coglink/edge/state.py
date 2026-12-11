@@ -8,7 +8,7 @@
 | `device.json` | 身份与本地密码（`device_secret` / `local_password` 均 0600） | 0600 |
 | `runtime.json` | `{connection, last_error, updated_at}`，供 `status` 读 | 0600 |
 
-**`device_secret` 与 `local_password` 只允许存在于 `device.json` 的内存副本里**：
+**`device_secret` 与 `local_password` 仅写入身份文件及其显式替换时的私有备份**。
 本模块的 `DeviceIdentity` 把它们都包成 `Secret`（`repr` 打码），写文件走
 `tmp` → `rename`，不进日志、不进回执、不出现在 `status` / `doctor` 的任何字段里。
 """
@@ -16,25 +16,36 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import secrets
 import stat
+import sys
+import tempfile
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from coglink.common.credentials import Secret
 from coglink.common.time import utc_now_rfc3339
 
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
 __all__ = [
     "DEVICE_FILENAME",
     "INSTALL_ID_FILENAME",
     "RUNTIME_FILENAME",
+    "PENDING_DEVICE_FILENAME",
     "STATE_FILE_MODE",
     "DeviceIdentity",
     "RuntimeState",
     "StateError",
+    "backup_device",
     "file_mode",
     "generate_local_password",
     "load_or_create_install_id",
@@ -48,6 +59,7 @@ __all__ = [
 DEVICE_FILENAME = "device.json"
 INSTALL_ID_FILENAME = "install_id"
 RUNTIME_FILENAME = "runtime.json"
+PENDING_DEVICE_FILENAME = "device.json.pending"
 #: `12` §4.5.1：身份文件与 install_id 都必须是 0600。
 STATE_FILE_MODE = 0o600
 #: state_dir 本身收窄到 0700（新建时生效；既有目录不改权）。
@@ -56,6 +68,27 @@ STATE_DIR_MODE = 0o700
 
 class StateError(Exception):
     """本地身份文件缺失、不可读或结构不对。启动期错误，不套统一错误对象。"""
+
+
+@contextlib.contextmanager
+def lock_enrollment(state_dir: Path) -> Iterator[None]:
+    """同一状态目录只有一个登记者；进程退出时操作系统释放锁。"""
+    state_dir.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
+    # 保留锁文件，避免删除后另一个进程锁上不同的 inode。
+    fd = os.open(state_dir / ".enroll.lock", os.O_RDWR | os.O_CREAT, STATE_FILE_MODE)
+    try:
+        try:
+            if sys.platform == "win32":
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise StateError("该状态目录已有登记操作，请等待其完成后查看 status") from exc
+            raise
+        yield
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,9 +138,9 @@ def file_mode(path: Path) -> int | None:
         return None
 
 
-def read_device(state_dir: Path) -> DeviceIdentity:
+def read_device(state_dir: Path, *, filename: str = DEVICE_FILENAME) -> DeviceIdentity:
     """读并校验 `device.json`；任何结构问题都抛 `StateError`（带可读原因）。"""
-    payload = _read_object(state_dir / DEVICE_FILENAME, label=DEVICE_FILENAME)
+    payload = _read_object(state_dir / filename, label=filename)
     return DeviceIdentity(
         device_id=_required_text(payload, "device_id"),
         # `device_code` 只用于展示（掩码后进 status/回执），缺失不影响注册；
@@ -129,9 +162,10 @@ def write_device(
     local_password: Secret,
     center_url: str,
     enrolled_at: str,
+    filename: str = DEVICE_FILENAME,
 ) -> Path:
     """原子写 `device.json`（0600）。两个凭据都只在这里落盘一次。"""
-    path = state_dir / DEVICE_FILENAME
+    path = state_dir / filename
     _write_private(
         path,
         {
@@ -144,6 +178,24 @@ def write_device(
         },
     )
     return path
+
+
+def backup_device(state_dir: Path) -> None:
+    """将旧身份以私有权限备份，完成后再替换已有备份。"""
+    path = state_dir / DEVICE_FILENAME
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise StateError("device.json 必须为普通文件才能替换")
+    contents = path.read_bytes()
+    descriptor, name = tempfile.mkstemp(prefix=".device.json.bak-", dir=state_dir)
+    backup = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(contents)
+            handle.flush()
+            os.fsync(handle.fileno())
+        backup.replace(path.with_suffix(".json.bak"))
+    finally:
+        backup.unlink(missing_ok=True)
 
 
 def load_or_create_install_id(state_dir: Path) -> str:
@@ -233,12 +285,12 @@ def _write_private(path: Path, payload: dict[str, object]) -> None:
             json.dump(payload, handle, ensure_ascii=False, sort_keys=True)
             handle.flush()
             os.fsync(handle.fileno())
+        # 在发布前完成权限设置；发布后一条可失败的写操作也没有。
+        tmp.chmod(STATE_FILE_MODE)
         os.replace(tmp, path)
     finally:
         with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
-    # umask 只削位不加位，这里显式确权一次，避免某些 umask 下落到 0600 以外。
-    path.chmod(STATE_FILE_MODE)
 
 
 def _write_text_private(path: Path, value: str) -> None:

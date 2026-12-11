@@ -279,9 +279,11 @@ def run_edge(
     resource_root: Path,
     timeout: float = 30.0,
 ) -> subprocess.CompletedProcess[str]:
+    env = base_env(home, resource_root=resource_root)
+    env["COGLINK__AGENT__STATE_DIR"] = str(home / ".local" / "state" / "coglink-edge")
     return subprocess.run(
         [str(binary), *args],
-        env=base_env(home, resource_root=resource_root),
+        env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -340,7 +342,8 @@ def test_agt_002(
         receipt = receipt_of(install.stdout)
         assert receipt["result"] == "installed"
         assert_no_secret_value("安装回执", install.stdout, install.stderr)
-        assert_does_not_ask_for_token("安装回执", install.stdout, install.stderr)
+        assert "首次安装请先显式登记" in receipt["next_step"]
+        assert f"--state-dir '{prefix / 'bin' / 'state'}'" in receipt["next_steps"][1]
 
         bundle = write_bundle(tmp_path)
         enroll = run_edge(
@@ -397,7 +400,7 @@ def test_agt_008(
         assert install.returncode == 0, install.stderr
         assert (prefix / "bin" / "coglink-edge").is_file()
         assert_no_secret_value("吊销场景的安装回执", install.stdout, install.stderr)
-        assert_does_not_ask_for_token("吊销场景的安装回执", install.stdout, install.stderr)
+        assert "首次安装请先显式登记" in receipt_of(install.stdout)["next_step"]
 
         bundle = write_bundle(tmp_path)
         enroll = run_edge(
@@ -535,7 +538,7 @@ def test_agt_010(
     build_module: ModuleType,
     tmp_path: Path,
 ) -> None:
-    """连续重启 3 次：每次都不发 enroll，设备码与 secret 不变，center 始终只有一台。"""
+    """沿用旧安装目录中的设备身份，连续启动三次且不重新登记。"""
     center_config = write_center_config(tmp_path)
     seed_enroll_token(center_config)
     forward_db = Path(center_config.storage.forward_db)
@@ -564,11 +567,15 @@ def test_agt_010(
         assert enrolled["device_code"]
         events = count(forward_db, "SELECT COUNT(*) FROM edge_enroll_event")
         assert events == 1
+        used = query(forward_db, "SELECT used_count FROM edge_enroll_token")
+        install_id = (device_file.parent / "install_id").read_bytes()
 
+        deployed_binary = prefix / "bin" / "coglink-edge"
+        assert not (deployed_binary.parent / "state" / "device.json").exists()
         last_seen: object = None
         for index in range(3):
             process = subprocess.Popen(
-                [str(edge_binary), "run", "--config", str(config_path)],
+                [str(deployed_binary), "run", "--config", str(config_path)],
                 env=base_env(home, resource_root=write_bundle(tmp_path)),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -583,4 +590,6 @@ def test_agt_010(
                 f"第 {index + 1} 次重启改写了 device.json"
             )
             assert count(forward_db, "SELECT COUNT(*) FROM edge_enroll_event") == events
+            assert query(forward_db, "SELECT used_count FROM edge_enroll_token") == used
+            assert (device_file.parent / "install_id").read_bytes() == install_id
             assert count(forward_db, "SELECT COUNT(*) FROM principal WHERE role = 'edge'") == 1

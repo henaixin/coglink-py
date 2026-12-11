@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import ssl
+import stat
 import sys
 import time
 from functools import partial
@@ -38,11 +39,16 @@ from coglink.common.time import utc_now_rfc3339
 from coglink.edge import putty_resolve, ssh_diag, ssh_resolve
 from coglink.edge.state import (
     DEVICE_FILENAME,
+    INSTALL_ID_FILENAME,
+    PENDING_DEVICE_FILENAME,
+    RUNTIME_FILENAME,
     DeviceIdentity,
     StateError,
+    backup_device,
     file_mode,
     generate_local_password,
     load_or_create_install_id,
+    lock_enrollment,
     mask_device_code,
     read_device,
     read_runtime,
@@ -61,15 +67,53 @@ DEVICE_FILE_MODE = 0o600
 
 
 def enroll(
-    config: EdgeConfig, *, token: str | None, center: str | None, as_json: bool, quiet: bool = False
+    config: EdgeConfig,
+    *,
+    token: str | None,
+    center: str | None,
+    as_json: bool,
+    quiet: bool = False,
+    replace: bool = False,
 ) -> int:
     """申领身份并写 `device.json`。
 
-    已有 `device.json` 时不发请求（`12` §4.2「已有 device.json 时不发请求」）。
-    自动登记使用 `quiet`，由启动入口统一显示运行信息。
+    已有身份时，仅在显式指定替换和令牌后发登记请求。
     """
     fail = partial(_fail, as_json, quiet=quiet)
     state_dir = Path(config.agent.state_dir)
+    if replace and not (token and token.strip()):
+        return fail("--replace 需要显式指定 --token", code="E_EDGE_TOKEN", next_action=None)
+    if replace and not state_dir.is_dir():
+        return fail(
+            "--replace 需要原设备的状态目录，请核对 --state-dir", code=None, next_action=None
+        )
+    if not replace:
+        existing = _report_existing_identity(state_dir, as_json=as_json, quiet=quiet)
+        if existing is not None:
+            return existing
+    try:
+        with lock_enrollment(state_dir):
+            return _enroll_locked(
+                config,
+                state_dir,
+                token=token,
+                center=center,
+                as_json=as_json,
+                quiet=quiet,
+                replace=replace,
+            )
+    except (OSError, StateError) as exc:
+        return fail(f"无法完成登记操作：{exc}", code=None, next_action=None)
+
+
+def _report_existing_identity(state_dir: Path, *, as_json: bool, quiet: bool) -> int | None:
+    fail = partial(_fail, as_json, quiet=quiet)
+    if os.path.lexists(state_dir / PENDING_DEVICE_FILENAME):
+        return fail(
+            "存在待提交的设备身份，请使用原登记命令加 --replace 恢复",
+            code=None,
+            next_action=None,
+        )
     if os.path.lexists(state_dir / DEVICE_FILENAME):
         try:
             existing = read_device(state_dir)
@@ -100,6 +144,31 @@ def enroll(
         )
         return 0
 
+    return None
+
+
+def _enroll_locked(
+    config: EdgeConfig,
+    state_dir: Path,
+    *,
+    token: str | None,
+    center: str | None,
+    as_json: bool,
+    quiet: bool,
+    replace: bool,
+) -> int:
+    fail = partial(_fail, as_json, quiet=quiet)
+    if not replace:
+        existing = _report_existing_identity(state_dir, as_json=as_json, quiet=quiet)
+        if existing is not None:
+            return existing
+    elif os.path.lexists(state_dir / PENDING_DEVICE_FILENAME):
+        return _commit_replacement(state_dir, as_json=as_json, quiet=quiet)
+    replacing = replace and os.path.lexists(state_dir / DEVICE_FILENAME)
+    if replace and not replacing:
+        return fail(
+            "--replace 需要原设备的状态目录，请核对 --state-dir", code=None, next_action=None
+        )
     raw_token = token or ""
     if not raw_token and config.tokens is not None:
         raw_token = config.tokens.edge_token.get_secret_value()
@@ -113,6 +182,13 @@ def enroll(
         )
 
     try:
+        if replacing:
+            if not (state_dir / INSTALL_ID_FILENAME).is_file():
+                raise StateError("缺少原设备的 install_id，请核对 --state-dir")
+            runtime = state_dir / RUNTIME_FILENAME
+            if os.path.lexists(runtime) and not stat.S_ISREG(runtime.lstat().st_mode):
+                raise StateError("runtime.json 必须为普通文件，请修正路径后重试")
+            backup_device(state_dir)
         install_id = load_or_create_install_id(state_dir)
     except (OSError, StateError) as exc:
         return fail(f"无法准备 state_dir：{exc}", code=None, next_action="rerun_as_root")
@@ -122,7 +198,7 @@ def enroll(
         "edge_token": raw_token,
         "install_id": install_id,
         "client_version": __version__,
-        "rotate_identity": False,
+        "rotate_identity": replace,
     }
     try:
         with httpx.Client(
@@ -160,9 +236,50 @@ def enroll(
             local_password=local_password,
             center_url=base,
             enrolled_at=enrolled_at,
+            filename=PENDING_DEVICE_FILENAME if replacing else DEVICE_FILENAME,
         )
     except OSError as exc:
-        return fail(f"写入 device.json 失败：{exc}", code=None, next_action="rerun_as_root")
+        return fail(
+            f"中心已完成登记，但写入新身份失败：{exc}。修复状态目录后用同一命令重试",
+            code=None,
+            next_action="retry_later",
+        )
+
+    if replacing:
+        return _commit_replacement(state_dir, as_json=as_json, quiet=quiet)
+    return _print_enrolled(device_file, device_code, local_password, base, as_json, quiet)
+
+
+def _commit_replacement(state_dir: Path, *, as_json: bool, quiet: bool) -> int:
+    pending_file = state_dir / PENDING_DEVICE_FILENAME
+    device_file = state_dir / DEVICE_FILENAME
+    try:
+        if not stat.S_ISREG(pending_file.lstat().st_mode):
+            raise StateError("待提交身份必须为普通文件")
+        device = read_device(state_dir, filename=PENDING_DEVICE_FILENAME)
+        (state_dir / RUNTIME_FILENAME).unlink(missing_ok=True)
+        pending_file.replace(device_file)
+    except (OSError, StateError) as exc:
+        return _fail(
+            as_json,
+            f"中心已完成登记，但本地提交失败：{exc}。修复状态目录后用同一命令恢复",
+            code=None,
+            next_action="retry_later",
+            quiet=quiet,
+        )
+    return _print_enrolled(
+        device_file, device.device_code, device.local_password, device.center_url, as_json, quiet
+    )
+
+
+def _print_enrolled(
+    device_file: Path,
+    device_code: str,
+    local_password: Secret | None,
+    base: str | None,
+    as_json: bool,
+    quiet: bool,
+) -> int:
 
     if quiet:
         return 0
@@ -179,7 +296,7 @@ def enroll(
         },
         lines=[
             f"设备码：{device_code}",
-            f"本地密码：{local_password.reveal()}",
+            f"本地密码：{local_password.reveal() if local_password else '（未设置）'}",
             f"center: {base}",
             f"device.json: {device_file}（0600）",
         ],
@@ -295,9 +412,7 @@ def _ssh_diag_check(cache_root: Path) -> dict[str, object]:
     if not ssh_resolve.IS_WINDOWS:
         # POSIX 侧只有一条口令通道：sshpass。
         result.update(ok=True, reason="not_applicable")
-        findings.append(
-            "密码通道诊断只针对 Windows：POSIX 侧通过 sshpass -e 提供口令。"
-        )
+        findings.append("密码通道诊断只针对 Windows：POSIX 侧通过 sshpass -e 提供口令。")
         return result
 
     tool, plink_failure = putty_resolve.plink_state()
@@ -418,6 +533,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             "device_code": None,
             "config_sha256": _config_sha256(),
             "center_url": _center_base(config.center.enroll_url),
+            "state_dir": str(state_dir),
             "connection": "unregistered",
             "last_error": reason,
             "next_action": "run_enroll",
@@ -427,6 +543,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             payload,
             lines=[
                 f"状态：blocked（{reason}）",
+                f"状态目录：{state_dir}",
                 "next_action: run_enroll",
             ],
         )
@@ -450,6 +567,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
         "registered": True,
         "device_code": mask_device_code(device.device_code),
         "center_url": device.center_url or _center_base(config.center.enroll_url),
+        "state_dir": str(state_dir),
         "connection": connection,
         "last_error": last_error,
         "next_action": None,
@@ -461,6 +579,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             f"状态：{verdict}",
             f"设备码：{payload['device_code']}",
             f"连接：{connection}",
+            f"状态目录：{state_dir}",
             f"最近错误：{last_error or '无'}",
         ],
     )

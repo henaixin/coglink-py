@@ -64,6 +64,7 @@ class GuiState:
     #: 最近一次连接/注册失败的原因（来自 `runtime.json`）。窗口直接显示，
     #: 否则用户只能看到“正在重连”，没有任何可排查的信息。
     last_error: str = ""
+    stopped: bool = False
 
 
 def gui_disabled_by_env() -> bool:
@@ -251,13 +252,25 @@ def _card(title: str, object_name: str) -> tuple[QFrame, QVBoxLayout]:
     return card, layout
 
 
+def _status_text(state: GuiState) -> tuple[str, str]:
+    if state.stopped:
+        return "设备连接已停止", state.last_error
+    if state.online:
+        return "已连接，等待控制中心指令", "设备在线；关闭本窗口将断开连接。"
+    if not state.device_code:
+        return "尚未注册", state.last_error or "完成登记后，重新启动 edge。"
+    detail = "请检查网络连接与控制中心地址；恢复后会自动回到在线。"
+    if state.last_error:
+        detail = f"最近一次连接失败：{state.last_error}\n{detail}"
+    return "当前离线：正在自动重连", detail
+
+
 def build_window(state: GuiState) -> QMainWindow:
     """构造设备信息窗口；测试用 `QT_QPA_PLATFORM=offscreen` 直接检查内容。"""
     from PySide6.QtWidgets import (
         QHBoxLayout,
         QLabel,
         QMainWindow,
-        QProgressBar,
         QVBoxLayout,
         QWidget,
     )
@@ -280,7 +293,7 @@ def build_window(state: GuiState) -> QMainWindow:
     title.setObjectName("appTitle")
     title_row.addWidget(title)
     title_row.addStretch(1)
-    status_key = "online" if state.online else ("offline" if state.device_code else "error")
+    status_key = "error" if state.stopped else "online" if state.online else "offline"
     dot = QLabel("●")
     dot.setObjectName("statusDot")
     dot.setProperty("state", status_key)
@@ -299,37 +312,10 @@ def build_window(state: GuiState) -> QMainWindow:
         center = QLabel(f"控制中心  {mask_center_url(state.center_url)}")
         center.setObjectName("centerAddress")
         device_layout.addWidget(center)
-    else:
-        progress = QProgressBar()
-        progress.setObjectName("enrollProgress")
-        progress.setRange(0, 0)
-        device_layout.addWidget(progress)
-        hint = QLabel(
-            "正在自动注册；完成后这里会显示设备码与连接密码。"
-            if not state.last_error
-            else f"注册未完成：{state.last_error}\n请检查控制中心地址与证书，日志见 edge.log。"
-        )
-        hint.setObjectName("hintText")
-        hint.setWordWrap(True)
-        device_layout.addWidget(hint)
     outer.addWidget(device_card)
 
     status_card, status_layout = _card("运行状态", "cardStatus")
-    if state.online:
-        status_text = "已连接，等待控制中心指令"
-        detail = "设备在线；关闭本窗口将断开连接。"
-    elif state.device_code:
-        status_text = "当前离线：正在自动重连"
-        if state.last_error:
-            detail = (
-                f"最近一次连接失败：{state.last_error}\n"
-                "请检查控制中心地址与证书；恢复后会自动回到在线。"
-            )
-        else:
-            detail = "请检查网络连接与控制中心地址；恢复后会自动回到在线。"
-    else:
-        status_text = "等待首次注册"
-        detail = "完成注册后，这里会显示在线状态与设备信息。"
+    status_text, detail = _status_text(state)
     # R15：状态必须是活的。此前窗口只在启动时拍一次快照，连上以后仍显示「当前离线」。
     # 注意只能建一次标签：早先这里还额外加过一对，导致界面上每个状态显示两遍。
     status_title = QLabel(status_text)
@@ -381,16 +367,7 @@ def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> 
         detail = window.findChild(QLabel, "statusDetail")
 
         def _refresh() -> None:
-            latest = provider()
-            if latest.online:
-                text = "已连接，等待控制中心指令"
-                note = "设备在线；关闭本窗口将断开连接。"
-            elif latest.device_code:
-                text = "当前离线：正在自动重连"
-                note = "请检查网络连接与控制中心地址；恢复后会自动回到在线。"
-            else:
-                text = "尚未注册"
-                note = "正在尝试自动注册，请稍候。"
+            text, note = _status_text(provider())
             if title is not None:
                 title.setText(text)
             if detail is not None:

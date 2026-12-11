@@ -133,8 +133,11 @@ def test_pkg_001_install_without_network(
     assert not re.search(r"\b(curl|wget)\b", install_sh)
     assert "pip install" not in install_sh
     assert "uv install" not in install_sh
+    assert "Restart=on-failure" in install_sh
+    assert "RestartPreventExitStatus=3" in install_sh
+    assert "COGLINK__AGENT__STATE''_DIR=%s" in install_sh
 
-    prefix = tmp_path / "install"
+    prefix = tmp_path / "edge install's directory"
     result = run_installer(package, "--no-service", "--prefix", str(prefix))
     assert result.returncode == 0, result.stderr
     receipt = receipt_of(result.stdout)
@@ -142,7 +145,43 @@ def test_pkg_001_install_without_network(
     assert receipt["prefix"] == str(prefix)
     assert receipt["mcp"] == "not_installed"
     assert receipt["service"]["installed"] is False
-    assert receipt["next_step"]
+    assert "首次安装请先显式登记" in receipt["next_step"]
+    status, enroll, start = receipt["next_steps"]
+    state = prefix / "bin" / "state"
+    binary = prefix / "bin" / "coglink-edge"
+    binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    steps = (
+        (status, ["status", "--state-dir", str(state), "--json"]),
+        (enroll, ["enroll", "--state-dir", str(state), "--token", "test-enrollment-value"]),
+        (start, ["run", "--state-dir", str(state)]),
+    )
+    for step, expected_args in steps:
+        command = step.split("：", 1)[1]
+        completed = subprocess.run(
+            ["sh", "-c", command],
+            cwd=tmp_path,
+            env={**os.environ, "ENROLL_TOKEN": "test-enrollment-value"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        assert completed.stdout.splitlines() == expected_args
+    assert state.is_dir()
+    assert not (tmp_path / "install_id").exists()
+    command = enroll.split("：", 1)[1]
+    missing_token = subprocess.run(
+        ["sh", "-c", command],
+        cwd=tmp_path,
+        env={**os.environ, "ENROLL_TOKEN": ""},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert missing_token.returncode != 0 and not missing_token.stdout
+    assert "请先设置管理员发放的登记令牌" in missing_token.stderr
+    assert "sudo systemctl restart $UNIT_NAME" in install_sh
     for relative in (
         "bin/coglink-edge",
         "install.json",
@@ -153,6 +192,56 @@ def test_pkg_001_install_without_network(
         assert (prefix / relative).is_file(), relative
     # R14：edge 配置内嵌在二进制里，包与安装结果都不再带 `config/edge.yaml`。
     assert not (prefix / "config" / "edge.yaml").exists()
+
+
+@pytest.mark.parametrize("external_config", [False, True])
+def test_system_edge_receipt_uses_sudo(tmp_path: Path, external_config: bool) -> None:
+    source = (ROOT / "ops" / "packaging" / "install.sh").read_text(encoding="utf-8")
+    # 在临时目录执行真实的回执分支，用 sudo 桩检查传给提权命令的参数。
+    helpers = source[source.index("json_escape() {") : source.index("add_warning() {")]
+    start = source.index('    if [ "$KIND" = "edge" ]; then\n        _edge_cmd=')
+    steps_source = source[start : source.index("    printf '{\\n'", start)]
+    prefix = tmp_path / "edge install"
+    state = tmp_path / "system state"
+    config = tmp_path / "edge config.yaml"
+    env = {
+        **os.environ,
+        "KIND": "edge",
+        "PREFIX": str(prefix),
+        "BIN_REL": "bin/coglink-edge",
+        "CONFIG": str(config),
+        "_service_state": str(state),
+        "_service_installed": "true",
+        "_use_external_config": "1" if external_config else "0",
+        "UNIT_NAME": "coglink-edge.service",
+        "ENROLL_TOKEN": "test-enrollment-value",
+    }
+    result = subprocess.run(
+        ["sh", "-c", helpers + steps_source + '\nprintf "[%s]\\n" "$_next_steps"'],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    status, enroll, restart = json.loads(result.stdout)
+    args = ["--config", str(config)] if external_config else ["--state-dir", str(state)]
+    binary = str(prefix / "bin" / "coglink-edge")
+    for step, expected in (
+        (status, ["--", binary, "status", *args, "--json"]),
+        (enroll, ["--", binary, "enroll", *args, "--token", env["ENROLL_TOKEN"]]),
+        (restart, ["systemctl", "restart", env["UNIT_NAME"]]),
+    ):
+        command = step.split("：", 1)[1]
+        completed = subprocess.run(
+            ["sh", "-c", 'sudo() { printf "%s\\n" "$@"; }\n' + command],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        assert completed.stdout.splitlines() == expected
 
 
 def test_pkg_002_two_installs_are_idempotent(package_factory, tmp_path: Path) -> None:

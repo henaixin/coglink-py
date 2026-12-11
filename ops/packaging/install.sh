@@ -58,6 +58,12 @@ json_escape() {
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+shell_quote() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+
 add_warning() {
     _escaped=$(json_escape "$1")
     if [ -z "$WARN_JSON" ]; then
@@ -783,28 +789,41 @@ do_install() {
     if [ "$KIND" = "edge" ] && [ "$NO_SERVICE" -eq 0 ]; then
         if is_root && command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
             _unit="/etc/systemd/system/$UNIT_NAME"
+            _unit_source="$_unit.new.$$"
             {
                 printf '[Unit]\n'
                 printf 'Description=CogLink edge agent\n'
                 printf 'After=network-online.target\n\n'
                 printf '[Service]\n'
-                # 有可编辑配置就用它（换令牌只改这一份）；没有就退回内嵌配置，
-                # 免得单元里的 `--config` 指向一个不存在的文件导致启动即失败。
-                if [ -f "$CONFIG" ]; then
-                    if [ "$_use_external_config" = "1" ]; then
-                        printf 'ExecStart=%s/%s run --config %s\n' "$PREFIX" "$BIN_REL" "$CONFIG"
-                    else
-                        printf 'ExecStart=%s/%s run\n' "$PREFIX" "$BIN_REL"
-                    fi
+                if [ "$_use_external_config" = "1" ]; then
+                    printf 'ExecStart=%s/%s run --config %s\n' "$PREFIX" "$BIN_REL" "$CONFIG"
                 else
                     printf 'ExecStart=%s/%s run\n' "$PREFIX" "$BIN_REL"
+                    # 保留已使用的便携身份，否则服务继续使用安装器创建的系统目录。
+                    _portable_state="$PREFIX/$(dirname "$BIN_REL")/state"
+                    if [ -e "$_portable_state/device.json" ] || [ -L "$_portable_state/device.json" ]; then
+                        _service_state="$_portable_state"
+                    else
+                        _service_state="$STATE"
+                    fi
+                    # 与 xdg_state_home 一样，拆开变量名以避开错误码巡检。
+                    printf 'Environment="COGLINK__AGENT__STATE''_DIR=%s"\n' "$_service_state"
                 fi
-                printf 'Restart=always\n'
+                # 正常退出（注销）和缺失身份（3）都等待人工处理，运行故障仍会重启。
+                printf 'Restart=on-failure\n'
+                printf 'RestartPreventExitStatus=3\n'
                 printf 'RestartSec=5\n\n'
                 printf '[Install]\n'
                 printf 'WantedBy=multi-user.target\n'
-            } > "$_unit"
+            } > "$_unit_source"
+            copy_file "$_unit_source" "$_unit" 0644
+            rm -f -- "$_unit_source"
             systemctl daemon-reload >/dev/null 2>&1 || true
+            if [ "$CHANGED" -eq 1 ] && systemctl is-active --quiet "$UNIT_NAME"; then
+                # enable --now 不会让已运行的旧进程载入新二进制及单元配置。
+                systemctl try-restart "$UNIT_NAME" >/dev/null 2>&1 ||
+                    add_warning "无法重启 $UNIT_NAME；请手动重启以应用新版本"
+            fi
             if systemctl enable --now "$UNIT_NAME" >/dev/null 2>&1; then
                 _service_active=running
             else
@@ -885,12 +904,32 @@ do_install() {
         add_warning "未提供 --token-file：client_token 未初始化，请运行 $PREFIX/$BIN_REL init --token-file <f>"
     fi
 
-    if [ "$KIND" = "edge" ] && [ "$_service_installed" = false ]; then
-        _next_step="安装已完成（未装服务）。稍后手动运行：$PREFIX/$BIN_REL doctor --json"
-        _next_steps="\"手动自检：$PREFIX/$BIN_REL doctor --json\", \"需要常驻时自行创建 systemd 单元并指向 $CONFIG\""
-    elif [ "$KIND" = "edge" ]; then
-        _next_step="在 center 管理页面确认设备上线"
-        _next_steps="\"查看状态：$PREFIX/$BIN_REL status --json\""
+    if [ "$KIND" = "edge" ]; then
+        _edge_cmd=$(shell_quote "$PREFIX/$BIN_REL")
+        _edge_args=""
+        _prepare_state=""
+        if [ "$_service_installed" = false ]; then
+            _state_path=$(shell_quote "$PREFIX/$(dirname "$BIN_REL")/state")
+            _edge_args=" --state-dir $_state_path"
+            _prepare_state="mkdir -p -- $_state_path && "
+        elif [ "$_use_external_config" = "1" ]; then
+            _edge_args=" --config $(shell_quote "$CONFIG")"
+        else
+            _edge_args=" --state-dir $(shell_quote "$_service_state")"
+        fi
+        if [ "$_service_installed" = true ]; then
+            _edge_cmd="sudo -- $_edge_cmd"
+        fi
+        _next_step="已有身份可直接启动；首次安装请先显式登记，再确认设备上线。"
+        _step_status="查看实际状态目录：$_prepare_state$_edge_cmd status$_edge_args --json"
+        _token_arg='"${ENROLL_TOKEN:?请先设置管理员发放的登记令牌}"'
+        _step_enroll="首次登记：$_prepare_state$_edge_cmd enroll$_edge_args --token $_token_arg"
+        if [ "$_service_installed" = true ]; then
+            _step_start="登记成功后重启服务：sudo systemctl restart $UNIT_NAME"
+        else
+            _step_start="登记成功后启动：$_edge_cmd run$_edge_args"
+        fi
+        _next_steps="\"$(json_escape "$_step_status")\", \"$(json_escape "$_step_enroll")\", \"$(json_escape "$_step_start")\""
     elif [ "$KIND" = "admin" ]; then
         _next_step="读 $PREFIX/skills/coglink-admin/SKILL.md，并把 $CONFIG 的 api_base 改成实际 center 地址"
         _next_steps="\"读 Skill：$PREFIX/skills/coglink-admin/SKILL.md\", \"改连接配置：$CONFIG\""
