@@ -87,6 +87,18 @@ EDGE_QT_EXCLUDES: Final[tuple[str, ...]] = (
 
 CLIENT_EXCLUDES: Final[tuple[str, ...]] = ("PySide6", "shiboken6")
 EDGE_HEADLESS_EXCLUDES: Final[tuple[str, ...]] = CLIENT_EXCLUDES
+ONEFILE_EXCLUDES: Final[tuple[str, ...]] = (
+    "tkinter",
+    "test",
+    "unittest",
+    "idlelib",
+    "lib2to3",
+    "pydoc",
+    "distutils",
+    "ensurepip",
+    "setuptools",
+    "pip",
+)
 
 #: 需要 PyInstaller 的包 → 入口模块。包清单来自 release-v1.yaml，入口是构建层信息。
 ENTRYPOINTS: Final[dict[str, str]] = {
@@ -184,6 +196,7 @@ def build_one(
         "--noconfirm",
         "--clean",
         "--onefile",
+        "--noupx",
         "--name",
         name,
         "--distpath",
@@ -203,6 +216,9 @@ def build_one(
         "--add-data",
         f"{MIGRATIONS}{os.pathsep}migrations",
     ]
+    for module in ONEFILE_EXCLUDES:
+        command.extend(["--exclude-module", module])
+
     if target == "edge" and sys.platform == "win32" and not console:
         command.append("--windowed")
 
