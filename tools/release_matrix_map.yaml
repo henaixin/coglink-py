@@ -5,7 +5,7 @@ map:
   client-mcp-linux: {workflow: client.yml, job: build-client-linux, value: {}}
   client-mcp-windows: {workflow: client.yml, job: build-client-windows, value: {}}
   client-skill: {workflow: client.yml, job: build-skills, value: {step: client-skill}}
-  admin: {workflow: client.yml, job: build-skills, value: {step: admin}}
+  admin: {workflow: release-center.yml, job: build-skills, value: {arch: amd64}}
   edge-linux: {workflow: edge.yml, job: build-edge-linux, value: {target: linux-x86_64}}
   edge-linux-arm64: {workflow: edge.yml, job: build-edge-linux, value: {target: linux-arm64}}
   edge-windows: {workflow: edge.yml, job: build-edge-windows, value: {}}

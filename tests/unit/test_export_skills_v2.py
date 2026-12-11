@@ -493,3 +493,39 @@ def test_cli_prints_zip_paths_only_and_does_not_leak_secrets(
     for secret in (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN, CA_PEM.strip()):
         assert secret not in captured.out
         assert secret not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("component", "stem", "other_source"),
+    [
+        ("client-skill", "Client-Skill", "--admin-skill-source"),
+        ("admin", "Admin", "--client-skills-source"),
+    ],
+)
+def test_cli_only_exports_the_selected_component(
+    exporter: ModuleType,
+    center_info: Path,
+    tmp_path: Path,
+    component: str,
+    stem: str,
+    other_source: str,
+) -> None:
+    out = tmp_path / "out"
+    assert (
+        exporter.main(
+            [
+                "--center-info",
+                str(center_info),
+                "--version",
+                VERSION,
+                "--out",
+                str(out),
+                "--only",
+                component,
+                other_source,
+                str(tmp_path / "missing"),
+            ]
+        )
+        == 0
+    )
+    assert sorted(path.name for path in out.iterdir()) == [f"CogLink-{stem}-{VERSION}.zip"]

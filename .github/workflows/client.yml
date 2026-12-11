@@ -171,7 +171,7 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - run: uv sync --frozen
-      - name: Export client skill and admin
+      - name: Export client skill
         env:
           CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
         run: |
@@ -184,20 +184,12 @@ jobs:
           unset CENTER_INFO_B64
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_skills_v2.py \
-            --center-info "$tmp/center-info.yaml" --version "$VERSION" --out packages
+            --center-info "$tmp/center-info.yaml" --version "$VERSION" --out packages --only client-skill
       - uses: actions/upload-artifact@v4
         id: client-skill
         with:
           name: delivery-client-skill
           path: packages/CogLink-Client-Skill-${{ inputs.version }}.zip
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
-      - uses: actions/upload-artifact@v4
-        id: admin
-        with:
-          name: delivery-admin
-          path: packages/CogLink-Admin-${{ inputs.version }}.zip
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
@@ -242,7 +234,7 @@ jobs:
           release["version"] = os.environ["VERSION"]
           release["components"] = {
               key: spec for key, spec in release["components"].items()
-              if spec["component"] in {"client-mcp", "client-skill", "admin"}
+              if spec["component"] in {"client-mcp", "client-skill"}
           }
           Path("release-subset.yaml").write_text(yaml.safe_dump(release), encoding="utf-8")
           PYTHON

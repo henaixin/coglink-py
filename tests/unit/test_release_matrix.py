@@ -74,10 +74,16 @@ def release_tree(tmp_path):
             "C3 edge-linux-arm64",
         ),
         (
-            ".github/workflows/client.yml",
+            ".github/workflows/release-center.yml",
             "packages/CogLink-Admin-",
             "packages/CogLink-Admins-",
             "C4 admin",
+        ),
+        (
+            ".github/workflows/release-center.yml",
+            "if: inputs.arch == 'amd64'",
+            "if: inputs.arch == 'arm64'",
+            "C3 admin",
         ),
         ("release.yaml", "platform: linux-amd64", "platform: linux-x86_64", "C5 center-amd64"),
         (".github/workflows/client.yml", "on:\n", "on:\n  push:\n", "C6 expected only"),
