@@ -113,10 +113,17 @@ jobs:
           dist/coglink-client --version
           tar -C dist -czf dist/coglink-client-linux-x86_64.tar.gz coglink-client
       - uses: actions/upload-artifact@v4
+        id: upload-client
+        continue-on-error: true
         with:
           name: coglink-client-linux-x86_64
           path: dist/coglink-client-linux-x86_64.tar.gz
           if-no-files-found: error
+      - uses: actions/cache/save@v4
+        if: steps.upload-client.outcome == 'failure'
+        with:
+          path: dist/coglink-client-linux-x86_64.tar.gz
+          key: coglink-abi-${{ 'client' }}-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
 
   packaging-linux-edge:
     name: Packaging tests (edge ${{ matrix.platform }})
@@ -212,10 +219,17 @@ jobs:
           dist/coglink-edge --version
           tar -C dist -czf "dist/coglink-edge-$COGLINK_TARGET_PLATFORM.tar.gz" coglink-edge
       - uses: actions/upload-artifact@v4
+        id: upload-edge
+        continue-on-error: true
         with:
           name: coglink-edge-${{ matrix.platform }}
           path: dist/coglink-edge-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
+      - uses: actions/cache/save@v4
+        if: steps.upload-edge.outcome == 'failure'
+        with:
+          path: dist/coglink-edge-${{ matrix.platform }}.tar.gz
+          key: coglink-abi-edge-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   packaging-windows:
     name: Packaging tests (windows-latest)
