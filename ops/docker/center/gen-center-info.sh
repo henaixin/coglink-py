@@ -13,6 +13,7 @@
 #     再以 0600 文件传入；本脚本不接触数据库，也不在 stdout/日志打印任何令牌或 CA。
 #   - 已有 center-info.yaml 默认不覆盖；--verify 只比较输入是否一致，--force 才允许重写。
 #   - 纯 bash + awk + coreutils：安装机只需要 docker 与 curl，不依赖 python。
+set +x
 set -euo pipefail
 
 SCHEMA="coglink.center-info/v1"
@@ -94,7 +95,9 @@ yaml_get() {
     inseg && $0 ~ "^[[:space:]]+" k ":" {
       v = $0
       sub("^[[:space:]]+" k ":[[:space:]]*", "", v)
-      sub(/[[:space:]]+#.*$/, "", v)
+      sub(/(^|[[:space:]]+)#.*$/, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (v ~ /^(~|null|Null|NULL)$/) v = ""
       gsub(/["\047]/, "", v)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
       print v
@@ -206,7 +209,11 @@ if [ -z "$CLIENT_ID" ]; then
   warn "center.yaml 未设置 tokens.client_id，使用兼容身份 config-client（与 tokens_sync 一致；不修改 center.yaml，不打印任何令牌）"
 fi
 valid_client_id "$CLIENT_ID" || fail "center.yaml 缺少合法的 tokens.client_id"
-valid_secret "$CLIENT_TOKEN" || fail "center.yaml 缺少合法的 tokens.client"
+if [ -n "$CLIENT_TOKEN" ]; then
+  valid_secret "$CLIENT_TOKEN" || fail "center.yaml 缺少合法的 tokens.client"
+else
+  warn "center.yaml 未预设 tokens.client；center-info.yaml 省略控制端令牌"
+fi
 valid_secret "$EDGE_TOKEN" || fail "center.yaml 缺少合法的 tokens.edge_enroll"
 
 if [ -z "$PUBLIC_URL" ]; then
@@ -258,8 +265,10 @@ check_existing() {
     || fail "已有 center-info.yaml 的 server.public_url 与 center.yaml 不一致"
   [ "$(yaml_get "$OUT" tokens client_id)" = "$CLIENT_ID" ] \
     || fail "已有 center-info.yaml 的 tokens.client_id 与 center.yaml 不一致"
-  [ "$(yaml_get "$OUT" tokens client_token)" = "$CLIENT_TOKEN" ] \
-    || fail "已有 center-info.yaml 的 tokens.client_token 与 center.yaml 不一致"
+  if [ -n "$CLIENT_TOKEN" ]; then
+    [ "$(yaml_get "$OUT" tokens client_token)" = "$CLIENT_TOKEN" ] \
+      || fail "已有 center-info.yaml 的 tokens.client_token 与 center.yaml 不一致"
+  fi
   [ "$(yaml_get "$OUT" tokens edge_enroll_token)" = "$EDGE_TOKEN" ] \
     || fail "已有 center-info.yaml 的 tokens.edge_enroll_token 与 center.yaml 不一致"
   [ -n "$(yaml_get "$OUT" tokens admin_token)" ] \
@@ -332,7 +341,7 @@ trap 'rm -f "${TMP:-}"' EXIT
   printf '%s\n' "$CA_PEM" | sed 's/^/    /'
   printf 'tokens:\n'
   printf '  client_id: "%s"\n' "$CLIENT_ID"
-  printf '  client_token: "%s"\n' "$CLIENT_TOKEN"
+  if [ -n "$CLIENT_TOKEN" ]; then printf '  client_token: "%s"\n' "$CLIENT_TOKEN"; fi
   printf '  edge_enroll_token: "%s"\n' "$EDGE_TOKEN"
   printf '  admin_token: "%s"\n' "$ADMIN_TOKEN"
 } >"$TMP"

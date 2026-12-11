@@ -173,7 +173,7 @@ def _canonical_pem(value: str) -> str:
     return value.rstrip("\n") + "\n"
 
 
-def _load_center_info(path: Path, version: str) -> CenterInfo:
+def _load_center_info(path: Path, version: str, *, enrollment_template: bool) -> CenterInfo:
     text = _read_text(path.expanduser(), "center-info.yaml")
     try:
         loaded = yaml.safe_load(text)
@@ -209,7 +209,9 @@ def _load_center_info(path: Path, version: str) -> CenterInfo:
 
     tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
     client_id = _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
-    client_token = _require_text(tokens.get("client_token"), "center-info.tokens.client_token")
+    client_token = ""
+    if not enrollment_template:
+        client_token = _require_text(tokens.get("client_token"), "center-info.tokens.client_token")
     token_values: list[str] = []
     for key in ("client_token", "edge_enroll_token", "admin_token"):
         raw = tokens.get(key)
@@ -543,7 +545,7 @@ def export_client_mcp(
     name = client_name.strip()
     if not name:
         raise ExportError("--client-name 必须是非空字符串")
-    info = _load_center_info(center_info, version)
+    info = _load_center_info(center_info, version, enrollment_template=enrollment_template)
     _validate_binary(binary, platform)
 
     destination_root = out.expanduser()

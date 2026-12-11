@@ -460,6 +460,9 @@ def test_windows_export_requires_console_sibling(
 def test_arm_config_bootstrap_without_binaries(
     exporter: ModuleType, center_info: Path, tmp_path: Path
 ) -> None:
+    info = yaml.safe_load(center_info.read_text(encoding="utf-8"))
+    del info["tokens"]["client_token"]
+    center_info.write_text(yaml.safe_dump(info), encoding="utf-8")
     config = tmp_path / "edge.yaml"
     assert exporter.main([
         "--center-info", str(center_info), "--version", VERSION, "--platform", "linux-arm64",
