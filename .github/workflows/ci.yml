@@ -99,11 +99,13 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - run: uv sync --frozen --extra client
+      # The shared pytest fixtures import the center app during collection.
+      - run: uv sync --frozen --extra client --extra center
       - run: uv run --frozen --no-sync pytest -q tests/unit/test_check_glibc_abi.py tests/unit/test_export_client_mcp_v2.py tests/unit/test_export_edge_v2.py tests/unit/test_verify_v2_packages.py
       - name: Build Linux client and check GLIBC ABI
         run: |
           set -euo pipefail
+          uv sync --frozen --extra client
           uv run --frozen --no-sync python tools/build.py --only client
           uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile dist/coglink-client
           dist/coglink-client --version
