@@ -1,0 +1,11 @@
+schema: coglink.release-matrix/v1
+map:
+  center-amd64: {workflow: release-center.yml, job: release-center, value: {arch: amd64}}
+  center-arm64: {workflow: release-center.yml, job: release-center, value: {arch: arm64}}
+  client-mcp-linux: {workflow: client.yml, job: build-client-linux, value: {}}
+  client-mcp-windows: {workflow: client.yml, job: build-client-windows, value: {}}
+  client-skill: {workflow: client.yml, job: build-skills, value: {step: client-skill}}
+  admin: {workflow: client.yml, job: build-skills, value: {step: admin}}
+  edge-linux: {workflow: edge.yml, job: build-edge-linux, value: {target: linux-x86_64}}
+  edge-linux-arm64: {workflow: edge.yml, job: build-edge-linux, value: {target: linux-arm64}}
+  edge-windows: {workflow: edge.yml, job: build-edge-windows, value: {}}

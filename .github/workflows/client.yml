@@ -1,0 +1,282 @@
+name: Release client v2
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Delivery version matching center-info.yaml
+        required: true
+        type: string
+      center_id:
+        description: Target center ULID
+        required: true
+        type: string
+      environment:
+        description: Environment containing CENTER_INFO_B64
+        required: true
+        type: string
+        default: center-delivery
+      release_tag:
+        description: Optional tag overriding site-b-clients-v<version>-<center_id>
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.inputs.outputs.tag }}
+      center_id: ${{ steps.inputs.outputs.center_id }}
+    steps:
+      - name: Validate dispatch inputs
+        id: inputs
+        env:
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+          VERSION: ${{ inputs.version }}
+          CENTER_ID: ${{ inputs.center_id }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$PRIVATE_REPO" == true ]] || { echo 'A private repository is required' >&2; exit 1; }
+          [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && "$VERSION" != *..* ]] || { echo 'Invalid version' >&2; exit 1; }
+          center_id="${CENTER_ID^^}"
+          [[ "$center_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || { echo 'Invalid center_id ULID' >&2; exit 1; }
+          tag="${RELEASE_TAG:-site-b-clients-v${VERSION}-${center_id}}"
+          [[ "$tag" != -* ]] && git check-ref-format "refs/tags/$tag" || { echo 'Invalid release tag' >&2; exit 1; }
+          printf 'tag=%s\ncenter_id=%s\n' "$tag" "$center_id" >> "$GITHUB_OUTPUT"
+
+  build-client-linux:
+    name: Build client-linux ${{ inputs.version }}
+    needs: prepare
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-22.04
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      UV_MANAGED_PYTHON: "1"
+      VERSION: ${{ inputs.version }}
+      TARGET: linux-x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --frozen --extra client
+      - name: Build client executable
+        run: |
+          uv run --frozen --no-sync python tools/build.py --only client
+          uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-client
+          dist/coglink-client --version
+      - name: Export client MCP
+        env:
+          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          [[ -n "$CENTER_INFO_B64" ]] || { echo 'CENTER_INFO_B64 missing' >&2; exit 1; }
+          printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
+          unset CENTER_INFO_B64
+          mkdir -p packages
+          uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
+            --center-info "$tmp/center-info.yaml" --version "$VERSION" \
+            --platform "$TARGET" --binary dist/coglink-client --out packages --enrollment-template
+      - uses: actions/upload-artifact@v4
+        id: client-mcp
+        with:
+          name: delivery-linux-x86_64
+          path: packages/CogLink-Client-MCP-${{ inputs.version }}-linux-x86_64.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  build-client-windows:
+    name: Build client-windows ${{ inputs.version }}
+    needs: prepare
+    environment: ${{ inputs.environment }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      VERSION: ${{ inputs.version }}
+      TARGET: windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --frozen --extra client
+      - name: Build client executable
+        run: |
+          uv run --frozen --no-sync python tools/build.py --only client
+      - name: Export client MCP
+        env:
+          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          [[ -n "$CENTER_INFO_B64" ]] || { echo 'CENTER_INFO_B64 missing' >&2; exit 1; }
+          printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
+          unset CENTER_INFO_B64
+          mkdir -p packages
+          uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
+            --center-info "$tmp/center-info.yaml" --version "$VERSION" \
+            --platform "$TARGET" --binary dist/coglink-client.exe --out packages --enrollment-template
+      - uses: actions/upload-artifact@v4
+        id: client-mcp
+        with:
+          name: delivery-windows-x86_64
+          path: packages/CogLink-Client-MCP-${{ inputs.version }}-windows-x86_64.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  build-skills:
+    name: Build skills ${{ inputs.version }}
+    needs: prepare
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - name: Export client skill and admin
+        env:
+          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          [[ -n "$CENTER_INFO_B64" ]] || { echo 'CENTER_INFO_B64 missing' >&2; exit 1; }
+          printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
+          unset CENTER_INFO_B64
+          mkdir -p packages
+          uv run --frozen --no-sync python tools/export_skills_v2.py \
+            --center-info "$tmp/center-info.yaml" --version "$VERSION" --out packages
+      - uses: actions/upload-artifact@v4
+        id: client-skill
+        with:
+          name: delivery-client-skill
+          path: packages/CogLink-Client-Skill-${{ inputs.version }}.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        id: admin
+        with:
+          name: delivery-admin
+          path: packages/CogLink-Admin-${{ inputs.version }}.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: [prepare, build-client-linux, build-client-windows, build-skills]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: clients-release-${{ needs.prepare.outputs.tag }}
+      queue: max
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      CENTER_ID: ${{ needs.prepare.outputs.center_id }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: delivery-*
+          merge-multiple: true
+          path: packages
+      - name: Verify v2 packages
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync python - <<'PYTHON'
+          import os
+          from pathlib import Path
+
+          import yaml
+
+          release = yaml.safe_load(Path("release.yaml").read_text(encoding="utf-8"))
+          release["version"] = os.environ["VERSION"]
+          release["components"] = {
+              key: spec for key, spec in release["components"].items()
+              if spec["component"] in {"client-mcp", "client-skill", "admin"}
+          }
+          Path("release-subset.yaml").write_text(yaml.safe_dump(release), encoding="utf-8")
+          PYTHON
+          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+            --release release-subset.yaml --packages packages --expect-center-id "$CENTER_ID"
+      - name: Publish private release and regenerate metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" \
+              --title "CogLink Clients v$VERSION — site-b — $CENTER_ID"
+          fi
+          gh release upload "$RELEASE_TAG" packages/*.zip --clobber
+
+          release_dir=$(mktemp -d)
+          trap 'rm -rf "$release_dir"' EXIT
+          gh release download "$RELEASE_TAG" --pattern '*.zip' --dir "$release_dir"
+          (
+            cd "$release_dir"
+            export LC_ALL=C
+            {
+              printf '# CogLink Clients Release Build Report\n\n'
+              printf 'Release `%s`, updated by %s\n\n' "$RELEASE_TAG" \
+                "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+              printf '| Package | SHA-256 |\n|---|---|\n'
+              for zip in *.zip; do
+                checksum=$(sha256sum -- "$zip")
+                printf '| `%s` | `%s` |\n' "$zip" "${checksum%% *}"
+              done
+            } > BUILD-REPORT.md
+            sha256sum -- *.zip BUILD-REPORT.md > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          gh release upload "$RELEASE_TAG" "$release_dir/SHA256SUMS" \
+            "$release_dir/BUILD-REPORT.md" --clobber
