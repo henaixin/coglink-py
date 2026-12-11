@@ -128,7 +128,7 @@ def _run(
     values: dict[str, object] = {
         "mcp": inputs["mcp"],
         "skill": inputs["skill"],
-        "site": "site-a",
+        "site": "site-b",
         "center_id": CENTER_ID,
         "public_url": PUBLIC_URL,
         "version": VERSION,
@@ -184,7 +184,7 @@ def test_happy_path_exact_files_metadata_and_hashes(
     assert not (out / inputs["mcp"].stem).exists()
 
     expected_info = (
-        "site=site-a\n"
+        "site=site-b\n"
         f"center_id={CENTER_ID}\n"
         f"public_url={PUBLIC_URL}\n"
         f"version={VERSION}\n"
@@ -349,7 +349,7 @@ def test_force_is_idempotent_and_regenerates_metadata(
     second = {path.name: path.read_bytes() for path in out.iterdir()}
 
     assert first == second
-    assert first["KIT-INFO.txt"].decode("utf-8").startswith("site=site-a\n")
+    assert first["KIT-INFO.txt"].decode("utf-8").startswith("site=site-b\n")
     assert len(first["KIT-SHA256SUMS"].decode("utf-8").splitlines()) == 2
 
 

@@ -18,7 +18,7 @@ from coglink.client import __main__ as entry
 EDGE_YAML = """\
 version: 1
 agent:
-  name: "edge-site-a"
+  name: "edge-site-b"
   state_dir: "./state"
 center:
   ws_url: "wss://10.0.0.9:10083/ws/v1/edge"
@@ -66,7 +66,7 @@ def test_edge_yaml_keeps_everything_but_token(
 
     out = mb._edge_yaml()
 
-    assert 'name: "edge-site-a"' in out
+    assert 'name: "edge-site-b"' in out
     assert 'ws_url: "wss://10.0.0.9:10083/ws/v1/edge"' in out
     assert 'enroll_url: "https://10.0.0.9:10083/api/v1/edge/enroll"' in out
     # 注释与结构不动，只有 token 行脱敏

@@ -430,7 +430,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="生成发送方 CogLink client kit")
     parser.add_argument("--mcp", type=Path, required=True, help="Client MCP zip")
     parser.add_argument("--skill", type=Path, required=True, help="Client Skill zip")
-    parser.add_argument("--site", required=True, help="站点名，例如 site-a")
+    parser.add_argument("--site", required=True, help="站点名，例如 site-b")
     parser.add_argument("--center-id", required=True, help="26 字符 ULID")
     parser.add_argument(
         "--public-url", required=True, help="https://host[:port]，不带路径/query/fragment"

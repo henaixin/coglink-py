@@ -9,6 +9,43 @@ permissions:
   contents: read
 
 jobs:
+  secret-scan:
+    name: Scan tracked files for credentials
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Reject credential paths
+        run: python3 tools/check_repo_secrets.py --root .
+      - name: Scan introduced commits with Gitleaks 8.30.0
+        if: ${{ !cancelled() }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          archive="$temp/gitleaks.tar.gz"
+          curl --fail --silent --show-error --location \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' 79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e "$archive" |
+            sha256sum --check --status
+          tar -xzf "$archive" -C "$temp" gitleaks
+          range="$BASE_SHA..HEAD"
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            # Scan the resulting tree when there is no previous revision to compare.
+            mkdir "$temp/tree"
+            git archive HEAD | tar -x -C "$temp/tree"
+            "$temp/gitleaks" dir --config .gitleaks.toml --redact=100 --no-banner "$temp/tree"
+          else
+            "$temp/gitleaks" git --config .gitleaks.toml --redact=100 --no-banner \
+              --log-opts="--diff-merges=first-parent $range" .
+          fi
+
   lint:
     name: Lint on master
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
@@ -119,6 +156,7 @@ jobs:
           name: coglink-client-linux-x86_64
           path: dist/coglink-client-linux-x86_64.tar.gz
           if-no-files-found: error
+          retention-days: 1
       - uses: actions/cache/save@v4
         if: steps.upload-client.outcome == 'failure'
         with:
@@ -225,6 +263,7 @@ jobs:
           name: coglink-edge-${{ matrix.platform }}
           path: dist/coglink-edge-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
+          retention-days: 1
       - uses: actions/cache/save@v4
         if: steps.upload-edge.outcome == 'failure'
         with:

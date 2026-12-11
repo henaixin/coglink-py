@@ -380,18 +380,19 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
     for needle in (
         "CENTER_INFO_B64",
         "gh secret set CENTER_INFO_B64 --env center-delivery",
-        "gh workflow run export-center-bundles.yml",
+        'gh workflow run "$workflow"',
+        "client.yml edge.yml",
+        "自 2026-12-11 起弃用",
         "gh release download",
         "sha256sum -c SHA256SUMS",
         "private",
         "轮换",
         "client-skill",
-        "windows-2022",
-        "--no-sync",
-        "--enrollment-template",
+        "Windows x86_64",
+        "manylinux_2_28",
         "create-client-enrollment",
         "通用",
-        "<site>-clients-v<version>-<center_id>",
+        "site-b-clients-v<version>-<center_id>",
     ):
         assert needle in text
 
@@ -399,11 +400,11 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
 def test_release_naming_doc_defines_site_first_scheme() -> None:
     text = NAMING_DOC.read_text(encoding="utf-8")
     for needle in (
-        "<site>-center-v<version>",
-        "<site>-clients-v<version>-<center_id>",
+        "site-b-center-v<version>",
+        "site-b-clients-v<version>-<center_id>",
         "test-v<version>-<arch>",
         "CogLink Test Center v<version> — linux-<arch>",
-        "站点隔离边界",
+        "包的归属",
         "私有 Release 规则",
         "迁移说明",
     ):
