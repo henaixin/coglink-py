@@ -380,8 +380,9 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
     for needle in (
         "CENTER_INFO_B64",
         "gh secret set CENTER_INFO_B64 --env center-delivery",
-        'gh workflow run "$workflow"',
-        "client.yml edge.yml",
+        "gh workflow run client.yml",
+        "gh workflow run edge.yml",
+        '-f center_version="$CENTER_VERSION"',
         "自 2026-12-11 起弃用",
         "gh release download",
         "sha256sum -c SHA256SUMS",
@@ -392,7 +393,8 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
         "manylinux_2_28",
         "create-client-enrollment",
         "通用",
-        "site-b-clients-v<version>-<center_id>",
+        "client-v<version>",
+        "edge-v<version>",
     ):
         assert needle in text
 

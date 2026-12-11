@@ -358,7 +358,12 @@ def test_independent_versions_check_their_own_dispatch_and_package(
 ) -> None:
     packages = tmp_path / "packages"
     release = tmp_path / "release.yaml"
-    versions = {"center": VERSION, "client": "2.0.1", "edge": "2.0.2"}
+    major_minor, patch = VERSION.rsplit(".", 1)
+    versions = {
+        "center": VERSION,
+        "client": f"{major_minor}.{int(patch) + 1}",
+        "edge": f"{major_minor}.{int(patch) + 2}",
+    }
     payload = _release_payload()
     for key, spec in payload["components"].items():
         spec["version"] = versions[verifier.GROUPS[spec["component"]]]
@@ -369,7 +374,7 @@ def test_independent_versions_check_their_own_dispatch_and_package(
     for component, version in versions.items():
         args = ["--release", str(release), "--component", component, "--check-version"]
         assert verifier.main([*args, version]) == 0
-        assert verifier.main([*args, "2.0.99"]) == 1
+        assert verifier.main([*args, f"{major_minor}.{int(patch) + 3}"]) == 1
 
     _build_package(
         packages,
@@ -381,7 +386,7 @@ def test_independent_versions_check_their_own_dispatch_and_package(
     assert code == 1
     assert "manifest.version" in output
 
-    payload["version"] = "2.0.9"
+    payload["version"] = versions["client"]
     release.write_text(yaml.safe_dump(payload), encoding="utf-8")
     with pytest.raises(verifier.VerifyError, match="center 版本不一致"):
         verifier.load_release(release)
