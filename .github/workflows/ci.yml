@@ -82,15 +82,37 @@ jobs:
           key: coglink-putty-${{ github.run_id }}-${{ github.run_attempt }}
           enableCrossOsArchive: true
 
-  packaging-matrix:
-    name: Packaging tests (${{ matrix.os }})
+  packaging-linux-client:
+    name: Packaging tests (Linux x86_64 client)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-22.04
+    container: quay.io/pypi/manylinux_2_28_x86_64
+    timeout-minutes: 35
+    env:
+      UV_PYTHON: /opt/python/cp312-cp312/bin/python
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --frozen --extra client
+      - run: uv run --frozen --no-sync pytest -q tests/unit/test_check_glibc_abi.py tests/unit/test_export_client_mcp_v2.py tests/unit/test_export_edge_v2.py tests/unit/test_verify_v2_packages.py
+      - name: Build Linux client and check GLIBC ABI
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync python tools/build.py --only client
+          uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile dist/coglink-client
+          dist/coglink-client --version
+
+  packaging-windows:
+    name: Packaging tests (windows-latest)
     if: github.event_name == 'pull_request'
     needs: build-putty
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
@@ -103,7 +125,6 @@ jobs:
           python-version: "3.12"
       - run: uv sync --frozen --all-extras
       - name: Restore Windows PuTTY
-        if: matrix.os == 'windows-latest'
         uses: actions/cache/restore@v4
         with:
           path: build/putty/win64
@@ -112,7 +133,6 @@ jobs:
           fail-on-cache-miss: true
       - run: uv run --frozen pytest -q tests/unit/test_export_client_mcp_v2.py tests/unit/test_export_edge_v2.py tests/unit/test_verify_v2_packages.py
       - name: Real Windows v2 build validation
-        if: matrix.os == 'windows-latest'
         shell: bash
         run: |
           set -euo pipefail
