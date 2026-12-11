@@ -86,7 +86,7 @@ jobs:
     name: Packaging tests (Linux x86_64 client)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-22.04
-    container: quay.io/pypi/manylinux_2_28_x86_64
+    container: quay.io/pypa/manylinux_2_28_x86_64
     timeout-minutes: 35
     env:
       UV_PYTHON: /opt/python/cp312-cp312/bin/python
