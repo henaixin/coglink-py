@@ -1,3 +1,4 @@
+# 已弃用，勿改（2026-12-11）。保留用于 v1 旧包排查。
 # CogLink 交付包单一事实源（`docs/refactor/12-交付包与发布.md` §9.3）
 #
 # 所有阶段（assemble / verify_pack / package）读同一份：

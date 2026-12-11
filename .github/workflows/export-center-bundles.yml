@@ -1,3 +1,4 @@
+# 已弃用，勿改（2026-12-11）。仅保留手动派发，内置凭据门禁随 v1 归档。
 name: Export center bundles
 
 on:

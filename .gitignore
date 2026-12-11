@@ -40,3 +40,10 @@ state/
 *.bak
 specs/.review-*.md
 .aider*
+
+# Deployment credentials
+deploy/
+secrets/
+*.pem
+*.key
+site-b.*
