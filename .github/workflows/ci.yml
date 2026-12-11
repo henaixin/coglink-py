@@ -231,6 +231,66 @@ jobs:
           path: dist/coglink-edge-${{ matrix.platform }}.tar.gz
           key: coglink-abi-edge-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+  packaging-linux-debian-smoke:
+    name: Debian 10 smoke (${{ matrix.component }} ${{ matrix.platform }})
+    if: github.event_name == 'pull_request'
+    needs: [packaging-linux-client, packaging-linux-edge]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: client
+            platform: linux-x86_64
+            runner: ubuntu-22.04
+            docker-platform: linux/amd64
+          - component: edge
+            platform: linux-x86_64
+            runner: ubuntu-22.04
+            docker-platform: linux/amd64
+          - component: edge
+            platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            docker-platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      PACKAGE: coglink-${{ matrix.component }}-${{ matrix.platform }}
+      BINARY: coglink-${{ matrix.component }}
+      DOCKER_PLATFORM: ${{ matrix.docker-platform }}
+      SOURCE_RUN: '48695693260'
+      SOURCE_ATTEMPT: '1'
+    steps:
+      - name: Restore the original CI archive
+        uses: actions/cache/restore@v4
+        with:
+          path: dist/${{ env.PACKAGE }}.tar.gz
+          key: coglink-abi-${{ matrix.component }}-${{ matrix.platform }}-${{ env.SOURCE_RUN }}-${{ env.SOURCE_ATTEMPT }}
+          fail-on-cache-miss: true
+      - name: Run the archived binary on Debian 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="dist/$PACKAGE.tar.gz"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf 'Source run=%s attempt=%s archive=%s\n' "$SOURCE_RUN" "$SOURCE_ATTEMPT" "$archive"
+          sha256sum "$archive"
+          tar -xzf "$archive" -C "$tmp" "$BINARY"
+          test -x "$tmp/$BINARY"
+          docker pull --platform "$DOCKER_PLATFORM" debian:10
+          docker image inspect --format '{{index .RepoDigests 0}} {{.Architecture}}' debian:10
+          status=0
+          docker run --rm --pull=never --network=none --platform "$DOCKER_PLATFORM" \
+            --mount "type=bind,source=$tmp,target=/package,readonly" \
+            debian:10 "/package/$BINARY" --version > "$tmp/stdout" 2> "$tmp/stderr" || status=$?
+          printf 'Exit code: %s\n' "$status"
+          for stream in stdout stderr; do
+            printf '%s:\n' "$stream"
+            if [ -s "$tmp/$stream" ]; then cat "$tmp/$stream"; else echo '(empty)'; fi
+          done
+          test "$status" -eq 0
+          if grep -Eq 'GLIBC_[0-9.]+.*not found' "$tmp/stderr"; then exit 1; fi
+
   packaging-windows:
     name: Packaging tests (windows-latest)
     if: github.event_name == 'pull_request'
