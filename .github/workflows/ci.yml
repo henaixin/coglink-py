@@ -257,10 +257,18 @@ jobs:
       PACKAGE: coglink-${{ matrix.component }}-${{ matrix.platform }}
       BINARY: coglink-${{ matrix.component }}
       DOCKER_PLATFORM: ${{ matrix.docker-platform }}
-      SOURCE_RUN: '48695693260'
-      SOURCE_ATTEMPT: '1'
+      SOURCE_RUN: ${{ github.run_id }}
+      SOURCE_ATTEMPT: ${{ github.run_attempt }}
     steps:
-      - name: Restore the original CI archive
+      - name: Download this run's CI archive
+        id: download
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ env.PACKAGE }}
+          path: dist
+      - name: Restore this run's CI archive from cache
+        if: steps.download.outcome == 'failure'
         uses: actions/cache/restore@v4
         with:
           path: dist/${{ env.PACKAGE }}.tar.gz
