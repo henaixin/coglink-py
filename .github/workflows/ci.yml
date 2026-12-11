@@ -89,7 +89,6 @@ jobs:
     container: quay.io/pypa/manylinux_2_28_x86_64
     timeout-minutes: 35
     env:
-      UV_PYTHON: /opt/python/cp312-cp312/bin/python
       PYTHONUTF8: "1"
     defaults:
       run:
@@ -99,6 +98,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          # PyInstaller needs libpython; the image's CPython is statically linked.
+          python-version: "3.12"
       # The shared pytest fixtures import the center app during collection.
       - run: uv sync --frozen --extra client --extra center
       - run: uv run --frozen --no-sync pytest -q tests/unit/test_check_glibc_abi.py tests/unit/test_export_client_mcp_v2.py tests/unit/test_export_edge_v2.py tests/unit/test_verify_v2_packages.py
