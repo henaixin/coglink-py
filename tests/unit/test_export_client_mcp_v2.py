@@ -193,11 +193,24 @@ def test_zip_name_and_exact_tree(
     pe_binary: Path,
 ) -> None:
     binary = _binary_for(platform, elf_binary, pe_binary)
+    before = center_info.read_bytes()
+    delivery_version = "2.0.1"
     archive = _export(
-        exporter, center_info, tmp_path / "out", platform=platform, binary=binary
+        exporter,
+        center_info,
+        tmp_path / "out",
+        platform=platform,
+        binary=binary,
+        version=delivery_version,
+        center_version=VERSION,
     )
 
-    assert archive.name == f"CogLink-Client-MCP-{VERSION}-{platform}.zip"
+    assert archive.name == f"CogLink-Client-MCP-{delivery_version}-{platform}.zip"
+    assert (
+        json.loads(_zip_read(archive, f"{archive.stem}/manifest.json"))["version"]
+        == delivery_version
+    )
+    assert center_info.read_bytes() == before
     assert archive.is_file()
     if os.name != "nt":
         assert stat.S_IMODE(archive.stat().st_mode) == 0o644

@@ -23,6 +23,19 @@ def legacy_repo(tmp_path: Path) -> Path:
     root = Path(__file__).resolve().parents[2]
     for name in FILES:
         shutil.copyfile(root / name, tmp_path / name)
+    manifest = yaml.safe_load((tmp_path / "release.yaml").read_bytes())
+    initial = manifest["version"]
+    legacy = yaml.safe_load((tmp_path / "release-v1.yaml").read_bytes())["version"]
+    manifest["version"] = legacy
+    for spec in manifest["components"].values():
+        spec.pop("version", None)
+    (tmp_path / "release.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    for name in ("pyproject.toml", "uv.lock"):
+        path = tmp_path / name
+        text = path.read_text(encoding="utf-8")
+        section = "[project]" if name == "pyproject.toml" else "[[package]]"
+        old = f'{section}\nname = "coglink"\nversion = "{initial}"'
+        path.write_text(text.replace(old, old.replace(initial, legacy), 1), encoding="utf-8")
     return tmp_path
 
 

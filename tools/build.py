@@ -31,6 +31,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -44,6 +45,7 @@ from tools import assemble as assemble_mod  # noqa: E402
 from tools import package as package_mod  # noqa: E402
 from tools import release_common as rc  # noqa: E402
 from tools import verify_pack as verify_mod  # noqa: E402
+from tools import verify_v2_packages as verify_v2  # noqa: E402
 
 SRC: Final = ROOT / "src"
 MIGRATIONS: Final = ROOT / "migrations"
@@ -156,14 +158,17 @@ def _resolve_edge_config(path: Path) -> Path:
         with candidate.open("rb") as handle:
             handle.read(1)
     except OSError as exc:
-        raise SystemExit(
-            f"edge 配置不可读：{candidate}（{exc.strerror or exc}）"
-        ) from None
+        raise SystemExit(f"edge 配置不可读：{candidate}（{exc.strerror or exc}）") from None
     return candidate
 
 
 def build_one(
-    target: str, *, edge_config: Path | None = None, console: bool = False, no_gui: bool = False
+    target: str,
+    *,
+    edge_config: Path | None = None,
+    console: bool = False,
+    no_gui: bool = False,
+    version: str | None = None,
 ) -> Path:
     """跑一次 PyInstaller，返回产物路径。构建日志留在 `build/<name>.log`。
 
@@ -247,10 +252,16 @@ def build_one(
     if embedded_config is not None:
         # 目标名固定为 `edge.yaml`：运行期在 `sys._MEIPASS/edge.yaml` 读取。
         command.extend(["--add-data", f"{embedded_config}{os.pathsep}."])
-    command.extend(["--log-level", "WARN", str(entry)])
-
-    print(f"[build] {' '.join(command)}", flush=True)
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    with tempfile.TemporaryDirectory(prefix="coglink-version-") as temporary:
+        if version is not None:
+            hook = Path(temporary) / "coglink_version.py"
+            hook.write_text(
+                f"import coglink\ncoglink.__version__ = {version!r}\n", encoding="utf-8"
+            )
+            command.extend(["--runtime-hook", str(hook)])
+        command.extend(["--log-level", "WARN", str(entry)])
+        print(f"[build] {' '.join(command)}", flush=True)
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
     if result.returncode != 0:
         sys.stderr.write(result.stdout)
@@ -343,9 +354,7 @@ def _inject_admin_token(token: str) -> Callable[[], None]:
 
     data = json.loads(original_config)
     data.setdefault("coglink", {}).setdefault("auth", {})["token"] = token
-    config_path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    config_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     token_path.write_text(json.dumps({"token": token}), encoding="utf-8")
 
     def restore() -> None:
@@ -378,8 +387,11 @@ def build_parser(kinds: list[str]) -> argparse.ArgumentParser:
         help="edge 构建期内嵌配置（默认 ops/packaging/edge.yaml）",
     )
     parser.add_argument(
-        "--no-gui", action="store_true", help="构建不含 Qt 的 Linux edge CLI 版",
+        "--no-gui",
+        action="store_true",
+        help="构建不含 Qt 的 Linux edge CLI 版",
     )
+    parser.add_argument("--v2", action="store_true", help="仅按 v2 清单编译指定端的 onefile")
     return parser
 
 
@@ -413,11 +425,20 @@ def _check_edge_console_version(report: verify_mod.Report, package: Path) -> Non
 
 
 def main(argv: list[str] | None = None) -> int:
-    release = rc.load_release()
-    parser = build_parser(list(release.kinds))
+    parser = build_parser(["client", "edge", "center", "admin"])
     args = parser.parse_args(argv)
-
-    targets = tuple(args.only) if args.only else release.kinds
+    release = None
+    v2_release = None
+    legacy_version = None
+    if args.v2:
+        if args.assemble_only or not args.only or set(args.only) - {"client", "edge"}:
+            parser.error("--v2 需要 --only client 或 --only edge，且仅用于编译")
+        v2_release = verify_v2.load_release(verify_v2.DEFAULT_RELEASE)
+        targets = tuple(args.only)
+    else:
+        release = rc.load_release()
+        legacy_version = release.version
+        targets = tuple(args.only) if args.only else release.kinds
     if args.no_gui and (sys.platform != "linux" or args.assemble_only or "edge" not in targets):
         parser.error("--no-gui 仅用于编译 Linux edge")
     admin_token = os.environ.get("COGLINK_ADMIN_TOKEN") or None
@@ -444,14 +465,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[build] {target} 无二进制，跳过 PyInstaller", flush=True)
             continue
         console = target == "edge-console"
+        kind = "edge" if console else target
+        version = v2_release.group_version(kind) if v2_release else legacy_version
         path = (
             DIST / f"{BINARY_NAMES[target]}{EXE_SUFFIX}"
             if args.assemble_only
             else build_one(
-                "edge" if console else target,
+                kind,
                 edge_config=args.edge_config,
                 console=console,
                 no_gui=args.no_gui and target == "edge",
+                version=version,
             )
         )
         if not path.is_file():
@@ -461,6 +485,9 @@ def main(argv: list[str] | None = None) -> int:
             f"[build] {BINARY_NAMES[target]}  {path.stat().st_size} bytes  md5={rc.md5_file(path)}",
             flush=True,
         )
+
+    if release is None:
+        return 0
 
     restore_admin_token = None
     if "admin" in targets and admin_token:

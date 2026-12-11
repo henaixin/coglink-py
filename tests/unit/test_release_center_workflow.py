@@ -93,7 +93,7 @@ def test_release_action_uploads_only_the_new_zip() -> None:
     assert with_["token"] == "${{ secrets.GITHUB_TOKEN }}"
     assert with_["tag_name"] == "${{ steps.release-tag.outputs.tag }}"
     assert with_["fail_on_unmatched_files"] is True
-    assert with_["overwrite_files"] is True
+    assert with_["overwrite_files"] is False
     assert with_["draft"] is False
     assert with_["prerelease"] is False
     assert "private" in with_["body"].lower()

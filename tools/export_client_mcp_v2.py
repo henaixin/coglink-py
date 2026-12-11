@@ -188,7 +188,7 @@ def _load_center_info(path: Path, version: str, *, enrollment_template: bool) ->
         raise ExportError("center-info.center_id 必须是 26 字符 ULID")
     info_version = _require_text(data.get("version"), "center-info.version")
     if info_version != version:
-        raise ExportError("center-info.version 与 --version 不一致")
+        raise ExportError("center-info.version 与选定的 center 版本不一致")
     api_version = _require_text(data.get("api_version"), "center-info.api_version")
 
     server = _require_mapping(data.get("server"), "center-info.server")
@@ -380,12 +380,12 @@ def _manifest_files(package: Path, platform: str) -> list[dict[str, object]]:
 
 
 def _write_manifest(
-    package: Path, *, info: CenterInfo, platform: str, enrollment_template: bool
+    package: Path, *, info: CenterInfo, version: str, platform: str, enrollment_template: bool
 ) -> None:
     payload = {
         "schema": PACKAGE_SCHEMA,
         "component": "client-mcp",
-        "version": info.version,
+        "version": version,
         "center_id": info.center_id,
         "api_version": info.api_version,
         "platform": platform,
@@ -442,6 +442,7 @@ def _build_package(
     binary: Path,
     client_name: str,
     enrollment_template: bool,
+    version: str,
 ) -> None:
     paths = _PLATFORM_PATHS[platform]
     binary_relative = paths["binary"]
@@ -470,6 +471,7 @@ def _build_package(
     _write_manifest(
         package,
         info=info,
+        version=version,
         platform=platform,
         enrollment_template=enrollment_template,
     )
@@ -504,9 +506,7 @@ def _zip_package(package: Path, archive: Path, platform: str) -> Path:
                 entry = zipfile.ZipInfo(f"{prefix}{relative}", date_time=(1980, 1, 1, 0, 0, 0))
                 entry.compress_type = zipfile.ZIP_DEFLATED
                 entry.create_system = 3
-                entry.external_attr = (
-                    stat.S_IFREG | _package_mode(relative, platform)
-                ) << 16
+                entry.external_attr = (stat.S_IFREG | _package_mode(relative, platform)) << 16
                 with path.open("rb") as source, bundle.open(entry, "w") as destination:
                     shutil.copyfileobj(source, destination, 1024 * 1024)
         with zipfile.ZipFile(temporary) as bundle:
@@ -531,6 +531,7 @@ def export_client_mcp(
     *,
     center_info: Path,
     version: str,
+    center_version: str | None = None,
     platform: str,
     binary: Path,
     out: Path,
@@ -545,7 +546,11 @@ def export_client_mcp(
     name = client_name.strip()
     if not name:
         raise ExportError("--client-name 必须是非空字符串")
-    info = _load_center_info(center_info, version, enrollment_template=enrollment_template)
+    info = _load_center_info(
+        center_info,
+        version if center_version is None else _validate_version(center_version),
+        enrollment_template=enrollment_template,
+    )
     _validate_binary(binary, platform)
 
     destination_root = out.expanduser()
@@ -564,6 +569,7 @@ def export_client_mcp(
             platform=platform,
             binary=binary,
             client_name=name,
+            version=version,
             enrollment_template=enrollment_template,
         )
         archive = _zip_package(package, staging / final.name, platform)
@@ -577,6 +583,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="导出 v2 Client MCP 包")
     parser.add_argument("--center-info", type=Path, required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--center-version", help="选定的已部署 center 版本，默认与 --version 相同")
     parser.add_argument("--platform", choices=PLATFORMS, required=True)
     parser.add_argument("--binary", type=Path, required=True, help="预编译的 client 可执行文件")
     parser.add_argument("--out", type=Path, required=True)
@@ -593,6 +600,7 @@ def main(argv: list[str] | None = None) -> int:
         archive = export_client_mcp(
             center_info=args.center_info,
             version=args.version,
+            center_version=args.center_version,
             platform=args.platform,
             binary=args.binary,
             out=args.out,

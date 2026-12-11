@@ -14,6 +14,7 @@ from types import ModuleType
 
 import pytest
 import yaml
+from tools import version_bump
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "9.9.9"
@@ -92,6 +93,34 @@ def _generate(builder: ModuleType, inputs: Inputs, out: Path, **overrides: objec
 
 def _load(path: Path) -> dict[str, object]:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def test_center_info_is_stable_across_downstream_bumps(
+    builder: ModuleType, inputs: Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("release.yaml", "pyproject.toml", "uv.lock"):
+        (tmp_path / name).write_bytes((ROOT / name).read_bytes())
+    out = tmp_path / "center-info.yaml"
+
+    def generate(timestamp: str) -> None:
+        monkeypatch.setattr(builder, "utc_now_rfc3339", lambda: timestamp)
+        _generate(
+            builder, inputs, out, center_id=None,
+            version=builder.pyproject_version(tmp_path), force=True,
+        )
+
+    generate("2026-12-11T08:00:00Z")
+    before = out.read_bytes()
+    center_id = _load(out)["center_id"]
+    for component in ("client", "edge"):
+        version_bump.bump(tmp_path, component, "patch")
+        generate("2026-12-11T09:00:00Z")
+        assert out.read_bytes() == before
+
+    updated = version_bump.bump(tmp_path, "center", "patch")
+    generate("2026-12-11T10:00:00Z")
+    assert _load(out)["version"] == updated["center"]
+    assert _load(out)["center_id"] == center_id
 
 
 def test_schema_fields_and_derived_urls(

@@ -216,12 +216,21 @@ def test_zip_name_and_exact_tree(
     assert platform in exporter.PLATFORMS
     assert exporter._PLATFORM_SETTINGS[platform]["binary"] == PLATFORM[platform]["binary"]
     binary = _binary(tmp_path, platform)
+    before = center_info.read_bytes()
+    delivery_version = "2.0.2"
     archive = _export(
-        exporter, center_info, tmp_path / "out",
-        platform=platform, binary=binary, putty_dir=putty_payload,
+        exporter,
+        center_info,
+        tmp_path / "out",
+        platform=platform,
+        binary=binary,
+        putty_dir=putty_payload,
+        version=delivery_version,
+        center_version=VERSION,
     )
 
-    assert archive.name == f"CogLink-Edge-{VERSION}-{platform}.zip"
+    assert archive.name == f"CogLink-Edge-{delivery_version}-{platform}.zip"
+    assert center_info.read_bytes() == before
     assert archive.is_file()
     if os.name != "nt":
         assert stat.S_IMODE(archive.stat().st_mode) == 0o644
@@ -237,7 +246,9 @@ def test_zip_name_and_exact_tree(
         assert modes[f"{prefix}{name}"] == 0o755
     assert modes[f"{prefix}manifest.json"] == 0o644
     assert modes[f"{prefix}SHA256SUMS"] == 0o644
-    component = verifier.ComponentSpec("edge", "edge", platform, archive.name, True)
+    component = verifier.ComponentSpec(
+        "edge", "edge", platform, archive.name, True, delivery_version
+    )
     release = verifier.ReleaseSpec(VERSION, "v1", (component,))
     assert verifier.verify_package(component, release, archive.parent, CENTER_ID) == CENTER_ID
 

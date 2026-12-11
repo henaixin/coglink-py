@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Center package version (for example 1.4.0)"
+        description: "Center version declared in release.yaml"
         required: true
         type: string
       arch:
@@ -24,12 +24,16 @@ on:
         required: false
         type: string
       release_tag:
-        description: "Optional release tag; defaults to v<version>"
+        description: "Optional center-v<version>-<suffix> tag"
         required: false
         type: string
 
 permissions:
   contents: write
+
+concurrency:
+  group: center-release-${{ inputs.release_tag || format('center-v{0}', inputs.version) }}
+  queue: max
 
 jobs:
   release-center:
@@ -69,7 +73,10 @@ jobs:
               exit 1
               ;;
           esac
-          tag="${INPUT_RELEASE_TAG:-v${VERSION}}"
+          uv run --frozen python tools/verify_v2_packages.py --component center --check-version "$VERSION"
+          tag="${INPUT_RELEASE_TAG:-center-v${VERSION}}"
+          [[ "$tag" == "center-v$VERSION" || "$tag" == "center-v$VERSION-"?* ]]
+          git check-ref-format "refs/tags/$tag"
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
       - name: Decode optional CA certificate
@@ -111,36 +118,8 @@ jobs:
           set -euo pipefail
           zip="dist/$VERSION/CogLink-Center-${VERSION}-linux-${ARCH}.zip"
           test -f "$zip"
-          uv run --frozen python - "$RUNNER_TEMP/center-release.yaml" <<'PY'
-          import os
-          import sys
-          from pathlib import Path
-
-          import yaml
-
-          arch = os.environ["ARCH"]
-          version = os.environ["VERSION"]
-          payload = {
-              "schema": "coglink.release/v2",
-              "version": version,
-              "api_version": "v1",
-              "components": {
-                  f"center-{arch}": {
-                      "component": "center",
-                      "platform": f"linux-{arch}",
-                      "artifact": f"CogLink-Center-<version>-linux-{arch}.zip",
-                      "center_bound": False,
-                  }
-              },
-          }
-          Path(sys.argv[1]).write_text(
-              yaml.safe_dump(payload, sort_keys=False),
-              encoding="utf-8",
-          )
-          PY
           uv run --frozen python tools/verify_v2_packages.py \
-            --release "$RUNNER_TEMP/center-release.yaml" \
-            --packages "dist/$VERSION"
+            --component center --entry "center-$ARCH" --packages "dist/$VERSION"
 
       - name: Publish private GitHub Release
         uses: softprops/action-gh-release@v2
@@ -148,6 +127,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ steps.release-tag.outputs.tag }}
           target_commitish: ${{ github.sha }}
+          overwrite_files: false
           name: CogLink Center ${{ inputs.version }} (${{ inputs.arch }})
           body: |
             CogLink center package for version `${{ inputs.version }}` (`${{ inputs.arch }}`).
@@ -160,7 +140,6 @@ jobs:
           fail_on_unmatched_files: true
           draft: false
           prerelease: false
-          overwrite_files: true
 
       - name: Aggregate release checksums and build report
         env:

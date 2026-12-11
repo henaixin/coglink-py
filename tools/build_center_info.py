@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import tomllib
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import SplitResult, urlsplit
@@ -207,6 +208,21 @@ def build_center_info(
     if not isinstance(tokens, dict):
         raise CenterInfoError("center.yaml 缺少 tokens 映射")
 
+    destination = out.expanduser()
+    existing = None
+    if destination.exists() or destination.is_symlink():
+        if destination.is_dir():
+            raise CenterInfoError(f"输出路径是目录：{destination}")
+        if not force:
+            raise CenterInfoError(f"center-info.yaml 已存在；如需覆盖请加 --force：{destination}")
+        if destination.is_file() and not destination.is_symlink():
+            with suppress(OSError, UnicodeError, yaml.YAMLError):
+                existing = yaml.safe_load(destination.read_text(encoding="utf-8"))
+    if isinstance(existing, dict) and existing.get("schema") == SCHEMA:
+        existing_id = existing.get("center_id")
+        if center_id is None and isinstance(existing_id, str) and _ULID_RE.fullmatch(existing_id):
+            center_id = existing_id
+
     payload: dict[str, Any] = {
         "schema": SCHEMA,
         "center_id": _center_id(center_id),
@@ -226,12 +242,10 @@ def build_center_info(
         },
     }
 
-    destination = out.expanduser()
-    if destination.exists() or destination.is_symlink():
-        if destination.is_dir():
-            raise CenterInfoError(f"输出路径是目录：{destination}")
-        if not force:
-            raise CenterInfoError(f"center-info.yaml 已存在；如需覆盖请加 --force：{destination}")
+    if isinstance(existing, dict) and isinstance(existing.get("generated_at"), str):
+        previous = {**payload, "generated_at": existing["generated_at"]}
+        if existing == previous:
+            payload = previous
 
     try:
         _ensure_parent(destination)

@@ -1,61 +1,71 @@
 # CogLink v2 delivery manifest.
 #
 # Artifact names intentionally keep the literal `<version>` placeholder; the v2
-# verifier substitutes `version` when resolving files in a release directory.
+# verifier substitutes each component's version when resolving its ZIP.
+# The top-level version mirrors the center components.
 schema: coglink.release/v2
-version: "1.4.2.8"
+version: "2.0.0"
 api_version: v1
 
 components:
   center-amd64:
+    version: "2.0.0"
     component: center
     platform: linux-amd64
     artifact: CogLink-Center-<version>-linux-amd64.zip
     center_bound: false
 
   center-arm64:
+    version: "2.0.0"
     component: center
     platform: linux-arm64
     artifact: CogLink-Center-<version>-linux-arm64.zip
     center_bound: false
 
   client-mcp-linux:
+    version: "2.0.0"
     component: client-mcp
     platform: linux-x86_64
     artifact: CogLink-Client-MCP-<version>-linux-x86_64.zip
     center_bound: true
 
   client-mcp-windows:
+    version: "2.0.0"
     component: client-mcp
     platform: windows-x86_64
     artifact: CogLink-Client-MCP-<version>-windows-x86_64.zip
     center_bound: true
 
   client-skill:
+    version: "2.0.0"
     component: client-skill
     platform: any
     artifact: CogLink-Client-Skill-<version>.zip
     center_bound: true
 
   admin:
+    version: "2.0.0"
     component: admin
     platform: any
     artifact: CogLink-Admin-<version>.zip
     center_bound: true
 
   edge-linux:
+    version: "2.0.0"
     component: edge
     platform: linux-x86_64
     artifact: CogLink-Edge-<version>-linux-x86_64.zip
     center_bound: true
 
   edge-linux-arm64:
+    version: "2.0.0"
     component: edge
     platform: linux-arm64
     artifact: CogLink-Edge-<version>-linux-arm64.zip
     center_bound: true
 
   edge-windows:
+    version: "2.0.0"
     component: edge
     platform: windows-x86_64
     artifact: CogLink-Edge-<version>-windows-x86_64.zip

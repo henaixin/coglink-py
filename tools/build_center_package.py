@@ -201,12 +201,9 @@ def _render_public_url(example: str, public_url: str) -> str:
     matches = list(pattern.finditer(example))
     if len(matches) != 1:
         raise PackageError(
-            "center.yaml.example 必须且只能有一个 server.public_url 行"
-            f"（实际 {len(matches)} 个）"
+            f"center.yaml.example 必须且只能有一个 server.public_url 行（实际 {len(matches)} 个）"
         )
-    return pattern.sub(
-        lambda match: f'{match.group("prefix")}"{public_url}"', example, count=1
-    )
+    return pattern.sub(lambda match: f'{match.group("prefix")}"{public_url}"', example, count=1)
 
 
 def _resolve_source(path: Path, label: str) -> Path:
@@ -290,9 +287,7 @@ def _expected_tree(stem: str, image_name: str) -> set[str]:
 
 def _assert_exact_tree(package: Path, stem: str, image_name: str) -> None:
     actual = {
-        path.relative_to(package.parent).as_posix()
-        for path in package.rglob("*")
-        if path.is_file()
+        path.relative_to(package.parent).as_posix() for path in package.rglob("*") if path.is_file()
     }
     expected = _expected_tree(stem, image_name)
     if actual != expected:
@@ -369,7 +364,7 @@ def _zip_package(staging: Path, package: Path, archive: Path) -> Path:
 
 
 def _save_with_docker(
-    *, arch: str, image: str, destination: Path, root: Path
+    *, arch: str, image: str, version: str, destination: Path, root: Path
 ) -> None:
     docker_platform = DOCKER_PLATFORM_BY_ARCH[arch]
     dockerfile = root / "ops" / "docker" / "Dockerfile"
@@ -387,6 +382,22 @@ def _save_with_docker(
             "-t",
             image,
             str(root),
+        ],
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--platform",
+            docker_platform,
+            "--entrypoint",
+            "python",
+            image,
+            "-c",
+            "from importlib.metadata import version; import subprocess, sys; "
+            "command = [sys.executable, '-m', 'coglink.center', '--version']; "
+            "actual = subprocess.check_output(command, text=True).strip(); "
+            "assert actual == version('coglink') == sys.argv[1]; print(actual)",
+            version,
         ],
         ["docker", "save", image, "-o", str(destination)],
     )
@@ -470,6 +481,7 @@ def build_center_package(
             _save_with_docker(
                 arch=arch,
                 image=image_ref,
+                version=version,
                 destination=destination_tar,
                 root=root,
             )

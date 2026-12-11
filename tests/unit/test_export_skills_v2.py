@@ -137,6 +137,24 @@ def _source_files(root: Path) -> set[str]:
     return {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
 
 
+def test_skills_export_at_client_version(exporter: ModuleType, center_info: Path, tmp_path: Path):
+    before = center_info.read_bytes()
+    archives = _export(
+        exporter,
+        center_info,
+        tmp_path / "out",
+        version="2.0.1",
+        center_version=VERSION,
+    )
+    assert {p.name for p in archives} == {
+        "CogLink-Client-Skill-2.0.1.zip",
+        "CogLink-Admin-2.0.1.zip",
+    }
+    for archive in archives:
+        assert json.loads(_zip_read(archive, f"{archive.stem}/manifest.json"))["version"] == "2.0.1"
+    assert center_info.read_bytes() == before
+
+
 def _zip_entries(archive: Path) -> set[str]:
     with zipfile.ZipFile(archive) as bundle:
         return {name for name in bundle.namelist() if not name.endswith("/")}

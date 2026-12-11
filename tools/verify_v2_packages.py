@@ -20,6 +20,7 @@ import hashlib
 import json
 import re
 import stat
+import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,10 +33,13 @@ RELEASE_SCHEMA: Final = "coglink.release/v2"
 
 ROOT: Final = Path(__file__).resolve().parents[1]
 DEFAULT_RELEASE: Final = ROOT / "release.yaml"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.version_bump import GROUPS, SEMVER  # noqa: E402
 
 _CHUNK_SIZE: Final = 1024 * 1024
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
-_VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 _HEX_RE: Final = re.compile(r"[0-9a-f]{64}")
 _MODE_RE: Final = re.compile(r"[0-7]{4}")
 _DRIVE_RE: Final = re.compile(r"^[A-Za-z]:")
@@ -130,6 +134,7 @@ class ComponentSpec:
     platform: str
     artifact: str
     center_bound: bool
+    version: str
 
 
 @dataclass(frozen=True)
@@ -137,6 +142,12 @@ class ReleaseSpec:
     version: str
     api_version: str
     components: tuple[ComponentSpec, ...]
+
+    def group_version(self, group: str) -> str:
+        for spec in self.components:
+            if GROUPS[spec.component] == group:
+                return spec.version
+        raise VerifyError(f"清单缺少组件组：{group}")
 
 
 def _read_text(path: Path, label: str) -> str:
@@ -162,7 +173,7 @@ def _require_text(value: object, label: str) -> str:
 
 def _validate_version(value: str) -> str:
     version = value.strip()
-    if not version or _VERSION_RE.fullmatch(version) is None or ".." in version:
+    if SEMVER.fullmatch(version) is None:
         raise VerifyError(f"版本号不合法：{value!r}")
     return version
 
@@ -212,6 +223,7 @@ def load_release(path: Path) -> ReleaseSpec:
 
     components: list[ComponentSpec] = []
     artifacts: set[str] = set()
+    group_versions = {"center": version}
     for key, raw in raw_components.items():
         if not isinstance(key, str) or not key.strip():
             raise VerifyError("release.components 的键必须是非空字符串")
@@ -225,16 +237,22 @@ def load_release(path: Path) -> ReleaseSpec:
         artifact = _require_text(item.get("artifact"), f"components.{key}.artifact")
         expected_template = _artifact_template(component, platform)
         if artifact != expected_template:
-            raise VerifyError(
-                f"components.{key}.artifact 不符合命名规则：期望 {expected_template}"
-            )
+            raise VerifyError(f"components.{key}.artifact 不符合命名规则：期望 {expected_template}")
         center_bound = item.get("center_bound")
         if not isinstance(center_bound, bool):
             raise VerifyError(f"components.{key}.center_bound 必须是布尔值")
         if center_bound != (component != "center"):
             raise VerifyError(f"components.{key}.center_bound 与 component 不一致")
 
-        resolved = artifact.replace("<version>", version)
+        component_version = _validate_version(
+            _require_text(item.get("version"), f"components.{key}.version")
+        )
+        group = GROUPS[component]
+        if group_versions.setdefault(group, component_version) != component_version:
+            raise VerifyError(f"{key}.version 与 {group} 版本不一致")
+        if component_version.rsplit(".", 1)[0] != version.rsplit(".", 1)[0]:
+            raise VerifyError(f"{key}.version 的 major 和 minor 必须与 center 一致")
+        resolved = artifact.replace("<version>", component_version)
         if "<" in resolved or ">" in resolved:
             raise VerifyError(f"components.{key}.artifact 含未解析占位符")
         resolved = _validate_artifact_filename(resolved)
@@ -248,6 +266,7 @@ def load_release(path: Path) -> ReleaseSpec:
                 platform=platform,
                 artifact=artifact,
                 center_bound=center_bound,
+                version=component_version,
             )
         )
     return ReleaseSpec(version=version, api_version=api_version, components=tuple(components))
@@ -377,8 +396,7 @@ def _check_component_tree(component: str, platform: str, payload: set[str]) -> N
         skills = {
             relative
             for relative in payload
-            if relative.startswith("skills/coglink-admin/")
-            and len(relative.split("/")) >= 3
+            if relative.startswith("skills/coglink-admin/") and len(relative.split("/")) >= 3
         }
         if not skills:
             raise VerifyError("admin 包缺少 skills/coglink-admin/ 内容")
@@ -439,7 +457,7 @@ def _validate_manifest_identity(
     checks = {
         "schema": PACKAGE_SCHEMA,
         "component": spec.component,
-        "version": release.version,
+        "version": spec.version,
         "platform": spec.platform,
         "api_version": release.api_version,
     }
@@ -548,8 +566,7 @@ def _validate_checksums(
     expected = payload | {"manifest.json"}
     if seen != expected:
         raise VerifyError(
-            f"SHA256SUMS 覆盖不完整：多 {sorted(seen - expected)}，"
-            f"缺 {sorted(expected - seen)}"
+            f"SHA256SUMS 覆盖不完整：多 {sorted(seen - expected)}，缺 {sorted(expected - seen)}"
         )
 
 
@@ -559,7 +576,7 @@ def verify_package(
     packages_dir: Path,
     expected_center_id: str | None,
 ) -> str | None:
-    artifact = spec.artifact.replace("<version>", release.version)
+    artifact = spec.artifact.replace("<version>", spec.version)
     archive = packages_dir / artifact
     if archive.is_symlink() or not archive.is_file():
         raise VerifyError("产物文件不存在")
@@ -638,12 +655,24 @@ def verify_package(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="校验 CogLink v2 交付包")
     parser.add_argument("--release", type=Path, default=DEFAULT_RELEASE)
-    parser.add_argument("--packages", type=Path, required=True)
+    parser.add_argument("--packages", type=Path)
+    parser.add_argument("--component", choices=sorted(set(GROUPS.values())))
+    parser.add_argument("--entry", action="append", help="仅校验指定的清单条目，可重复传入")
+    parser.add_argument("--check-version", help="断言 --component 的发布版本")
     parser.add_argument("--expect-center-id", default=None)
     args = parser.parse_args(argv)
 
     try:
         release = load_release(args.release)
+        if args.check_version is not None:
+            if args.component is None:
+                parser.error("--check-version requires --component")
+            expected = release.group_version(args.component)
+            if args.check_version != expected:
+                raise VerifyError(f"{args.component} 的发布版本必须为 {expected}")
+            if args.packages is None:
+                print(f"{args.component}={expected}")
+                return 0
     except VerifyError as exc:
         print(f"FAIL release: {exc}")
         return 1
@@ -655,14 +684,25 @@ def main(argv: list[str] | None = None) -> int:
             print("FAIL release: --expect-center-id 必须是 26 字符 ULID")
             return 1
 
+    if args.packages is None:
+        parser.error("--packages is required for archive verification")
     packages_dir = args.packages.expanduser()
     if not packages_dir.is_dir():
         print(f"FAIL packages: 目录不存在：{packages_dir}")
         return 1
 
+    selected = tuple(
+        spec
+        for spec in release.components
+        if (args.component is None or GROUPS[spec.component] == args.component)
+        and (not args.entry or spec.key in args.entry)
+    )
+    if not selected or (args.entry and set(args.entry) != {spec.key for spec in selected}):
+        print("FAIL release: 未找到全部选定的清单条目")
+        return 1
     failures = 0
-    for spec in release.components:
-        artifact = spec.artifact.replace("<version>", release.version)
+    for spec in selected:
+        artifact = spec.artifact.replace("<version>", spec.version)
         try:
             center_id = verify_package(
                 spec, release, packages_dir, expected_center_id=expected_center_id
@@ -678,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
     if failures:
         print(f"FAIL {failures} package(s)")
         return 1
-    print(f"OK   {len(release.components)} package(s)")
+    print(f"OK   {len(selected)} package(s)")
     return 0
 
 

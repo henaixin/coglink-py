@@ -61,7 +61,7 @@
 
 命名规则：
 
-- `<version>` 与 `pyproject.toml`、`release.yaml`、二进制 `--version` 同源。
+- `<version>` 取自 `release.yaml` 的对应组件，与 manifest 和适用的二进制 `--version` 一致。`pyproject.toml` 的发行版本跟随 center。
 - 解压后的顶层目录名等于压缩包去掉扩展名，例如
   `CogLink-Edge-<version>-linux-x86_64/`；Windows 对应
   `CogLink-Edge-<version>-windows-x86_64/`。
@@ -286,7 +286,7 @@ tokens:
 |---|---|---|
 | `schema` | 是 | 固定 `coglink.center-info/v1` |
 | `center_id` | 是 | ULID；写进所有导出包的 manifest |
-| `version` | 是 | center 发布版本；导出包默认必须同版本 |
+| `version` | 是 | 已部署 center 的版本；下游导出用 `--center-version` 校验 |
 | `api_version` | 是 | 固定 `v1` |
 | `server.*` | 是 | 均为绝对 URL；client/edge 的 WS 与 enroll 路径必须与 center 一致 |
 | `tls.ca_pem` | 是 | 完整 PEM；必须与 center 实际服务的证书链和包内 CA 一致 |
@@ -446,7 +446,8 @@ v2 导出器必须满足以下输入/输出；入口脚本在实现时固定为
 ```bash
 python tools/export_packages.py \
   --center-info /secure/center-info.yaml \
-  --version <version> \
+  --version <component-version> \
+  --center-version <deployed-center-version> \
   --client-name <client-display-name> \
   --edge-name <edge-display-name> \
   --client-platform linux-x86_64 \
@@ -489,7 +490,7 @@ python tools/export_packages.py \
 
 | 字段 | 规则 |
 |---|---|
-| `version` | 同一批交付的 center/client/edge/admin 使用同一发布版本 |
+| `version` | 包所属组件的三段版本。`release.yaml` 的顶层值等于 center 版本，admin 和 client-skill 跟随 client |
 | `api_version` | 协议与管理 API 版本，当前固定 `v1` |
 | `center_id` | per-center 导出包的绑定身份；center 基础包为 `null` |
 | `component` | `center` / `edge` / `client-mcp` / `client-skill` / `admin` |
@@ -583,11 +584,31 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 升级规则：
 
 - `center_id` 变更等同于新 center：所有下游包必须重新导出，不得混用旧包。
-- center 升级保留 `center-info.yaml`；若 CA、URL 或 API 版本变化，必须重新导出。
+- client 或 edge 更新时原样保留 `center-info.yaml`。center 升级成功后，将该文件更新为实际部署的 center 版本，保留 `center_id`。若 CA、URL 或 API 版本变化，必须重新导出。
 - 升级时若 `server.public_url` 退回 HTTP，安装会失败并要求先移走旧 center-info，避免
   继续使用声明 HTTPS 的旧导出信息。
 - client/admin 的 YAML 可现场编辑，重启进程即可生效；不得通过改包内二进制绕过。
 - edge 没有外部 YAML 升级路径；任何配置变更都必须重新构建 onefile。
+
+### 9.1 从四段版本切换到三段版本
+
+1. 按[发布命名规范](发布命名规范.md#5-迁移说明)保存旧 Release 的 tag、原始 ZIP 和校验和。停写后按现场备份流程备份 center 的 `data/`、`center.yaml`、`center-info.yaml`、`compose.yaml`、CA 和镜像，同时保存 client/admin 配置及 edge 的完整 `state/`。备份需保留原权限并存放在受控位置。
+2. 核对现有 `manifest.json` 和目录名。旧四段版本、旧 tag 布局或缺少 v2 manifest 的安装，必须采用并排迁移。将新 ZIP 解到独立路径，先在下载目录执行 `sha256sum -c SHA256SUMS`，再逐包在解包目录执行同一命令。保留旧目录以便回滚。
+3. 停止旧 center 服务，使用新包的 `./install.sh` 切换。按现场的 compose 配置和部署手册保留原数据路径及 `center_id`，验证 center 正常后更新 `center-info.yaml` 以及发布环境中的副本。随后按平台切换 client 和 edge，沿用已登记的 edge 状态目录，并安装新版 client-skill/admin。用各端 `--version` 和一条实际业务请求确认版本、绑定和连通性。
+4. 回滚时先停止新 client/edge 与新 center。恢复旧 center 的镜像、compose 和升级前的数据及配置快照，再启动旧 center。恢复匹配的旧 center-info、发布环境副本和下游配置，最后用旧 ZIP 切回 client/edge 和 Skill。数据回滚会丢弃升级后写入，恢复前按现场流程保留新状态快照。
+
+回滚自检命令（在对应的旧安装目录执行，用现场地址替换示例）：
+
+```bash
+sha256sum -c SHA256SUMS
+docker compose ps
+docker compose exec -T center python -m coglink.center --version
+curl --fail --cacert certs/coglink-center-ca.crt https://center.example.com/admin/login
+./bin/coglink-client --version
+./coglink-edge --version
+```
+
+核对输出与旧发布清单中的版本一致，再验证 client 可连接且 edge 在线。Windows 使用对应的 `.exe`，edge 使用 `coglink-edge-console.exe` 查看版本。
 
 ## 10. 验证矩阵
 

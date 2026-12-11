@@ -4,7 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Delivery version matching center-info.yaml
+        description: Client version declared in release.yaml
+        required: true
+        type: string
+      center_version:
+        description: Deployed center version recorded in center-info.yaml
         required: true
         type: string
       center_id:
@@ -17,7 +21,7 @@ on:
         type: string
         default: center-delivery
       release_tag:
-        description: Optional tag overriding site-b-clients-v<version>-<center_id>
+        description: Optional client-v<version>-<suffix> tag
         required: false
         type: string
 
@@ -31,6 +35,12 @@ jobs:
       tag: ${{ steps.inputs.outputs.tag }}
       center_id: ${{ steps.inputs.outputs.center_id }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
       - name: Validate dispatch inputs
         id: inputs
         env:
@@ -41,10 +51,11 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PRIVATE_REPO" == true ]] || { echo 'A private repository is required' >&2; exit 1; }
-          [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && "$VERSION" != *..* ]] || { echo 'Invalid version' >&2; exit 1; }
+          uv run --frozen python tools/verify_v2_packages.py --component client --check-version "$VERSION"
           center_id="${CENTER_ID^^}"
           [[ "$center_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || { echo 'Invalid center_id ULID' >&2; exit 1; }
-          tag="${RELEASE_TAG:-site-b-clients-v${VERSION}-${center_id}}"
+          tag="${RELEASE_TAG:-client-v${VERSION}}"
+          [[ "$tag" == "client-v$VERSION" || "$tag" == "client-v$VERSION-"?* ]]
           [[ "$tag" != -* ]] && git check-ref-format "refs/tags/$tag" || { echo 'Invalid release tag' >&2; exit 1; }
           printf 'tag=%s\ncenter_id=%s\n' "$tag" "$center_id" >> "$GITHUB_OUTPUT"
 
@@ -62,6 +73,7 @@ jobs:
       PYTHONUTF8: "1"
       UV_MANAGED_PYTHON: "1"
       VERSION: ${{ inputs.version }}
+      CENTER_VERSION: ${{ inputs.center_version }}
       TARGET: linux-x86_64
     steps:
       - uses: actions/checkout@v4
@@ -74,9 +86,9 @@ jobs:
       - run: uv sync --frozen --extra client
       - name: Build client executable
         run: |
-          uv run --frozen --no-sync python tools/build.py --only client
+          uv run --frozen --no-sync python tools/build.py --v2 --only client
           uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-client
-          dist/coglink-client --version
+          test "$(dist/coglink-client --version)" = "$VERSION"
       - name: Export client MCP
         env:
           CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
@@ -90,7 +102,7 @@ jobs:
           unset CENTER_INFO_B64
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
-            --center-info "$tmp/center-info.yaml" --version "$VERSION" \
+            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
             --platform "$TARGET" --binary dist/coglink-client --out packages --enrollment-template
       - uses: actions/upload-artifact@v4
         id: client-mcp
@@ -113,6 +125,7 @@ jobs:
     env:
       PYTHONUTF8: "1"
       VERSION: ${{ inputs.version }}
+      CENTER_VERSION: ${{ inputs.center_version }}
       TARGET: windows-x86_64
     steps:
       - uses: actions/checkout@v4
@@ -125,7 +138,8 @@ jobs:
       - run: uv sync --frozen --extra client
       - name: Build client executable
         run: |
-          uv run --frozen --no-sync python tools/build.py --only client
+          uv run --frozen --no-sync python tools/build.py --v2 --only client
+          test "$(dist/coglink-client.exe --version)" = "$VERSION"
       - name: Export client MCP
         env:
           CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
@@ -139,7 +153,7 @@ jobs:
           unset CENTER_INFO_B64
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
-            --center-info "$tmp/center-info.yaml" --version "$VERSION" \
+            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
             --platform "$TARGET" --binary dist/coglink-client.exe --out packages --enrollment-template
       - uses: actions/upload-artifact@v4
         id: client-mcp
@@ -162,6 +176,7 @@ jobs:
     env:
       PYTHONUTF8: "1"
       VERSION: ${{ inputs.version }}
+      CENTER_VERSION: ${{ inputs.center_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -184,7 +199,7 @@ jobs:
           unset CENTER_INFO_B64
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_skills_v2.py \
-            --center-info "$tmp/center-info.yaml" --version "$VERSION" --out packages
+            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
       - uses: actions/upload-artifact@v4
         id: client-skill
         with:
@@ -232,22 +247,8 @@ jobs:
       - name: Verify v2 packages
         run: |
           set -euo pipefail
-          uv run --frozen --no-sync python - <<'PYTHON'
-          import os
-          from pathlib import Path
-
-          import yaml
-
-          release = yaml.safe_load(Path("release.yaml").read_text(encoding="utf-8"))
-          release["version"] = os.environ["VERSION"]
-          release["components"] = {
-              key: spec for key, spec in release["components"].items()
-              if spec["component"] in {"client-mcp", "client-skill", "admin"}
-          }
-          Path("release-subset.yaml").write_text(yaml.safe_dump(release), encoding="utf-8")
-          PYTHON
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
-            --release release-subset.yaml --packages packages --expect-center-id "$CENTER_ID"
+            --component client --packages packages --expect-center-id "$CENTER_ID"
       - name: Publish private release and regenerate metadata
         env:
           GH_TOKEN: ${{ github.token }}
@@ -255,9 +256,9 @@ jobs:
           set -euo pipefail
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" \
-              --title "CogLink Clients v$VERSION — site-b — $CENTER_ID"
+              --title "CogLink Client v$VERSION — site-b — $CENTER_ID"
           fi
-          gh release upload "$RELEASE_TAG" packages/*.zip --clobber
+          gh release upload "$RELEASE_TAG" packages/*.zip
 
           release_dir=$(mktemp -d)
           trap 'rm -rf "$release_dir"' EXIT
@@ -266,7 +267,7 @@ jobs:
             cd "$release_dir"
             export LC_ALL=C
             {
-              printf '# CogLink Clients Release Build Report\n\n'
+              printf '# CogLink Client Release Build Report\n\n'
               printf 'Release `%s`, updated by %s\n\n' "$RELEASE_TAG" \
                 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
               printf '| Package | SHA-256 |\n|---|---|\n'
