@@ -89,6 +89,7 @@ jobs:
     container: quay.io/pypa/manylinux_2_28_x86_64
     timeout-minutes: 35
     env:
+      UV_MANAGED_PYTHON: "1"
       PYTHONUTF8: "1"
     defaults:
       run:
