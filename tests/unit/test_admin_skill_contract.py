@@ -100,7 +100,7 @@ def test_minimal_device_bodies_validate() -> None:
 
 def test_minimal_enroll_token_body_validates() -> None:
     parsed = EnrollTokenCreateRequest.model_validate({"batch": "site-a"})
-    assert parsed.max_uses == 1000
+    assert parsed.max_uses == 5000
     assert parsed.expires_days is None
 
     with pytest.raises(ValidationError):
