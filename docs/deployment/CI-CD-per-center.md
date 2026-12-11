@@ -1,53 +1,26 @@
-# Per-center v2 出包 CI/CD（<site>-clients-v<version>-<center_id>）
+# Per-center v2 出包 CI/CD
 
-> 范围：`export-center-bundles.yml` 按具体 center 导出 v2 交付包，并发布到仓库内的
-> **私有** GitHub Release。
-> 边界：不构建 center 基础包，不修改仓库内容，不向公共渠道上传；`admin` 与
-> `client-skill` 只由 Linux job 产出，Windows 只在本机 runner 原生构建 `.exe`。
-> `client-mcp` 是绑定 center 地址/CA 的**通用包**，不含固定 `client_token`；
-> 每台终端使用管理员签发的一次性登记码初始化。
->
-> 命名规范见 `docs/delivery/发布命名规范.md`。
+`client.yml` 与 `edge.yml` 分别发布 site-b 的下游包到私有 GitHub Release。
+`client-mcp` 使用一次性登记码初始化，通用包仅绑定目标 center 的地址和 CA。
 
 ## 1. 输入
 
-工作流只在 `workflow_dispatch` 下运行：
-
 | 输入 | 必填 | 类型 / 默认值 | 说明 |
 |---|---|---|---|
-| `version` | 是 | string | 交付版本；必须与 `center-info.yaml` 的 `version` 一致。 |
-| `center_id` | 是 | string | 26 字符 ULID；必须与 center-info 的 `center_id` 一致。 |
-| `site` | 是 | string | 用于 Release 标题与默认 tag 的站点名；不参与包内文件名。 |
-| `platforms` | 是 | choice：`all` / `linux` / `windows`，默认 `all` | 选择要构建的平台。 |
-| `environment` | 是 | string，默认 `center-delivery` | 保存 `CENTER_INFO_B64` 的 GitHub Environment。 |
-| `release_tag` | 否 | string | 留空时默认 `<site>-clients-v<version>-<center_id>`。 |
-
-`site` 是自由文本，但默认 release tag 会直接包含它；其中含空格、`:`、`~` 等
-git ref 不允许的字符时，必须显式提供合法的 `release_tag`。`center_id` 会转为大写后
-写入产物与报告。Release 标题格式为
-`CogLink Clients v<version> — <site> — <center_id>`。
-
-平台矩阵：
-
-| `platforms` | Linux job | Windows job | 产物数 |
-|---|---|---|---|
-| `all` | 运行 | 运行 | 6 个 zip |
-| `linux` | 运行 | 跳过 | 4 个 zip |
-| `windows` | 跳过 | 运行 | 2 个 zip |
-
-四个 Linux 产物是 `client-mcp`、`client-skill`、`admin`、`edge`；两个 Windows 产物
-是 `client-mcp`、`edge`。只选 `windows` 不会生成 `client-skill` 或 `admin`。
-`client-mcp` 两个平台使用相同的一次性登记流程，不再按终端发放固定 token 包。
+| `version` | 是 | string | 与 `center-info.yaml` 的 `version` 一致 |
+| `center_id` | 是 | string | 与 `center-info.yaml` 一致的 26 字符 ULID，进入 tag 时转为大写 |
+| `environment` | 是 | string，默认 `center-delivery` | 保存 `CENTER_INFO_B64` 的 GitHub Environment |
+| `release_tag` | 否 | string | 默认 `site-b-clients-v<version>-<center_id>` |
 
 ## 2. GitHub Environment 配置
 
 1. 打开仓库 **Settings → Environments**，创建或选择 `center-delivery`。工作流派发时
-   的 `environment` 输入必须与这里完全一致。
+   的 `environment` 输入必须与这里完全一致。若站点 secret 已保存在 `center-site-b`，
+   派发时显式传入 `environment=center-site-b`。
 2. 在该 Environment 中新增 **Secret**：
    - 名称：`CENTER_INFO_B64`
    - 值：目标 center 的 `center-info.yaml` 全文的 base64 单行内容
-3. 可按需配置 Required reviewers、wait timer 或 deployment branch 限制。两个构建
-   job 都引用同一 Environment，因此都会受审批策略约束。
+3. 可按需配置 Required reviewers、wait timer 或 deployment branch 限制。读取 secret 的 job 遵循所选 Environment 的审批策略。
 
 本地写入 Environment secret 的示例（不会把内容写到 stdout）：
 
@@ -66,73 +39,41 @@ CI 日志，也不要提交到仓库。工作流只在 job 的临时目录解码
 
 ## 3. 派发
 
-先确认分支已包含工作流，然后执行：
+工作流进入默认分支后，可分别派发。版本和 center ID 均从本次交付的 `center-info.yaml` 获取。
+选择需要发布的工作流，下面的示例派发两条：
 
 ```bash
-gh workflow run export-center-bundles.yml \
-  --ref master \
-  -f version=1.4.0 \
-  -f center_id=01ARZ3NDEKTSV4RRFFQ69G5FAV \
-  -f site=site-a \
-  -f platforms=all \
-  -f environment=center-delivery
+VERSION='1.4.2.8'
+CENTER_ID='01ARZ3NDEKTSV4RRFFQ69G5FAV'
+for workflow in client.yml edge.yml; do
+  gh workflow run "$workflow" --ref master \
+    -f version="$VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+done
 ```
 
-site-b 可显式传入新规范 tag：
+用 `gh run list --workflow client.yml` 或 `gh run list --workflow edge.yml` 查询运行。
+同一 tag 的发布步骤排队执行，每次发布后按 Release 中全部 ZIP 重算聚合清单。
 
-```bash
-gh workflow run export-center-bundles.yml \
-  --ref master \
-  -f version=1.4.0 \
-  -f center_id=01M8BRG6CXZ1GEE5CCFVXZQ3V8 \
-  -f site=site-b \
-  -f platforms=linux \
-  -f environment=center-delivery \
-  -f release_tag=site-b-clients-v1.4.0-01M8BRG6CXZ1GEE5CCFVXZQ3V8
-```
+## 4. 构建和发布
 
-查看运行：
+- `client.yml` 构建 Linux x86_64 和 Windows x86_64 client MCP，并导出 `client-skill` 与 `admin`。
+- `edge.yml` 构建 Linux x86_64、Linux ARM64 和 Windows x86_64 edge。ARM64 为无 Qt 版本，Windows 内置 PuTTY。
+- Linux 二进制在 manylinux_2_28 容器构建，通过 glibc ABI 门禁并执行 `--version`。Windows 原生构建。
+- 发布前按本次组件截取 `release.yaml`，使用 `tools/verify_v2_packages.py` 校验全部 ZIP 和目标 `center_id`。
 
-```bash
-gh run list --workflow export-center-bundles.yml
-gh run watch <run-id>
-```
-
-## 4. 工作流结构
-
-1. `linux-export`（`ubuntu-latest`，`platforms != windows`）
-   - 校验输入、缺失 secret、解码 center-info。
-   - 构建 Linux `coglink-client`，先导出临时 edge 配置，再构建真实 Linux
-     `coglink-edge`。
-   - 用 `--enrollment-template` 导出通用 `client-mcp`，再导出 `client-skill`、
-     `admin`、`edge`。
-   - 从 `release.yaml` 取四个组件的子集，调用原版 `tools/verify_v2_packages.py`。
-   - 上传四个 zip、Linux `BUILD-REPORT.md`、`SHA256SUMS`。
-2. `windows-export`（`windows-2022`，`platforms != linux`）
-   - 使用 Git Bash，PySide6 显式保存到 `.venv/Scripts/python.exe`。
-   - Windows client/edge 都由 Windows runner 原生构建；edge 使用 `--no-sync`，避免
-     `uv run` 重新同步时移除 PySide6。
-   - 用 `--enrollment-template` 导出通用 `client-mcp-windows`，再导出
-     `edge-windows` 并跑对应子集校验。
-   - 上传两个 zip、Windows `BUILD-REPORT.md`、`SHA256SUMS`。
-3. `publish`
-   - 需要两个 export job；未选中的 job 可以是 `skipped`，但选中的 job 必须成功。
-   - 下载全部 artifact，校验预期 zip 恰好齐全，重新生成聚合 `SHA256SUMS` 与
-     `BUILD-REPORT.md`。
-   - 用 `softprops/action-gh-release` 创建或更新私有 Release；只附加 zip、校验和与
-     报告，不写入仓库 contents。
-
-公开仓库会在构建 job 的第一步被拒绝；即使误派发，也不会产出或发布含凭据的包。
+`export-center-bundles.yml` 自 2026-12-11 起弃用。旧入口仍可手动派发并写入正式 Release，
+日常发布请使用上述两条 v2 工作流。
 
 ## 5. 产物与校验
 
-`platforms=all` 时 Release 含：
+两条工作流使用同一 tag 时，Release 聚合以下资产：
 
 ```text
 CogLink-Client-MCP-<version>-linux-x86_64.zip
 CogLink-Client-Skill-<version>.zip
 CogLink-Admin-<version>.zip
 CogLink-Edge-<version>-linux-x86_64.zip
+CogLink-Edge-<version>-linux-arm64.zip
 CogLink-Client-MCP-<version>-windows-x86_64.zip
 CogLink-Edge-<version>-windows-x86_64.zip
 SHA256SUMS
@@ -142,7 +83,7 @@ BUILD-REPORT.md
 下载并校验聚合清单：
 
 ```bash
-tag=site-a-clients-v1.4.0-01ARZ3NDEKTSV4RRFFQ69G5FAV
+tag=site-b-clients-v1.4.0-01ARZ3NDEKTSV4RRFFQ69G5FAV
 gh release download "$tag" --dir "release-$tag"
 (
   cd "release-$tag"
@@ -192,7 +133,7 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 - 轮换后旧 tag 下的包整体失效。建议发布新的 `release_tag`，并删除或明确标记旧
   Release；不要同时分发新旧两套 per-center 包。
 - `center_id` 变化等同新 center，必须使用新 center 的 center-info 和 tag。
-- Release 继承仓库可见性；仓库必须保持 private。artifact 默认保留 30 天，Release
+- Release 继承仓库可见性；仓库必须保持 private。artifact 保留 1 天，Release
   长期保留，权限按仓库成员控制。
 - 同一 `release_tag` 重跑会更新同名 assets；发布前先确认 tag 对应关系，避免覆盖仍有
   效的交付。
@@ -203,9 +144,9 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 |---|---|
 | `CENTER_INFO_B64 missing` | 检查 job 的 `environment` 输入与 Environment secret 名称。 |
 | center-info `version` / `center_id` 不一致 | 更新 Environment secret，或修正派发输入；不要绕过校验。 |
-| `release_tag is not a valid git tag` | `site` 含空格/特殊字符时显式传合法的 `release_tag`。 |
-| Windows 找不到 PySide6 | 检查 `uv sync --frozen --all-extras` 是否成功；工作流会按需安装到 `.venv/Scripts/python.exe`。 |
-| `publish` 被跳过 | 至少一个选中的 export job 失败；查看对应 job 日志。 |
+| `release_tag is not a valid git tag` | 检查显式提供的 `release_tag` 是否为合法 Git tag。 |
+| Windows 找不到 PySide6 | 检查 `uv sync --frozen --extra edge` 是否成功；工作流会按需安装到 `.venv/Scripts/python.exe`。 |
+| `publish` 被跳过 | 该工作流至少一个构建 job 失败；查看对应 job 日志。 |
 | `private repository required` | 该工作流只允许在 private 仓库运行。 |
 | 终端 `init` 返回 401 | code 已使用、过期或复制到了第二台终端；重新签发一个 code。 |
 | 终端 `init` 返回 400 | client 包与 center 版本不匹配，或包/登记接口不来自同一 center。 |

@@ -65,19 +65,6 @@ curl -fsS -X POST "$BASE/api/v1/admin/clients" \
 下面的目录是**目标机实际部署目录**（含 `compose.yaml` 与 `center.yaml` 的那一层），
 版本号与路径以你机器为准；v2 包解压后是 `.../CogLink-Center-<版本>-linux-<arch>/`。
 
-#### site-a
-
-```bash
-cd <site-a 目标机实际部署目录>     # 例：/home/corerain/software/coglink-py-server/<版本>
-
-docker compose exec -T center \
-  coglink-center create-client-enrollment \
-  --config /etc/coglink/center.yaml \
-  --name "张三-笔记本" \
-  --ttl-hours 24 \
-  --json
-```
-
 #### site-b
 
 site-b 的 Docker 是 23，使用 `docker-compose`（独立 v2 二进制，没有 `docker compose` 插件；

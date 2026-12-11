@@ -11,7 +11,7 @@
 ## 1. 目录布局
 
 ```text
-site-a-kit/
+site-b-kit/
 ├── CogLink-Client-MCP-1.4.2-linux-x86_64.zip
 ├── CogLink-Client-Skill-1.4.2.zip
 ├── agent-client-install.md
@@ -22,9 +22,9 @@ site-a-kit/
 `KIT-INFO.txt` 固定四行：
 
 ```text
-site=site-a
+site=site-b
 center_id=01M8AV2MB4JZNQM862ZEAX04A1
-public_url=https://8.160.112.188:10083
+public_url=https://center.example.com
 version=1.4.2
 ```
 
@@ -46,11 +46,11 @@ version=1.4.2
 .venv/bin/python tools/make_client_kit.py \
   --mcp /secure/dist/CogLink-Client-MCP-1.4.2-linux-x86_64.zip \
   --skill /secure/dist/CogLink-Client-Skill-1.4.2.zip \
-  --site site-a \
+  --site site-b \
   --center-id 01M8AV2MB4JZNQM862ZEAX04A1 \
-  --public-url https://8.160.112.188:10083 \
+  --public-url https://center.example.com \
   --version 1.4.2 \
-  --out /secure/kit/site-a
+  --out /secure/kit/site-b
 ```
 
 Windows 包把 `--mcp` 换成 `CogLink-Client-MCP-1.4.2-windows-x86_64.zip`；一个 kit
@@ -80,9 +80,9 @@ Windows 包把 `--mcp` 换成 `CogLink-Client-MCP-1.4.2-windows-x86_64.zip`；�
 接收端校验命令见
 [agent-client-install.md](agent-client-install.md) 第 2 节。
 
-## 4. 它和 site-a/site-b 构建是什么关系
+## 4. 它和 site-b 构建是什么关系
 
-site-a/site-b 构建决定包里的 **center_id、public_url、CA**，这是包的“身份”。
+site-b 构建决定包里的 **center_id、public_url、CA**，这是包的“身份”。
 kit 不改变包内容，只是把某一站、某一平台的包 + 安装文档 + 校验清单装进一个交付目录。
 
 所以：

@@ -18,7 +18,7 @@ GitHub → Actions → **Release center** → **Run workflow**。
 | `arch` | 是 | choice：`amd64` / `arm64`，默认 `amd64` | 只构建一个架构；ARM64 在 runner 上通过 QEMU 构建。 |
 | `public_url` | 是 | string | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息。写入包内 `center.yaml.example` 的 `server.public_url`。 |
 | `ca_cert_b64` | 否 | string | base64 编码的 PEM 证书。提供时替换仓库默认 CA；不提供时使用 `ops/packaging/certs/coglink-center-ca.crt`。 |
-| `release_tag` | 否 | string | GitHub Release 的 tag。新发版必须显式传入 `site-<site>-center-v<version>`，例如 `site-a-center-v1.4.0`；不要使用不带站点和类型的裸版本 tag。 |
+| `release_tag` | 否 | string | GitHub Release 的 tag。新发版必须显式传入 `site-b-center-v<version>`，例如 `site-b-center-v1.4.0`；不要使用不带站点和类型的裸版本 tag。 |
 
 `ca_cert_b64` 生成示例（只在本地执行，不要把中间文件提交到仓库）：
 
@@ -35,7 +35,7 @@ base64 -w0 ops/packaging/certs/coglink-center-ca.crt | wl-copy
 
 ## 产物
 
-Release tag：`site-<site>-center-v<version>`，例如 `site-a-center-v1.4.0`。
+Release tag：`site-b-center-v<version>`，例如 `site-b-center-v1.4.0`。
 
 Release 标题：`CogLink Center v<version> — <site> — <platforms>`，其中
 `<platforms>` 是聚合后的平台列表，例如 `linux-amd64, linux-arm64`。
@@ -81,7 +81,7 @@ Release 位于当前 GitHub 仓库内；仓库为 private 时，Release 也仅�
 先完成 `gh auth login`，再执行：
 
 ```bash
-tag=site-a-center-v1.4.0
+tag=site-b-center-v1.4.0
 release_dir="release-$tag"
 mkdir -p "$release_dir"
 gh release download "$tag" --dir "$release_dir" \
