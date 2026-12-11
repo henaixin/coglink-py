@@ -14,10 +14,14 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 import yaml
+
+from coglink.common.config import CenterConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "ops" / "docker" / "center" / "gen-center-info.sh"
@@ -134,6 +138,7 @@ def _fake_install_package(
     tmp_path: Path,
     *,
     public_url: str | None = None,
+    standalone_compose: bool = False,
 ) -> tuple[Path, Path]:
     """构造一个最小发布包，并用 PATH stub 跑通 install.sh（不碰 Docker/网络）。"""
     pkg = tmp_path / "center"
@@ -172,8 +177,7 @@ def _fake_install_package(
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    _write_exec(
-        bin_dir / "docker",
+    docker_stub = (
         "#!/usr/bin/env bash\n"
         "set -u\n"
         'if [ -n "${COGLINK_DOCKER_LOG:-}" ]; then\n'
@@ -199,7 +203,13 @@ def _fake_install_package(
         "        esac\n"
         "        ;;\n"
         "      ps) exit 0 ;;\n"
-        "      up|down|restart|logs) exit 0 ;;\n"
+        "      up)\n"
+        '        if [ -n "${COGLINK_TEST_INSTALL_GATE:-}" ] && '
+        'mkdir "$COGLINK_TEST_INSTALL_GATE" 2>/dev/null; then\n'
+        '          until [ -f "$COGLINK_TEST_INSTALL_GATE/release" ]; do /bin/sleep 0.02; done\n'
+        "        fi\n"
+        "        exit 0 ;;\n"
+        "      down|restart|logs) exit 0 ;;\n"
         "      *) shift ;;\n"
         "    esac\n"
         "  done\n"
@@ -209,8 +219,19 @@ def _fake_install_package(
         "  load) printf 'Loaded image\\n'; exit 0 ;;\n"
         "  ps|inspect) exit 0 ;;\n"
         "esac\n"
-        "exit 0\n",
+        "exit 0\n"
     )
+    if standalone_compose:
+        _write_exec(bin_dir / "docker-with-compose", docker_stub)
+        _write_exec(
+            bin_dir / "docker-compose",
+            '#!/usr/bin/env bash\nexec "$(dirname "$0")/docker-with-compose" compose "$@"\n',
+        )
+        docker_stub = docker_stub.replace(
+            'if [ "${1:-}" = "compose" ]; then\n',
+            'if [ "${1:-}" = "compose" ]; then exit 1; fi\nif false; then\n',
+        )
+    _write_exec(bin_dir / "docker", docker_stub)
     _write_exec(bin_dir / "curl", "#!/usr/bin/env bash\nprintf '200'\n")
     _write_exec(
         bin_dir / "ss",
@@ -226,23 +247,30 @@ def _run_install(
     bin_dir: Path,
     *,
     skip_secrets: bool = True,
+    edge_token: str | None = None,
+    trace: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.pop("ADMIN_TOKEN_FILE", None)
     env.pop("CENTER_CA_FILE", None)
     env.pop("ROTATE_CREDENTIALS", None)
     env.pop("SKIP_SECRETS", None)
+    env.pop("COGLINK_EDGE_ENROLL_TOKEN", None)
+    if edge_token is not None:
+        env["COGLINK_EDGE_ENROLL_TOKEN"] = edge_token
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     if skip_secrets:
         env["SKIP_SECRETS"] = "1"
     env["WAIT_SECONDS"] = "5"
     env["COGLINK_DOCKER_LOG"] = str(bin_dir / "docker.log")
     return subprocess.run(
-        ["bash", str(pkg / "install.sh")],
+        ["bash", *(["-x"] if trace else []), str(pkg / "install.sh")],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
         env=env,
+        timeout=15,
     )
 
 
@@ -526,22 +554,180 @@ def test_fresh_https_install_reaches_center_info_generation(tmp_path: Path) -> N
     assert info.exists()
     center_yaml = yaml.safe_load((pkg / "center.yaml").read_text(encoding="utf-8"))
     data = yaml.safe_load(info.read_text(encoding="utf-8"))
+    assert "client" not in center_yaml["tokens"]
     assert data["tokens"] == {
-        "client_id": center_yaml["tokens"]["client_id"],
-        "client_token": center_yaml["tokens"]["client"],
+        "client_id": "config-client",
         "edge_enroll_token": center_yaml["tokens"]["edge_enroll"],
         "admin_token": ADMIN_TOKEN,
     }
-    for secret in (
-        center_yaml["tokens"]["client"],
-        center_yaml["tokens"]["edge_enroll"],
-        ADMIN_TOKEN,
-    ):
+    assert "/admin/clients" in result.stdout
+    assert (pkg / "center.yaml").stat().st_mode & 0o777 == 0o600
+    assert info.stat().st_mode & 0o777 == 0o600
+    for secret in (center_yaml["tokens"]["edge_enroll"], ADMIN_TOKEN):
         assert secret not in result.stdout
         assert secret not in result.stderr
 
     calls = (bin_dir / "docker.log").read_text(encoding="utf-8").splitlines()
     assert sum("create-admin-token" in line for line in calls) == 1
+    assert sum("coglink-center create-admin " in line for line in calls) == 1
+
+
+@pytest.mark.parametrize("empty_yaml", ['""', "null", " # 未预设"])
+def test_install_accepts_explicitly_empty_client_token(tmp_path: Path, empty_yaml: str) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
+    config = pkg / "center.yaml"
+    config.write_text(
+        (pkg / "center.yaml.example").read_text(encoding="utf-8") + f"  client: {empty_yaml}\n",
+        encoding="utf-8",
+    )
+
+    result = _run_install(pkg, bin_dir, skip_secrets=False)
+
+    assert result.returncode == 0, result.stderr
+    parsed = CenterConfig.model_validate(yaml.safe_load(config.read_text(encoding="utf-8")))
+    assert parsed.tokens is not None and parsed.tokens.client is None
+    info = yaml.safe_load((pkg / "data" / "center-info.yaml").read_text(encoding="utf-8"))
+    assert "client_token" not in info["tokens"]
+
+
+def test_injected_edge_token_is_private_and_reinstall_preserves_it(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL, standalone_compose=True)
+
+    result = _run_install(pkg, bin_dir, skip_secrets=False, edge_token=EDGE_TOKEN, trace=True)
+
+    assert result.returncode == 0, result.stderr
+    assert "compose: docker-compose " in result.stdout
+    config = pkg / "center.yaml"
+    info = pkg / "data" / "center-info.yaml"
+    assert yaml.safe_load(config.read_text(encoding="utf-8"))["tokens"]["edge_enroll"] == EDGE_TOKEN
+    assert yaml.safe_load(info.read_text(encoding="utf-8"))["tokens"]["edge_enroll_token"] == (
+        EDGE_TOKEN
+    )
+    assert EDGE_TOKEN not in (bin_dir / "docker.log").read_text(encoding="utf-8")
+    log = tmp_path / "install.log"
+    log.write_text(result.stdout + result.stderr, encoding="utf-8")
+    token_file = tmp_path / "edge-test.token"
+    token_file.write_text(EDGE_TOKEN + "\n", encoding="utf-8")
+    args = ["bash", str(INSTALL.with_name("verify.sh")), str(log), str(token_file)]
+    verification = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert verification.returncode == 0, verification.stdout + verification.stderr
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(EDGE_TOKEN + "\n")
+    verification = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert verification.returncode == 1
+    assert EDGE_TOKEN not in verification.stdout + verification.stderr
+
+    prior = (config.read_bytes(), info.read_bytes())
+    result = _run_install(pkg, bin_dir, skip_secrets=False)
+    assert result.returncode == 0, result.stderr
+    assert (config.read_bytes(), info.read_bytes()) == prior
+    result = _run_install(pkg, bin_dir, skip_secrets=False, edge_token="edge_enroll-" + "d" * 32)
+    assert result.returncode != 0
+    assert "同步更换 edge 登记令牌与导出清单" in result.stderr
+    assert (config.read_bytes(), info.read_bytes()) == prior
+
+
+def test_concurrent_install_rejects_second_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
+    gate = tmp_path / "first-install-in-compose-up"
+    monkeypatch.setenv("COGLINK_TEST_INSTALL_GATE", str(gate))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(
+            _run_install, pkg, bin_dir, skip_secrets=False, edge_token=EDGE_TOKEN
+        )
+        deadline = time.monotonic() + 5
+        while not gate.is_dir() and not first.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        try:
+            assert gate.is_dir(), "首次安装应到达 Compose up"
+            second = _run_install(
+                pkg, bin_dir, skip_secrets=False, edge_token="edge_enroll-" + "d" * 32
+            )
+            assert second.returncode != 0
+            assert "此部署目录已有安装正在进行" in second.stderr
+        finally:
+            gate.mkdir(exist_ok=True)
+            (gate / "release").touch()
+        result = first.result()
+
+    assert result.returncode == 0, result.stderr
+    config = yaml.safe_load((pkg / "center.yaml").read_text(encoding="utf-8"))
+    info = yaml.safe_load((pkg / "data" / "center-info.yaml").read_text(encoding="utf-8"))
+    assert config["tokens"]["edge_enroll"] == info["tokens"]["edge_enroll_token"] == EDGE_TOKEN
+    assert _run_install(pkg, bin_dir, skip_secrets=False, edge_token=EDGE_TOKEN).returncode == 0
+
+
+def test_same_version_reinstall_removes_stale_client_token(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
+    config = pkg / "center.yaml"
+    info = pkg / "data" / "center-info.yaml"
+    config.write_text(
+        (pkg / "center.yaml.example").read_text(encoding="utf-8") + f'  client: "{CLIENT_TOKEN}"\n',
+        encoding="utf-8",
+    )
+    first = _run_install(pkg, bin_dir, skip_secrets=False, edge_token=EDGE_TOKEN)
+    assert first.returncode == 0, first.stderr
+    before = yaml.safe_load(info.read_text(encoding="utf-8"))
+    assert before["tokens"]["client_token"] == CLIENT_TOKEN
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(f'  client: "{CLIENT_TOKEN}"', '  client: ""'),
+        encoding="utf-8",
+    )
+
+    second = _run_install(pkg, bin_dir, skip_secrets=False)
+
+    assert second.returncode == 0, second.stderr
+    after = yaml.safe_load(info.read_text(encoding="utf-8"))
+    assert after["version"] == before["version"]
+    assert after["center_id"] == before["center_id"]
+    assert after["tokens"] == {k: v for k, v in before["tokens"].items() if k != "client_token"}
+    assert stat.S_IMODE(info.stat().st_mode) == 0o600
+    calls = (bin_dir / "docker.log").read_text(encoding="utf-8").splitlines()
+    assert sum("create-admin-token" in line for line in calls) == 1
+
+
+def test_install_passes_admin_password_on_stdin_without_logging_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
+    password = r"FakeAdmin!\password with spaces"
+    monkeypatch.setenv("ADMIN_PASSWORD", password)
+    script = pkg / "gen-secrets.sh"
+    script.rename(pkg / "real-gen-secrets.sh")
+    _write_exec(
+        script,
+        '#!/usr/bin/env bash\n'
+        '[ -z "${ADMIN_PASSWORD+x}" ] || exit 23\n'
+        'printf "%s\\n" "$@" >"$COGLINK_DOCKER_LOG.gen-secrets"\n'
+        'exec bash "$(dirname "$0")/real-gen-secrets.sh" "$@"\n',
+    )
+    arch = "arm64" if platform.machine().lower() in {"aarch64", "arm64"} else "amd64"
+    _write_package_metadata(pkg, arch=arch)
+
+    result = _run_install(pkg, bin_dir, skip_secrets=False, trace=True)
+
+    assert result.returncode == 0, result.stderr
+    assert password not in result.stdout + result.stderr
+    arguments = (bin_dir / "docker.log.gen-secrets").read_text(encoding="utf-8")
+    assert "--admin-password" not in arguments
+    assert password not in arguments
+    credentials = (pkg / "data" / "credentials.txt").read_text(encoding="utf-8")
+    assert f"admin_password={password}" in credentials.splitlines()
+
+
+def test_malformed_edge_token_fails_without_exposing_it(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
+    malformed = "example-invalid-edge-enrollment-secret"
+
+    result = _run_install(pkg, bin_dir, skip_secrets=False, edge_token=malformed, trace=True)
+
+    assert result.returncode != 0
+    assert "edge 登记令牌格式不合法" in result.stderr
+    assert malformed not in result.stdout + result.stderr
+    assert not (pkg / "data" / "center-info.yaml").exists()
 
 
 def test_http_public_url_with_existing_center_info_fails_and_preserves_file(
@@ -598,6 +784,4 @@ def test_install_script_points_v2_exports_at_center_info() -> None:
     assert "client.yaml" not in text
     assert "edge.yaml" not in text
     assert "data/center-info.yaml" in text
-    assert "tools/export_client_mcp_v2.py" in text
-    assert "tools/export_skills_v2.py" in text
-    assert "tools/export_edge_v2.py" in text
+    assert "在源码仓库按 CI/CD 交付手册执行导出工具" in text

@@ -13,6 +13,7 @@
 #     再以 0600 文件传入；本脚本不接触数据库，也不在 stdout/日志打印任何令牌或 CA。
 #   - 已有 center-info.yaml 默认不覆盖；--verify 只比较输入是否一致，--force 才允许重写。
 #   - 纯 bash + awk + coreutils：安装机只需要 docker 与 curl，不依赖 python。
+set +x
 set -euo pipefail
 
 SCHEMA="coglink.center-info/v1"
@@ -44,7 +45,7 @@ usage() {
   --admin-token-file <f>  admin Bearer token（生成时必填；文件只含一行）
   --validate              只校验输入，不写文件、不需要 admin token
   --verify                校验已有 center-info.yaml 与本次输入是否一致
-  --refresh-version       配合 --verify：输入一致时只把 version/generated_at 更新到本次版本
+  --refresh-version       配合 --verify：更新版本，并清除已取消配置的 client_token
   --force                 允许覆盖已有 center-info.yaml（默认拒绝）
   -h, --help              本帮助
 EOF
@@ -88,13 +89,16 @@ fi
 
 #: 取 `section.key` 的值（去掉引号），不存在则为空。
 yaml_get() {
-  awk -v s="$2" -v k="$3" '
+  awk -v s="$2" -v k="$3" -v presence="${4:-0}" '
     $0 ~ "^" s ":[[:space:]]*$" { inseg = 1; next }
     /^[^[:space:]#]/          { inseg = 0 }
     inseg && $0 ~ "^[[:space:]]+" k ":" {
+      if (presence) { print 1; exit }
       v = $0
       sub("^[[:space:]]+" k ":[[:space:]]*", "", v)
-      sub(/[[:space:]]+#.*$/, "", v)
+      sub(/(^|[[:space:]]+)#.*$/, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (v ~ /^(~|null|Null|NULL)$/) v = ""
       gsub(/["\047]/, "", v)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
       print v
@@ -206,7 +210,11 @@ if [ -z "$CLIENT_ID" ]; then
   warn "center.yaml 未设置 tokens.client_id，使用兼容身份 config-client（与 tokens_sync 一致；不修改 center.yaml，不打印任何令牌）"
 fi
 valid_client_id "$CLIENT_ID" || fail "center.yaml 缺少合法的 tokens.client_id"
-valid_secret "$CLIENT_TOKEN" || fail "center.yaml 缺少合法的 tokens.client"
+if [ -n "$CLIENT_TOKEN" ]; then
+  valid_secret "$CLIENT_TOKEN" || fail "center.yaml 缺少合法的 tokens.client"
+else
+  warn "center.yaml 未预设 tokens.client；center-info.yaml 省略控制端令牌"
+fi
 valid_secret "$EDGE_TOKEN" || fail "center.yaml 缺少合法的 tokens.edge_enroll"
 
 if [ -z "$PUBLIC_URL" ]; then
@@ -258,8 +266,10 @@ check_existing() {
     || fail "已有 center-info.yaml 的 server.public_url 与 center.yaml 不一致"
   [ "$(yaml_get "$OUT" tokens client_id)" = "$CLIENT_ID" ] \
     || fail "已有 center-info.yaml 的 tokens.client_id 与 center.yaml 不一致"
-  [ "$(yaml_get "$OUT" tokens client_token)" = "$CLIENT_TOKEN" ] \
-    || fail "已有 center-info.yaml 的 tokens.client_token 与 center.yaml 不一致"
+  if [ -n "$CLIENT_TOKEN" ]; then
+    [ "$(yaml_get "$OUT" tokens client_token)" = "$CLIENT_TOKEN" ] \
+      || fail "已有 center-info.yaml 的 tokens.client_token 与 center.yaml 不一致"
+  fi
   [ "$(yaml_get "$OUT" tokens edge_enroll_token)" = "$EDGE_TOKEN" ] \
     || fail "已有 center-info.yaml 的 tokens.edge_enroll_token 与 center.yaml 不一致"
   [ -n "$(yaml_get "$OUT" tokens admin_token)" ] \
@@ -275,9 +285,13 @@ check_existing() {
 }
 
 if [ "$VERIFY" -eq 1 ]; then
-  # 保留已有文件：版本升级允许变化，其余输入必须一致。
   check_existing
-  if [ "$REFRESH_VERSION" -eq 1 ] && [ "$(yaml_top_get "$OUT" version)" != "$VERSION" ]; then
+  stale_client_token=""
+  if [ -z "$CLIENT_TOKEN" ]; then
+    stale_client_token="$(yaml_get "$OUT" tokens client_token 1)"
+  fi
+  if [ "$REFRESH_VERSION" -eq 1 ] \
+     && { [ "$(yaml_top_get "$OUT" version)" != "$VERSION" ] || [ -n "$stale_client_token" ]; }; then
     valid_version "$VERSION" || fail "版本号不合法：${VERSION:-<空>}"
     CENTER_ID="$(yaml_top_get "$OUT" center_id)"
     CENTER_ID_GIVEN=1
@@ -285,6 +299,8 @@ if [ "$VERIFY" -eq 1 ]; then
     valid_secret "$ADMIN_TOKEN" || fail "已有 center-info.yaml 的 tokens.admin_token 不合法"
     FORCE=1
     VERIFY=0
+  elif [ -n "$stale_client_token" ]; then
+    fail "已有 center-info.yaml 保留了已取消配置的控制端令牌；请加 --refresh-version 和 --version 清除"
   else
     echo "center-info 校验通过：$OUT"
     exit 0
@@ -332,7 +348,7 @@ trap 'rm -f "${TMP:-}"' EXIT
   printf '%s\n' "$CA_PEM" | sed 's/^/    /'
   printf 'tokens:\n'
   printf '  client_id: "%s"\n' "$CLIENT_ID"
-  printf '  client_token: "%s"\n' "$CLIENT_TOKEN"
+  if [ -n "$CLIENT_TOKEN" ]; then printf '  client_token: "%s"\n' "$CLIENT_TOKEN"; fi
   printf '  edge_enroll_token: "%s"\n' "$EDGE_TOKEN"
   printf '  admin_token: "%s"\n' "$ADMIN_TOKEN"
 } >"$TMP"

@@ -12,7 +12,9 @@
 #   edge.yaml     tokens.edge_token
 #
 # 纯 bash + awk + coreutils，不依赖 python：部署机只需要 docker 与 curl。
+set +x
 set -euo pipefail
+umask 077
 
 CENTER_YAML=""
 CLIENT_YAML=""
@@ -23,6 +25,7 @@ ADMIN_PASSWORD=""
 CENTER_URL=""
 AS_JSON=0
 SHOW_SECRETS=0
+CENTER_INSTALL=0
 
 usage() {
   cat <<'EOF'
@@ -35,6 +38,7 @@ usage() {
   --admin-user <u>      可选：一并记进 credentials.txt
   --admin-password <p>  可选：一并记进 credentials.txt
   --center-url <u>      可选：一并记进 credentials.txt
+  --center-install      从 stdin 读取一行 edge 令牌（空行随机生成）及可选的 NUL 结尾管理员密码
   --json                只输出一行 JSON（显式机器可读，含 client_token / edge_token）
   --show-secrets        人类可读输出显示 client_token / edge_token / admin_password
   -h, --help            本帮助
@@ -50,6 +54,7 @@ while [ $# -gt 0 ]; do
     --admin-user)     ADMIN_USER="${2:-}"; shift 2 ;;
     --admin-password) ADMIN_PASSWORD="${2:-}"; shift 2 ;;
     --center-url)     CENTER_URL="${2:-}"; shift 2 ;;
+    --center-install) CENTER_INSTALL=1; shift ;;
     --json)           AS_JSON=1; shift ;;
     --show-secrets)   SHOW_SECRETS=1; shift ;;
     -h|--help)        usage; exit 0 ;;
@@ -96,7 +101,9 @@ yaml_get() {
     inseg && $0 ~ "^[[:space:]]+" k ":" {
       v = $0
       sub("^[[:space:]]+" k ":[[:space:]]*", "", v)
-      sub(/[[:space:]]+#.*$/, "", v)
+      sub(/(^|[[:space:]]+)#.*$/, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (v ~ /^(~|null|Null|NULL)$/) v = ""
       gsub(/["\047]/, "", v)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
       print v
@@ -125,7 +132,8 @@ yaml_set() {
   cp -p -- "$f" "$tmp"
 
   if yaml_has "$f" "$section" "$key"; then
-    awk -v s="$section" -v k="$key" -v v="$value" '
+    printf '%s\n' "$value" | awk -v s="$section" -v k="$key" '
+      FILENAME == "-" { v = $0; next }
       $0 ~ "^" s ":[[:space:]]*$" { inseg = 1; print; next }
       /^[^[:space:]#]/          { inseg = 0 }
       inseg && $0 ~ "^[[:space:]]+" k ":" {
@@ -142,9 +150,10 @@ yaml_set() {
         next
       }
       { print }
-    ' "$f" >"$tmp"
+    ' - "$f" >"$tmp"
   else
-    awk -v s="$section" -v k="$key" -v v="$value" '
+    printf '%s\n' "$value" | awk -v s="$section" -v k="$key" '
+      FILENAME == "-" { v = $0; next }
       {
         if ($0 ~ "^" s ":[[:space:]]*$") { inseg = 1; print; next }
         if (inseg && /^[^[:space:]#]/) {
@@ -162,7 +171,7 @@ yaml_set() {
           print "  " k ": \"" v "\""
         }
       }
-    ' "$f" >"$tmp"
+    ' - "$f" >"$tmp"
   fi
 
   [ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
@@ -173,12 +182,30 @@ yaml_set() {
 
 # ---------------------------------------------------------------- 生成
 
-CLIENT_ID="$(new_ulid)"
-CLIENT_TOKEN="client-$(rand_hex 16)"
-EDGE_TOKEN="edge_enroll-$(rand_hex 16)"
+unset EDGE_TOKEN
+EDGE_TOKEN=""
+if [ "$CENTER_INSTALL" -eq 1 ]; then
+  if [ -n "$CLIENT_YAML" ] || [ -n "$EDGE_YAML" ] || [ "$SHOW_SECRETS" -eq 1 ]; then
+    printf '%s\n' 'xx --center-install 不支持修改客户端配置或显示凭据' >&2
+    exit 2
+  fi
+  IFS= read -r EDGE_TOKEN || true
+  IFS= read -r -d '' ADMIN_PASSWORD || true
+  if [ -n "$EDGE_TOKEN" ] && [[ ! "$EDGE_TOKEN" =~ ^edge_enroll-[0-9a-f]{32}$ ]]; then
+    printf '%s\n' 'xx edge 登记令牌格式不合法，必须是 edge_enroll-<32 位小写十六进制>' >&2
+    exit 2
+  fi
+  chmod 600 "$CENTER_YAML"
+  CLIENT_ID="$(yaml_get "$CENTER_YAML" tokens client_id)"
+  CLIENT_TOKEN="$(yaml_get "$CENTER_YAML" tokens client)"
+else
+  CLIENT_ID="$(new_ulid)"
+  CLIENT_TOKEN="client-$(rand_hex 16)"
+  yaml_set "$CENTER_YAML" tokens client_id "$CLIENT_ID"
+  yaml_set "$CENTER_YAML" tokens client "$CLIENT_TOKEN"
+fi
+EDGE_TOKEN="${EDGE_TOKEN:-edge_enroll-$(rand_hex 16)}"
 
-yaml_set "$CENTER_YAML" tokens client_id "$CLIENT_ID"
-yaml_set "$CENTER_YAML" tokens client "$CLIENT_TOKEN"
 yaml_set "$CENTER_YAML" tokens edge_enroll "$EDGE_TOKEN"
 
 CLIENT_NOTE=""
@@ -214,9 +241,9 @@ if [ -n "$DATA_DIR" ]; then
       echo "# 改 token = 改 center.yaml / client.yaml / edge.yaml 后重启 center"
       if [ -n "$CENTER_URL" ]; then echo "center_url=$CENTER_URL"; fi
       if [ -n "$ADMIN_USER" ]; then echo "admin_user=$ADMIN_USER"; fi
-      if [ -n "$ADMIN_PASSWORD" ]; then echo "admin_password=$ADMIN_PASSWORD"; fi
-      echo "client_id=$CLIENT_ID"
-      echo "client_token=$CLIENT_TOKEN"
+      if [ -n "$ADMIN_PASSWORD" ]; then printf 'admin_password=%s\n' "$ADMIN_PASSWORD"; fi
+      if [ -n "$CLIENT_ID" ]; then echo "client_id=$CLIENT_ID"; fi
+      if [ -n "$CLIENT_TOKEN" ]; then echo "client_token=$CLIENT_TOKEN"; fi
       echo "edge_enroll_token=$EDGE_TOKEN"
     } >"$CRED"
   )
@@ -230,14 +257,14 @@ if [ "$AS_JSON" -eq 1 ]; then
 fi
 
 echo "   已生成部署凭据："
-echo "     client_id   : $CLIENT_ID"
+if [ -n "$CLIENT_ID" ]; then echo "     client_id   : $CLIENT_ID"; fi
 if [ "$SHOW_SECRETS" -eq 1 ]; then
   echo "     client_token: $CLIENT_TOKEN"
   echo "     edge_token  : $EDGE_TOKEN"
   if [ -n "$ADMIN_PASSWORD" ]; then
     echo "     admin_password: $ADMIN_PASSWORD"
   fi
-else
+elif [ "$CENTER_INSTALL" -eq 0 ]; then
   echo "     client_token: [已隐藏；--show-secrets 显示]"
   echo "     edge_token  : [已隐藏；--show-secrets 显示]"
 fi

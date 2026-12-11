@@ -5,13 +5,13 @@
 # 幂等：可重复执行。
 #   - 容器正在运行  → center.yaml、data/、管理员与全部凭据一律不动；
 #   - 容器没运行且已初始化 → 保留现有凭据（要轮换见 ROTATE_CREDENTIALS）；
-#   - 首次安装      → 生成 admin 默认账号、client_id / client_token / edge_enroll，
-#                     写入 center.yaml；v2 导出输入由 data/center-info.yaml 维护。
+#   - 首次安装      → 创建管理员、准备 edge 登记令牌，控制端凭据由平台签发。
 #
 # 可选环境变量：
 #   ADMIN_USER           初始管理员账号（默认 admin）
 #   ADMIN_PASSWORD       初始管理员密码（默认见 DEFAULT_ADMIN_PASSWORD）
-#   ROTATE_CREDENTIALS=1 容器未运行时强制重新生成凭据（会作废已发出的客户端配置）
+#   COGLINK_EDGE_ENROLL_TOKEN 可选，预设首次部署使用的 edge 登记令牌
+#   ROTATE_CREDENTIALS=1 容器未运行且尚无 center-info 时重新生成 edge 登记令牌
 #   SKIP_SECRETS=1       完全不生成凭据（自行维护 tokens.*）
 #   WAIT_SECONDS         等待 /admin/login 就绪的秒数（默认 90）
 #
@@ -20,7 +20,12 @@
 # 令牌复用 center.yaml；admin token 由 center CLI 签发，只写文件、不打印。
 # 若 server.public_url 不是 https：基础安装继续，但跳过 center-info 生成（v2 导出要求 HTTPS）；
 # 已有 center-info 时则直接失败，避免保留与当前配置不一致的导出信息。
+# 读取凭据前关闭 xtrace，包括调用方通过 bash -x 启动的情况。
+set +x
 set -euo pipefail
+unset ENROLL_INPUT
+ENROLL_INPUT="${COGLINK_EDGE_ENROLL_TOKEN:-}"
+unset COGLINK_EDGE_ENROLL_TOKEN
 
 cd "$(dirname "$0")"
 HERE="$(pwd)"
@@ -29,7 +34,9 @@ HERE="$(pwd)"
 CENTER_VERSION="@VERSION@"
 DEFAULT_ADMIN_PASSWORD="Corerain@coglink2026"
 ADMIN_USER="${ADMIN_USER:-admin}"
-ADMIN_PASSWORD="${ADMIN_PASSWORD:-$DEFAULT_ADMIN_PASSWORD}"
+admin_password="${ADMIN_PASSWORD:-$DEFAULT_ADMIN_PASSWORD}"
+unset ADMIN_PASSWORD
+export -n admin_password
 WAIT_SECONDS="${WAIT_SECONDS:-90}"
 
 COMPOSE_FILE="$HERE/compose.yaml"
@@ -44,6 +51,14 @@ step() { printf '\n== [%s] %s\n' "$1" "$2"; }
 warn() { printf '!! %s\n' "$*" >&2; }
 die()  { printf 'xx %s\n' "$*" >&2; exit 1; }
 trap 'warn "安装中断（第 ${LINENO} 行），请把上面的报错一起发出来"' ERR
+
+# 锁定部署目录 inode，进程退出时自动释放，无需清理锁文件。
+command -v flock >/dev/null 2>&1 || die "未找到 flock，请安装系统 util-linux"
+exec {install_lock}<"$HERE"
+flock -n -E 75 "$install_lock" || {
+  [ "$?" -ne 75 ] || die "此部署目录已有安装正在进行，请等本次安装结束后重试"
+  die "无法锁定部署目录"
+}
 
 # ---------------------------------------------------------------- [1/7]
 step 1/9 "检查 docker / compose / curl"
@@ -128,11 +143,12 @@ step 3/9 "准备配置"
 mkdir -p "$DATA_DIR"
 if [ ! -f "$CONFIG" ]; then
   [ -f "$EXAMPLE" ] || die "缺少 center.yaml.example，无法生成配置"
-  cp "$EXAMPLE" "$CONFIG"
+  ( umask 077; cp "$EXAMPLE" "$CONFIG" )
   log "   已由 center.yaml.example 生成 center.yaml"
 else
   log "   已存在 center.yaml，保留不覆盖"
 fi
+chmod 600 "$CONFIG"
 
 # 本 compose 只挂载 ./data:/data：镜像内不存在 /var/lib/coglink、/var/log/coglink，
 # 也没有 /etc/coglink/secret_key。模板里的裸机路径会让 center 启动即退出并无限重启。
@@ -151,11 +167,6 @@ normalize_config() {
 }
 normalize_config "$CONFIG"
 
-# center 的 tokens.* 只由部署脚本写；客户端 / edge 的配置文件同批写入（R20）。
-# 判定顺序（不可交换）：
-#   容器在跑                 → 一律不动（重复执行 / 升级不换凭据）；
-#   容器没跑 + 已有 tokens    → 保留，轮换要显式 ROTATE_CREDENTIALS=1；
-#   容器没跑 + 首次           → 生成 client_id / client_token / edge_enroll。
 yaml_value() {  # $1=文件 $2=段 $3=键
   awk -v s="$2" -v k="$3" '
     $0 ~ "^" s ":[[:space:]]*$" { inseg = 1; next }
@@ -163,7 +174,9 @@ yaml_value() {  # $1=文件 $2=段 $3=键
     inseg && $0 ~ "^[[:space:]]+" k ":" {
       v = $0
       sub("^[[:space:]]+" k ":[[:space:]]*", "", v)
-      sub(/[[:space:]]+#.*$/, "", v)
+      sub(/(^|[[:space:]]+)#.*$/, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (v ~ /^(~|null|Null|NULL)$/) v = ""
       gsub(/["\047]/, "", v)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
       print v
@@ -183,31 +196,39 @@ container_running() {
 PLACEHOLDER_EDGE_TOKEN="edge_enroll-00000000000000000000000000000000"
 
 # ---------------------------------------------------------------- [4/9]
-step 4/9 "准备凭据（client id / client token / edge 登记令牌）"
+step 4/9 "准备 edge 登记令牌"
+EXIST_EDGE="$(yaml_value "$CONFIG" tokens edge_enroll)"
+[ "$EXIST_EDGE" = "$PLACEHOLDER_EDGE_TOKEN" ] && EXIST_EDGE=""
+if [ -n "$ENROLL_INPUT" ] && [[ ! "$ENROLL_INPUT" =~ ^edge_enroll-[0-9a-f]{32}$ ]]; then
+  die "edge 登记令牌格式不合法，必须是 edge_enroll-<32 位小写十六进制>"
+fi
 if container_running; then
+  if [ -n "$ENROLL_INPUT" ] && [ "$ENROLL_INPUT" != "$EXIST_EDGE" ]; then
+    die "容器正在运行：请停止容器后按部署手册更换 edge 登记令牌"
+  fi
   log "   检测到容器正在运行：保留 center.yaml、data/ 与全部凭据（不重新生成）"
 elif [ "${SKIP_SECRETS:-0}" = "1" ]; then
+  [ -z "$ENROLL_INPUT" ] || die "SKIP_SECRETS=1 与设置 edge 登记令牌不能同时使用"
   log "   跳过凭据生成（SKIP_SECRETS=1），请自行维护 tokens.*"
+elif [ -n "$EXIST_EDGE" ] && [ "${ROTATE_CREDENTIALS:-0}" != "1" ] \
+     && { [ -z "$ENROLL_INPUT" ] || [ "$ENROLL_INPUT" = "$EXIST_EDGE" ]; }; then
+  log "   已初始化（容器未运行）：保留现有凭据"
 else
-  EXIST_CLIENT="$(yaml_value "$CONFIG" tokens client)"
-  EXIST_EDGE="$(yaml_value "$CONFIG" tokens edge_enroll)"
-  [ "$EXIST_EDGE" = "$PLACEHOLDER_EDGE_TOKEN" ] && EXIST_EDGE=""
-  if [ -n "$EXIST_CLIENT" ] && [ -n "$EXIST_EDGE" ] && [ "${ROTATE_CREDENTIALS:-0}" != "1" ]; then
-    log "   已初始化（容器未运行）：保留现有凭据"
-    log "   需要重新生成请用 ROTATE_CREDENTIALS=1 重跑（会作废已发出的客户端配置）"
-  else
-    [ -f "$HERE/gen-secrets.sh" ] || die "缺少 gen-secrets.sh，部署包不完整"
-    PUBLIC_URL="$(yaml_value "$CONFIG" server public_url)"
-    bash "$HERE/gen-secrets.sh" \
-      --center-yaml "$CONFIG" \
-      --data-dir "$DATA_DIR" \
-      --admin-user "$ADMIN_USER" \
-      --admin-password "$ADMIN_PASSWORD" \
-      --center-url "$PUBLIC_URL"
-    log "   已写入 center.yaml（client_id / client_token / edge_enroll）"
+  [ ! -e "$DATA_DIR/center-info.yaml" ] \
+    || die "已存在 center-info.yaml：请按部署手册同步更换 edge 登记令牌与导出清单"
+  if [ -z "$ENROLL_INPUT" ] && [ -t 0 ]; then
+    IFS= read -r -s -p 'edge 登记令牌（回车随机生成）：' ENROLL_INPUT || true
+    printf '\n' >&2
   fi
+  [ -f "$HERE/gen-secrets.sh" ] || die "缺少 gen-secrets.sh，部署包不完整"
+  printf '%s\n%s\0' "$ENROLL_INPUT" "$admin_password" | bash "$HERE/gen-secrets.sh" --center-install \
+    --center-yaml "$CONFIG" \
+    --data-dir "$DATA_DIR" \
+    --admin-user "$ADMIN_USER" \
+    --center-url "$(yaml_value "$CONFIG" server public_url)"
+  log "   已更新 center.yaml 中的 edge 登记令牌"
 fi
-chmod 600 "$CONFIG"
+unset ENROLL_INPUT EXIST_EDGE
 
 # ---------------------------------------------------------------- [5/9]
 step 5/9 "准备会话签名密钥"
@@ -368,17 +389,16 @@ if ! grep -q "$CONFIG_IN_CONTAINER" "$COMPOSE_FILE"; then
 fi
 ADMIN_LOG="$(mktemp "${TMPDIR:-/tmp}/coglink-admin-init.XXXXXX")"
 
-if printf '%s\n' "$ADMIN_PASSWORD" | dc exec -T center \
+if printf '%s\n' "$admin_password" | dc exec -T center \
      coglink-center create-admin --config "$CONFIG_IN_CONTAINER" --username "$ADMIN_USER" \
      >"$ADMIN_LOG" 2>&1; then
-  log "   管理员已创建：${ADMIN_USER} / ${ADMIN_PASSWORD}（登录后请立即修改）"
+  log "   管理员已创建：${ADMIN_USER}（登录后请立即修改密码）"
   rm -f "$ADMIN_LOG"
 elif grep -q '已存在管理员' "$ADMIN_LOG"; then
   log "   已有管理员，跳过初始化"
   rm -f "$ADMIN_LOG"
 else
   warn "管理员初始化失败，完整日志：$ADMIN_LOG"
-  tail -n 10 "$ADMIN_LOG" 2>/dev/null | sed 's/^/   /' || true
   die "管理员未创建。修好后可重跑本脚本，或手动执行：
    ${COMPOSE[*]} -f compose.yaml exec -T center coglink-center create-admin --config ${CONFIG_IN_CONTAINER} --username ${ADMIN_USER}"
 fi
@@ -420,7 +440,7 @@ elif [ -f "$CENTER_INFO" ]; then
    确认要更换 center_id / URL / 令牌或 CA，请先备份并移走旧文件，再显式重跑；
    不要直接覆盖，否则已导出的 client/edge/admin 包会与 center 不匹配。"
   fi
-  log "   已校验并保留 data/center-info.yaml（center_id 与令牌不变；版本随发布刷新）"
+  log "   已校验 data/center-info.yaml（保留 center_id 和管理员令牌）"
 else
   [ -f "$CENTER_INFO_GEN" ] || die "缺少 gen-center-info.sh，部署包不完整"
   CENTER_INFO_VERSION="$(center_version)" || die "无法确定 center 版本（manifest.json 缺失或 CENTER_VERSION 未渲染）"
@@ -466,15 +486,19 @@ step 9/9 "完成"
 log "   管理页  : $URL"
 log "   账号    : $ADMIN_USER"
 log "   数据目录: $DATA_DIR  （备份 = data/ + center.yaml，secret_key 必须一起备份）"
+if [ -z "$(yaml_value "$CONFIG" tokens client)" ]; then
+  log "   client_token 未预设，安装完成后在平台生成。"
+  log "   登录 /admin/clients，选择新建客户端并签发激活码，再用 coglink-client init --enrollment-code-file 兑换。"
+fi
 CLIENT_ID_SHOWN="$(yaml_value "$CONFIG" tokens client_id)"
 if [ -n "$CLIENT_ID_SHOWN" ]; then
   log "   client_id   : $CLIENT_ID_SHOWN"
 fi
 if [ -f "$DATA_DIR/center-info.yaml" ]; then
   log "   导出输入    : $DATA_DIR/center-info.yaml（0600，含令牌，勿外传）"
-  log "   v2 导出    : tools/export_client_mcp_v2.py / tools/export_skills_v2.py / tools/export_edge_v2.py"
+  log "   v2 导出    : 在源码仓库按 CI/CD 交付手册执行导出工具"
 else
-  log "   v2 导出    : 先生成 data/center-info.yaml，再用 tools/export_client_mcp_v2.py / tools/export_skills_v2.py / tools/export_edge_v2.py 导出"
+  log "   v2 导出    : 先生成 data/center-info.yaml，再在源码仓库按 CI/CD 交付手册执行导出工具"
 fi
 if [ -f "$DATA_DIR/credentials.txt" ]; then
   log "   凭据汇总    : $DATA_DIR/credentials.txt（0600）"
@@ -485,7 +509,7 @@ log "     ${COMPOSE[*]} -f compose.yaml ps"
 log "     ${COMPOSE[*]} -f compose.yaml logs -f --tail 50 center"
 log "     ${COMPOSE[*]} -f compose.yaml restart center"
 log "     ${COMPOSE[*]} -f compose.yaml down"
-if [ "$ADMIN_PASSWORD" = "$DEFAULT_ADMIN_PASSWORD" ]; then
+if [ "$admin_password" = "$DEFAULT_ADMIN_PASSWORD" ]; then
   log ""
   warn "当前用的是默认密码，请登录后立刻修改"
 fi

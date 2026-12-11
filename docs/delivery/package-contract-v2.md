@@ -238,13 +238,14 @@ CogLink-Admin-<version>/
 | 身份 | `center_id` 在 center 生命周期内稳定；恢复备份不得改变 |
 
 生成方式：首次安装成功后由 `install.sh` 调用同目录 `gen-center-info.sh` 生成。
-`tokens.client_id/client_token/edge_enroll_token` 直接复用 `center.yaml`（不重新签发）；
+`tokens.client_id/client_token/edge_enroll_token` 来自 `center.yaml`。没有固定客户端令牌时省略
+`tokens.client_token`，登记模板的客户端可用平台激活码兑换自己的令牌。
 `tokens.admin_token` 由容器内 `coglink-center create-admin-token` 写入数据库后捕获到
 `0600` 临时文件再写入本文件，stdout / 日志均不得出现令牌或 CA。`SKIP_SECRETS=1` 且文件
 不存在时跳过并提示，不伪造凭据。
 若存量 `center.yaml` 只有 `tokens.client` / `tokens.edge_enroll`、没有
 `tokens.client_id`，生成时按 `tokens_sync` 的旧行为回退为 `config-client` 并告警；
-安装脚本不自动修改 `center.yaml`，也不生成或轮换任何令牌。
+生成清单时保留 `center.yaml` 中的已配置值。
 
 `server.public_url` 必须是 `https://`（v2 的 client/edge URL 由它派生为 `https`/`wss`）。
 若安装时仍是 `http://`：首次安装只告警并跳过 center-info，基础服务照常可用；配置 HTTPS
@@ -290,7 +291,7 @@ tokens:
 | `server.*` | 是 | 均为绝对 URL；client/edge 的 WS 与 enroll 路径必须与 center 一致 |
 | `tls.ca_pem` | 是 | 完整 PEM；必须与 center 实际服务的证书链和包内 CA 一致 |
 | `tokens.client_id` | 是 | 同时作为 `client.yaml.client.id` 与 `knowledge.node_id` |
-| `tokens.client_token` | 是 | 写进 client MCP 的 `client.yaml` |
+| `tokens.client_token` | 固定身份模式必填 | 固定身份 client MCP 写进 `client.yaml`，登记模板可省略 |
 | `tokens.edge_enroll_token` | 是 | 嵌入 edge 二进制 |
 | `tokens.admin_token` | 是 | 写进 admin 的 `admin.yaml`；由 center 管理端签发 |
 

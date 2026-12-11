@@ -365,6 +365,9 @@ def test_exported_enrollment_template_can_be_consumed_by_init(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     payload = _center_info_payload()
+    tokens = payload["tokens"]
+    assert isinstance(tokens, dict)
+    del tokens["client_token"]
     tls = payload["tls"]
     assert isinstance(tls, dict)
     tls["ca_pem"] = REPO_CA_PEM

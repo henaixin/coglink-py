@@ -392,6 +392,8 @@ class CenterTokens(_Section):
     @field_validator("client")
     @classmethod
     def _check_client(cls, value: str | None) -> str | None:
+        if value == "":
+            return None
         if value is not None and len(value) < 20:
             raise ValueError("tokens.client 长度至少 20 个字符")
         return value

@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # 补丁自检脚本：在解压后的补丁目录内执行 `bash verify.sh`
+# 可选参数：完整安装日志与单行测试令牌文件，用于检查实际安装输出。
 set -uo pipefail
+if [ "$#" -ne 0 ] && [ "$#" -ne 2 ]; then
+  printf '用法：%s [安装日志 测试令牌文件]\n' "$0" >&2
+  exit 2
+fi
+install_log="${1:-}"
+test_token_file="${2:-}"
+if [ "$#" -eq 2 ]; then
+  install_log="$(realpath -- "$install_log")" || exit 2
+  test_token_file="$(realpath -- "$test_token_file")" || exit 2
+fi
 cd "$(dirname "$0")"
 fail=0
 ok()   { printf '  [OK]   %s\n' "$1"; }
@@ -43,6 +54,21 @@ chk "非 https 跳过 center-info（不阻塞基础安装）"      "grep -q '跳
 chk "非 https 且已有 center-info 时显式失败"          "grep -q '不是 https' install.sh"
 nochk "install.sh 不打印 client_token"                "grep -qE 'client_token[[:space:]]*:' install.sh"
 nochk "install.sh 不打印 edge_token"                  "grep -qE 'edge_token[[:space:]]*:' install.sh"
+nochk "install.sh 不打印 edge_enroll_token 字段"      "grep -qE 'edge_enroll_token[[:space:]]*:' install.sh"
+if [ "$#" -eq 2 ]; then
+  if [ ! -s "$install_log" ] || [ ! -r "$test_token_file" ] \
+     || [ "$(awk 'END { print NR }' "$test_token_file")" != 1 ] \
+     || ! grep -qxE 'edge_enroll-[0-9a-f]{32}' "$test_token_file"; then
+    bad "需提供完整的非空安装日志与单行测试令牌文件"
+  else
+    grep -Fq -f "$test_token_file" -- "$install_log"
+    if [ "$?" -eq 1 ]; then
+      ok "完整安装日志不含注入的 edge 登记令牌"
+    else
+      bad "完整安装日志包含注入令牌或无法读取"
+    fi
+  fi
+fi
 chk "uninstall 兼容 docker compose / docker-compose" "grep -q 'docker compose' uninstall.sh && grep -q 'docker-compose' uninstall.sh"
 
 echo "== center.yaml.example 路径 =="
@@ -54,7 +80,7 @@ chk   "logging.dir 指向 /data/logs"           "grep -q 'dir:.*\"/data/logs\"' 
 chk   "tokens 段有 edge_enroll"               "grep -q 'edge_enroll:' center.yaml.example"
 chk   "tokens.client 有注释占位说明"          "grep -q '# client:' center.yaml.example"
 chk   "tokens.client_id 有注释说明"           "grep -q '# client_id:' center.yaml.example"
-nochk "无空串 client: \"\"（会被校验拒绝）"    "grep -qE '^\\s*client:\\s*\"\"' center.yaml.example"
+nochk "模板不预设 client token"               "grep -qE '^[[:space:]]+client:' center.yaml.example"
 
 echo "== 校验和 =="
 if command -v sha256sum >/dev/null 2>&1; then
