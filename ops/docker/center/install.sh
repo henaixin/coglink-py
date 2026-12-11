@@ -34,7 +34,9 @@ HERE="$(pwd)"
 CENTER_VERSION="@VERSION@"
 DEFAULT_ADMIN_PASSWORD="Corerain@coglink2026"
 ADMIN_USER="${ADMIN_USER:-admin}"
-ADMIN_PASSWORD="${ADMIN_PASSWORD:-$DEFAULT_ADMIN_PASSWORD}"
+admin_password="${ADMIN_PASSWORD:-$DEFAULT_ADMIN_PASSWORD}"
+unset ADMIN_PASSWORD
+export -n admin_password
 WAIT_SECONDS="${WAIT_SECONDS:-90}"
 
 COMPOSE_FILE="$HERE/compose.yaml"
@@ -49,6 +51,14 @@ step() { printf '\n== [%s] %s\n' "$1" "$2"; }
 warn() { printf '!! %s\n' "$*" >&2; }
 die()  { printf 'xx %s\n' "$*" >&2; exit 1; }
 trap 'warn "安装中断（第 ${LINENO} 行），请把上面的报错一起发出来"' ERR
+
+# 锁定部署目录 inode，进程退出时自动释放，无需清理锁文件。
+command -v flock >/dev/null 2>&1 || die "未找到 flock，请安装系统 util-linux"
+exec {install_lock}<"$HERE"
+flock -n -E 75 "$install_lock" || {
+  [ "$?" -ne 75 ] || die "此部署目录已有安装正在进行，请等本次安装结束后重试"
+  die "无法锁定部署目录"
+}
 
 # ---------------------------------------------------------------- [1/7]
 step 1/9 "检查 docker / compose / curl"
@@ -211,11 +221,10 @@ else
     printf '\n' >&2
   fi
   [ -f "$HERE/gen-secrets.sh" ] || die "缺少 gen-secrets.sh，部署包不完整"
-  printf '%s\n' "$ENROLL_INPUT" | bash "$HERE/gen-secrets.sh" --center-install \
+  printf '%s\n%s\0' "$ENROLL_INPUT" "$admin_password" | bash "$HERE/gen-secrets.sh" --center-install \
     --center-yaml "$CONFIG" \
     --data-dir "$DATA_DIR" \
     --admin-user "$ADMIN_USER" \
-    --admin-password "$ADMIN_PASSWORD" \
     --center-url "$(yaml_value "$CONFIG" server public_url)"
   log "   已更新 center.yaml 中的 edge 登记令牌"
 fi
@@ -380,17 +389,16 @@ if ! grep -q "$CONFIG_IN_CONTAINER" "$COMPOSE_FILE"; then
 fi
 ADMIN_LOG="$(mktemp "${TMPDIR:-/tmp}/coglink-admin-init.XXXXXX")"
 
-if printf '%s\n' "$ADMIN_PASSWORD" | dc exec -T center \
+if printf '%s\n' "$admin_password" | dc exec -T center \
      coglink-center create-admin --config "$CONFIG_IN_CONTAINER" --username "$ADMIN_USER" \
      >"$ADMIN_LOG" 2>&1; then
-  log "   管理员已创建：${ADMIN_USER} / ${ADMIN_PASSWORD}（登录后请立即修改）"
+  log "   管理员已创建：${ADMIN_USER}（登录后请立即修改密码）"
   rm -f "$ADMIN_LOG"
 elif grep -q '已存在管理员' "$ADMIN_LOG"; then
   log "   已有管理员，跳过初始化"
   rm -f "$ADMIN_LOG"
 else
   warn "管理员初始化失败，完整日志：$ADMIN_LOG"
-  tail -n 10 "$ADMIN_LOG" 2>/dev/null | sed 's/^/   /' || true
   die "管理员未创建。修好后可重跑本脚本，或手动执行：
    ${COMPOSE[*]} -f compose.yaml exec -T center coglink-center create-admin --config ${CONFIG_IN_CONTAINER} --username ${ADMIN_USER}"
 fi
@@ -432,7 +440,7 @@ elif [ -f "$CENTER_INFO" ]; then
    确认要更换 center_id / URL / 令牌或 CA，请先备份并移走旧文件，再显式重跑；
    不要直接覆盖，否则已导出的 client/edge/admin 包会与 center 不匹配。"
   fi
-  log "   已校验并保留 data/center-info.yaml（center_id 与令牌不变；版本随发布刷新）"
+  log "   已校验 data/center-info.yaml（保留 center_id 和管理员令牌）"
 else
   [ -f "$CENTER_INFO_GEN" ] || die "缺少 gen-center-info.sh，部署包不完整"
   CENTER_INFO_VERSION="$(center_version)" || die "无法确定 center 版本（manifest.json 缺失或 CENTER_VERSION 未渲染）"
@@ -488,9 +496,9 @@ if [ -n "$CLIENT_ID_SHOWN" ]; then
 fi
 if [ -f "$DATA_DIR/center-info.yaml" ]; then
   log "   导出输入    : $DATA_DIR/center-info.yaml（0600，含令牌，勿外传）"
-  log "   v2 导出    : tools/export_client_mcp_v2.py / tools/export_skills_v2.py / tools/export_edge_v2.py"
+  log "   v2 导出    : 在源码仓库按 CI/CD 交付手册执行导出工具"
 else
-  log "   v2 导出    : 先生成 data/center-info.yaml，再用 tools/export_client_mcp_v2.py / tools/export_skills_v2.py / tools/export_edge_v2.py 导出"
+  log "   v2 导出    : 先生成 data/center-info.yaml，再在源码仓库按 CI/CD 交付手册执行导出工具"
 fi
 if [ -f "$DATA_DIR/credentials.txt" ]; then
   log "   凭据汇总    : $DATA_DIR/credentials.txt（0600）"
@@ -501,7 +509,7 @@ log "     ${COMPOSE[*]} -f compose.yaml ps"
 log "     ${COMPOSE[*]} -f compose.yaml logs -f --tail 50 center"
 log "     ${COMPOSE[*]} -f compose.yaml restart center"
 log "     ${COMPOSE[*]} -f compose.yaml down"
-if [ "$ADMIN_PASSWORD" = "$DEFAULT_ADMIN_PASSWORD" ]; then
+if [ "$admin_password" = "$DEFAULT_ADMIN_PASSWORD" ]; then
   log ""
   warn "当前用的是默认密码，请登录后立刻修改"
 fi

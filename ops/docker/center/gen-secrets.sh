@@ -38,7 +38,7 @@ usage() {
   --admin-user <u>      可选：一并记进 credentials.txt
   --admin-password <p>  可选：一并记进 credentials.txt
   --center-url <u>      可选：一并记进 credentials.txt
-  --center-install      仅更新 center 的 edge 令牌；从标准输入读取一行，空行随机生成
+  --center-install      从 stdin 读取一行 edge 令牌（空行随机生成）及可选的 NUL 结尾管理员密码
   --json                只输出一行 JSON（显式机器可读，含 client_token / edge_token）
   --show-secrets        人类可读输出显示 client_token / edge_token / admin_password
   -h, --help            本帮助
@@ -190,6 +190,7 @@ if [ "$CENTER_INSTALL" -eq 1 ]; then
     exit 2
   fi
   IFS= read -r EDGE_TOKEN || true
+  IFS= read -r -d '' ADMIN_PASSWORD || true
   if [ -n "$EDGE_TOKEN" ] && [[ ! "$EDGE_TOKEN" =~ ^edge_enroll-[0-9a-f]{32}$ ]]; then
     printf '%s\n' 'xx edge 登记令牌格式不合法，必须是 edge_enroll-<32 位小写十六进制>' >&2
     exit 2
@@ -240,7 +241,7 @@ if [ -n "$DATA_DIR" ]; then
       echo "# 改 token = 改 center.yaml / client.yaml / edge.yaml 后重启 center"
       if [ -n "$CENTER_URL" ]; then echo "center_url=$CENTER_URL"; fi
       if [ -n "$ADMIN_USER" ]; then echo "admin_user=$ADMIN_USER"; fi
-      if [ -n "$ADMIN_PASSWORD" ]; then echo "admin_password=$ADMIN_PASSWORD"; fi
+      if [ -n "$ADMIN_PASSWORD" ]; then printf 'admin_password=%s\n' "$ADMIN_PASSWORD"; fi
       if [ -n "$CLIENT_ID" ]; then echo "client_id=$CLIENT_ID"; fi
       if [ -n "$CLIENT_TOKEN" ]; then echo "client_token=$CLIENT_TOKEN"; fi
       echo "edge_enroll_token=$EDGE_TOKEN"

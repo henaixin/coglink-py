@@ -45,7 +45,7 @@ usage() {
   --admin-token-file <f>  admin Bearer token（生成时必填；文件只含一行）
   --validate              只校验输入，不写文件、不需要 admin token
   --verify                校验已有 center-info.yaml 与本次输入是否一致
-  --refresh-version       配合 --verify：输入一致时只把 version/generated_at 更新到本次版本
+  --refresh-version       配合 --verify：更新版本，并清除已取消配置的 client_token
   --force                 允许覆盖已有 center-info.yaml（默认拒绝）
   -h, --help              本帮助
 EOF
@@ -89,10 +89,11 @@ fi
 
 #: 取 `section.key` 的值（去掉引号），不存在则为空。
 yaml_get() {
-  awk -v s="$2" -v k="$3" '
+  awk -v s="$2" -v k="$3" -v presence="${4:-0}" '
     $0 ~ "^" s ":[[:space:]]*$" { inseg = 1; next }
     /^[^[:space:]#]/          { inseg = 0 }
     inseg && $0 ~ "^[[:space:]]+" k ":" {
+      if (presence) { print 1; exit }
       v = $0
       sub("^[[:space:]]+" k ":[[:space:]]*", "", v)
       sub(/(^|[[:space:]]+)#.*$/, "", v)
@@ -284,9 +285,13 @@ check_existing() {
 }
 
 if [ "$VERIFY" -eq 1 ]; then
-  # 保留已有文件：版本升级允许变化，其余输入必须一致。
   check_existing
-  if [ "$REFRESH_VERSION" -eq 1 ] && [ "$(yaml_top_get "$OUT" version)" != "$VERSION" ]; then
+  stale_client_token=""
+  if [ -z "$CLIENT_TOKEN" ]; then
+    stale_client_token="$(yaml_get "$OUT" tokens client_token 1)"
+  fi
+  if [ "$REFRESH_VERSION" -eq 1 ] \
+     && { [ "$(yaml_top_get "$OUT" version)" != "$VERSION" ] || [ -n "$stale_client_token" ]; }; then
     valid_version "$VERSION" || fail "版本号不合法：${VERSION:-<空>}"
     CENTER_ID="$(yaml_top_get "$OUT" center_id)"
     CENTER_ID_GIVEN=1
@@ -294,6 +299,8 @@ if [ "$VERIFY" -eq 1 ]; then
     valid_secret "$ADMIN_TOKEN" || fail "已有 center-info.yaml 的 tokens.admin_token 不合法"
     FORCE=1
     VERIFY=0
+  elif [ -n "$stale_client_token" ]; then
+    fail "已有 center-info.yaml 保留了已取消配置的控制端令牌；请加 --refresh-version 和 --version 清除"
   else
     echo "center-info 校验通过：$OUT"
     exit 0
