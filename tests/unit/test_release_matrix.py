@@ -84,7 +84,7 @@ def test_active_files_use_site_b():
             "git",
             "grep",
             "-n",
-            "site-a",
+            "site-[a]",
             "--",
             "*.yml",
             "*.py",
