@@ -139,7 +139,6 @@ jobs:
       - name: Build client executable
         run: |
           uv run --frozen --no-sync python tools/build.py --v2 --only client
-          test "$(dist/coglink-client.exe --version)" = "$VERSION"
       - name: Export client MCP
         env:
           CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}

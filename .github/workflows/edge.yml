@@ -203,7 +203,6 @@ jobs:
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
             --platform "$TARGET" --edge-config-out "$tmp/edge.yaml"
           uv run --frozen --no-sync python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml"
-          test "$(dist/coglink-edge-console.exe --version)" = "$VERSION"
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
             --platform "$TARGET" --binary dist/coglink-edge.exe --out packages --putty-dir build/putty/win64

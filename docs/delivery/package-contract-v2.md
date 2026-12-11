@@ -631,6 +631,22 @@ curl --fail --cacert certs/coglink-center-ca.crt https://center.example.com/admi
 | V15 | `center_id` 绑定 | 同一批导出包的 `manifest.center_id` 相同，且与 center-info 一致 | 混包 |
 | V16 | Windows 产物来源 | Windows client MCP 与 edge 的 `.exe` 由 Windows runner/主机上的 PyInstaller 生成 | 使用 Linux 交叉编译或伪造 `.exe` |
 
+### 10.1 九项产物版本断言
+
+| 清单条目 | ZIP 内层目录名 | `manifest.json` 版本 | `--version` | `METADATA` |
+|---|---|---|---|---|
+| `center-amd64` | 校验器 | 校验器 | 镜像内 center | 镜像内 CogLink 发行版 |
+| `center-arm64` | 校验器 | 校验器 | 镜像内 center | 镜像内 CogLink 发行版 |
+| `client-mcp-linux` | 校验器 | 校验器 | Linux onefile | onefile 内 CogLink 发行版 |
+| `client-mcp-windows` | 校验器 | 校验器 | Windows onefile | onefile 内 CogLink 发行版 |
+| `client-skill` | 校验器 | 校验器 | 不适用，无可执行入口 | 不适用，无 Python 发行版 |
+| `admin` | 校验器 | 校验器 | 不适用，无可执行入口 | 不适用，无 Python 发行版 |
+| `edge-linux` | 校验器 | 校验器 | Linux onefile | onefile 内 CogLink 发行版 |
+| `edge-linux-arm64` | 校验器 | 校验器 | ARM64 onefile | onefile 内 CogLink 发行版 |
+| `edge-windows` | 校验器 | 校验器 | console onefile，窗口版无 stdout | 窗口版和 console onefile 各自校验 |
+
+Windows PR 打包验证在工作副本分别推进 client 一次、edge 两次，再编译、导出并校验 ZIP。这样能发现把 center 或另一个组件的版本写入二进制、发行元数据或 manifest 的错误。
+
 ## 11. 从 v1 四包布局迁移
 
 已切换：`release.yaml` 是 v2 的唯一事实源（`schema: coglink.release/v2`）；

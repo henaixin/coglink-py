@@ -4,6 +4,7 @@ import importlib.util
 import subprocess
 
 import pytest
+from PyInstaller.archive import readers
 from tools import build
 
 
@@ -55,3 +56,27 @@ def test_linux_headless_requires_compiling_edge(monkeypatch, args):
     monkeypatch.setattr(build.sys, "platform", "linux")
     with pytest.raises(SystemExit, match="2"):
         build.main([*args, "--no-gui"])
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_onefile_version_checks_stdout_and_embedded_metadata(monkeypatch, tmp_path, newline):
+    binary = tmp_path / "coglink-edge-console.exe"
+    version = "2.0.2"
+    output = version.encode() + newline
+    result = subprocess.CompletedProcess([str(binary), "--version"], 0, output, b"")
+    monkeypatch.setattr(build.subprocess, "run", lambda *args, **kwargs: result)
+
+    class Archive:
+        toc = {r"coglink-2.0.2.dist-info\METADATA": None}
+
+        def extract(self, entry):
+            return f"Name: coglink\nVersion: {version}\n".encode()
+
+    monkeypatch.setattr(readers, "CArchiveReader", lambda _: Archive())
+    build._verify_onefile_version(binary, version)
+
+    result.returncode = 1
+    with pytest.raises(SystemExit, match="--version"):
+        build._verify_onefile_version(binary, version)
+    with pytest.raises(SystemExit, match="METADATA"):
+        build._verify_onefile_version(binary, "2.0.1", windowed=True)

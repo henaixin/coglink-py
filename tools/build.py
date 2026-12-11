@@ -29,11 +29,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import replace
+from email.parser import BytesHeaderParser
+from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import Final
 
@@ -162,6 +166,61 @@ def _resolve_edge_config(path: Path) -> Path:
     return candidate
 
 
+def _build_environment(staging: Path, version: str | None) -> dict[str, str] | None:
+    if version is None or version == distribution_version("coglink"):
+        return None
+
+    from PyInstaller.utils.hooks import copy_metadata
+
+    [(source, _)] = copy_metadata("coglink")
+    # PyInstaller resolves metadata from this staging directory before site-packages.
+    staged = staging / f"coglink-{version}.dist-info"
+    shutil.copytree(source, staged, ignore=shutil.ignore_patterns("RECORD"))
+    metadata = staged / "METADATA"
+    content, count = re.subn(
+        rb"(?m)^Version: [^\r\n]+", f"Version: {version}".encode(), metadata.read_bytes(), count=1
+    )
+    if count != 1:
+        raise SystemExit("CogLink METADATA 缺少 Version")
+    metadata.write_bytes(content)
+    search_path = [str(staging)]
+    if inherited := os.environ.get("PYTHONPATH"):
+        search_path.append(inherited)
+    return {**os.environ, "PYTHONPATH": os.pathsep.join(search_path)}
+
+
+def _verify_onefile_version(binary: Path, expected: str, *, windowed: bool = False) -> None:
+    from PyInstaller.archive.readers import CArchiveReader
+
+    if not windowed:
+        result = subprocess.run(
+            [str(binary), "--version"],
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        print(
+            f"[verify] {binary.name} --version: exit={result.returncode}, "
+            f"stdout={result.stdout!r}, stderr={result.stderr!r}",
+            flush=True,
+        )
+        if result.returncode or result.stdout.splitlines() != [expected.encode("ascii")]:
+            raise SystemExit(f"{binary.name} 的 --version 必须为 {expected}")
+
+    archive = CArchiveReader(str(binary))
+    entries = [
+        entry
+        for entry in archive.toc
+        if re.fullmatch(r"coglink-[^/\\]+\.dist-info[/\\]METADATA", entry, flags=re.IGNORECASE)
+    ]
+    actual = [
+        BytesHeaderParser().parsebytes(archive.extract(entry))["Version"] for entry in entries
+    ]
+    print(f"[verify] {binary.name} CogLink METADATA: {actual!r}", flush=True)
+    if actual != [expected]:
+        raise SystemExit(f"{binary.name} 的 CogLink METADATA 必须只有一个版本 {expected}")
+
+
 def build_one(
     target: str,
     *,
@@ -253,15 +312,10 @@ def build_one(
         # 目标名固定为 `edge.yaml`：运行期在 `sys._MEIPASS/edge.yaml` 读取。
         command.extend(["--add-data", f"{embedded_config}{os.pathsep}."])
     with tempfile.TemporaryDirectory(prefix="coglink-version-") as temporary:
-        if version is not None:
-            hook = Path(temporary) / "coglink_version.py"
-            hook.write_text(
-                f"import coglink\ncoglink.__version__ = {version!r}\n", encoding="utf-8"
-            )
-            command.extend(["--runtime-hook", str(hook)])
+        environment = _build_environment(Path(temporary), version)
         command.extend(["--log-level", "WARN", str(entry)])
         print(f"[build] {' '.join(command)}", flush=True)
-        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=environment)
     log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
     if result.returncode != 0:
         sys.stderr.write(result.stdout)
@@ -480,6 +534,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not path.is_file():
             raise SystemExit(f"找不到已有产物：{path}（先跑一次完整构建）")
+        if v2_release is not None and version is not None:
+            _verify_onefile_version(path, version, windowed=windows_edge and target == "edge")
         binaries[target] = path
         print(
             f"[build] {BINARY_NAMES[target]}  {path.stat().st_size} bytes  md5={rc.md5_file(path)}",
