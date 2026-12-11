@@ -82,15 +82,237 @@ jobs:
           key: coglink-putty-${{ github.run_id }}-${{ github.run_attempt }}
           enableCrossOsArchive: true
 
-  packaging-matrix:
-    name: Packaging tests (${{ matrix.os }})
+  packaging-linux-client:
+    name: Packaging tests (Linux x86_64 client)
     if: github.event_name == 'pull_request'
-    needs: build-putty
+    runs-on: ubuntu-22.04
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    timeout-minutes: 35
+    env:
+      UV_MANAGED_PYTHON: "1"
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          # PyInstaller needs libpython; the image's CPython is statically linked.
+          python-version: "3.12"
+      # The shared pytest fixtures import the center app during collection.
+      - run: uv sync --frozen --extra client --extra center
+      - run: uv run --frozen --no-sync pytest -q tests/unit/test_check_glibc_abi.py tests/unit/test_build_headless.py tests/unit/test_export_client_mcp_v2.py tests/unit/test_export_edge_v2.py tests/unit/test_verify_v2_packages.py
+      - name: Build Linux client and check GLIBC ABI
+        run: |
+          set -euo pipefail
+          uv sync --frozen --extra client
+          uv run --frozen --no-sync python tools/build.py --only client
+          uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-client
+          dist/coglink-client --version
+          tar -C dist -czf dist/coglink-client-linux-x86_64.tar.gz coglink-client
+      - uses: actions/upload-artifact@v4
+        id: upload-client
+        continue-on-error: true
+        with:
+          name: coglink-client-linux-x86_64
+          path: dist/coglink-client-linux-x86_64.tar.gz
+          if-no-files-found: error
+      - uses: actions/cache/save@v4
+        if: steps.upload-client.outcome == 'failure'
+        with:
+          path: dist/coglink-client-linux-x86_64.tar.gz
+          key: coglink-abi-${{ 'client' }}-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+
+  packaging-linux-edge:
+    name: Packaging tests (edge ${{ matrix.platform }})
+    if: github.event_name == 'pull_request'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            image: quay.io/pypa/manylinux_2_28_x86_64
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 35
+    env:
+      UV_MANAGED_PYTHON: "1"
+      PYTHONUTF8: "1"
+      COGLINK_TARGET_PLATFORM: ${{ matrix.platform }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - name: Sync GUI edge dependencies
+        if: matrix.platform == 'linux-x86_64'
+        run: uv sync --frozen --extra edge
+      - name: Sync headless edge dependencies
+        if: matrix.platform == 'linux-arm64'
+        run: uv sync --frozen
+      - name: Render test configuration and build edge
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          umask 077
+
+          # All values are fixtures for a reserved domain; no deployment secrets are used.
+          client_token=$(uv run --frozen --no-sync python -c 'import secrets; print("client-" + secrets.token_hex(32))')
+          edge_token=$(uv run --frozen --no-sync python -c 'import secrets; print("edge_enroll-" + secrets.token_hex(16))')
+          cat > "$tmp/center.yaml" <<YAML
+          tokens:
+            client_id: "$client_token"
+            client: "$client_token"
+            edge_enroll: "$edge_token"
+          YAML
+          printf '%s\n' ci-admin-token-for-packaging-only > "$tmp/admin.token"
+          version=$(uv run --frozen --no-sync python -c 'import yaml; print(yaml.safe_load(open("release.yaml"))["version"])')
+          uv run --frozen --no-sync python tools/build_center_info.py \
+            --center-yaml "$tmp/center.yaml" \
+            --public-url https://center.example.com \
+            --ca-file ops/packaging/certs/coglink-center-ca.crt \
+            --admin-token-file "$tmp/admin.token" \
+            --version "$version" \
+            --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
+            --out "$tmp/center-info.yaml"
+          uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --center-info "$tmp/center-info.yaml" \
+            --version "$version" \
+            --platform "$COGLINK_TARGET_PLATFORM" \
+            --edge-config-out "$tmp/edge.yaml"
+
+          build_flags=()
+          if [[ "$COGLINK_TARGET_PLATFORM" == linux-arm64 ]]; then
+            build_flags+=(--no-gui)
+            echo 'Building ARM64 edge with --no-gui'
+          fi
+          uv run --frozen --no-sync python tools/build.py \
+            --only edge --edge-config "$tmp/edge.yaml" "${build_flags[@]}"
+      - name: Check GLIBC ABI, Qt payload and edge startup
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-edge
+          uv run --frozen --no-sync python - <<'PY'
+          import os
+
+          from PyInstaller.archive.readers import CArchiveReader
+
+          members = CArchiveReader("dist/coglink-edge").toc
+          qt_modules = {name.split("/", 1)[1].split(".", 1)[0] for name in members if name.startswith("PySide6/")}
+          if os.environ["COGLINK_TARGET_PLATFORM"] == "linux-arm64":
+              assert not qt_modules, "Headless edge contains PySide6"
+              assert not any(name.startswith("shiboken6/") for name in members), "Headless edge contains shiboken6"
+          else:
+              assert {"QtCore", "QtGui", "QtWidgets"} <= qt_modules, "GUI edge is missing required Qt modules"
+          PY
+          dist/coglink-edge --version
+          tar -C dist -czf "dist/coglink-edge-$COGLINK_TARGET_PLATFORM.tar.gz" coglink-edge
+      - uses: actions/upload-artifact@v4
+        id: upload-edge
+        continue-on-error: true
+        with:
+          name: coglink-edge-${{ matrix.platform }}
+          path: dist/coglink-edge-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+      - uses: actions/cache/save@v4
+        if: steps.upload-edge.outcome == 'failure'
+        with:
+          path: dist/coglink-edge-${{ matrix.platform }}.tar.gz
+          key: coglink-abi-edge-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  packaging-linux-debian-smoke:
+    name: Debian 10 smoke (${{ matrix.component }} ${{ matrix.platform }})
+    if: github.event_name == 'pull_request'
+    needs: [packaging-linux-client, packaging-linux-edge]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: client
+            platform: linux-x86_64
+            runner: ubuntu-22.04
+            docker-platform: linux/amd64
+          - component: edge
+            platform: linux-x86_64
+            runner: ubuntu-22.04
+            docker-platform: linux/amd64
+          - component: edge
+            platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            docker-platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      PACKAGE: coglink-${{ matrix.component }}-${{ matrix.platform }}
+      BINARY: coglink-${{ matrix.component }}
+      DOCKER_PLATFORM: ${{ matrix.docker-platform }}
+      SOURCE_RUN: ${{ github.run_id }}
+      SOURCE_ATTEMPT: ${{ github.run_attempt }}
+    steps:
+      - name: Download this run's CI archive
+        id: download
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ env.PACKAGE }}
+          path: dist
+      - name: Match the manylinux cache compression
+        if: steps.download.outcome == 'failure'
+        shell: bash
+        run: |
+          # The builders' cache uses gzip. Hide the host's zstd from the cache action.
+          cache_bin=$(mktemp -d)
+          printf '#!/bin/sh\nexit 1\n' > "$cache_bin/zstd"
+          chmod +x "$cache_bin/zstd"
+          printf '%s\n' "$cache_bin" >> "$GITHUB_PATH"
+      - name: Restore this run's CI archive from cache
+        if: steps.download.outcome == 'failure'
+        uses: actions/cache/restore@v4
+        with:
+          path: dist/${{ env.PACKAGE }}.tar.gz
+          key: coglink-abi-${{ matrix.component }}-${{ matrix.platform }}-${{ env.SOURCE_RUN }}-${{ env.SOURCE_ATTEMPT }}
+          fail-on-cache-miss: true
+      - name: Run the archived binary on Debian 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="dist/$PACKAGE.tar.gz"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf 'Source run=%s attempt=%s archive=%s\n' "$SOURCE_RUN" "$SOURCE_ATTEMPT" "$archive"
+          sha256sum "$archive"
+          tar -xzf "$archive" -C "$tmp" "$BINARY"
+          test -x "$tmp/$BINARY"
+          docker pull --platform "$DOCKER_PLATFORM" debian:10
+          docker image inspect --format '{{index .RepoDigests 0}} {{.Architecture}}' debian:10
+          status=0
+          docker run --rm --pull=never --network=none --platform "$DOCKER_PLATFORM" \
+            --mount "type=bind,source=$tmp,target=/package,readonly" \
+            debian:10 "/package/$BINARY" --version > "$tmp/stdout" 2> "$tmp/stderr" || status=$?
+          printf 'Exit code: %s\n' "$status"
+          for stream in stdout stderr; do
+            printf '%s:\n' "$stream"
+            if [ -s "$tmp/$stream" ]; then cat "$tmp/$stream"; else echo '(empty)'; fi
+          done
+          test "$status" -eq 0
+          if grep -Eq 'GLIBC_[0-9.]+.*not found' "$tmp/stderr"; then exit 1; fi
+
+  packaging-windows:
+    name: Packaging tests (windows-latest)
+    if: github.event_name == 'pull_request'
+    needs: build-putty
+    runs-on: windows-latest
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
@@ -103,7 +325,6 @@ jobs:
           python-version: "3.12"
       - run: uv sync --frozen --all-extras
       - name: Restore Windows PuTTY
-        if: matrix.os == 'windows-latest'
         uses: actions/cache/restore@v4
         with:
           path: build/putty/win64
@@ -112,11 +333,9 @@ jobs:
           fail-on-cache-miss: true
       - run: uv run --frozen pytest -q tests/unit/test_export_client_mcp_v2.py tests/unit/test_export_edge_v2.py tests/unit/test_verify_v2_packages.py
       - name: Real Windows v2 build validation
-        if: matrix.os == 'windows-latest'
         shell: bash
         run: |
           set -euo pipefail
-          uv pip install --python .venv/Scripts/python.exe "PySide6>=6.6"
 
           tmp="${RUNNER_TEMP//\\//}/coglink-v2-win"
           if [ -e "$tmp" ]; then
