@@ -52,6 +52,8 @@ jobs:
     name: Build Windows PuTTY
     needs: prepare
     runs-on: ubuntu-latest
+    outputs:
+      cache_key: ${{ steps.cache-key.outputs.key }}
     steps:
       - uses: actions/checkout@v4
       - name: Install MinGW and cmake
@@ -60,11 +62,14 @@ jobs:
           sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 cmake make
       - name: Cross-compile plink/pscp/puttygen
         run: python3 tools/build_putty.py
+      - name: Set PuTTY cache key
+        id: cache-key
+        run: printf 'key=coglink-putty-%s-%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Save Windows PuTTY
         uses: actions/cache/save@v4
         with:
           path: build/putty/win64
-          key: coglink-putty-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.cache-key.outputs.key }}
           enableCrossOsArchive: true
 
   build-edge-linux:
@@ -165,7 +170,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/putty/win64
-          key: coglink-putty-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ needs.build-putty.outputs.cache_key }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
       - run: uv sync --frozen --extra edge

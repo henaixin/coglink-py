@@ -32,6 +32,25 @@ def test_actions_artifacts_have_explicit_retention():
     assert not violations, "\n".join(violations)
 
 
+def test_windows_edge_restores_putty_from_the_producer_attempt():
+    jobs = load_yaml(ROOT / ".github/workflows/edge.yml")["jobs"]
+    producer = jobs["build-putty"]
+    consumer = jobs["build-edge-windows"]
+    save = next(
+        step for step in producer["steps"] if step.get("uses", "").startswith("actions/cache/save@")
+    )
+    restore = next(
+        step
+        for step in consumer["steps"]
+        if step.get("uses", "").startswith("actions/cache/restore@")
+    )
+
+    assert "build-putty" in consumer["needs"]
+    assert restore["with"]["key"] == "${{ needs.build-putty.outputs.cache_key }}"
+    assert producer["outputs"]["cache_key"] == "${{ steps.cache-key.outputs.key }}"
+    assert save["with"]["key"] == producer["outputs"]["cache_key"]
+
+
 @pytest.fixture
 def release_tree(tmp_path):
     shutil.copytree(ROOT / ".github/workflows", tmp_path / ".github/workflows")
