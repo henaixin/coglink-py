@@ -161,11 +161,13 @@ jobs:
           umask 077
 
           # All values are fixtures for a reserved domain; no deployment secrets are used.
-          cat > "$tmp/center.yaml" <<'YAML'
+          client_token=$(uv run --frozen --no-sync python -c 'import secrets; print("client-" + secrets.token_hex(32))')
+          edge_token=$(uv run --frozen --no-sync python -c 'import secrets; print("edge_enroll-" + secrets.token_hex(16))')
+          cat > "$tmp/center.yaml" <<YAML
           tokens:
-            client_id: ci-client
-            client: ci-client-token-for-packaging-only
-            edge_enroll: ci-edge-enroll-token-for-packaging-only
+            client_id: "$client_token"
+            client: "$client_token"
+            edge_enroll: "$edge_token"
           YAML
           printf '%s\n' ci-admin-token-for-packaging-only > "$tmp/admin.token"
           version=$(uv run --frozen --no-sync python -c 'import yaml; print(yaml.safe_load(open("release.yaml"))["version"])')
