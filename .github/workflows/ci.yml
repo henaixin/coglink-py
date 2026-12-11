@@ -103,14 +103,117 @@ jobs:
           python-version: "3.12"
       # The shared pytest fixtures import the center app during collection.
       - run: uv sync --frozen --extra client --extra center
-      - run: uv run --frozen --no-sync pytest -q tests/unit/test_check_glibc_abi.py tests/unit/test_export_client_mcp_v2.py tests/unit/test_export_edge_v2.py tests/unit/test_verify_v2_packages.py
+      - run: uv run --frozen --no-sync pytest -q tests/unit/test_check_glibc_abi.py tests/unit/test_build_headless.py tests/unit/test_export_client_mcp_v2.py tests/unit/test_export_edge_v2.py tests/unit/test_verify_v2_packages.py
       - name: Build Linux client and check GLIBC ABI
         run: |
           set -euo pipefail
           uv sync --frozen --extra client
           uv run --frozen --no-sync python tools/build.py --only client
-          uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile dist/coglink-client
+          uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-client
           dist/coglink-client --version
+          tar -C dist -czf dist/coglink-client-linux-x86_64.tar.gz coglink-client
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coglink-client-linux-x86_64
+          path: dist/coglink-client-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  packaging-linux-edge:
+    name: Packaging tests (edge ${{ matrix.platform }})
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            image: quay.io/pypa/manylinux_2_28_x86_64
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 35
+    env:
+      UV_MANAGED_PYTHON: "1"
+      PYTHONUTF8: "1"
+      COGLINK_TARGET_PLATFORM: ${{ matrix.platform }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - name: Sync GUI edge dependencies
+        if: matrix.platform == 'linux-x86_64'
+        run: uv sync --frozen --extra edge
+      - name: Sync headless edge dependencies
+        if: matrix.platform == 'linux-arm64'
+        run: uv sync --frozen
+      - name: Render test configuration and build edge
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          umask 077
+
+          # All values are fixtures for a reserved domain; no deployment secrets are used.
+          cat > "$tmp/center.yaml" <<'YAML'
+          tokens:
+            client_id: ci-client
+            client: ci-client-token-for-packaging-only
+            edge_enroll: ci-edge-enroll-token-for-packaging-only
+          YAML
+          printf '%s\n' ci-admin-token-for-packaging-only > "$tmp/admin.token"
+          version=$(uv run --frozen --no-sync python -c 'import yaml; print(yaml.safe_load(open("release.yaml"))["version"])')
+          uv run --frozen --no-sync python tools/build_center_info.py \
+            --center-yaml "$tmp/center.yaml" \
+            --public-url https://center.example.com \
+            --ca-file ops/packaging/certs/coglink-center-ca.crt \
+            --admin-token-file "$tmp/admin.token" \
+            --version "$version" \
+            --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
+            --out "$tmp/center-info.yaml"
+          uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --center-info "$tmp/center-info.yaml" \
+            --version "$version" \
+            --platform "$COGLINK_TARGET_PLATFORM" \
+            --edge-config-out "$tmp/edge.yaml"
+
+          build_flags=()
+          if [[ "$COGLINK_TARGET_PLATFORM" == linux-arm64 ]]; then
+            build_flags+=(--no-gui)
+            echo 'Building ARM64 edge with --no-gui'
+          fi
+          uv run --frozen --no-sync python tools/build.py \
+            --only edge --edge-config "$tmp/edge.yaml" "${build_flags[@]}"
+      - name: Check GLIBC ABI, Qt payload and edge startup
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-edge
+          uv run --frozen --no-sync python - <<'PY'
+          import os
+
+          from PyInstaller.archive.readers import CArchiveReader
+
+          members = CArchiveReader("dist/coglink-edge").toc
+          qt_modules = {name.split("/", 1)[1].split(".", 1)[0] for name in members if name.startswith("PySide6/")}
+          if os.environ["COGLINK_TARGET_PLATFORM"] == "linux-arm64":
+              assert not qt_modules, "Headless edge contains PySide6"
+              assert not any(name.startswith("shiboken6/") for name in members), "Headless edge contains shiboken6"
+          else:
+              assert {"QtCore", "QtGui", "QtWidgets"} <= qt_modules, "GUI edge is missing required Qt modules"
+          PY
+          dist/coglink-edge --version
+          tar -C dist -czf "dist/coglink-edge-$COGLINK_TARGET_PLATFORM.tar.gz" coglink-edge
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coglink-edge-${{ matrix.platform }}
+          path: dist/coglink-edge-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
 
   packaging-windows:
     name: Packaging tests (windows-latest)
@@ -140,7 +243,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv pip install --python .venv/Scripts/python.exe "PySide6>=6.6"
 
           tmp="${RUNNER_TEMP//\\//}/coglink-v2-win"
           if [ -e "$tmp" ]; then

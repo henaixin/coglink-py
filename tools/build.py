@@ -86,6 +86,7 @@ EDGE_QT_EXCLUDES: Final[tuple[str, ...]] = (
 )
 
 CLIENT_EXCLUDES: Final[tuple[str, ...]] = ("PySide6", "shiboken6")
+EDGE_HEADLESS_EXCLUDES: Final[tuple[str, ...]] = CLIENT_EXCLUDES
 
 #: 需要 PyInstaller 的包 → 入口模块。包清单来自 release-v1.yaml，入口是构建层信息。
 ENTRYPOINTS: Final[dict[str, str]] = {
@@ -149,7 +150,7 @@ def _resolve_edge_config(path: Path) -> Path:
 
 
 def build_one(
-    target: str, *, edge_config: Path | None = None, console: bool = False
+    target: str, *, edge_config: Path | None = None, console: bool = False, no_gui: bool = False
 ) -> Path:
     """跑一次 PyInstaller，返回产物路径。构建日志留在 `build/<name>.log`。
 
@@ -210,7 +211,7 @@ def build_one(
             command.extend(["--exclude-module", module])
     elif target == "edge":
         # R14：裁掉用不到的 Qt 大模块并 strip，把体积压回 120 MB 以内（P14-022）。
-        for module in EDGE_QT_EXCLUDES:
+        for module in EDGE_HEADLESS_EXCLUDES if no_gui else EDGE_QT_EXCLUDES:
             command.extend(["--exclude-module", module])
         # PyInstaller 不推荐在 Windows 上使用 --strip；Windows runner 也可能没有可用的 strip。
         if sys.platform != "win32":
@@ -356,6 +357,9 @@ def build_parser(kinds: list[str]) -> argparse.ArgumentParser:
         default=EDGE_CONFIG,
         help="edge 构建期内嵌配置（默认 ops/packaging/edge.yaml）",
     )
+    parser.add_argument(
+        "--no-gui", action="store_true", help="构建不含 Qt 的 Linux edge CLI 版",
+    )
     return parser
 
 
@@ -394,19 +398,21 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     targets = tuple(args.only) if args.only else release.kinds
+    if args.no_gui and (sys.platform != "linux" or args.assemble_only or "edge" not in targets):
+        parser.error("--no-gui 仅用于编译 Linux edge")
     admin_token = os.environ.get("COGLINK_ADMIN_TOKEN") or None
     binaries: dict[str, Path] = {}
 
     # 编 edge 前先确认 Qt 在环境里：缺了会静默编出「没有页面」的二进制，
     # 现场启动才崩（R15 在 Windows 上实际踩到）。
-    if "edge" in targets and not args.assemble_only:
+    if "edge" in targets and not args.assemble_only and not args.no_gui:
         import importlib.util
 
         if importlib.util.find_spec("PySide6") is None:
             print(
                 "[build] 编 edge 需要 PySide6（GUI 首启向导）。"
                 "请先 `uv sync` 或 `pip install PySide6`；"
-                "只想编无 GUI 的 CLI 版请加 --no-gui（暂不支持）。",
+                "构建 Linux 无界面版请加 --no-gui。",
                 file=sys.stderr,
             )
             return 2
@@ -422,7 +428,10 @@ def main(argv: list[str] | None = None) -> int:
             DIST / f"{BINARY_NAMES[target]}{EXE_SUFFIX}"
             if args.assemble_only
             else build_one(
-                "edge" if console else target, edge_config=args.edge_config, console=console
+                "edge" if console else target,
+                edge_config=args.edge_config,
+                console=console,
+                no_gui=args.no_gui and target == "edge",
             )
         )
         if not path.is_file():
