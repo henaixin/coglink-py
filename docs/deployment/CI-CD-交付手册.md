@@ -24,7 +24,7 @@ A、B、C 三个阶段。阶段边界不能交换：
 
 **center 与下游组件独立验收。** 发布 center 时，同一站点的 center Release 必须
 齐备 `release.yaml` 定义的 `center-amd64` 与 `center-arm64` 两套 v2 资产，并按 §4.1
-校验。发布 edge、client 或 admin 时，在对应站点的 `clients` Release 中按本次发布
+校验。发布 edge、client 或 admin 时，在对应站点的 client 或 edge Release 中按本次发布
 组件核齐其在 `release.yaml` 中定义的平台和资产。下游发布可复用同站点已验收的
 center 及其 `center-info.yaml`，直接执行阶段 C。
 
@@ -61,7 +61,8 @@ center 及其 `center-info.yaml`，直接执行阶段 C。
 ## 2. site-b 拓扑与身份边界
 
 site-b 使用独立 center 实例、26 位 ULID、HTTPS 地址、Nginx 公开证书和 token 集合。
-center tag 为 `site-b-center-v<version>`，下游默认 tag 为 `site-b-clients-v<version>-<center_id>`。
+center、client 和 edge 分别使用 `center-v<version>`、`client-v<version>`、`edge-v<version>`。
+历史下游 tag `site-b-clients-v<version>-<center_id>` 用于旧资产对照。
 CA 私钥、部署脚本和站点凭据留在部署机。测试包只用于预发布验证。
 
 ## 3. 阶段 A：首次构建 center 包
@@ -73,11 +74,11 @@ tag 构建 `amd64` 和 `arm64`，工作流会聚合两个包的校验和与构�
 
 | 输入 | 必填 | 示例 | 说明 |
 |---|---|---|---|
-| `version` | 是 | `1.4.0` | center 版本；决定包名与输出目录 `dist/<version>` |
+| `version` | 是 | `2.0.0` | center 版本；决定包名与输出目录 `dist/<version>` |
 | `arch` | 是 | `amd64` | choice：`amd64` / `arm64` |
 | `public_url` | 是 | `https://center.example.com` | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息 |
 | `ca_cert_b64` | 否 | `<base64 单行公开 PEM>` | 仅公开 CA/服务器证书 PEM；省略时使用仓库默认 CA |
-| `release_tag` | 否 | `site-b-center-v1.4.0` | 新发版必须显式传入 `site-b-center-v<version>` |
+| `release_tag` | 否 | `center-v2.0.0` | 默认 `center-v<version>` |
 
 `ca_cert_b64` 只能包含 `CERTIFICATE` 块，不能包含 `PRIVATE KEY`。生成 base64 时不要
 把私钥或中间文件放进仓库：
@@ -107,14 +108,14 @@ SITE_B_CA_B64="$(base64 -w0 /secure/site-b/coglink-center-ca.crt)"
 
 gh workflow run release-center.yml \
   --ref master \
-  -f version=1.4.0 \
+  -f version=2.0.0 \
   -f arch="$ARCH" \
   -f public_url="$SITE_B_PUBLIC_URL" \
   -f ca_cert_b64="$SITE_B_CA_B64" \
-  -f release_tag=site-b-center-v1.4.0
+  -f release_tag=center-v2.0.0
 ```
 
-两个架构使用同一 `site-b-center-v<version>` tag，下载时选择匹配架构的 ZIP。
+两个架构使用同一 `center-v<version>` tag，下载时选择匹配架构的 ZIP。
 
 查看运行结果：
 
@@ -125,7 +126,7 @@ gh run watch <run-id>
 
 ## 4. 阶段 B：部署 center 并生成 center-info
 
-1.4.x 的 v2 包使用本节流程。`tools/deploy_center.sh` 仅适用 v1 包布局。
+三段版本的 v2 包使用本节流程。`tools/deploy_center.sh` 仅适用 v1 包布局。
 
 ### 4.1 下载与校验
 
@@ -134,7 +135,7 @@ gh run watch <run-id>
 ```bash
 gh auth login
 REPO='<owner>/<repo>'
-tag=site-b-center-v1.4.0
+tag=center-v2.0.0
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
@@ -158,8 +159,8 @@ center 的 `SHA256SUMS` 覆盖该 tag 下全部 center zip 和 `BUILD-REPORT.md`
 
 ```bash
 cd "release-$tag"
-unzip -q "CogLink-Center-1.4.0-linux-amd64.zip"
-cd "CogLink-Center-1.4.0-linux-amd64"
+unzip -q "CogLink-Center-2.0.0-linux-amd64.zip"
+cd "CogLink-Center-2.0.0-linux-amd64"
 
 cp -n center.yaml.example center.yaml
 chmod 600 center.yaml
@@ -218,8 +219,7 @@ test "$(stat -c '%a' data/center-info.yaml)" = 600
 
 将目标 center 的 `CENTER_INFO_B64` 写入 GitHub Environment `center-delivery`，
 然后按需派发 `client.yml` 或 `edge.yml`。工作流输入、secret 配置及派发命令见
-[Per-center v2 出包手册](CI-CD-per-center.md)。两条线使用同一默认 tag 时，Release
-聚合两个工作流产出的 ZIP 及其 `SHA256SUMS` 和 `BUILD-REPORT.md`。
+[Per-center v2 出包手册](CI-CD-per-center.md)。两条线分别在各自的 Release 聚合 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`。
 
 `export-center-bundles.yml` 自 2026-12-11 起弃用，旧凭据门禁随 v1 归档。
 旧入口仍可手动派发并写入正式 Release。
@@ -230,7 +230,7 @@ test "$(stat -c '%a' data/center-info.yaml)" = 600
 
 ```bash
 REPO='<owner>/<repo>'
-tag=site-b-center-v1.4.0
+tag=center-v2.0.0
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
@@ -250,7 +250,7 @@ gh release download "$tag" \
 
 ```bash
 REPO='<owner>/<repo>'
-tag='site-b-clients-v1.4.2-<center-id>'
+tag=client-v2.0.0
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
@@ -272,9 +272,9 @@ gh release download "$tag" \
 - 解压后还必须校验包内清单：
 
 ```bash
-unzip -q "CogLink-Client-MCP-1.4.2-linux-x86_64.zip" -d unpacked
+unzip -q "CogLink-Client-MCP-2.0.0-linux-x86_64.zip" -d unpacked
 (
-  cd "unpacked/CogLink-Client-MCP-1.4.2-linux-x86_64"
+  cd "unpacked/CogLink-Client-MCP-2.0.0-linux-x86_64"
   sha256sum -c SHA256SUMS
 )
 ```
@@ -330,7 +330,7 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 | `CENTER_INFO_B64 missing` | Environment 选错、secret 名称错误或未配置 | 确认 `environment=center-delivery`，并在对应 Environment 写入 secret |
 | admin API 返回 401 / 包已过 TTL | admin token 过期（默认 90 天） | 重新签发 admin token，更新 center-info 与 Environment secret，使用新 tag 重新导出 |
 | `center-info center_id does not match` | 派发 `center_id` 与 secret 中的 center-info 不一致 | 从目标 center 的 `data/center-info.yaml` 读取准确 ULID；不要修改 secret 绕过校验 |
-| `center-info version does not match` | `version` 与 center-info 不一致 | 统一版本；升级 center 后重新生成/刷新 center-info 再导出 |
+| `center-info version does not match` | `center_version` 与 center-info 不一致 | 使用现场 center 版本；升级 center 后刷新 center-info |
 | CA 不一致 / TLS 校验失败 | 使用了错误的 CA、Nginx 证书轮换，或 center-info 未刷新 | 用该站点公开证书重建 center 包并更新 center-info，再重新导出全部下游包；不要长期关闭 TLS 校验 |
 | HTTP `public_url` 导致跳过 center-info | `server.public_url` 不是 HTTPS | 配置 HTTPS 反向代理并改成 `https://host[:port]`，再重跑 `install.sh` |
 | 已有 center-info 但 public_url 改成 HTTP，安装失败 | 防止导出信息与运行配置不一致 | 恢复 HTTPS；确认旧包不再使用后，才备份并移走 `data/center-info.yaml` |
@@ -349,7 +349,7 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 - [ ] 确认 `version`、`arch`、`public_url` 与站点对应关系
 - [ ] 使用 site-b 独立公开证书
 - [ ] `ca_cert_b64` 只含公开 PEM，不含 `PRIVATE KEY`
-- [ ] `release_tag` 使用 `site-b-center-v<version>`
+- [ ] `release_tag` 使用 `center-v<version>`
 - [ ] 同一站点的 center Release 含 amd64 与 arm64 两个 v2 zip、`SHA256SUMS` 和 `BUILD-REPORT.md`
 - [ ] `sha256sum -c SHA256SUMS` 通过
 
@@ -362,16 +362,15 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 - [ ] `/admin/login` 返回 200
 - [ ] `data/center-info.yaml` 权限为 `0600`
 - [ ] `CENTER_INFO_B64` 写入 `center-delivery`
-- [ ] 使用独立 `center_id` 与 `site-b-center-v1.4.0` /
-  `site-b-clients-v1.4.0-<center-id>`
+- [ ] 使用独立 `center_id` 与 `center-v2.0.0`、`client-v2.0.0`、`edge-v2.0.0`
 
 ### per-center 导出
 
-- [ ] `version`、`center_id` 与目标 `center-info.yaml` 完全一致
+- [ ] `center_version`、`center_id` 与目标 `center-info.yaml` 一致，`version` 与本组件清单一致
 - [ ] `environment` 与站点匹配
 - [ ] admin token 未过期，剩余有效期满足交付窗口
 - [ ] 已记录本次使用的同站点已验收 center 版本
-- [ ] `clients` Release 为 private，且本次发布组件在 `release.yaml` 中定义的平台和资产均齐备
+- [ ] client 或 edge Release 为 private，且本次发布组件在 `release.yaml` 中定义的平台和资产均齐备
 - [ ] client MCP 包内身份为 `__enroll__`、token 为空，manifest 为
   `secrets.embedded=false` / `secrets.rotation=enrollment`
 - [ ] 下载后 `sha256sum -c SHA256SUMS` 与包内 `SHA256SUMS` 均通过

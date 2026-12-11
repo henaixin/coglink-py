@@ -163,7 +163,7 @@ def _release_payload(keys: list[str] | None = None) -> dict[str, object]:
         "schema": "coglink.release/v2",
         "version": VERSION,
         "api_version": "v1",
-        "components": {key: dict(SPECS[key]) for key in selected},
+        "components": {key: dict(SPECS[key], version=VERSION) for key in selected},
     }
 
 
@@ -245,9 +245,10 @@ def _build_package(
     checksum_overrides: dict[str, str] | None = None,
     top_prefix: str | None = None,
     extra_entries: list[tuple[str, bytes, int]] | None = None,
+    version: str = VERSION,
 ) -> Path:
     spec = SPECS[key]
-    artifact = spec["artifact"].replace("<version>", VERSION)
+    artifact = spec["artifact"].replace("<version>", version)
     stem = artifact[:-4]
     prefix = f"{top_prefix or stem}/"
     payload = payload if payload is not None else _payload(key)
@@ -255,7 +256,7 @@ def _build_package(
         key,
         payload,
         center_id=center_id,
-        overrides=manifest_overrides,
+        overrides={"version": version, **(manifest_overrides or {})},
         mode_overrides=manifest_mode_overrides,
     )
     manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
@@ -350,6 +351,45 @@ def test_valid_all_components_pass(
     assert code == 0
     assert "FAIL" not in output
     assert output.count("OK   CogLink-") == len(SPECS)
+
+
+def test_independent_versions_check_their_own_dispatch_and_package(
+    verifier: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    packages = tmp_path / "packages"
+    release = tmp_path / "release.yaml"
+    major_minor, patch = VERSION.rsplit(".", 1)
+    versions = {
+        "center": VERSION,
+        "client": f"{major_minor}.{int(patch) + 1}",
+        "edge": f"{major_minor}.{int(patch) + 2}",
+    }
+    payload = _release_payload()
+    for key, spec in payload["components"].items():
+        spec["version"] = versions[verifier.GROUPS[spec["component"]]]
+        _build_package(packages, key, version=spec["version"])
+    release.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    assert _run(verifier, release, packages, capsys)[0] == 0
+
+    for component, version in versions.items():
+        args = ["--release", str(release), "--component", component, "--check-version"]
+        assert verifier.main([*args, version]) == 0
+        assert verifier.main([*args, f"{major_minor}.{int(patch) + 3}"]) == 1
+
+    _build_package(
+        packages,
+        "edge-linux",
+        version=versions["edge"],
+        manifest_overrides={"version": versions["client"]},
+    )
+    code, output = _run(verifier, release, packages, capsys)
+    assert code == 1
+    assert "manifest.version" in output
+
+    payload["version"] = versions["client"]
+    release.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    with pytest.raises(verifier.VerifyError, match="center 版本不一致"):
+        verifier.load_release(release)
 
 
 def test_enrollment_template_client_manifest_passes(
@@ -495,9 +535,7 @@ def test_expect_center_id_mismatch_fails(
     release = _write_release(tmp_path, ["edge-linux"])
     _build_package(packages, "edge-linux", center_id=CENTER_ID)
 
-    code, output = _run(
-        verifier, release, packages, capsys, expect_center_id=OTHER_CENTER_ID
-    )
+    code, output = _run(verifier, release, packages, capsys, expect_center_id=OTHER_CENTER_ID)
 
     assert code == 1
     assert "manifest.center_id" in output
@@ -694,11 +732,20 @@ def test_wrong_platform_binary_name_fails(
     assert "文件集不符" in output
 
 
-@pytest.mark.parametrize("missing", [
-    "putty/plink.exe", "putty/pscp.exe", "putty/puttygen.exe", "putty/LICENSE.txt",
-])
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "putty/plink.exe",
+        "putty/pscp.exe",
+        "putty/puttygen.exe",
+        "putty/LICENSE.txt",
+    ],
+)
 def test_windows_edge_requires_each_bundled_putty_file(
-    verifier: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], missing: str,
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    missing: str,
 ) -> None:
     payload = _payload("edge-windows")
     del payload[missing]

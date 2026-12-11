@@ -7,10 +7,11 @@
 
 | 输入 | 必填 | 类型 / 默认值 | 说明 |
 |---|---|---|---|
-| `version` | 是 | string | 与 `center-info.yaml` 的 `version` 一致 |
-| `center_id` | 是 | string | 与 `center-info.yaml` 一致的 26 字符 ULID，进入 tag 时转为大写 |
+| `version` | 是 | string | 本组件在 `release.yaml` 中的版本 |
+| `center_version` | 是 | string | 目标 `center-info.yaml` 中的已部署 center 版本 |
+| `center_id` | 是 | string | 与 `center-info.yaml` 一致的 26 字符 ULID |
 | `environment` | 是 | string，默认 `center-delivery` | 保存 `CENTER_INFO_B64` 的 GitHub Environment |
-| `release_tag` | 否 | string | 默认 `site-b-clients-v<version>-<center_id>` |
+| `release_tag` | 否 | string | 默认 `client-v<version>` 或 `edge-v<version>` |
 
 ## 2. GitHub Environment 配置
 
@@ -39,16 +40,18 @@ CI 日志，也不要提交到仓库。工作流只在 job 的临时目录解码
 
 ## 3. 派发
 
-工作流进入默认分支后，可分别派发。版本和 center ID 均从本次交付的 `center-info.yaml` 获取。
+工作流进入默认分支后，可分别派发。组件版本取自 `release.yaml`。center 的版本和 ID 取自现场的 `center-info.yaml`。
 选择需要发布的工作流，下面的示例派发两条：
 
 ```bash
-VERSION='1.4.2.8'
+CLIENT_VERSION='2.0.0'
+EDGE_VERSION='2.0.0'
+CENTER_VERSION='2.0.0'
 CENTER_ID='01ARZ3NDEKTSV4RRFFQ69G5FAV'
-for workflow in client.yml edge.yml; do
-  gh workflow run "$workflow" --ref master \
-    -f version="$VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
-done
+gh workflow run client.yml --ref master -f version="$CLIENT_VERSION" \
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+gh workflow run edge.yml --ref master -f version="$EDGE_VERSION" \
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
 ```
 
 用 `gh run list --workflow client.yml` 或 `gh run list --workflow edge.yml` 查询运行。
@@ -59,14 +62,14 @@ done
 - `client.yml` 构建 Linux x86_64 和 Windows x86_64 client MCP，并导出 `client-skill` 与 `admin`。
 - `edge.yml` 构建 Linux x86_64、Linux ARM64 和 Windows x86_64 edge。ARM64 为无 Qt 版本，Windows 内置 PuTTY。
 - Linux 二进制在 manylinux_2_28 容器构建，通过 glibc ABI 门禁并执行 `--version`。Windows 原生构建。
-- 发布前按本次组件截取 `release.yaml`，使用 `tools/verify_v2_packages.py` 校验全部 ZIP 和目标 `center_id`。
+- 发布前按本次组件从 `release.yaml` 选取交付条目，使用 `tools/verify_v2_packages.py` 校验全部 ZIP 和目标 `center_id`。
 
 `export-center-bundles.yml` 自 2026-12-11 起弃用。旧入口仍可手动派发并写入正式 Release，
 日常发布请使用上述两条 v2 工作流。
 
 ## 5. 产物与校验
 
-两条工作流使用同一 tag 时，Release 聚合以下资产：
+client 和 edge 使用独立 tag，各自聚合本组件的 ZIP。以下为两条线的资产清单：
 
 ```text
 CogLink-Client-MCP-<version>-linux-x86_64.zip
@@ -83,7 +86,7 @@ BUILD-REPORT.md
 下载并校验聚合清单：
 
 ```bash
-tag=site-b-clients-v1.4.0-01ARZ3NDEKTSV4RRFFQ69G5FAV
+tag=client-v2.0.0
 gh release download "$tag" --dir "release-$tag"
 (
   cd "release-$tag"
@@ -94,10 +97,10 @@ gh release download "$tag" --dir "release-$tag"
 再逐包校验包内清单（以 Linux client MCP 为例）：
 
 ```bash
-unzip -q "release-$tag/CogLink-Client-MCP-1.4.0-linux-x86_64.zip" \
+unzip -q "release-$tag/CogLink-Client-MCP-2.0.0-linux-x86_64.zip" \
   -d "release-$tag/unpacked"
 (
-  cd "release-$tag/unpacked/CogLink-Client-MCP-1.4.0-linux-x86_64"
+  cd "release-$tag/unpacked/CogLink-Client-MCP-2.0.0-linux-x86_64"
   sha256sum -c SHA256SUMS
 )
 ```
@@ -135,8 +138,7 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 - `center_id` 变化等同新 center，必须使用新 center 的 center-info 和 tag。
 - Release 继承仓库可见性；仓库必须保持 private。Actions artifact 保留 3 天，到期自动回收，Release
   长期保留，权限按仓库成员控制。
-- 同一 `release_tag` 重跑会更新同名 assets；发布前先确认 tag 对应关系，避免覆盖仍有
-  效的交付。
+- 发布前先确认 tag 对应关系。同一 `release_tag` 下的同名 ZIP 会拒绝覆盖。
 
 ## 7. 排障
 

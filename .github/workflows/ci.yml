@@ -145,7 +145,7 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --frozen --extra client
-          uv run --frozen --no-sync python tools/build.py --only client
+          uv run --frozen --no-sync python tools/build.py --v2 --only client
           uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-client
           dist/coglink-client --version
           tar -C dist -czf dist/coglink-client-linux-x86_64.tar.gz coglink-client
@@ -215,18 +215,19 @@ jobs:
             edge_enroll: "$edge_token"
           YAML
           printf '%s\n' ci-admin-token-for-packaging-only > "$tmp/admin.token"
-          version=$(uv run --frozen --no-sync python -c 'import yaml; print(yaml.safe_load(open("release.yaml"))["version"])')
+          center_version=$(uv run --frozen --no-sync python -c 'from tools.verify_v2_packages import DEFAULT_RELEASE, load_release; print(load_release(DEFAULT_RELEASE).version)')
+          edge_version=$(uv run --frozen --no-sync python -c 'from tools.verify_v2_packages import DEFAULT_RELEASE, load_release; print(load_release(DEFAULT_RELEASE).group_version("edge"))')
           uv run --frozen --no-sync python tools/build_center_info.py \
             --center-yaml "$tmp/center.yaml" \
             --public-url https://center.example.com \
             --ca-file ops/packaging/certs/coglink-center-ca.crt \
             --admin-token-file "$tmp/admin.token" \
-            --version "$version" \
+            --version "$center_version" \
             --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
             --out "$tmp/center-info.yaml"
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version "$version" \
+            --version "$edge_version" --center-version "$center_version" \
             --platform "$COGLINK_TARGET_PLATFORM" \
             --edge-config-out "$tmp/edge.yaml"
 
@@ -236,7 +237,7 @@ jobs:
             echo 'Building ARM64 edge with --no-gui'
           fi
           uv run --frozen --no-sync python tools/build.py \
-            --only edge --edge-config "$tmp/edge.yaml" "${build_flags[@]}"
+            --v2 --only edge --edge-config "$tmp/edge.yaml" "${build_flags[@]}"
       - name: Check GLIBC ABI, Qt payload and edge startup
         run: |
           set -euo pipefail
@@ -397,71 +398,66 @@ jobs:
 
           uv run --frozen --all-extras python -c "import secrets; print(secrets.token_hex(32))" > "$tmp/admin.token"
           chmod 600 "$tmp/center.yaml" "$tmp/admin.token"
-          # 导出与校验都必须用 release.yaml 的版本，否则产物名与清单对不上。
-          version="$(uv run --frozen --all-extras python -c "import pathlib, yaml; print(yaml.safe_load(pathlib.Path('release.yaml').read_text(encoding='utf-8'))['version'])")"
-          # 这里的校验走 tools/build.py 进程内的 verify_pack，拿不到 COGLINK_EDGE_TOKEN，
-          # edge_token 一项按设计报 skipped；要单独扫 token 用 tools/verify_pack.py 的 CLI。
+          # Exercise the real packaging path with three distinct component versions.
+          uv run --frozen --all-extras python tools/version_bump.py --component client --impact patch
+          uv run --frozen --all-extras python tools/version_bump.py --component edge --impact patch
+          uv run --frozen --all-extras python tools/version_bump.py --component edge --impact patch
+          read -r center_version client_version edge_version < <(
+            uv run --frozen --all-extras python - <<'PY'
+          import sys
+
+          from tools.verify_v2_packages import DEFAULT_RELEASE, load_release
+
+          release = load_release(DEFAULT_RELEASE)
+          versions = " ".join(release.group_version(name) for name in ("center", "client", "edge"))
+          sys.stdout.buffer.write((versions + "\n").encode("ascii"))
+          PY
+          )
 
           uv run --frozen --all-extras python tools/build_center_info.py \
             --center-yaml "$tmp/center.yaml" \
             --public-url https://center.example.com \
             --ca-file ops/packaging/certs/coglink-center-ca.crt \
             --admin-token-file "$tmp/admin.token" \
-            --version "$version" \
+            --version "$center_version" \
             --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
             --out "$tmp/center-info.yaml"
 
-          uv run --frozen --all-extras python tools/build.py --only client
+          uv run --frozen --all-extras python tools/build.py --v2 --only client
 
           mkdir -p "$tmp/edge-config-only"
           uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version "$version" \
+            --version "$edge_version" --center-version "$center_version" \
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
             --edge-config-out "$tmp/edge.yaml" \
             --out "$tmp/edge-config-only"
 
-          uv run --frozen --no-sync python tools/build.py --only edge --edge-config "$tmp/edge.yaml"
+          uv run --frozen --no-sync python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml"
 
           mkdir -p "$tmp/packages"
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version "$version" \
+            --version "$client_version" --center-version "$center_version" \
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
             --out "$tmp/packages" \
             --client-name ci-windows-client
           uv run --frozen --all-extras python tools/export_skills_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version "$version" \
+            --version "$client_version" --center-version "$center_version" \
             --out "$tmp/packages"
           uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
-            --version "$version" \
+            --version "$edge_version" --center-version "$center_version" \
             --platform windows-x86_64 \
             --binary dist/coglink-edge.exe \
             --out "$tmp/packages" \
             --edge-name ci-windows-edge \
             --putty-dir build/putty/win64
 
-          uv run --frozen --all-extras python - "$tmp/release-subset.yaml" <<'PY'
-          from pathlib import Path
-          import sys
-
-          import yaml
-
-          source = Path("release.yaml")
-          payload = yaml.safe_load(source.read_text(encoding="utf-8"))
-          keep = ("client-mcp-windows", "client-skill", "admin", "edge-windows")
-          payload["components"] = {key: payload["components"][key] for key in keep}
-          Path(sys.argv[1]).write_text(
-              yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
-              encoding="utf-8",
-          )
-          PY
-
           uv run --frozen --all-extras python tools/verify_v2_packages.py \
-            --release "$tmp/release-subset.yaml" \
+            --entry client-mcp-windows --entry client-skill --entry admin --entry edge-windows \
             --packages "$tmp/packages" \
             --expect-center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV

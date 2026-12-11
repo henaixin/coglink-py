@@ -14,11 +14,11 @@ GitHub → Actions → **Release center** → **Run workflow**。
 
 | 输入 | 必填 | 类型 / 默认值 | 说明 |
 |---|---|---|---|
-| `version` | 是 | string | center 版本，例如 `1.4.0`；同时决定包名与输出目录 `dist/<version>`。 |
+| `version` | 是 | string | center 版本，例如 `2.0.0`；同时决定包名与输出目录 `dist/<version>`。 |
 | `arch` | 是 | choice：`amd64` / `arm64`，默认 `amd64` | 只构建一个架构；ARM64 在 runner 上通过 QEMU 构建。 |
 | `public_url` | 是 | string | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息。写入包内 `center.yaml.example` 的 `server.public_url`。 |
 | `ca_cert_b64` | 否 | string | base64 编码的 PEM 证书。提供时替换仓库默认 CA；不提供时使用 `ops/packaging/certs/coglink-center-ca.crt`。 |
-| `release_tag` | 否 | string | GitHub Release 的 tag。新发版必须显式传入 `site-b-center-v<version>`，例如 `site-b-center-v1.4.0`；不要使用不带站点和类型的裸版本 tag。 |
+| `release_tag` | 否 | string | GitHub Release 的 tag。默认 `center-v<version>`，可指定带后缀的 `center-v<version>-<suffix>`。 |
 
 `ca_cert_b64` 生成示例（只在本地执行，不要把中间文件提交到仓库）：
 
@@ -35,7 +35,7 @@ base64 -w0 ops/packaging/certs/coglink-center-ca.crt | wl-copy
 
 ## 产物
 
-Release tag：`site-b-center-v<version>`，例如 `site-b-center-v1.4.0`。
+Release tag：`center-v<version>`，例如 `center-v2.0.0`。
 
 Release 标题：`CogLink Center v<version> — <site> — <platforms>`，其中
 `<platforms>` 是聚合后的平台列表，例如 `linux-amd64, linux-arm64`。
@@ -81,7 +81,7 @@ Release 位于当前 GitHub 仓库内；仓库为 private 时，Release 也仅�
 先完成 `gh auth login`，再执行：
 
 ```bash
-tag=site-b-center-v1.4.0
+tag=center-v2.0.0
 release_dir="release-$tag"
 mkdir -p "$release_dir"
 gh release download "$tag" --dir "$release_dir" \
@@ -99,10 +99,10 @@ gh release download "$tag" --dir "$release_dir" \
 包内清单：
 
 ```bash
-unzip -q "$release_dir/CogLink-Center-1.4.0-linux-amd64.zip" \
+unzip -q "$release_dir/CogLink-Center-2.0.0-linux-amd64.zip" \
   -d "$release_dir/unpacked-amd64"
 (
-  cd "$release_dir/unpacked-amd64/CogLink-Center-1.4.0-linux-amd64"
+  cd "$release_dir/unpacked-amd64/CogLink-Center-2.0.0-linux-amd64"
   sha256sum -c SHA256SUMS
 )
 ```
@@ -113,7 +113,6 @@ ARM64 只需把上面的 `amd64` 换成 `arm64`。解压后的包按 center 交�
 
 - 阶段 1 只发布 center；工作流不构建 client、admin 或 edge。
 - Windows client/edge 的构建、签名/打包与发布放到阶段 2。
-- 同一 `release_tag` 重跑会替换同名架构 zip，并重算两个聚合清单；不会删除或替换
-  其它架构 zip 或其它 assets。发布前仍应先确认版本与 tag。
-- 测试/预发布包使用 `test-v<version>-<arch>`（例如 `test-v1.4.0-amd64`），标题为
+- 同一 `release_tag` 可补充另一个架构。已存在的同名 ZIP 保留，发布后重算聚合清单。
+- 测试/预发布包使用 `test-v<version>-<arch>`（例如 `test-v2.0.0-amd64`），标题为
   `CogLink Test Center v<version> — linux-<arch>`，不得当作站点正式 Release。

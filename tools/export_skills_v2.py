@@ -181,7 +181,7 @@ def _load_center_info(path: Path, version: str) -> CenterInfo:
         raise ExportError("center-info.center_id 必须是 26 字符 ULID")
     info_version = _require_text(data.get("version"), "center-info.version")
     if info_version != version:
-        raise ExportError("center-info.version 与 --version 不一致")
+        raise ExportError("center-info.version 与选定的 center 版本不一致")
     api_version = _require_text(data.get("api_version"), "center-info.api_version")
 
     server = _require_mapping(data.get("server"), "center-info.server")
@@ -392,6 +392,7 @@ def _write_manifest(
     package: Path,
     *,
     component: str,
+    version: str,
     info: CenterInfo,
     embedded: bool,
     rotation: str,
@@ -399,7 +400,7 @@ def _write_manifest(
     payload = {
         "schema": PACKAGE_SCHEMA,
         "component": component,
-        "version": info.version,
+        "version": version,
         "center_id": info.center_id,
         "api_version": info.api_version,
         "platform": "any",
@@ -454,6 +455,7 @@ def _build_client_skill(
     source: Path,
     source_files: list[Path],
     info: CenterInfo,
+    version: str,
 ) -> None:
     skills = package / "skills"
     skills.mkdir(parents=True)
@@ -466,12 +468,17 @@ def _build_client_skill(
         allow_certificate=False,
         forbid_env_and_urls=False,
     )
-    _write_manifest(package, component="client-skill", info=info, embedded=False, rotation="none")
+    _write_manifest(
+        package,
+        component="client-skill",
+        info=info,
+        version=version,
+        embedded=False,
+        rotation="none",
+    )
     _write_checksums(package)
     expected = {"manifest.json", "SHA256SUMS"}
-    expected.update(
-        f"skills/{path.relative_to(source).as_posix()}" for path in source_files
-    )
+    expected.update(f"skills/{path.relative_to(source).as_posix()}" for path in source_files)
     _assert_exact_tree(package, expected)
 
 
@@ -480,6 +487,7 @@ def _build_admin(
     source: Path,
     source_files: list[Path],
     info: CenterInfo,
+    version: str,
 ) -> None:
     skill_root = package / "skills" / "coglink-admin"
     skill_root.mkdir(parents=True)
@@ -509,12 +517,13 @@ def _build_admin(
         allow_certificate=False,
         forbid_env_and_urls=True,
     )
-    _write_manifest(package, component="admin", info=info, embedded=True, rotation="edit-yaml")
+    _write_manifest(
+        package, component="admin", info=info, version=version, embedded=True, rotation="edit-yaml"
+    )
     _write_checksums(package)
     expected = {"admin.yaml", "manifest.json", "SHA256SUMS"}
     expected.update(
-        f"skills/coglink-admin/{path.relative_to(source).as_posix()}"
-        for path in source_files
+        f"skills/coglink-admin/{path.relative_to(source).as_posix()}" for path in source_files
     )
     _assert_exact_tree(package, expected)
 
@@ -562,6 +571,7 @@ def export_skills(
     *,
     center_info: Path,
     version: str,
+    center_version: str | None = None,
     out: Path,
     client_skills_source: Path = DEFAULT_CLIENT_SKILLS_SOURCE,
     admin_skill_source: Path = DEFAULT_ADMIN_SKILL_SOURCE,
@@ -569,7 +579,9 @@ def export_skills(
 ) -> tuple[Path, Path]:
     """Build the client-skill and admin zip archives; return their paths."""
     version = _validate_version(version)
-    info = _load_center_info(center_info, version)
+    info = _load_center_info(
+        center_info, version if center_version is None else _validate_version(center_version)
+    )
 
     client_source = client_skills_source.expanduser()
     admin_source = admin_skill_source.expanduser()
@@ -592,8 +604,8 @@ def export_skills(
         staging = Path(temporary)
         client_package = staging / client_stem
         admin_package = staging / admin_stem
-        _build_client_skill(client_package, client_source, client_files, info)
-        _build_admin(admin_package, admin_source, admin_files, info)
+        _build_client_skill(client_package, client_source, client_files, info, version)
+        _build_admin(admin_package, admin_source, admin_files, info, version)
         client_archive = _zip_package(client_package, staging / client_final.name)
         admin_archive = _zip_package(admin_package, staging / admin_final.name)
         for source, target in ((client_archive, client_final), (admin_archive, admin_final)):
@@ -607,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="导出 v2 client-skill 与 admin 包")
     parser.add_argument("--center-info", type=Path, required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--center-version", help="选定的已部署 center 版本，默认与 --version 相同")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
         "--client-skills-source",
@@ -625,6 +638,7 @@ def main(argv: list[str] | None = None) -> int:
         client, admin = export_skills(
             center_info=args.center_info,
             version=args.version,
+            center_version=args.center_version,
             out=args.out,
             client_skills_source=args.client_skills_source,
             admin_skill_source=args.admin_skill_source,
