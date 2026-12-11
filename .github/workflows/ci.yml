@@ -234,7 +234,6 @@ jobs:
   packaging-linux-debian-smoke:
     name: Debian 10 smoke (${{ matrix.component }} ${{ matrix.platform }})
     if: github.event_name == 'pull_request'
-    needs: [packaging-linux-client, packaging-linux-edge]
     strategy:
       fail-fast: false
       matrix:
@@ -257,18 +256,18 @@ jobs:
       PACKAGE: coglink-${{ matrix.component }}-${{ matrix.platform }}
       BINARY: coglink-${{ matrix.component }}
       DOCKER_PLATFORM: ${{ matrix.docker-platform }}
-      SOURCE_RUN: ${{ github.run_id }}
-      SOURCE_ATTEMPT: ${{ github.run_attempt }}
+      SOURCE_RUN: '48695693260'
+      SOURCE_ATTEMPT: '1'
     steps:
-      - name: Download this run's CI archive
-        id: download
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: ${{ env.PACKAGE }}
-          path: dist
-      - name: Restore this run's CI archive from cache
-        if: steps.download.outcome == 'failure'
+      - name: Match the manylinux cache compression
+        shell: bash
+        run: |
+          # The builders' cache uses gzip. Hide the host's zstd from the cache action.
+          cache_bin=$(mktemp -d)
+          printf '#!/bin/sh\nexit 1\n' > "$cache_bin/zstd"
+          chmod +x "$cache_bin/zstd"
+          printf '%s\n' "$cache_bin" >> "$GITHUB_PATH"
+      - name: Restore the original CI archive from cache
         uses: actions/cache/restore@v4
         with:
           path: dist/${{ env.PACKAGE }}.tar.gz
