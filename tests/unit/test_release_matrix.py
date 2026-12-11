@@ -12,6 +12,26 @@ def test_release_matrix():
     assert not errors, errors
 
 
+def test_actions_artifacts_have_explicit_retention():
+    workflows = ROOT / ".github/workflows"
+    release_workflows = {"release-center.yml", "client.yml", "edge.yml"}
+    violations = []
+    for path in sorted(workflows.iterdir()):
+        if path.suffix not in {".yml", ".yaml"}:
+            continue
+        expected = 3 if path.name in release_workflows else 1
+        for job_name, job in load_yaml(path).get("jobs", {}).items():
+            for index, step in enumerate(job.get("steps", []), start=1):
+                if step.get("uses", "").startswith("actions/upload-artifact@"):
+                    actual = step.get("with", {}).get("retention-days")
+                    if type(actual) is not int or actual != expected:
+                        violations.append(
+                            f"{path.name}:{job_name} step {index}: "
+                            f"expected retention-days {expected}, got {actual!r}"
+                        )
+    assert not violations, "\n".join(violations)
+
+
 @pytest.fixture
 def release_tree(tmp_path):
     shutil.copytree(ROOT / ".github/workflows", tmp_path / ".github/workflows")

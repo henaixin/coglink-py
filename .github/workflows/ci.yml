@@ -156,6 +156,7 @@ jobs:
           name: coglink-client-linux-x86_64
           path: dist/coglink-client-linux-x86_64.tar.gz
           if-no-files-found: error
+          retention-days: 1
       - uses: actions/cache/save@v4
         if: steps.upload-client.outcome == 'failure'
         with:
@@ -262,6 +263,7 @@ jobs:
           name: coglink-edge-${{ matrix.platform }}
           path: dist/coglink-edge-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
+          retention-days: 1
       - uses: actions/cache/save@v4
         if: steps.upload-edge.outcome == 'failure'
         with:

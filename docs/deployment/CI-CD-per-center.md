@@ -133,7 +133,7 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 - 轮换后旧 tag 下的包整体失效。建议发布新的 `release_tag`，并删除或明确标记旧
   Release；不要同时分发新旧两套 per-center 包。
 - `center_id` 变化等同新 center，必须使用新 center 的 center-info 和 tag。
-- Release 继承仓库可见性；仓库必须保持 private。artifact 保留 1 天，Release
+- Release 继承仓库可见性；仓库必须保持 private。Actions artifact 保留 3 天，到期自动回收，Release
   长期保留，权限按仓库成员控制。
 - 同一 `release_tag` 重跑会更新同名 assets；发布前先确认 tag 对应关系，避免覆盖仍有
   效的交付。

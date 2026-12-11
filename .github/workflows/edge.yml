@@ -137,7 +137,7 @@ jobs:
           name: delivery-${{ matrix.target }}
           path: packages/CogLink-Edge-${{ inputs.version }}-${{ matrix.target }}.zip
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
           compression-level: 0
 
   build-edge-windows:
@@ -194,7 +194,7 @@ jobs:
           name: delivery-windows-x86_64
           path: packages/CogLink-Edge-${{ inputs.version }}-windows-x86_64.zip
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
           compression-level: 0
 
   publish:

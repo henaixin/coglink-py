@@ -98,7 +98,7 @@ jobs:
           name: delivery-linux-x86_64
           path: packages/CogLink-Client-MCP-${{ inputs.version }}-linux-x86_64.zip
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
           compression-level: 0
 
   build-client-windows:
@@ -147,7 +147,7 @@ jobs:
           name: delivery-windows-x86_64
           path: packages/CogLink-Client-MCP-${{ inputs.version }}-windows-x86_64.zip
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
           compression-level: 0
 
   build-skills:
@@ -191,7 +191,7 @@ jobs:
           name: delivery-client-skill
           path: packages/CogLink-Client-Skill-${{ inputs.version }}.zip
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
           compression-level: 0
       - uses: actions/upload-artifact@v4
         id: admin
@@ -199,7 +199,7 @@ jobs:
           name: delivery-admin
           path: packages/CogLink-Admin-${{ inputs.version }}.zip
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
           compression-level: 0
 
   publish:
