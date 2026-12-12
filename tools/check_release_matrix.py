@@ -251,13 +251,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     rows, errors = check(args.root, args.release, args.map)
     if args.json:
-        print(json.dumps({"ok": not errors, "errors": errors}, ensure_ascii=False))
+        print(json.dumps({"ok": not errors, "errors": errors}))
     elif errors:
         for item in errors:
             print(f"::error file={item['file']},line={item['line']}::{item['message']}")
     else:
         for row in rows:
-            print(" → ".join(row))
+            print(" -> ".join(row))
         print(f"OK: {len(rows)} release components")
     return int(bool(errors))
 
