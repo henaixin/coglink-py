@@ -208,12 +208,13 @@ Edge 或 Admin 令牌轮换后仍可通过清单校验。若地址、CA 或 `cli
 
 ## 5. 阶段 C：按站点导出下游包
 
-| 产物 | 构建时实际读取的文件 | 凭据来源 |
+| 产物 | 构建时实际读取的文件 | 消费字段与运行时输入 |
 |---|---|---|
-| Center 安装 ZIP | `release-center.yml` 调用 `tools/build_center_package.py`，打包 `ops/docker/center/center.yaml.example` | 现场 `center.yaml` |
-| Client MCP（Linux/Windows）和 client-skill | `client.yml` 解码 `CENTER_INFO_PUBLIC_B64` 到临时 `center-info.yaml`，交给各导出器 | MCP 首次激活时兑换终端令牌，skill 无凭据 |
-| Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 解码同一元数据，导出器渲染临时 `edge.yaml` 供 `tools/build.py` 内嵌 | 首次登记前在可执行文件旁配置完整的独立 `edge.yaml`，其中 `tokens.edge_token` 与站点 `center.yaml` 的 `tokens.edge_enroll` 一致 |
-| Admin ZIP | `release-center.yml` 的 `arch=admin` 解码站点元数据，并将 `ADMIN_TOKEN` 写入临时的单行令牌文件，向导出器传入 `--admin-token-file` | 对应站点有效的 Admin 令牌，写入私有 Admin ZIP 内的 `admin.yaml` |
+| Center 安装 ZIP | `release-center.yml` 调用 `tools/build_center_package.py`，读取并打包 `ops/docker/center/center.yaml.example` | 构建器把派发的 `public_url` 写入示例的 `server.public_url`。部署时由站点提供实际的 `center.yaml`。 |
+| Client MCP（Linux/Windows） | `client.yml` 解码 `CENTER_INFO_PUBLIC_B64` 到临时 `center-info.yaml`，传给 `tools/export_client_mcp_v2.py` | `schema`、`version`、`center_id`、`api_version`、`server.public_url`、`server.api_url`、`server.client_ws_url`、`tls.verify`、`tls.ca_pem`，并校验 `tokens.client_id`。包内为登记模板，终端凭据在首次激活时兑换。 |
+| client-skill | `client.yml` 从同一来源生成临时 `center-info.yaml`，传给 `tools/export_skills_v2.py --step client-skill` | `schema`、`version`、`center_id`、`api_version`，并校验 `tokens` 仅含 `client_id`。ZIP 内不含 `tokens.*`。 |
+| Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 解码同一元数据，导出器渲染临时 `edge.yaml` 供 `tools/build.py` 内嵌 | `schema`、`version`、`center_id`、`api_version`、`server.public_url`、`server.edge_ws_url`、`server.edge_enroll_url`、`tls.verify`、`tls.ca_pem`，并校验 `tokens` 键集。内嵌 `tokens.edge_token` 为占位符。首次登记前，在可执行文件旁配置完整的独立 `edge.yaml`，其中 `tokens.edge_token` 取自站点 `center.yaml` 的 `tokens.edge_enroll`。 |
+| Admin ZIP | `release-center.yml` 的 `arch=admin` 解码站点元数据，将 `ADMIN_TOKEN` 写入临时单行文件，经 `--admin-token-file` 传入 | `schema`、`version`、`center_id`、`api_version`、`server.public_url`、`tls.ca_pem`，并校验 `tokens.client_id`。独立提供的 Admin 令牌写入私有 Admin ZIP 的 `admin.yaml`。 |
 
 按站点执行切换：
 
