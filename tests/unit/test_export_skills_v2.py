@@ -185,6 +185,21 @@ def _assert_zip_shape(archive: Path) -> None:
     assert names.count(f"{stem}/SHA256SUMS") == 1
 
 
+@pytest.mark.parametrize(("step", "artifact", "unused"), [
+    ("admin", "CogLink-Admin", "--client-skills-source"),
+    ("client-skill", "CogLink-Client-Skill", "--admin-skill-source"),
+])
+def test_step_exports_without_the_other_skill_source(
+    exporter: ModuleType, center_info: Path, tmp_path: Path, step: str, artifact: str, unused: str,
+) -> None:
+    out = tmp_path / "out"
+    assert exporter.main([
+        "--center-info", str(center_info), "--version", VERSION, "--out", str(out),
+        "--step", step, unused, str(tmp_path / "missing"),
+    ]) == 0
+    assert {path.name for path in out.iterdir()} == {f"{artifact}-{VERSION}.zip"}
+
+
 def test_client_skill_exact_zip_tree(
     exporter: ModuleType, center_info: Path, tmp_path: Path
 ) -> None:

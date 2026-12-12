@@ -70,3 +70,10 @@ components:
     platform: windows-x86_64
     artifact: CogLink-Edge-<version>-windows-x86_64.zip
     center_bound: true
+
+  edge-windows-console:
+    version: "2.0.0"
+    component: edge
+    platform: windows-x86_64
+    artifact: CogLink-Edge-<version>-windows-x86_64-console.zip
+    center_bound: true

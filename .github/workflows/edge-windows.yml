@@ -1,6 +1,35 @@
-name: Release edge v2
+name: Release edge-windows
 
 on:
+  push:
+    branches: [master]
+    paths:
+      - 'src/coglink/edge/**'
+      - 'src/coglink/common/**'
+      - 'tools/build.py'
+      - 'tools/export_edge_v2.py'
+      - 'ops/packaging/edge.example.yaml'
+      - 'tools/build_putty.py'
+      - 'tools/putty.lock.json'
+      - 'release.yaml'
+      - '.github/workflows/edge-windows.yml'
+      - 'tools/release_matrix_map.yaml'
+      - 'tools/check_release_matrix.py'
+      - 'tools/verify_v2_packages.py'
+  pull_request:
+    paths:
+      - 'src/coglink/edge/**'
+      - 'src/coglink/common/**'
+      - 'tools/build.py'
+      - 'tools/export_edge_v2.py'
+      - 'ops/packaging/edge.example.yaml'
+      - 'tools/build_putty.py'
+      - 'tools/putty.lock.json'
+      - 'release.yaml'
+      - '.github/workflows/edge-windows.yml'
+      - 'tools/release_matrix_map.yaml'
+      - 'tools/check_release_matrix.py'
+      - 'tools/verify_v2_packages.py'
   workflow_dispatch:
     inputs:
       version:
@@ -21,7 +50,7 @@ on:
         type: string
         default: center-delivery
       release_tag:
-        description: Optional edge-v<version>-<suffix> tag
+        description: Optional edge-windows-v<version>-<suffix> tag
         required: false
         type: string
 
@@ -30,14 +59,36 @@ permissions:
 
 # Serialize the whole draft lifecycle for dispatches targeting the same tag.
 concurrency:
-  group: edge-release-${{ inputs.release_tag || format('edge-v{0}', inputs.version) }}
+  group: ${{ github.event_name }}-edge-windows-release-${{ inputs.release_tag || (inputs.version && format('edge-windows-v{0}', inputs.version)) || github.ref }}
   queue: max
 
 env:
   GH_REPO: ${{ github.repository }}
 
 jobs:
+  check-release:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv run --frozen python tools/check_release_matrix.py
+      - name: Build both Windows binaries using the example configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          cp ops/packaging/edge.example.yaml "$tmp/edge.yaml"
+          uv run --frozen --extra edge python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml"
+
   prepare:
+    if: github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
     runs-on: ubuntu-22.04
@@ -64,8 +115,8 @@ jobs:
           uv run --frozen python tools/verify_v2_packages.py --component edge --check-version "$VERSION"
           center_id="${CENTER_ID^^}"
           [[ "$center_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || { echo 'Invalid center_id ULID' >&2; exit 1; }
-          tag="${RELEASE_TAG:-edge-v${VERSION}}"
-          [[ "$tag" == "edge-v$VERSION" || "$tag" == "edge-v$VERSION-"?* ]]
+          tag="${RELEASE_TAG:-edge-windows-v${VERSION}}"
+          [[ "$tag" == "edge-windows-v$VERSION" || "$tag" == "edge-windows-v$VERSION-"?* ]]
           [[ "$tag" != -* ]] && git check-ref-format "refs/tags/$tag" || { echo 'Invalid release tag' >&2; exit 1; }
           printf 'tag=%s\ncenter_id=%s\n' "$tag" "$center_id" >> "$GITHUB_OUTPUT"
 
@@ -86,7 +137,7 @@ jobs:
             }
           elif [[ "$release" == 'release not found' ]]; then
             gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
-              --title "CogLink Edge v$VERSION — site-b — $CENTER_ID" --notes "$notes"
+              --title "CogLink Edge Windows v$VERSION — site-b — $CENTER_ID" --notes "$notes"
           else
             printf '%s\n' "$release" >&2
             exit 1
@@ -116,117 +167,6 @@ jobs:
           key: ${{ steps.cache-key.outputs.key }}
           enableCrossOsArchive: true
 
-  build-edge-linux:
-    name: Build edge ${{ inputs.version }} (${{ matrix.target }})
-    needs: prepare
-    permissions:
-      contents: write
-    environment: ${{ inputs.environment }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: linux-x86_64
-            runner: ubuntu-22.04
-            image: quay.io/pypa/manylinux_2_28_x86_64
-          - target: linux-arm64
-            runner: ubuntu-24.04-arm
-            image: quay.io/pypa/manylinux_2_28_aarch64
-    runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.image }}
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-    env:
-      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-      PYTHONUTF8: "1"
-      UV_MANAGED_PYTHON: "1"
-      VERSION: ${{ inputs.version }}
-      CENTER_VERSION: ${{ inputs.center_version }}
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-          python-version: "3.12"
-      - name: Sync GUI edge dependencies
-        if: matrix.target == 'linux-x86_64'
-        run: uv sync --frozen --extra edge
-      - name: Sync headless edge dependencies
-        if: matrix.target == 'linux-arm64'
-        run: uv sync --frozen
-      - name: Build and export edge
-        env:
-          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
-        run: |
-          set -euo pipefail
-          umask 077
-          tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
-          trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_B64" ]] || { echo 'CENTER_INFO_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
-          unset CENTER_INFO_B64
-          mkdir -p packages
-          uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
-            --platform "$TARGET" --edge-config-out "$tmp/edge.yaml"
-          build_flags=()
-          if [[ "$TARGET" == linux-arm64 ]]; then
-            build_flags+=(--no-gui)
-          fi
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml" "${build_flags[@]}"
-          uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-edge
-          test "$(dist/coglink-edge --version)" = "$VERSION"
-          uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
-            --platform "$TARGET" --binary dist/coglink-edge --out packages
-      - name: Install GitHub CLI in the build container
-        run: |
-          set -euo pipefail
-          version=2.105.0
-          case "$(uname -m)" in
-            x86_64) arch=amd64; sha=79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f ;;
-            aarch64) arch=arm64; sha=b1278c75107423d818f1937fd92cafc9e5e9b606631568f68d7fb816f5885a02 ;;
-            *) echo 'Unsupported GitHub CLI architecture' >&2; exit 1 ;;
-          esac
-          mkdir -p "$RUNNER_TEMP/gh-cli"
-          cd "$RUNNER_TEMP/gh-cli"
-          archive="gh_${version}_linux_${arch}"
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://github.com/cli/cli/releases/download/v${version}/${archive}.tar.gz" -o gh.tar.gz
-          printf '%s  gh.tar.gz\n' "$sha" | sha256sum --check --status
-          tar -xzf gh.tar.gz "$archive/bin/gh"
-          echo "$PWD/$archive/bin" >> "$GITHUB_PATH"
-      - name: Upload edge ZIP to draft release
-        id: edge
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PACKAGE: packages/CogLink-Edge-${{ inputs.version }}-${{ matrix.target }}.zip
-        run: &upload_zip |
-          set -euo pipefail
-          notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
-          test -f "$PACKAGE"
-          for attempt in 1 2 3; do
-            if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
-              echo 'Could not confirm the repository is private. Upload stopped.' >&2
-              exit 1
-            fi
-            if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
-              exit 0
-            fi
-            if (( attempt < 3 )); then
-              echo "Upload attempt $attempt failed, retrying" >&2
-              sleep "$((attempt * 10))"
-            fi
-          done
-          exit 1
-
   build-edge-windows:
     name: Build edge-windows ${{ inputs.version }}
     needs: [prepare, build-putty]
@@ -234,7 +174,7 @@ jobs:
       contents: write
     environment: ${{ inputs.environment }}
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -278,16 +218,46 @@ jobs:
           uv run --frozen --no-sync python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml"
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
-            --platform "$TARGET" --binary dist/coglink-edge.exe --out packages --putty-dir build/putty/win64
-      - name: Upload edge ZIP to draft release
+            --platform "$TARGET" --windows-variant gui --binary dist/coglink-edge.exe \
+            --out packages --putty-dir build/putty/win64
+          uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
+            --platform "$TARGET" --windows-variant console --binary dist/coglink-edge-console.exe \
+            --out packages --putty-dir build/putty/win64
+      - name: Upload edge GUI ZIP to draft release
         id: edge
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE: packages/CogLink-Edge-${{ inputs.version }}-windows-x86_64.zip
+        run: &upload_zip |
+          set -euo pipefail
+          notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
+          test -f "$PACKAGE"
+          for attempt in 1 2 3; do
+            if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+              echo 'Could not confirm the repository is private. Upload stopped.' >&2
+              exit 1
+            fi
+            if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
+              exit 0
+            fi
+            if (( attempt < 3 )); then
+              echo "Upload attempt $attempt failed, retrying" >&2
+              sleep "$((attempt * 10))"
+            fi
+          done
+          exit 1
+      - name: Upload edge console ZIP to draft release
+        id: edge-console
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: packages/CogLink-Edge-${{ inputs.version }}-windows-x86_64-console.zip
         run: *upload_zip
 
   publish:
-    needs: [prepare, build-edge-linux, build-edge-windows]
+    needs: [prepare, build-edge-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -318,12 +288,13 @@ jobs:
           gh release download "$RELEASE_TAG" --pattern '*.zip' --dir "$release_dir"
           shopt -s nullglob
           zips=("$release_dir"/*.zip)
-          if (( ${#zips[@]} != 3 )); then
-            echo 'Expected exactly 3 edge ZIP assets' >&2
+          if (( ${#zips[@]} != 2 )); then
+            echo 'Expected exactly 2 edge ZIP assets' >&2
             exit 1
           fi
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
-            --component edge --packages "$release_dir" --expect-center-id "$CENTER_ID"
+            --entry edge-windows --entry edge-windows-console \
+            --packages "$release_dir" --expect-center-id "$CENTER_ID"
 
           (
             cd "$release_dir"

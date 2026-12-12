@@ -4,8 +4,9 @@ map:
   center-arm64: {workflow: release-center.yml, job: release-center, value: {arch: arm64}}
   client-mcp-linux: {workflow: client.yml, job: build-client-linux, value: {}}
   client-mcp-windows: {workflow: client.yml, job: build-client-windows, value: {}}
-  client-skill: {workflow: client.yml, job: build-skills, value: {step: client-skill}}
-  admin: {workflow: client.yml, job: build-skills, value: {step: admin}}
-  edge-linux: {workflow: edge.yml, job: build-edge-linux, value: {target: linux-x86_64}}
-  edge-linux-arm64: {workflow: edge.yml, job: build-edge-linux, value: {target: linux-arm64}}
-  edge-windows: {workflow: edge.yml, job: build-edge-windows, value: {}}
+  client-skill: {workflow: client.yml, job: build-skills, value: {}}
+  admin: {workflow: release-center.yml, job: build-admin, value: {}}
+  edge-linux: {workflow: edge-linux.yml, job: build-edge-linux, value: {target: linux-x86_64}}
+  edge-linux-arm64: {workflow: edge-linux.yml, job: build-edge-linux, value: {target: linux-arm64}}
+  edge-windows: {workflow: edge-windows.yml, job: build-edge-windows, value: {step: edge}}
+  edge-windows-console: {workflow: edge-windows.yml, job: build-edge-windows, value: {step: edge-console}}

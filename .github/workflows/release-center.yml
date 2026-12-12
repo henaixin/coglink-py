@@ -1,42 +1,121 @@
 name: Release center
 
 on:
+  push:
+    branches: [master]
+    paths:
+      - 'src/coglink/center/**'
+      - 'src/coglink/common/**'
+      - 'src/coglink/admin/**'
+      - 'ops/docker/**'
+      - 'ops/packaging/admin-skill/**'
+      - 'tools/build_center_package.py'
+      - 'ops/packaging/certs/**'
+      - 'tools/export_skills_v2.py'
+      - 'release.yaml'
+      - '.github/workflows/release-center.yml'
+      - 'tools/release_matrix_map.yaml'
+      - 'tools/check_release_matrix.py'
+      - 'tools/verify_v2_packages.py'
+  pull_request:
+    paths:
+      - 'src/coglink/center/**'
+      - 'src/coglink/common/**'
+      - 'src/coglink/admin/**'
+      - 'ops/docker/**'
+      - 'ops/packaging/admin-skill/**'
+      - 'tools/build_center_package.py'
+      - 'ops/packaging/certs/**'
+      - 'tools/export_skills_v2.py'
+      - 'release.yaml'
+      - '.github/workflows/release-center.yml'
+      - 'tools/release_matrix_map.yaml'
+      - 'tools/check_release_matrix.py'
+      - 'tools/verify_v2_packages.py'
   workflow_dispatch:
     inputs:
       version:
-        description: "Center version declared in release.yaml"
+        description: "Version declared in release.yaml (client version for admin)"
         required: true
         type: string
       arch:
-        description: "Center image architecture"
+        description: "Center image architecture or admin export"
         required: true
         default: amd64
         type: choice
         options:
           - amd64
           - arm64
+          - admin
       public_url:
         description: "Public center URL: https://host[:port], with no path/query/fragment"
-        required: true
+        required: false
         type: string
       ca_cert_b64:
         description: "Optional base64-encoded PEM center CA; defaults to the repository CA"
         required: false
         type: string
+      center_version:
+        description: Deployed center version recorded in center-info.yaml (admin only)
+        required: false
+        type: string
+      center_id:
+        description: Target center ULID (admin only)
+        required: false
+        type: string
+      environment:
+        description: Environment containing CENTER_INFO_B64 (admin only)
+        required: false
+        type: string
+        default: center-delivery
       release_tag:
-        description: "Optional center-v<version>-<suffix> tag"
+        description: "Optional center-v<version>-<suffix> or center-v<version>-admin-<center_id>-<suffix>"
         required: false
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  GH_REPO: ${{ github.repository }}
 
 concurrency:
-  group: center-release-${{ inputs.release_tag || format('center-v{0}', inputs.version) }}
+  group: ${{ github.event_name }}-center-release-${{ inputs.release_tag || (inputs.version && format('center-v{0}', inputs.version)) || github.ref }}
   queue: max
 
 jobs:
+  check-release:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv run --frozen python tools/check_release_matrix.py
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and verify an amd64 center package
+        run: |
+          set -euo pipefail
+          version=$(uv run --frozen --no-sync python - <<'PY'
+          from tools.verify_v2_packages import DEFAULT_RELEASE, load_release
+
+          print(load_release(DEFAULT_RELEASE).version)
+          PY
+          )
+          uv run --frozen --no-sync python tools/build_center_package.py \
+            --arch amd64 --version "$version" --public-url https://center.example.com --out packages
+          uv run --frozen --no-sync python tools/verify_v2_packages.py --entry center-amd64 --packages packages
+      - name: Check the admin and client skill export contracts
+        run: uv run --frozen --extra center pytest -q tests/unit/test_export_skills_v2.py
+
   release-center:
+    if: github.event_name == 'workflow_dispatch' && inputs.arch != 'admin'
+    permissions:
+      contents: write
     name: Build center ${{ inputs.version }} (${{ inputs.arch }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -76,6 +155,7 @@ jobs:
           uv run --frozen python tools/verify_v2_packages.py --component center --check-version "$VERSION"
           tag="${INPUT_RELEASE_TAG:-center-v${VERSION}}"
           [[ "$tag" == "center-v$VERSION" || "$tag" == "center-v$VERSION-"?* ]]
+          [[ "$tag" != "center-v$VERSION-admin-"* ]]
           git check-ref-format "refs/tags/$tag"
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
@@ -99,6 +179,7 @@ jobs:
           PUBLIC_URL: ${{ inputs.public_url }}
         run: |
           set -euo pipefail
+          test -n "$PUBLIC_URL" || { echo 'public_url is required for center builds' >&2; exit 1; }
           args=(
             --arch "$ARCH"
             --version "$VERSION"
@@ -223,3 +304,208 @@ jobs:
             "$release_dir/BUILD-REPORT.md" \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
+
+  prepare-admin:
+    if: github.event_name == 'workflow_dispatch' && inputs.arch == 'admin'
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.inputs.outputs.tag }}
+      center_id: ${{ steps.inputs.outputs.center_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Validate dispatch inputs
+        id: inputs
+        env:
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+          VERSION: ${{ inputs.version }}
+          CENTER_ID: ${{ inputs.center_id }}
+          CENTER_VERSION: ${{ inputs.center_version }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$PRIVATE_REPO" == true ]] || { echo 'A private repository is required' >&2; exit 1; }
+          uv run --frozen python tools/verify_v2_packages.py --component client --check-version "$VERSION"
+          [[ "$CENTER_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo 'A three-part center_version is required for the admin export' >&2
+            exit 1
+          }
+          center_id="${CENTER_ID^^}"
+          [[ "$center_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || { echo 'Invalid center_id ULID' >&2; exit 1; }
+          tag="${RELEASE_TAG:-center-v${VERSION}-admin-${center_id}}"
+          [[ "$tag" == "center-v$VERSION-admin-$center_id" || "$tag" == "center-v$VERSION-admin-$center_id-"?* ]]
+          [[ "$tag" != -* ]] && git check-ref-format "refs/tags/$tag" || { echo 'Invalid release tag' >&2; exit 1; }
+          printf 'tag=%s\ncenter_id=%s\n' "$tag" "$center_id" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.inputs.outputs.tag }}
+          VERSION: ${{ inputs.version }}
+          CENTER_ID: ${{ steps.inputs.outputs.center_id }}
+        run: |
+          set -euo pipefail
+          notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if release=$(gh release view "$RELEASE_TAG" --json isDraft,body \
+            --jq 'select(.isDraft) | .body' 2>&1); then
+            [[ "$release" == "$notes" ]] || {
+              echo 'Release tag is already in use. Rerun the original failed jobs or choose a new tag.' >&2
+              exit 1
+            }
+          elif [[ "$release" == 'release not found' ]]; then
+            gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
+              --title "CogLink Admin v$VERSION — site-b — $CENTER_ID" --notes "$notes"
+          else
+            printf '%s\n' "$release" >&2
+            exit 1
+          fi
+
+  build-admin:
+    name: Build admin ${{ inputs.version }}
+    needs: prepare-admin
+    permissions:
+      contents: write
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_TAG: ${{ needs.prepare-admin.outputs.tag }}
+      PYTHONUTF8: "1"
+      VERSION: ${{ inputs.version }}
+      CENTER_VERSION: ${{ inputs.center_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - name: Export admin
+        env:
+          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          [[ -n "$CENTER_INFO_B64" ]] || { echo 'CENTER_INFO_B64 missing' >&2; exit 1; }
+          printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
+          unset CENTER_INFO_B64
+          mkdir -p packages
+          uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
+            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
+      - name: Upload admin ZIP to draft release
+        id: admin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: packages/CogLink-Admin-${{ inputs.version }}.zip
+        run: |
+          set -euo pipefail
+          notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
+          test -f "$PACKAGE"
+          for attempt in 1 2 3; do
+            if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+              echo 'Could not confirm the repository is private. Upload stopped.' >&2
+              exit 1
+            fi
+            if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
+              exit 0
+            fi
+            if (( attempt < 3 )); then
+              echo "Upload attempt $attempt failed, retrying" >&2
+              sleep "$((attempt * 10))"
+            fi
+          done
+          exit 1
+
+
+  publish-admin:
+    needs: [prepare-admin, build-admin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      CENTER_ID: ${{ needs.prepare-admin.outputs.center_id }}
+      RELEASE_TAG: ${{ needs.prepare-admin.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - name: Verify draft release assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
+
+          release_dir=$(mktemp -d)
+          trap 'rm -rf "$release_dir"' EXIT
+          gh release download "$RELEASE_TAG" --pattern '*.zip' --dir "$release_dir"
+          shopt -s nullglob
+          zips=("$release_dir"/*.zip)
+          if (( ${#zips[@]} != 1 )); then
+            echo 'Expected exactly 1 admin ZIP asset' >&2
+            exit 1
+          fi
+          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+            --entry admin \
+            --packages "$release_dir" --expect-center-id "$CENTER_ID"
+
+          (
+            cd "$release_dir"
+            {
+              printf '# CogLink Admin Release Build Report\n\n'
+              printf 'Release `%s`, updated by %s\n\n' "$RELEASE_TAG" \
+                "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+              printf '| Package | SHA-256 |\n|---|---|\n'
+              for zip in *.zip; do
+                checksum=$(sha256sum -- "$zip")
+                printf '| `%s` | `%s` |\n' "$zip" "${checksum%% *}"
+              done
+            } > BUILD-REPORT.md
+            sha256sum -- *.zip BUILD-REPORT.md > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          gh release upload "$RELEASE_TAG" "$release_dir/SHA256SUMS" \
+            "$release_dir/BUILD-REPORT.md" --clobber
+
+          expected=$(cd "$release_dir" && printf '%s\n' *.zip BUILD-REPORT.md SHA256SUMS | sort)
+          actual=$(gh release view "$RELEASE_TAG" --json assets \
+            --jq '.assets[] | if .state == "uploaded" then .name else "not uploaded: " + .name end' | sort)
+          if [[ "$actual" != "$expected" ]]; then
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true
+            echo 'Unexpected release asset set or upload state' >&2
+            exit 1
+          fi
+          mkdir "$release_dir/metadata"
+          gh release download "$RELEASE_TAG" --pattern SHA256SUMS --pattern BUILD-REPORT.md \
+            --dir "$release_dir/metadata"
+          cmp "$release_dir/SHA256SUMS" "$release_dir/metadata/SHA256SUMS"
+          cmp "$release_dir/BUILD-REPORT.md" "$release_dir/metadata/BUILD-REPORT.md"
+          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+            echo 'Could not confirm the repository is private. Publication stopped.' >&2
+            exit 1
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false

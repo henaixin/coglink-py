@@ -8,10 +8,13 @@ The tool takes prebuilt onefile binaries. The returned package contains exactly:
     CogLink-Edge-<version>-<platform>.zip
     └── CogLink-Edge-<version>-<platform>/
         ├── coglink-edge[.exe]
-        ├── coglink-edge-console.exe (Windows only)
+        ├── coglink-edge-console.exe (legacy Windows export)
         ├── putty/ (Windows with --putty-dir)
         ├── manifest.json
         └── SHA256SUMS
+
+With --windows-variant, the GUI ZIP contains only coglink-edge.exe as the main
+executable, and the -console ZIP contains only coglink-edge-console.exe.
 
 The rendered embedded config may be written via `--edge-config-out` for debug /
 inspection. It is never added to the zip.
@@ -523,6 +526,7 @@ def export_edge(
     edge_config_out: Path | None = None,
     putty_dir: Path | None = None,
     force: bool = False,
+    windows_variant: str | None = None,
 ) -> Path:
     """Build one edge zip archive and return its path."""
     version = _validate_version(version)
@@ -535,7 +539,14 @@ def export_edge(
         center_info, version if center_version is None else _validate_version(center_version)
     )
     binary = binary.expanduser()
+    if windows_variant is not None and (
+        platform != PLATFORM_WINDOWS or windows_variant not in {"gui", "console"}
+    ):
+        raise ExportError("--windows-variant 仅支持 Windows 的 gui 或 console")
     primary, *companions = _binary_names(platform)
+    if windows_variant is not None:
+        primary = WINDOWS_CONSOLE_BINARY if windows_variant == "console" else primary
+        companions = []
     binaries = {primary: binary, **{name: binary.with_name(name) for name in companions}}
     for source in binaries.values():
         _validate_binary(source, platform)
@@ -554,6 +565,8 @@ def export_edge(
     destination_root = out.expanduser()
     destination_root.mkdir(parents=True, exist_ok=True)
     stem = f"CogLink-Edge-{version}-{platform}"
+    if windows_variant == "console":
+        stem += "-console"
     final = destination_root / f"{stem}.zip"
     if edge_config_out is not None:
         config_target = edge_config_out.expanduser()
@@ -605,6 +618,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="将内嵌配置写入 0600 文件；省略 --binary 和 --out 时只渲染配置",
     )
+    parser.add_argument("--windows-variant", choices=("gui", "console"))
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出文件")
     args = parser.parse_args(argv)
 
@@ -647,6 +661,7 @@ def main(argv: list[str] | None = None) -> int:
             edge_config_out=args.edge_config_out,
             putty_dir=args.putty_dir,
             force=args.force,
+            windows_variant=args.windows_variant,
         )
     except ExportError as exc:
         print(f"xx {exc}", file=sys.stderr)

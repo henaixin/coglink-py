@@ -1,6 +1,33 @@
 name: Release client v2
 
 on:
+  push:
+    branches: [master]
+    paths:
+      - 'src/coglink/client/**'
+      - 'src/coglink/mcp/**'
+      - 'src/coglink/common/**'
+      - 'ops/packaging/skills/**'
+      - 'tools/export_client_mcp_v2.py'
+      - 'tools/export_skills_v2.py'
+      - 'release.yaml'
+      - '.github/workflows/client.yml'
+      - 'tools/release_matrix_map.yaml'
+      - 'tools/check_release_matrix.py'
+      - 'tools/verify_v2_packages.py'
+  pull_request:
+    paths:
+      - 'src/coglink/client/**'
+      - 'src/coglink/mcp/**'
+      - 'src/coglink/common/**'
+      - 'ops/packaging/skills/**'
+      - 'tools/export_client_mcp_v2.py'
+      - 'tools/export_skills_v2.py'
+      - 'release.yaml'
+      - '.github/workflows/client.yml'
+      - 'tools/release_matrix_map.yaml'
+      - 'tools/check_release_matrix.py'
+      - 'tools/verify_v2_packages.py'
   workflow_dispatch:
     inputs:
       version:
@@ -30,14 +57,35 @@ permissions:
 
 # Serialize the whole draft lifecycle for dispatches targeting the same tag.
 concurrency:
-  group: client-release-${{ inputs.release_tag || format('client-v{0}', inputs.version) }}
+  group: ${{ github.event_name }}-client-release-${{ inputs.release_tag || (inputs.version && format('client-v{0}', inputs.version)) || github.ref }}
   queue: max
 
 env:
   GH_REPO: ${{ github.repository }}
 
 jobs:
+  check-release:
+    if: github.event_name != 'workflow_dispatch'
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv run --frozen python tools/check_release_matrix.py
+      - run: uv run --frozen --extra client python tools/build.py --v2 --only client
+
   prepare:
+    if: github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
     runs-on: ubuntu-22.04
@@ -256,7 +304,7 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - run: uv sync --frozen
-      - name: Export client skill and admin
+      - name: Export client skill
         env:
           CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
         run: |
@@ -268,19 +316,13 @@ jobs:
           printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
           unset CENTER_INFO_B64
           mkdir -p packages
-          uv run --frozen --no-sync python tools/export_skills_v2.py \
+          uv run --frozen --no-sync python tools/export_skills_v2.py --step client-skill \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
       - name: Upload client-skill ZIP to draft release
         id: client-skill
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE: packages/CogLink-Client-Skill-${{ inputs.version }}.zip
-        run: *upload_zip
-      - name: Upload admin ZIP to draft release
-        id: admin
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PACKAGE: packages/CogLink-Admin-${{ inputs.version }}.zip
         run: *upload_zip
 
   publish:
@@ -315,12 +357,13 @@ jobs:
           gh release download "$RELEASE_TAG" --pattern '*.zip' --dir "$release_dir"
           shopt -s nullglob
           zips=("$release_dir"/*.zip)
-          if (( ${#zips[@]} != 4 )); then
-            echo 'Expected exactly 4 client ZIP assets' >&2
+          if (( ${#zips[@]} != 3 )); then
+            echo 'Expected exactly 3 client ZIP assets' >&2
             exit 1
           fi
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
-            --component client --packages "$release_dir" --expect-center-id "$CENTER_ID"
+            --entry client-mcp-linux --entry client-mcp-windows --entry client-skill \
+            --packages "$release_dir" --expect-center-id "$CENTER_ID"
 
           (
             cd "$release_dir"

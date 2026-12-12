@@ -76,6 +76,12 @@ SPECS = {
         "artifact": "CogLink-Edge-<version>-windows-x86_64.zip",
         "center_bound": True,
     },
+    "edge-windows-console": {
+        "component": "edge",
+        "platform": "windows-x86_64",
+        "artifact": "CogLink-Edge-<version>-windows-x86_64-console.zip",
+        "center_bound": True,
+    },
 }
 
 SECRETS = {
@@ -146,7 +152,7 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
     if component == "edge":
         if platform in {"linux-x86_64", "linux-arm64"}:
             return {"coglink-edge": (b"\x7fELF", 0o755)}
-        return {
+        files = {
             "coglink-edge.exe": (b"MZwindowed", 0o755),
             "coglink-edge-console.exe": (b"MZconsole", 0o755),
             "putty/plink.exe": (b"MZplink", 0o755),
@@ -154,6 +160,9 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
             "putty/puttygen.exe": (b"MZputtygen", 0o755),
             "putty/LICENSE.txt": (b"license", 0o644),
         }
+        if key == "edge-windows-console":
+            del files["coglink-edge.exe"]
+        return files
     raise AssertionError(component)
 
 

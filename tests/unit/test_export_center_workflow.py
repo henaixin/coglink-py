@@ -381,7 +381,8 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
         "CENTER_INFO_B64",
         "gh secret set CENTER_INFO_B64 --env center-delivery",
         "gh workflow run client.yml",
-        "gh workflow run edge.yml",
+        "gh workflow run edge-linux.yml",
+        "gh workflow run edge-windows.yml",
         '-f center_version="$CENTER_VERSION"',
         "自 2026-12-11 起弃用",
         "gh release download",
@@ -394,7 +395,8 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
         "create-client-enrollment",
         "通用",
         "client-v<version>",
-        "edge-v<version>",
+        "edge-linux-v<version>",
+        "edge-windows-v<version>",
     ):
         assert needle in text
 

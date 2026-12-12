@@ -4,7 +4,7 @@
 > client skill / admin / edge，以及 site-b 的交付与排障。
 >
 > 事实来源：`.github/workflows/release-center.yml`、
-> `.github/workflows/client.yml`、`.github/workflows/edge.yml`、`ops/docker/center/install.sh`、
+> `.github/workflows/client.yml`、`.github/workflows/edge-linux.yml`、`.github/workflows/edge-windows.yml`、`ops/docker/center/install.sh`、
 > `ops/docker/center/gen-center-info.sh`、`docs/delivery/package-contract-v2.md`。
 >
 > 发布命名：`docs/delivery/发布命名规范.md`。
@@ -20,11 +20,11 @@ A、B、C 三个阶段。阶段边界不能交换：
 |---|---|---|---|---|
 | A | 构建 center 基础包 | `release-center.yml` | `CogLink-Center-<version>-linux-<arch>.zip`、`SHA256SUMS`、`BUILD-REPORT.md` | 包内不含 token、admin 密码或 CA 私钥 |
 | B | 部署 center | 包内 `install.sh` | 运行中的 center、`data/center-info.yaml` | 部署时生成 token、admin、`center_id`；`center-info.yaml` 权限 `0600` |
-| C | 按 center 导出下游包 | `client.yml`、`edge.yml` | 通用 client MCP、client skill、admin、edge 的私有 Release | 只使用目标 center 的 `center-info.yaml`，不得跨 center 复用 |
+| C | 按 center 导出下游包 | `client.yml`、`edge-linux.yml`、`edge-windows.yml`、`release-center.yml`（`arch=admin`） | 通用 client MCP、client skill、admin、edge 的私有 Release | 只使用目标 center 的 `center-info.yaml`，不得跨 center 复用 |
 
 **center 与下游组件独立验收。** 发布 center 时，同一站点的 center Release 必须
 齐备 `release.yaml` 定义的 `center-amd64` 与 `center-arm64` 两套 v2 资产，并按 §4.1
-校验。发布 edge、client 或 admin 时，在对应站点的 client 或 edge Release 中按本次发布
+校验。发布 edge、client 或 admin 时，在对应站点的 Release 中按本次发布
 组件核齐其在 `release.yaml` 中定义的平台和资产。下游发布可复用同站点已验收的
 center 及其 `center-info.yaml`，直接执行阶段 C。
 
@@ -61,7 +61,8 @@ center 及其 `center-info.yaml`，直接执行阶段 C。
 ## 2. site-b 拓扑与身份边界
 
 site-b 使用独立 center 实例、26 位 ULID、HTTPS 地址、Nginx 公开证书和 token 集合。
-center、client 和 edge 分别使用 `center-v<version>`、`client-v<version>`、`edge-v<version>`。
+center、client、Linux edge 和 Windows edge 分别使用 `center-v<version>`、`client-v<version>`、
+`edge-linux-v<version>` 和 `edge-windows-v<version>`。admin 使用 `center-v<version>-admin-<center_id>`。
 历史下游 tag `site-b-clients-v<version>-<center_id>` 用于旧资产对照。
 CA 私钥、部署脚本和站点凭据留在部署机。测试包只用于预发布验证。
 
@@ -218,7 +219,7 @@ test "$(stat -c '%a' data/center-info.yaml)" = 600
 ## 5. 阶段 C：按 center 导出下游包
 
 将目标 center 的 `CENTER_INFO_B64` 写入 GitHub Environment `center-delivery`，
-然后按需派发 `client.yml` 或 `edge.yml`。工作流输入、secret 配置及派发命令见
+然后按需派发 `client.yml`、`edge-linux.yml`、`edge-windows.yml`，或 `release-center.yml` 的 `arch=admin` 模式。工作流输入、secret 配置及派发命令见
 [Per-center v2 出包手册](CI-CD-per-center.md)。两条线分别将 ZIP 直接上传到各自的私有仓库 Release 草稿，
 校验 ZIP 和聚合清单后发布。正式 Release 提供 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`。
 
@@ -363,7 +364,7 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 - [ ] `/admin/login` 返回 200
 - [ ] `data/center-info.yaml` 权限为 `0600`
 - [ ] `CENTER_INFO_B64` 写入 `center-delivery`
-- [ ] 使用独立 `center_id` 与 `center-v2.0.0`、`client-v2.0.0`、`edge-v2.0.0`
+- [ ] 使用独立 `center_id` 与 [各组件的 Release tag](../delivery/发布命名规范.md)
 
 ### per-center 导出
 
