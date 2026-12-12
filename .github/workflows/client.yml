@@ -43,7 +43,7 @@ on:
         required: true
         type: string
       environment:
-        description: Environment containing CENTER_INFO_B64
+        description: Environment containing CENTER_INFO_PUBLIC_B64
         required: true
         type: string
         default: center-delivery
@@ -175,19 +175,19 @@ jobs:
           test "$(dist/coglink-client --version)" = "$VERSION"
       - name: Export client MCP
         env:
-          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
         run: |
           set -euo pipefail
           umask 077
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_B64" ]] || { echo 'CENTER_INFO_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
-          unset CENTER_INFO_B64
+          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
+          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          unset CENTER_INFO_PUBLIC_B64
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
-            --platform "$TARGET" --binary dist/coglink-client --out packages --enrollment-template
+            --platform "$TARGET" --binary dist/coglink-client --out packages --enrollment-template --require-token-free
       - name: Install GitHub CLI in the build container
         run: |
           set -euo pipefail
@@ -259,19 +259,19 @@ jobs:
           uv run --frozen --no-sync python tools/build.py --v2 --only client
       - name: Export client MCP
         env:
-          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
         run: |
           set -euo pipefail
           umask 077
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_B64" ]] || { echo 'CENTER_INFO_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
-          unset CENTER_INFO_B64
+          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
+          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          unset CENTER_INFO_PUBLIC_B64
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
-            --platform "$TARGET" --binary dist/coglink-client.exe --out packages --enrollment-template
+            --platform "$TARGET" --binary dist/coglink-client.exe --out packages --enrollment-template --require-token-free
       - name: Upload client-mcp ZIP to draft release
         id: client-mcp
         env:
@@ -306,17 +306,17 @@ jobs:
       - run: uv sync --frozen
       - name: Export client skill
         env:
-          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
         run: |
           set -euo pipefail
           umask 077
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_B64" ]] || { echo 'CENTER_INFO_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
-          unset CENTER_INFO_B64
+          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
+          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          unset CENTER_INFO_PUBLIC_B64
           mkdir -p packages
-          uv run --frozen --no-sync python tools/export_skills_v2.py --step client-skill \
+          uv run --frozen --no-sync python tools/export_skills_v2.py --step client-skill --require-token-free \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
       - name: Upload client-skill ZIP to draft release
         id: client-skill

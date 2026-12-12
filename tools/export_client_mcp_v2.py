@@ -56,6 +56,10 @@ _PRIVATE_KEY_MARKERS: Final = (
     "-----BEGIN RSA PRIVATE KEY-----",
     "-----BEGIN EC PRIVATE KEY-----",
 )
+_SECRET_PATTERN: Final = re.compile(
+    rb"edge_enroll-|admin-[0-9a-f]{32}|client(?:_enroll)?-[0-9a-f]{32}|client_token|"
+    rb"-----BEGIN [^\r\n]*PRIVATE KEY-----"
+)
 
 _PLATFORM_PATHS: Final = {
     PLATFORM_LINUX: {
@@ -88,7 +92,6 @@ class CenterInfo:
     ca_pem: str
     client_id: str
     client_token: str
-    token_values: tuple[str, ...]
 
 
 class _BlockDumper(yaml.SafeDumper):
@@ -173,7 +176,9 @@ def _canonical_pem(value: str) -> str:
     return value.rstrip("\n") + "\n"
 
 
-def _load_center_info(path: Path, version: str, *, enrollment_template: bool) -> CenterInfo:
+def _load_center_info(
+    path: Path, version: str, *, enrollment_template: bool, require_token_free: bool = False
+) -> CenterInfo:
     text = _read_text(path.expanduser(), "center-info.yaml")
     try:
         loaded = yaml.safe_load(text)
@@ -208,15 +213,15 @@ def _load_center_info(path: Path, version: str, *, enrollment_template: bool) ->
     ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))
 
     tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
+    if require_token_free and tokens.keys() != {"client_id"}:
+        raise ExportError(
+            "center-info.tokens 必须只包含 client_id；"
+            "请改用 CENTER_INFO_PUBLIC_B64（client）与 EDGE_ENROLL_B64（edge）"
+        )
     client_id = _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
     client_token = ""
     if not enrollment_template:
         client_token = _require_text(tokens.get("client_token"), "center-info.tokens.client_token")
-    token_values: list[str] = []
-    for key in ("client_token", "edge_enroll_token", "admin_token"):
-        raw = tokens.get(key)
-        if isinstance(raw, str) and len(raw.strip()) >= 8:
-            token_values.append(raw.strip())
     return CenterInfo(
         center_id=center_id,
         version=info_version,
@@ -227,7 +232,6 @@ def _load_center_info(path: Path, version: str, *, enrollment_template: bool) ->
         ca_pem=ca_pem,
         client_id=client_id,
         client_token=client_token,
-        token_values=tuple(token_values),
     )
 
 
@@ -538,8 +542,11 @@ def export_client_mcp(
     client_name: str = "client",
     force: bool = False,
     enrollment_template: bool = False,
+    require_token_free: bool = False,
 ) -> Path:
     """Build one client MCP zip archive and return its path."""
+    if require_token_free and not enrollment_template:
+        raise ExportError("--require-token-free 必须与 --enrollment-template 一起使用")
     version = _validate_version(version)
     if platform not in PLATFORMS:
         raise ExportError(f"不支持的平台：{platform}")
@@ -550,6 +557,7 @@ def export_client_mcp(
         center_info,
         version if center_version is None else _validate_version(center_version),
         enrollment_template=enrollment_template,
+        require_token_free=require_token_free,
     )
     _validate_binary(binary, platform)
 
@@ -572,6 +580,10 @@ def export_client_mcp(
             version=version,
             enrollment_template=enrollment_template,
         )
+        if require_token_free:
+            for path in _files_under(package):
+                if _SECRET_PATTERN.search(path.read_bytes()):
+                    raise ExportError(f"包内不得包含令牌或私钥：{path.relative_to(package)}")
         archive = _zip_package(package, staging / final.name, platform)
         if final.exists() or final.is_symlink():
             _remove_existing(final)
@@ -589,6 +601,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--client-name", default="client")
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出文件")
+    parser.add_argument("--require-token-free", action="store_true", help="仅接受无令牌的元数据")
     parser.add_argument(
         "--enrollment-template",
         action="store_true",
@@ -607,6 +620,7 @@ def main(argv: list[str] | None = None) -> int:
             client_name=args.client_name,
             force=args.force,
             enrollment_template=args.enrollment_template,
+            require_token_free=args.require_token_free,
         )
     except ExportError as exc:
         print(f"xx {exc}", file=sys.stderr)

@@ -59,6 +59,11 @@ _PRIVATE_KEY_MARKERS: Final = (
     "-----BEGIN RSA PRIVATE KEY-----",
     "-----BEGIN EC PRIVATE KEY-----",
 )
+_SECRET_PATTERN: Final = re.compile(
+    rb"edge_enroll-|admin-[0-9a-f]{32}|client(?:_enroll)?-[0-9a-f]{32}|client_token|"
+    rb"\btokens(?:[\"']?\s*:|\.[a-zA-Z_])|"
+    rb"-----BEGIN [^\r\n]*PRIVATE KEY-----"
+)
 _IPV4_RE: Final = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _URL_RE: Final = re.compile(r"https?://", re.IGNORECASE)
 _FORBIDDEN_ENV: Final = ("COGLINK_CENTER", "COGLINK_ADMIN_USER", "COGLINK_ADMIN_PASSWORD")
@@ -166,7 +171,9 @@ def _canonical_pem(value: str) -> str:
     return value.rstrip("\n") + "\n"
 
 
-def _load_center_info(path: Path, version: str) -> CenterInfo:
+def _load_center_info(
+    path: Path, version: str, *, require_admin: bool = True, require_token_free: bool = False
+) -> CenterInfo:
     text = _read_text(path.expanduser(), "center-info.yaml")
     try:
         loaded = yaml.safe_load(text)
@@ -184,14 +191,26 @@ def _load_center_info(path: Path, version: str) -> CenterInfo:
         raise ExportError("center-info.version 与选定的 center 版本不一致")
     api_version = _require_text(data.get("api_version"), "center-info.api_version")
 
-    server = _require_mapping(data.get("server"), "center-info.server")
-    public_url = _validate_https_url(_require_text(server.get("public_url"), "server.public_url"))
-
-    tls = _require_mapping(data.get("tls"), "center-info.tls")
-    ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))
+    public_url = ca_pem = ""
+    if not require_token_free:
+        server = _require_mapping(data.get("server"), "center-info.server")
+        public_url = _validate_https_url(
+            _require_text(server.get("public_url"), "server.public_url")
+        )
+        tls = _require_mapping(data.get("tls"), "center-info.tls")
+        ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))
 
     tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
-    admin_token = _require_text(tokens.get("admin_token"), "center-info.tokens.admin_token")
+    if require_token_free:
+        if tokens.keys() != {"client_id"}:
+            raise ExportError(
+                "center-info.tokens 必须只包含 client_id；"
+                "请改用 CENTER_INFO_PUBLIC_B64（client）与 EDGE_ENROLL_B64（edge）"
+            )
+        _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
+    admin_token = ""
+    if require_admin:
+        admin_token = _require_text(tokens.get("admin_token"), "center-info.tokens.admin_token")
     token_values: list[str] = []
     for key in ("client_token", "edge_enroll_token", "admin_token"):
         raw = tokens.get(key)
@@ -456,6 +475,8 @@ def _build_client_skill(
     source_files: list[Path],
     info: CenterInfo,
     version: str,
+    *,
+    require_token_free: bool = False,
 ) -> None:
     skills = package / "skills"
     skills.mkdir(parents=True)
@@ -468,6 +489,12 @@ def _build_client_skill(
         allow_certificate=False,
         forbid_env_and_urls=False,
     )
+    if require_token_free:
+        # The public troubleshooting docs refer to credentials without naming the legacy key.
+        for path in skills.rglob("*.md"):
+            text = _read_skill_text(path)
+            if "`client_token`" in text:
+                path.write_text(text.replace("`client_token`", "客户端令牌"), encoding="utf-8")
     _write_manifest(
         package,
         component="client-skill",
@@ -480,6 +507,10 @@ def _build_client_skill(
     expected = {"manifest.json", "SHA256SUMS"}
     expected.update(f"skills/{path.relative_to(source).as_posix()}" for path in source_files)
     _assert_exact_tree(package, expected)
+    if require_token_free:
+        for path in _files_under(package):
+            if _SECRET_PATTERN.search(path.read_bytes()):
+                raise ExportError(f"包内不得包含令牌或私钥：{path.relative_to(package)}")
 
 
 def _build_admin(
@@ -601,11 +632,18 @@ def _export_selected(
     admin_skill_source: Path = DEFAULT_ADMIN_SKILL_SOURCE,
     force: bool = False,
     steps: tuple[str, ...],
+    require_token_free: bool = False,
 ) -> dict[str, Path]:
     """Build the selected skill archives before replacing any existing ZIPs."""
+    require_admin = "admin" in steps
+    if require_token_free and require_admin:
+        raise ExportError("--require-token-free 仅支持 --step client-skill")
     version = _validate_version(version)
     info = _load_center_info(
-        center_info, version if center_version is None else _validate_version(center_version)
+        center_info,
+        version if center_version is None else _validate_version(center_version),
+        require_admin=require_admin,
+        require_token_free=require_token_free,
     )
 
     sources = {
@@ -632,7 +670,10 @@ def _export_selected(
             files = _source_files(source)
             validate(source, files, info.token_values)
             package = staging / target.stem
-            build(package, source, files, info, version)
+            if require_token_free:
+                _build_client_skill(package, source, files, info, version, require_token_free=True)
+            else:
+                build(package, source, files, info, version)
             _zip_package(package, staging / target.name)
         for target in archives.values():
             if target.exists() or target.is_symlink():
@@ -658,6 +699,7 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_ADMIN_SKILL_SOURCE,
     )
     parser.add_argument("--step", choices=("client-skill", "admin"))
+    parser.add_argument("--require-token-free", action="store_true", help="仅接受无令牌的元数据")
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出目录")
     args = parser.parse_args(argv)
 
@@ -671,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
             admin_skill_source=args.admin_skill_source,
             force=args.force,
             steps=(args.step,) if args.step else ("client-skill", "admin"),
+            require_token_free=args.require_token_free,
         )
     except ExportError as exc:
         print(f"xx {exc}", file=sys.stderr)

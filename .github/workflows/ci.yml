@@ -448,3 +448,29 @@ jobs:
             --entry edge-windows --entry edge-windows-console \
             --packages "$tmp/packages" \
             --expect-center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV
+
+          uv run --frozen --all-extras python - "$tmp/center-info.yaml" "$tmp/center-info-public.yaml" <<'PY'
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          source, target = map(Path, sys.argv[1:])
+          info = yaml.safe_load(source.read_text(encoding="utf-8"))
+          info["tokens"] = {"client_id": info["tokens"]["client_id"]}
+          target.write_text(yaml.safe_dump(info), encoding="utf-8")
+          PY
+
+          uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
+            --center-info "$tmp/center-info-public.yaml" \
+            --version "$client_version" --center-version "$center_version" \
+            --platform windows-x86_64 --binary dist/coglink-client.exe \
+            --out "$tmp/public-packages" --enrollment-template --require-token-free
+          uv run --frozen --all-extras python tools/export_skills_v2.py \
+            --center-info "$tmp/center-info-public.yaml" \
+            --version "$client_version" --center-version "$center_version" \
+            --out "$tmp/public-packages" --step client-skill --require-token-free
+          uv run --frozen --all-extras python tools/verify_v2_packages.py \
+            --entry client-mcp-windows --entry client-skill \
+            --packages "$tmp/public-packages" \
+            --expect-center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV
