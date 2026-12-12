@@ -3,8 +3,8 @@
 
 Contract: `docs/delivery/package-contract-v2.md` §4.
 
-The file is the single input for the later per-center export tool. It contains
-the center identity, URLs, CA and tokens, so it is written with mode 0600 inside
+The file records the center identity, URLs and CA for per-center exports.
+It is written with mode 0600 inside
 a 0700 parent directory (when this tool creates the parent).
 """
 
@@ -89,7 +89,7 @@ def _parse_public_url(value: str) -> SplitResult:
     except ValueError:
         raise CenterInfoError("public URL 不合法：端口无效") from None
     if split.scheme != "https" or not split.netloc:
-        raise CenterInfoError(f"public URL 必须是绝对 https://：{url!r}")
+        raise CenterInfoError("public URL 必须是绝对 https://")
     if split.username is not None or split.password is not None:
         raise CenterInfoError("public URL 不得包含用户名或密码")
     if split.query or split.fragment:
@@ -106,16 +106,6 @@ def _read_ca_pem(path: Path) -> str:
     if _PEM_CERT_RE.search(text) is None:
         raise CenterInfoError(f"CA 文件缺少 PEM CERTIFICATE 块：{path}")
     return text.rstrip("\n") + "\n"
-
-
-def _read_admin_token(path: Path) -> str:
-    text = _read_text(path, "admin token 文件")
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if not lines:
-        raise CenterInfoError(f"admin token 文件为空：{path}")
-    if len(lines) != 1:
-        raise CenterInfoError(f"admin token 文件必须只包含一行：{path}")
-    return lines[0]
 
 
 def _center_id(value: str | None) -> str:
@@ -195,7 +185,6 @@ def build_center_info(
     center_yaml: Path,
     public_url: str,
     ca_file: Path,
-    admin_token_file: Path,
     out: Path = DEFAULT_OUT,
     version: str | None = None,
     center_id: str | None = None,
@@ -236,9 +225,6 @@ def build_center_info(
         },
         "tokens": {
             "client_id": _token(tokens, "client_id"),
-            "client_token": _token(tokens, "client"),
-            "edge_enroll_token": _token(tokens, "edge_enroll"),
-            "admin_token": _read_admin_token(admin_token_file.expanduser()),
         },
     }
 
@@ -263,12 +249,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--public-url", required=True, help="例如 https://host:10083")
     parser.add_argument("--ca-file", type=Path, required=True)
     parser.add_argument(
-        "--admin-token-file",
-        type=Path,
-        required=True,
-        help="0600 文件，内容为 admin Bearer token；不在命令行传令牌",
-    )
-    parser.add_argument(
         "--version", default=None, help="默认读取 pyproject.toml 的 project.version"
     )
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
@@ -281,7 +261,6 @@ def main(argv: list[str] | None = None) -> int:
             center_yaml=args.center_yaml,
             public_url=args.public_url,
             ca_file=args.ca_file,
-            admin_token_file=args.admin_token_file,
             out=args.out,
             version=args.version,
             center_id=args.center_id,

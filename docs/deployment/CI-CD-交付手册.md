@@ -175,20 +175,8 @@ server:
   public_url: "https://center.example.com"
 ```
 
-admin 密码只在部署时设置，不能来自构建包、workflow input 或仓库：
-
-```bash
-read -r -s -p 'ADMIN_PASSWORD: ' ADMIN_PASSWORD; echo
-export ADMIN_USER=admin
-export ADMIN_PASSWORD
-
-./install.sh
-
-unset ADMIN_PASSWORD
-```
-
-`ADMIN_PASSWORD` 只在首次创建管理员时使用；已有管理员时安装脚本会跳过初始化。
-不要复用示例密码，不要把密码写入命令历史、工单、聊天或日志。
+按 `center.yaml.example` 的说明在部署主机填好 `tokens.edge_enroll`、`tokens.admin`
+和管理员密码，保持 `center.yaml` 权限为 `0600`。然后运行 `./install.sh`。运行配置和密码保存在部署主机。
 
 安装成功后检查：
 
@@ -202,29 +190,40 @@ stat -c '%a %n' data/center-info.yaml
 test "$(stat -c '%a' data/center-info.yaml)" = 600
 ```
 
-`data/center-info.yaml` 由 `install.sh` 在首次安装成功后调用 `gen-center-info.sh`
-生成，内含 client、edge enroll、admin token 与 CA。不要手工伪造、改写或提交该文件。
-安装脚本还会生成 `center.yaml` 与 `data/credentials.txt`。v2 不再生成
-`client.yaml` / `edge.yaml`；client、admin、edge 的配置由 `center-info.yaml`
-通过导出器生成。以上文件均为敏感文件，权限 `0600`。
+`install.sh` 在 HTTPS 部署成功后调用同目录的 `gen-center-info.sh`，写入
+`data/center-info.yaml`。文件含站点身份、地址、公开 CA，`tokens` 只有 `client_id`。
 
-升级时：
+升级时保留 `center.yaml` 与 `data/`。已有清单由安装器调用 `--verify --refresh-version`
+校验身份、地址、CA 和客户端标识，然后原子替换旧清单，保留 `center_id`，去掉旧令牌字段。
+直调生成器时使用下列命令，`CENTER_VERSION` 为实际部署版本，`SITE_CA` 为受信任的站点 CA 路径。
 
-- `install.sh` 保留已有 `center.yaml` 与 `data/`；不要把旧 `data/` 覆盖掉。
-- 已有 `center-info.yaml` 会校验 `center_id`、URL、token、CA，并只刷新版本。
-- 若 URL、CA 或 token 改变，必须重新生成 `center-info.yaml` 并重新执行阶段 C。
-- 若 `server.public_url` 退回 `http://`，首次安装会跳过 center-info；已有
-  `center-info.yaml` 时会直接失败。先恢复 HTTPS，再重跑安装。
+```bash
+./gen-center-info.sh --center-yaml center.yaml --ca-file "$SITE_CA" \
+  --out data/center-info.yaml --version "$CENTER_VERSION" --verify --refresh-version
+```
 
-## 5. 阶段 C：按 center 导出下游包
+Edge 或 Admin 令牌轮换后仍可通过清单校验。若地址、CA 或 `client_id` 发生预期变更，
+确认原 `center_id` 后，以 `--force --center-id "$CENTER_ID"` 重生成清单并刷新站点输入。
+若 `server.public_url` 退回 `http://`，首次安装会跳过生成，已有清单时安装会失败并保留旧文件。
 
-将目标 center 的 `CENTER_INFO_B64` 写入 GitHub Environment `center-delivery`，
-然后按需派发 `client.yml`、`edge-linux.yml`、`edge-windows.yml`，或 `release-center.yml` 的 `arch=admin` 模式。工作流输入、secret 配置及派发命令见
-[Per-center v2 出包手册](CI-CD-per-center.md)。两条线分别将 ZIP 直接上传到各自的私有仓库 Release 草稿，
-校验 ZIP 和聚合清单后发布。正式 Release 提供 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`。
+## 5. 阶段 C：按站点导出下游包
 
-`export-center-bundles.yml` 自 2026-12-11 起弃用，旧凭据门禁随 v1 归档。
-旧入口仍可手动派发并写入正式 Release。
+| 产物 | 构建时实际读取的文件 | 凭据来源 |
+|---|---|---|
+| Center 安装 ZIP | `release-center.yml` 调用 `tools/build_center_package.py`，打包 `ops/docker/center/center.yaml.example` | 现场 `center.yaml` |
+| Client MCP（Linux/Windows）和 client-skill | `client.yml` 解码 `CENTER_INFO_PUBLIC_B64` 到临时 `center-info.yaml`，交给各导出器 | MCP 首次激活时兑换终端令牌，skill 无凭据 |
+| Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 解码同一元数据，导出器渲染临时 `edge.yaml` 供 `tools/build.py` 内嵌 | 首次登记前在可执行文件旁配置完整的独立 `edge.yaml`，其中 `tokens.edge_token` 与站点 `center.yaml` 的 `tokens.edge_enroll` 一致 |
+| Admin ZIP | `release-center.yml` 的 `arch=admin` 解码站点元数据，并将 `ADMIN_TOKEN` 写入临时的单行令牌文件，向导出器传入 `--admin-token-file` | 对应站点有效的 Admin 令牌，写入私有 Admin ZIP 内的 `admin.yaml` |
+
+按站点执行切换：
+
+1. 在维护者控制的环境准备独立的 Admin 令牌和 Edge 运行时配置。用新版安装器或上面的迁移命令生成公开清单，检查 `center_id` 与旧清单一致，`tokens` 的键集只有 `client_id`。
+2. 将 `CENTER_INFO_PUBLIC_B64` 写入相应的 GitHub Environment，例如 `center-delivery`。用 `gh secret set CENTER_INFO_PUBLIC_B64 --env "$ENVIRONMENT" --repo "$REPO" < <(base64 < data/center-info.yaml | tr -d '\n')` 从文件读取。分别为需要导出 Admin 的站点环境配置 `ADMIN_TOKEN`。先保留旧 Secret 供回滚使用。
+3. 用实际的 `center_version`、`center_id` 和各组件版本验收 Client、Edge 和独立 Admin 的构建。解包检查 Client 与 Edge 无真实令牌；用独立 `edge.yaml` 验证首次登记；检查 Admin 包仅在 `admin.yaml` 中携带对应令牌。
+4. `export-center-bundles.yml` 仍为已弃用的手动入口，只适用于 Center、Client、Edge 使用同一发布版本的组合导出。继续使用该入口的站点用相同的公开元数据和独立 Admin Secret 验证它，Windows-only 派发无 Admin 导出。待全部在用入口和回滚范围确认后，再移除旧的共享 Secret。
+
+正式工作流发布到私有仓库 Release，提供 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`。
+派发参数参见 [Per-center v2 出包手册](CI-CD-per-center.md)，凭据输入以本节为准。
 
 ## 6. 下载与校验
 
@@ -313,24 +312,20 @@ coglink-client doctor --config config/client.yaml
 | 规则 | 要求 |
 |---|---|
 | 证书边界 | 构建输入只允许公开证书 PEM；CA/Nginx 私钥只留在 Nginx 主机 |
-| 凭据边界 | client token、edge enroll token、admin token、admin password 一律不在构建期提供 |
-| Secret 边界 | `CENTER_INFO_B64` 只放在对应站点的 GitHub Environment |
-| 产物边界 | 通用 client MCP 含 center 地址/CA 但不含固定 client token；edge/admin 仍含各自凭据。整个 Release 只发布到 private GitHub Release |
+| 凭据边界 | Client 与 Edge 构建只读取站点元数据；Admin 导出单独读取 Admin 令牌；管理员密码只在部署时设置 |
+| Secret 边界 | `CENTER_INFO_PUBLIC_B64` 和 `ADMIN_TOKEN` 仅写入对应的 GitHub Environment |
+| 产物边界 | 通用 client MCP 含 center 地址/CA 但不含固定 client token；Edge 含登记占位符，Admin 含独立管理令牌。整个 Release 只发布到 private GitHub Release |
 | 站点边界 | 不共享 center、`center_id`、token、CA、Release 或 per-center 包 |
-| 轮换边界 | edge/admin 令牌、CA、URL 或版本变化后，对应旧包失效并重新导出；单个终端重置身份用新 code，不再重发 client 包 |
+| 轮换边界 | Edge 令牌轮换更新现场 `edge.yaml`；Admin 轮换更新 `ADMIN_TOKEN` 并重新导出；CA、URL 或版本变化刷新元数据；终端重置使用新 code |
 | admin TTL | admin token 默认 90 天；记录签发/过期时间，在到期前重新签发并重新导出 |
 | 仓库边界 | 不提交 `center-info.yaml`、真实 `client.yaml`、`admin.yaml`、`credentials.txt` 或任何私钥 |
-
-admin token 由 `install.sh` 以 `--expires-days 90` 签发。到期前必须按受控流程轮换
-admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执行阶段 C；
-不要把已过期的 admin 包继续分发给现场。
 
 ## 8. 故障排查
 
 | 现象 | 常见原因 | 处理 |
 |---|---|---|
-| `CENTER_INFO_B64 missing` | Environment 选错、secret 名称错误或未配置 | 确认 `environment=center-delivery`，并在对应 Environment 写入 secret |
-| admin API 返回 401 / 包已过 TTL | admin token 过期（默认 90 天） | 重新签发 admin token，更新 center-info 与 Environment secret，使用新 tag 重新导出 |
+| `CENTER_INFO_PUBLIC_B64 missing` 或 `ADMIN_TOKEN missing` | Environment 选错、secret 名称错误或未配置 | 确认 `environment=center-delivery`，并在对应 Environment 写入 secret |
+| admin API 返回 401 / 包已过 TTL | admin token 过期（默认 90 天） | 重新签发 admin token，更新 `ADMIN_TOKEN` 并使用新 tag 重新导出 |
 | `center-info center_id does not match` | 派发 `center_id` 与 secret 中的 center-info 不一致 | 从目标 center 的 `data/center-info.yaml` 读取准确 ULID；不要修改 secret 绕过校验 |
 | `center-info version does not match` | `center_version` 与 center-info 不一致 | 使用现场 center 版本；升级 center 后刷新 center-info |
 | CA 不一致 / TLS 校验失败 | 使用了错误的 CA、Nginx 证书轮换，或 center-info 未刷新 | 用该站点公开证书重建 center 包并更新 center-info，再重新导出全部下游包；不要长期关闭 TLS 校验 |
@@ -363,7 +358,7 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 - [ ] `ADMIN_PASSWORD` 在部署时设置，未进入构建输入
 - [ ] `/admin/login` 返回 200
 - [ ] `data/center-info.yaml` 权限为 `0600`
-- [ ] `CENTER_INFO_B64` 写入 `center-delivery`
+- [ ] `CENTER_INFO_PUBLIC_B64` 写入目标站点环境，Admin 导出环境已配置 `ADMIN_TOKEN`
 - [ ] 使用独立 `center_id` 与 [各组件的 Release tag](../delivery/发布命名规范.md)
 
 ### per-center 导出

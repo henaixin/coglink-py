@@ -74,14 +74,12 @@ def _write_center_yaml(
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
 
 
-def _stage(tmp_path: Path) -> tuple[Path, Path, Path]:
+def _stage(tmp_path: Path) -> tuple[Path, Path]:
     center_yaml = tmp_path / "center.yaml"
     _write_center_yaml(center_yaml)
     ca_file = tmp_path / "coglink-center-ca.crt"
     ca_file.write_text(CA_PEM, encoding="utf-8")
-    admin_file = tmp_path / "admin.token"
-    admin_file.write_text(f"{ADMIN_TOKEN}\n", encoding="utf-8")
-    return center_yaml, ca_file, admin_file
+    return center_yaml, ca_file
 
 
 def _run(*args: object) -> subprocess.CompletedProcess[str]:
@@ -268,7 +266,6 @@ def _generate(
     tmp_path: Path,
     center_yaml: Path,
     ca_file: Path | None,
-    admin_file: Path,
     *extra: object,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     out = tmp_path / "data" / "center-info.yaml"
@@ -277,8 +274,6 @@ def _generate(
         "--center-yaml",
         center_yaml,
         *ca_args,
-        "--admin-token-file",
-        admin_file,
         "--version",
         VERSION,
         "--center-id",
@@ -401,7 +396,7 @@ def tls_certificates(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def test_site_tls_chain_guards_center_info(
     tmp_path: Path, tls_certificates: Path, mode: str
 ) -> None:
-    center_yaml, _, admin_file = _stage(tmp_path)
+    center_yaml, _ = _stage(tmp_path)
     site_ca = tmp_path / "ca.crt"
     package_ca = tmp_path / "certs" / "coglink-center-ca.crt"
     if mode != "auto":
@@ -426,7 +421,7 @@ def test_site_tls_chain_guards_center_info(
             config.write("tls:\n  cert_file: proxy.pem\n")
     elif mode == "override":
         extra = ("--allow-ca-mismatch",)
-    result, out = _generate(tmp_path, center_yaml, selected_ca, admin_file, *extra)
+    result, out = _generate(tmp_path, center_yaml, selected_ca, *extra)
 
     if mode not in {"site", "auto"}:
         assert "站点 TLS 证书链校验失败" in result.stderr
@@ -457,7 +452,7 @@ def test_site_tls_chain_guards_center_info(
 def test_center_info_tls_with_intermediate_ca(
     tmp_path: Path, tls_certificates: Path, anchor: str
 ) -> None:
-    center_yaml, _, admin_file = _stage(tmp_path)
+    center_yaml, _ = _stage(tmp_path)
     leaf = tls_certificates / "chained-leaf.crt"
     intermediate = tls_certificates / "intermediate.crt"
     site_chain = tmp_path / "proxy.pem"
@@ -468,7 +463,7 @@ def test_center_info_tls_with_intermediate_ca(
         ca_file.write_bytes(intermediate.read_bytes() + leaf.read_bytes())
 
     result, out = _generate(
-        tmp_path, center_yaml, ca_file, admin_file, "--server-cert-file", site_chain
+        tmp_path, center_yaml, ca_file, "--server-cert-file", site_chain
     )
 
     if anchor in {"chained-leaf", "leaf-in-bundle"}:
@@ -494,9 +489,9 @@ def test_center_info_tls_with_intermediate_ca(
             server.result(timeout=5).close()
 
 
-def test_generates_contract_v1_and_reuses_center_tokens(tmp_path: Path) -> None:
-    center_yaml, ca_file, admin_file = _stage(tmp_path)
-    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+def test_generates_token_free_contract_v1(tmp_path: Path) -> None:
+    center_yaml, ca_file = _stage(tmp_path)
+    result, out = _generate(tmp_path, center_yaml, ca_file)
 
     assert result.returncode == 0, result.stderr
     assert str(out) in result.stdout
@@ -522,17 +517,12 @@ def test_generates_contract_v1_and_reuses_center_tokens(tmp_path: Path) -> None:
     }
     assert data["tls"]["verify"] is True
     assert data["tls"]["ca_pem"].strip() == CA_PEM.strip()
-    assert data["tokens"] == {
-        "client_id": CLIENT_ID,
-        "client_token": CLIENT_TOKEN,
-        "edge_enroll_token": EDGE_TOKEN,
-        "admin_token": ADMIN_TOKEN,
-    }
+    assert data["tokens"] == {"client_id": CLIENT_ID}
 
 
 def test_existing_center_info_is_not_overwritten(tmp_path: Path) -> None:
-    center_yaml, ca_file, admin_file = _stage(tmp_path)
-    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+    center_yaml, ca_file = _stage(tmp_path)
+    result, out = _generate(tmp_path, center_yaml, ca_file)
     assert result.returncode == 0, result.stderr
     before = out.read_bytes()
 
@@ -541,8 +531,6 @@ def test_existing_center_info_is_not_overwritten(tmp_path: Path) -> None:
         center_yaml,
         "--ca-file",
         ca_file,
-        "--admin-token-file",
-        admin_file,
         "--version",
         VERSION,
         "--out",
@@ -553,23 +541,27 @@ def test_existing_center_info_is_not_overwritten(tmp_path: Path) -> None:
     assert out.read_bytes() == before
 
 
-def test_verify_accepts_same_inputs_and_rejects_token_change(tmp_path: Path) -> None:
-    center_yaml, ca_file, admin_file = _stage(tmp_path)
-    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+def test_verify_accepts_edge_rotation_and_rejects_client_id_change(tmp_path: Path) -> None:
+    center_yaml, ca_file = _stage(tmp_path)
+    result, out = _generate(tmp_path, center_yaml, ca_file)
     assert result.returncode == 0, result.stderr
 
     ok = _run("--verify", "--center-yaml", center_yaml, "--ca-file", ca_file, "--out", out)
     assert ok.returncode == 0, ok.stderr
 
-    _write_center_yaml(center_yaml, client_token="client-" + "d" * 32)
+    center_yaml.write_text(center_yaml.read_text().replace(EDGE_TOKEN, "edge_enroll-" + "d" * 32))
+    rotated = _run("--verify", "--center-yaml", center_yaml, "--ca-file", ca_file, "--out", out)
+    assert rotated.returncode == 0, rotated.stderr
+
+    _write_center_yaml(center_yaml, client_id="changed-client")
     changed = _run("--verify", "--center-yaml", center_yaml, "--ca-file", ca_file, "--out", out)
     assert changed.returncode != 0
-    assert "client_token" in changed.stderr
+    assert "tokens.client_id" in changed.stderr
 
 
 def test_verify_rejects_ca_change(tmp_path: Path) -> None:
-    center_yaml, ca_file, admin_file = _stage(tmp_path)
-    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+    center_yaml, ca_file = _stage(tmp_path)
+    result, out = _generate(tmp_path, center_yaml, ca_file)
     assert result.returncode == 0, result.stderr
 
     ca_file.write_text(OTHER_CA_PEM, encoding="utf-8")
@@ -579,15 +571,13 @@ def test_verify_rejects_ca_change(tmp_path: Path) -> None:
 
 
 def test_verify_refresh_version_keeps_identity_and_tokens(tmp_path: Path) -> None:
-    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    center_yaml, ca_file = _stage(tmp_path)
     out = tmp_path / "data" / "center-info.yaml"
     first = _run(
         "--center-yaml",
         center_yaml,
         "--ca-file",
         ca_file,
-        "--admin-token-file",
-        admin_file,
         "--version",
         "1.0.0",
         "--center-id",
@@ -621,8 +611,8 @@ def test_verify_refresh_version_keeps_identity_and_tokens(tmp_path: Path) -> Non
 
 
 def test_verify_rejects_malformed_existing_center_id(tmp_path: Path) -> None:
-    center_yaml, ca_file, admin_file = _stage(tmp_path)
-    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+    center_yaml, ca_file = _stage(tmp_path)
+    result, out = _generate(tmp_path, center_yaml, ca_file)
     assert result.returncode == 0, result.stderr
     out.write_text(
         out.read_text(encoding="utf-8").replace(CENTER_ID, "not-a-ulid"),
@@ -635,7 +625,7 @@ def test_verify_rejects_malformed_existing_center_id(tmp_path: Path) -> None:
 
 
 def test_validate_needs_no_admin_token_and_writes_nothing(tmp_path: Path) -> None:
-    center_yaml, ca_file, _admin_file = _stage(tmp_path)
+    center_yaml, ca_file = _stage(tmp_path)
     out = tmp_path / "data" / "center-info.yaml"
     result = _run(
         "--validate",
@@ -653,7 +643,7 @@ def test_validate_needs_no_admin_token_and_writes_nothing(tmp_path: Path) -> Non
 
 
 def test_validate_without_out_writes_nothing(tmp_path: Path) -> None:
-    center_yaml, ca_file, _admin_file = _stage(tmp_path)
+    center_yaml, ca_file = _stage(tmp_path)
     result = _run(
         "--validate",
         "--center-yaml",
@@ -669,22 +659,17 @@ def test_validate_without_out_writes_nothing(tmp_path: Path) -> None:
 
 
 def test_legacy_center_yaml_without_client_id_uses_config_client(tmp_path: Path) -> None:
-    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    center_yaml, ca_file = _stage(tmp_path)
     _write_center_yaml(center_yaml, client_id=None)
     before = center_yaml.read_bytes()
 
-    result, out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+    result, out = _generate(tmp_path, center_yaml, ca_file)
 
     assert result.returncode == 0, result.stderr
     assert "config-client" in result.stderr
     assert "不打印任何令牌" in result.stderr
     data = yaml.safe_load(out.read_text(encoding="utf-8"))
-    assert data["tokens"] == {
-        "client_id": "config-client",
-        "client_token": CLIENT_TOKEN,
-        "edge_enroll_token": EDGE_TOKEN,
-        "admin_token": ADMIN_TOKEN,
-    }
+    assert data["tokens"] == {"client_id": "config-client"}
     assert center_yaml.read_bytes() == before
     for secret in (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN):
         assert secret not in result.stdout
@@ -692,32 +677,24 @@ def test_legacy_center_yaml_without_client_id_uses_config_client(tmp_path: Path)
 
 
 def test_rejects_http_public_url(tmp_path: Path) -> None:
-    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    center_yaml, ca_file = _stage(tmp_path)
     result, _out = _generate(
-        tmp_path, center_yaml, ca_file, admin_file, "--public-url", "http://center.example"
+        tmp_path, center_yaml, ca_file, "--public-url", "http://center.example"
     )
     assert result.returncode != 0
     assert "https" in result.stderr
 
 
 def test_rejects_private_key_in_ca_file(tmp_path: Path) -> None:
-    center_yaml, ca_file, admin_file = _stage(tmp_path)
+    center_yaml, ca_file = _stage(tmp_path)
     ca_file.write_text(
         "-----BEGIN CERTIFICATE-----\nxx\n-----END CERTIFICATE-----\n"
         "-----BEGIN " + "PRIVATE KEY-----\n",
         encoding="utf-8",
     )
-    result, _out = _generate(tmp_path, center_yaml, ca_file, admin_file)
+    result, _out = _generate(tmp_path, center_yaml, ca_file)
     assert result.returncode != 0
     assert "私钥" in result.stderr
-
-
-def test_admin_token_file_must_contain_one_line(tmp_path: Path) -> None:
-    center_yaml, ca_file, admin_file = _stage(tmp_path)
-    admin_file.write_text(f"{ADMIN_TOKEN}\n{ADMIN_TOKEN}\n", encoding="utf-8")
-    result, _out = _generate(tmp_path, center_yaml, ca_file, admin_file)
-    assert result.returncode != 0
-    assert "一行" in result.stderr
 
 
 def test_http_public_url_skips_center_info_without_failing_install(tmp_path: Path) -> None:
@@ -798,11 +775,7 @@ def test_fresh_https_install_reaches_center_info_generation(tmp_path: Path) -> N
     center_yaml = yaml.safe_load((pkg / "center.yaml").read_text(encoding="utf-8"))
     data = yaml.safe_load(info.read_text(encoding="utf-8"))
     assert "client" not in center_yaml["tokens"]
-    assert data["tokens"] == {
-        "client_id": "config-client",
-        "edge_enroll_token": center_yaml["tokens"]["edge_enroll"],
-        "admin_token": ADMIN_TOKEN,
-    }
+    assert data["tokens"] == {"client_id": "config-client"}
     assert "/admin/clients" in result.stdout
     assert (pkg / "center.yaml").stat().st_mode & 0o777 == 0o600
     assert info.stat().st_mode & 0o777 == 0o600
@@ -832,14 +805,17 @@ def test_install_configured_admin_token(tmp_path: Path, prebuilt: bool) -> None:
         assert offline.returncode == 0, offline.stderr
         assert token not in offline.stdout + offline.stderr
         assert not (bin_dir / "docker.log").exists()
-        assert _load_center_info(info, "2.0.0").center_id == CENTER_ID
-        assert set(yaml.safe_load(info.read_text())["tokens"]) == {
-            "client_id", "edge_enroll_token", "admin_token",
-        }
+        assert _load_center_info(info, "2.0.0", require_admin=False).center_id == CENTER_ID
+        assert yaml.safe_load(info.read_text())["tokens"] == {"client_id": "config-client"}
         packages = tmp_path / "packages"
+        token_file = tmp_path / "admin.token"
+        token_file.write_text(token + "\n")
+        token_file.chmod(0o600)
         commands = (
-            ["export_skills_v2.py", "--center-info", str(info), "--center-version", "2.0.0",
-             "--version", "2.0.0", "--out", str(packages)],
+            ["export_skills_v2.py", "--center-info", str(info), "--version", "2.0.0",
+             "--out", str(packages), "--step", "client-skill", "--require-token-free"],
+            ["export_skills_v2.py", "--center-info", str(info), "--version", "2.0.0",
+             "--out", str(packages), "--step", "admin", "--admin-token-file", str(token_file)],
             ["verify_v2_packages.py", "--packages", str(packages), "--expect-center-id",
              CENTER_ID, "--entry", "client-skill", "--entry", "admin"],
         )
@@ -854,12 +830,19 @@ def test_install_configured_admin_token(tmp_path: Path, prebuilt: bool) -> None:
             with zipfile.ZipFile(archive) as exported:
                 for metadata in ("manifest.json", "SHA256SUMS"):
                     assert token.encode() not in exported.read(f"{archive.stem}/{metadata}")
+                if archive.name.startswith("CogLink-Admin-"):
+                    admin = yaml.safe_load(exported.read(f"{archive.stem}/admin.yaml"))
+                    assert admin["credentials"]["admin_token"] == token
+                else:
+                    assert all(
+                        token.encode() not in exported.read(name) for name in exported.namelist()
+                    )
 
     for _ in range(2):
         result = _run_install(pkg, bin_dir, trace=True)
         assert result.returncode == 0, result.stderr + result.stdout
         assert token not in result.stdout + result.stderr
-        assert _load_center_info(info, VERSION).admin_token == token
+        assert yaml.safe_load(info.read_text())["tokens"] == {"client_id": "config-client"}
         assert stat.S_IMODE(info.stat().st_mode) == 0o600
     assert "exec" not in (bin_dir / "docker.log").read_text(encoding="utf-8")
     assert token not in (pkg / "manifest.json").read_text()
@@ -867,9 +850,8 @@ def test_install_configured_admin_token(tmp_path: Path, prebuilt: bool) -> None:
 
     before = info.read_bytes()
     config.write_text(config.read_text().replace(token, "admin-" + "d" * 32))
-    conflict = _run_install(pkg, bin_dir)
-    assert conflict.returncode != 0
-    assert "tokens.admin_token 与 center.yaml 不一致" in conflict.stderr
+    rotated = _run_install(pkg, bin_dir)
+    assert rotated.returncode == 0, rotated.stderr
     assert info.read_bytes() == before
 
 
@@ -962,7 +944,7 @@ def test_install_accepts_explicitly_empty_client_token(tmp_path: Path, empty_yam
     parsed = CenterConfig.model_validate(yaml.safe_load(config.read_text(encoding="utf-8")))
     assert parsed.tokens is not None and parsed.tokens.client is None
     info = yaml.safe_load((pkg / "data" / "center-info.yaml").read_text(encoding="utf-8"))
-    assert "client_token" not in info["tokens"]
+    assert info["tokens"] == {"client_id": "config-client"}
 
 
 def test_configured_edge_token_is_private_and_reinstall_preserves_it(tmp_path: Path) -> None:
@@ -975,9 +957,8 @@ def test_configured_edge_token_is_private_and_reinstall_preserves_it(tmp_path: P
     config = pkg / "center.yaml"
     info = pkg / "data" / "center-info.yaml"
     assert yaml.safe_load(config.read_text(encoding="utf-8"))["tokens"]["edge_enroll"] == EDGE_TOKEN
-    assert yaml.safe_load(info.read_text(encoding="utf-8"))["tokens"]["edge_enroll_token"] == (
-        EDGE_TOKEN
-    )
+    exported = yaml.safe_load(info.read_text(encoding="utf-8"))
+    assert exported["tokens"] == {"client_id": "config-client"}
     assert EDGE_TOKEN not in (bin_dir / "docker.log").read_text(encoding="utf-8")
     log = tmp_path / "install.log"
     log.write_text(result.stdout + result.stderr, encoding="utf-8")
@@ -999,8 +980,7 @@ def test_configured_edge_token_is_private_and_reinstall_preserves_it(tmp_path: P
     updated = prior[0].replace(EDGE_TOKEN.encode(), ("edge_enroll-" + "d" * 32).encode())
     config.write_bytes(updated)
     result = _run_install(pkg, bin_dir)
-    assert result.returncode != 0
-    assert "tokens.edge_enroll_token 与 center.yaml 不一致" in result.stderr
+    assert result.returncode == 0, result.stderr
     assert (config.read_bytes(), info.read_bytes()) == (updated, prior[1])
 
 
@@ -1033,39 +1013,42 @@ def test_concurrent_install_rejects_second_writer(
     assert result.returncode == 0, result.stderr
     config = yaml.safe_load((pkg / "center.yaml").read_text(encoding="utf-8"))
     info = yaml.safe_load((pkg / "data" / "center-info.yaml").read_text(encoding="utf-8"))
-    assert config["tokens"]["edge_enroll"] == info["tokens"]["edge_enroll_token"] == EDGE_TOKEN
+    assert config["tokens"]["edge_enroll"] == EDGE_TOKEN
+    assert info["tokens"] == {"client_id": "config-client"}
     assert _run_install(pkg, bin_dir).returncode == 0
 
 
-def test_same_version_reinstall_removes_stale_client_token(tmp_path: Path) -> None:
+def test_same_version_reinstall_migrates_legacy_metadata(tmp_path: Path) -> None:
     pkg, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
-    config = pkg / "center.yaml"
     info = pkg / "data" / "center-info.yaml"
-    config.write_text(
-        config.read_text(encoding="utf-8").replace(
-            "tokens:\n", f'tokens:\n  client: "{CLIENT_TOKEN}"\n'
-        ),
-        encoding="utf-8",
-    )
+    config = pkg / "center.yaml"
     first = _run_install(pkg, bin_dir)
     assert first.returncode == 0, first.stderr
-    before = yaml.safe_load(info.read_text(encoding="utf-8"))
-    assert before["tokens"]["client_token"] == CLIENT_TOKEN
-    config.write_text(
-        config.read_text(encoding="utf-8").replace(f'  client: "{CLIENT_TOKEN}"', '  client: ""'),
-        encoding="utf-8",
+    original = info.read_text()
+    before = yaml.safe_load(original)
+    legacy = original + (
+        f'  client_token: "{CLIENT_TOKEN}"\n'
+        f'  edge_enroll_token: "{EDGE_TOKEN}"\n'
+        f'  admin_token: "{ADMIN_TOKEN}"\n'
     )
+    info.write_text(legacy)
+    ca = pkg / "certs" / "coglink-center-ca.crt"
+    old = _run("--verify", "--center-yaml", config, "--ca-file", ca, "--out", info)
+    assert old.returncode != 0
+    assert "--refresh-version" in old.stderr
+    assert info.read_text() == legacy
 
-    second = _run_install(pkg, bin_dir)
+    second = _run_install(pkg, bin_dir, trace=True)
 
     assert second.returncode == 0, second.stderr
-    after = yaml.safe_load(info.read_text(encoding="utf-8"))
-    assert after["version"] == before["version"]
-    assert after["center_id"] == before["center_id"]
-    assert after["tokens"] == {k: v for k, v in before["tokens"].items() if k != "client_token"}
+    after = yaml.safe_load(info.read_text())
+    assert {k: v for k, v in after.items() if k != "generated_at"} == {
+        k: v for k, v in before.items() if k != "generated_at"
+    }
+    for secret in (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN):
+        assert secret not in info.read_text() + second.stdout + second.stderr + old.stderr
     assert stat.S_IMODE(info.stat().st_mode) == 0o600
-    calls = (bin_dir / "docker.log").read_text(encoding="utf-8").splitlines()
-    assert not any("exec" in line for line in calls)
+    assert "exec" not in (bin_dir / "docker.log").read_text()
 
 
 def test_install_ignores_legacy_credential_environment(

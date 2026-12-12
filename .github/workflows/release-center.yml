@@ -64,7 +64,7 @@ on:
         required: false
         type: string
       environment:
-        description: Environment containing CENTER_INFO_B64 (admin only)
+        description: Environment containing CENTER_INFO_PUBLIC_B64 and ADMIN_TOKEN (admin only)
         required: false
         type: string
         default: center-delivery
@@ -393,18 +393,23 @@ jobs:
       - run: uv sync --frozen
       - name: Export admin
         env:
-          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
         run: |
+          set +x
           set -euo pipefail
           umask 077
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_B64" ]] || { echo 'CENTER_INFO_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
-          unset CENTER_INFO_B64
+          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
+          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          [[ -n "$ADMIN_TOKEN" ]] || { echo 'ADMIN_TOKEN missing' >&2; exit 1; }
+          printf '%s\n' "$ADMIN_TOKEN" > "$tmp/admin.token"
+          unset CENTER_INFO_PUBLIC_B64 ADMIN_TOKEN
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
+            --center-info "$tmp/center-info.yaml" --admin-token-file "$tmp/admin.token" \
+            --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
       - name: Upload admin ZIP to draft release
         id: admin
         env:

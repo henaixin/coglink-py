@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
-# 生成 v2 导出唯一输入 data/center-info.yaml（契约 docs/delivery/package-contract-v2.md §4）。
+# 生成 v2 站点元数据 data/center-info.yaml（契约 docs/delivery/package-contract-v2.md §4）。
 #
 # 由 `install.sh` 在首次安装成功后调用；也可单独运行：
 #   ./gen-center-info.sh --center-yaml ./center.yaml \
 #                        --ca-file /path/to/site-ca.crt --server-cert-file /path/to/fullchain.pem \
-#                        --admin-token-file /run/coglink-admin.token \
 #                        --version 1.2.3 --out ./data/center-info.yaml
 #
 # 设计约束：
-#   - 只读 center.yaml 的 tokens.*；client / edge 令牌一律复用，不生成、不轮换。
-#   - admin token 必须由 `coglink-center create-admin-token` 在 center 运行后签发，
-#     再以 0600 文件传入；本脚本不接触数据库，也不在 stdout/日志打印任何令牌或 CA。
+#   - 只读取 tokens.client_id，凭据由各自的运行时配置提供。
 #   - 已有 center-info.yaml 默认不覆盖；--verify 只比较输入是否一致，--force 才允许重写。
 #   - 不依赖 Python；发现站点证书时使用 OpenSSL 校验证书链。
 set +x
@@ -23,7 +20,6 @@ CENTER_YAML=""
 CA_FILE=""
 SERVER_CERT_FILE="${CENTER_TLS_CERT_FILE:-}"
 ALLOW_CA_MISMATCH=0
-ADMIN_TOKEN_FILE=""
 OUT=""
 VERSION=""
 CENTER_ID=""
@@ -46,10 +42,9 @@ usage() {
   --version <v>           本次 center 发布版本（生成 / --validate 必填）
   --center-id <ulid>      指定 26 位 ULID；省略时生成新值
   --public-url <url>      覆盖 center.yaml 的 server.public_url（必须是 https）
-  --admin-token-file <f>  admin Bearer token（兼容旧配置；文件只含一行）
-  --validate              只校验输入，不写文件、不需要 admin token
+  --validate              只校验输入，不写文件
   --verify                校验已有 center-info.yaml 与本次输入是否一致
-  --refresh-version       配合 --verify：更新版本，并清除已取消配置的 client_token
+  --refresh-version       配合 --verify：更新版本，并迁移旧令牌清单（保留 center_id）
   --force                 允许覆盖已有 center-info.yaml（默认拒绝）
   -h, --help              本帮助
 EOF
@@ -61,7 +56,6 @@ while [ $# -gt 0 ]; do
     --ca-file)          CA_FILE="${2:-}"; shift 2 ;;
     --server-cert-file) SERVER_CERT_FILE="${2:-}"; shift 2 ;;
     --allow-ca-mismatch) ALLOW_CA_MISMATCH=1; shift ;;
-    --admin-token-file) ADMIN_TOKEN_FILE="${2:-}"; shift 2 ;;
     --out)              OUT="${2:-}"; shift 2 ;;
     --version)          VERSION="${2:-}"; shift 2 ;;
     --center-id)        CENTER_ID="${2:-}"; CENTER_ID_GIVEN=1; shift 2 ;;
@@ -93,11 +87,10 @@ fi
 
 #: 取 `section.key` 的值（去掉引号），不存在则为空。
 yaml_get() {
-  awk -v s="$2" -v k="$3" -v presence="${4:-0}" '
+  awk -v s="$2" -v k="$3" '
     $0 ~ "^" s ":[[:space:]]*$" { inseg = 1; next }
     /^[^[:space:]#]/          { inseg = 0 }
     inseg && $0 ~ "^[[:space:]]+" k ":" {
-      if (presence) { print 1; exit }
       v = $0
       sub("^[[:space:]]+" k ":[[:space:]]*", "", v)
       sub(/(^|[[:space:]]+)#.*$/, "", v)
@@ -111,7 +104,7 @@ yaml_get() {
   ' "$1"
 }
 
-#: 取顶层 `key: value`（只用于 schema）。
+#: 取顶层 `key: value`。
 yaml_top_get() {
   awk -v k="$2" '
     $0 ~ "^" k ":" {
@@ -158,14 +151,6 @@ valid_client_id() {
   return 0
 }
 
-#: 令牌要能安全地放进双引号 YAML：非空、>=20 字符、无空白/引号/反斜杠。
-valid_secret() {
-  local v="$1"
-  [ "${#v}" -ge 20 ] || return 1
-  case "$v" in *[!A-Za-z0-9._~+/=-]*) return 1 ;; esac
-  return 0
-}
-
 valid_public_url() {
   local url="$1" netloc port
   case "$url" in https://*) ;; *) return 1 ;; esac
@@ -206,33 +191,24 @@ new_ulid() {
 # ---------------------------------------------------------------- 输入
 
 CLIENT_ID="$(yaml_get "$CENTER_YAML" tokens client_id)"
-CLIENT_TOKEN="$(yaml_get "$CENTER_YAML" tokens client)"
-EDGE_TOKEN="$(yaml_get "$CENTER_YAML" tokens edge_enroll)"
 
 if [ -z "$CLIENT_ID" ]; then
   CLIENT_ID="config-client"
   warn "center.yaml 未设置 tokens.client_id，使用兼容身份 config-client（与 tokens_sync 一致；不修改 center.yaml，不打印任何令牌）"
 fi
 valid_client_id "$CLIENT_ID" || fail "center.yaml 缺少合法的 tokens.client_id"
-if [ -n "$CLIENT_TOKEN" ]; then
-  valid_secret "$CLIENT_TOKEN" || fail "center.yaml 缺少合法的 tokens.client"
-else
-  warn "center.yaml 未预设 tokens.client；center-info.yaml 省略控制端令牌"
-fi
-valid_secret "$EDGE_TOKEN" || fail "center.yaml 缺少合法的 tokens.edge_enroll"
-
 if [ -z "$PUBLIC_URL" ]; then
   PUBLIC_URL="$(yaml_get "$CENTER_YAML" server public_url)"
 fi
 valid_public_url "$PUBLIC_URL" \
-  || fail "server.public_url 必须是无路径/账号的绝对 https URL：${PUBLIC_URL:-<空>}"
+  || fail "server.public_url 必须是无路径/账号的绝对 https URL；请检查 center.yaml 或 --public-url"
 NETLOC="${PUBLIC_URL#https://}"
 
 if [ "$CENTER_ID_GIVEN" -eq 1 ]; then
   valid_ulid "$CENTER_ID" || fail "--center-id 必须是 26 位 ULID"
 fi
 
-if [ "$VERIFY" -eq 0 ]; then
+if [ -n "$VERSION" ]; then
   valid_version "$VERSION" || fail "版本号不合法：${VERSION:-<空>}"
 fi
 
@@ -325,26 +301,12 @@ else
   warn "用 --server-cert-file 或 CENTER_TLS_CERT_FILE 指定站点证书链以启用校验"
 fi
 
-ADMIN_TOKEN="$(yaml_get "$CENTER_YAML" tokens admin)"
-if [ -n "$ADMIN_TOKEN" ]; then
-  [[ "$ADMIN_TOKEN" =~ ^admin-[0-9a-f]{32}$ && ! "$ADMIN_TOKEN" =~ ^admin-0{32}$ ]] \
-    || fail "请在 center.yaml 的 tokens.admin 填入真实管理令牌"
-elif [ "$VERIFY" -eq 0 ] && [ "$VALIDATE" -eq 0 ]; then
-  [ -n "$ADMIN_TOKEN_FILE" ] || fail "缺少 tokens.admin 或 --admin-token-file"
-  [ -f "$ADMIN_TOKEN_FILE" ] || fail "admin token 文件不存在：$ADMIN_TOKEN_FILE"
-  _admin_lines="$(grep -c -v '^[[:space:]]*$' "$ADMIN_TOKEN_FILE" || true)"
-  [ "$_admin_lines" -eq 1 ] || fail "admin token 文件必须只包含一行：$ADMIN_TOKEN_FILE"
-  ADMIN_TOKEN="$(grep -v '^[[:space:]]*$' "$ADMIN_TOKEN_FILE" | head -1)"
-  unset _admin_lines
-  valid_secret "$ADMIN_TOKEN" || fail "admin token 格式不合法（至少 20 字符、无空白/引号）"
-fi
-
 # ---------------------------------------------------------------- 校验已有文件
 
 check_existing() {
   [ -f "$OUT" ] || fail "center-info.yaml 不存在：$OUT（--verify 需要已有文件）"
 
-  local existing_id existing_ca existing_admin
+  local existing_id existing_ca
   existing_id="$(yaml_top_get "$OUT" center_id)"
   valid_ulid "$existing_id" || fail "已有 center-info.yaml 的 center_id 必须是 26 位 ULID"
 
@@ -356,16 +318,17 @@ check_existing() {
     || fail "已有 center-info.yaml 的 server.public_url 与 center.yaml 不一致"
   [ "$(yaml_get "$OUT" tokens client_id)" = "$CLIENT_ID" ] \
     || fail "已有 center-info.yaml 的 tokens.client_id 与 center.yaml 不一致"
-  if [ -n "$CLIENT_TOKEN" ]; then
-    [ "$(yaml_get "$OUT" tokens client_token)" = "$CLIENT_TOKEN" ] \
-      || fail "已有 center-info.yaml 的 tokens.client_token 与 center.yaml 不一致"
-  fi
-  [ "$(yaml_get "$OUT" tokens edge_enroll_token)" = "$EDGE_TOKEN" ] \
-    || fail "已有 center-info.yaml 的 tokens.edge_enroll_token 与 center.yaml 不一致"
-  existing_admin="$(yaml_get "$OUT" tokens admin_token)"
-  [ -n "$existing_admin" ] || fail "已有 center-info.yaml 缺少 tokens.admin_token"
-  [ -z "$ADMIN_TOKEN" ] || [ "$existing_admin" = "$ADMIN_TOKEN" ] \
-    || fail "已有 center-info.yaml 的 tokens.admin_token 与 center.yaml 不一致"
+  local section key expected
+  while read -r section key expected; do
+    [ "$(yaml_get "$OUT" "$section" "$key")" = "$expected" ] \
+      || fail "已有 center-info.yaml 的 $section.$key 与本次配置不一致"
+  done <<EOF
+server client_ws_url wss://$NETLOC/ws/v1/client
+server edge_ws_url wss://$NETLOC/ws/v1/edge
+server api_url https://$NETLOC/api/v1
+server edge_enroll_url https://$NETLOC/api/v1/edge/enroll
+tls verify true
+EOF
 
   existing_ca="$(yaml_ca "$OUT")"
   [ "$existing_ca" = "$CA_PEM" ] \
@@ -378,21 +341,28 @@ check_existing() {
 
 if [ "$VERIFY" -eq 1 ]; then
   check_existing
-  stale_client_token=""
-  if [ -z "$CLIENT_TOKEN" ]; then
-    stale_client_token="$(yaml_get "$OUT" tokens client_token 1)"
+  existing_version="$(yaml_top_get "$OUT" version)"
+  valid_version "$existing_version" || fail "已有 center-info.yaml 的版本不合法"
+  clean_tokens=0
+  # The shell generator only supports block mappings. Count entries, including
+  # extra keys with empty values, without extracting any credential.
+  if awk '
+    /^tokens:[[:space:]]*$/ { in_tokens = 1; sections++; next }
+    /^[^[:space:]#]/ { in_tokens = 0 }
+    in_tokens && /^[[:space:]]+[^[:space:]#]/ { entries++ }
+    END { exit !(sections == 1 && entries == 1) }
+  ' "$OUT"; then
+    clean_tokens=1
   fi
   if [ "$REFRESH_VERSION" -eq 1 ] \
-     && { [ "$(yaml_top_get "$OUT" version)" != "$VERSION" ] || [ -n "$stale_client_token" ]; }; then
-    valid_version "$VERSION" || fail "版本号不合法：${VERSION:-<空>}"
+     && { [ "$existing_version" != "$VERSION" ] || [ "$clean_tokens" -eq 0 ]; }; then
     CENTER_ID="$(yaml_top_get "$OUT" center_id)"
     CENTER_ID_GIVEN=1
-    ADMIN_TOKEN="$(yaml_get "$OUT" tokens admin_token)"
-    valid_secret "$ADMIN_TOKEN" || fail "已有 center-info.yaml 的 tokens.admin_token 不合法"
     FORCE=1
-    VERIFY=0
-  elif [ -n "$stale_client_token" ]; then
-    fail "已有 center-info.yaml 保留了已取消配置的控制端令牌；请加 --refresh-version 和 --version 清除"
+  elif [ "$clean_tokens" -eq 0 ]; then
+    fail "已有 center-info.yaml 的 tokens 必须仅包含 client_id；请加 --refresh-version 和 --version 迁移"
+  elif [ -n "$VERSION" ] && [ "$existing_version" != "$VERSION" ]; then
+    fail "已有 center-info.yaml 的版本与 --version 不一致"
   else
     echo "center-info 校验通过：$OUT"
     exit 0
@@ -440,9 +410,6 @@ trap 'rm -f "${TMP:-}"' EXIT
   printf '%s\n' "$CA_PEM" | sed 's/^/    /'
   printf 'tokens:\n'
   printf '  client_id: "%s"\n' "$CLIENT_ID"
-  if [ -n "$CLIENT_TOKEN" ]; then printf '  client_token: "%s"\n' "$CLIENT_TOKEN"; fi
-  printf '  edge_enroll_token: "%s"\n' "$EDGE_TOKEN"
-  printf '  admin_token: "%s"\n' "$ADMIN_TOKEN"
 } >"$TMP"
 
 mv -f "$TMP" "$OUT"

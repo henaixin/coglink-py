@@ -302,6 +302,27 @@ def test_admin_export_rejects_token_free_input(
     assert not list(out.glob("*.zip"))
 
 
+@pytest.mark.parametrize("contents", ["", "admin-" + "0" * 32, ADMIN_TOKEN + "\nextra"])
+def test_admin_export_rejects_invalid_independent_token_without_printing_it(
+    exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], contents: str
+) -> None:
+    payload = _center_info_payload()
+    payload["tokens"] = {"client_id": CLIENT_ID}
+    info = _write_center_info(tmp_path / "center-info.yaml", payload)
+    token_file = tmp_path / "admin.token"
+    token_file.write_text(contents, encoding="utf-8")
+    out = tmp_path / "out"
+
+    assert exporter.main([
+        "--center-info", str(info), "--version", VERSION, "--out", str(out),
+        "--step", "admin", "--admin-token-file", str(token_file),
+    ]) == 1
+    captured = capsys.readouterr()
+    assert "一行有效的 Admin 令牌" in captured.err
+    assert ADMIN_TOKEN not in captured.err + captured.out
+    assert not out.exists()
+
+
 @pytest.mark.parametrize("key", ["client_token", "edge_enroll_token", "admin_token", "extra_key"])
 def test_strict_client_skill_rejects_extra_token_keys(
     exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str

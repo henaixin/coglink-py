@@ -79,6 +79,28 @@ chk   "tokens.admin 是全零占位符"            "grep -qE 'admin:.*admin-0{32
 chk   "模板设置默认账号和密码"               "grep -q 'username:.*admin' center.yaml.example && grep -q 'password:.*coglink' center.yaml.example"
 nochk "模板不预设 client token"               "grep -qE '^[[:space:]]+client:' center.yaml.example"
 
+echo "== center-info 生成 =="
+check_center_info() (
+  set -e
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  cat > "$tmp/center.yaml" <<'EOF'
+server:
+  public_url: https://center.example
+tokens:
+  client_id: verify-client
+EOF
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' fixture '-----END CERTIFICATE-----' > "$tmp/ca.crt"
+  args=(--center-yaml "$tmp/center.yaml" --ca-file "$tmp/ca.crt" --version 1.0.0 --out "$tmp/data/center-info.yaml")
+  bash gen-center-info.sh "${args[@]}" || exit 1
+  grep -A1 '^tokens:$' "$tmp/data/center-info.yaml" | grep -Fxq '  client_id: "verify-client"' || exit 1
+  if grep -qE '^[[:space:]]+(edge_enroll|edge_enroll_token|client_token|admin_token)[[:space:]]*:' "$tmp/data/center-info.yaml"; then
+    exit 1
+  fi
+  bash gen-center-info.sh "${args[@]}" --verify
+)
+chk "只凭站点身份、HTTPS 地址与 CA 生成并校验 center-info" check_center_info
+
 echo "== 校验和 =="
 if command -v sha256sum >/dev/null 2>&1; then
   sha256sum install.sh center.yaml.example gen-secrets.sh gen-center-info.sh | sed 's/^/  /'
