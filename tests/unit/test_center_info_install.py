@@ -154,21 +154,11 @@ def _fake_install_package(
             1,
         )
         example.write_text(text, encoding="utf-8")
-    (pkg / "compose.yaml").write_text(
-        "services:\n"
-        "  center:\n"
-        "    image: coglink-center:test\n"
-        "    container_name: coglink-center\n"
-        '    ports: ["8080:8080"]\n'
-        "    volumes:\n"
-        "      - ./center.yaml:/etc/coglink/center.yaml:ro\n"
-        "      - ./data:/data\n",
-        encoding="utf-8",
-    )
     images = pkg / "images"
     images.mkdir()
     machine = platform.machine().lower()
     arch = "arm64" if machine in {"aarch64", "arm64"} else "amd64"
+    shutil.copy2(INSTALL.with_name(f"compose-{arch}.yaml"), pkg / "compose.yaml")
     (images / f"coglink-center-{arch}.tar").write_bytes(b"fake-image")
     certs = pkg / "certs"
     certs.mkdir()
@@ -187,7 +177,7 @@ def _fake_install_package(
         "  shift\n"
         "  while [ $# -gt 0 ]; do\n"
         '    case "$1" in\n'
-        "      -f) shift 2 ;;\n"
+        '      -f) compose_file="$2"; shift 2 ;;\n'
         "      version) printf 'Docker Compose version v2.24.0\\n'; exit 0 ;;\n"
         "      exec)\n"
         "        shift\n"
@@ -204,6 +194,7 @@ def _fake_install_package(
         "        ;;\n"
         "      ps) exit 0 ;;\n"
         "      up)\n"
+        '        cp "$compose_file" "$COGLINK_DOCKER_LOG.compose"\n'
         '        if [ -n "${COGLINK_TEST_INSTALL_GATE:-}" ] && '
         'mkdir "$COGLINK_TEST_INSTALL_GATE" 2>/dev/null; then\n'
         '          until [ -f "$COGLINK_TEST_INSTALL_GATE/release" ]; do /bin/sleep 0.02; done\n'
@@ -248,6 +239,7 @@ def _run_install(
     *,
     skip_secrets: bool = True,
     edge_token: str | None = None,
+    host_port: str | None = None,
     trace: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
@@ -256,8 +248,11 @@ def _run_install(
     env.pop("ROTATE_CREDENTIALS", None)
     env.pop("SKIP_SECRETS", None)
     env.pop("COGLINK_EDGE_ENROLL_TOKEN", None)
+    env.pop("COGLINK_CENTER_HOST_PORT", None)
     if edge_token is not None:
         env["COGLINK_EDGE_ENROLL_TOKEN"] = edge_token
+    if host_port is not None:
+        env["COGLINK_CENTER_HOST_PORT"] = host_port
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     if skip_secrets:
         env["SKIP_SECRETS"] = "1"
@@ -539,6 +534,57 @@ def test_http_public_url_skips_center_info_without_failing_install(tmp_path: Pat
     # SKIP_SECRETS 仍然生效：没有签发凭据文件。
     assert not (pkg / "data" / "credentials.txt").exists()
     assert "== [9/9] 完成" in result.stdout
+    assert "http://127.0.0.1:8080/admin/login" in result.stdout
+    assert (bin_dir / "docker.log.compose").read_bytes() == (pkg / "compose.yaml").read_bytes()
+
+
+def test_install_reuses_host_port_and_preserves_release_checksums(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    release_files = [pkg / name for name in ("compose.yaml", "manifest.json", "SHA256SUMS")]
+    original = [path.read_bytes() for path in release_files]
+
+    attempts = [
+        ("18080", "18080"), ("18080", "18080"), (None, "18080"),
+        ("8080", "8080"), (None, "8080"),
+    ]
+    for explicit_port, expected in attempts:
+        if explicit_port is None:
+            (pkg / ".compose.runtime.yaml").unlink()
+        result = _run_install(pkg, bin_dir, host_port=explicit_port)
+
+        assert result.returncode == 0, result.stderr
+        assert f"http://127.0.0.1:{expected}/admin/login" in result.stdout
+        runtime = yaml.safe_load((bin_dir / "docker.log.compose").read_text(encoding="utf-8"))
+        assert runtime["services"]["center"]["ports"] == [f"{expected}:8080"]
+        assert (pkg / "data" / ".install-state").read_text(encoding="utf-8") == f"{expected}\n"
+        assert [path.read_bytes() for path in release_files] == original
+
+
+def test_install_rejects_tampered_compose_before_applying_host_port(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    compose = pkg / "compose.yaml"
+    with compose.open("a", encoding="utf-8") as handle:
+        handle.write("# modified after packaging\n")
+
+    result = _run_install(pkg, bin_dir, host_port="18080")
+
+    assert result.returncode != 0
+    assert "SHA256SUMS 校验失败" in result.stderr
+    assert not (pkg / ".compose.runtime.yaml").exists()
+    assert not (pkg / "data" / ".install-state").exists()
+    assert "load " not in (bin_dir / "docker.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("port", ["", "0", "65536", "18080:8081"])
+def test_install_rejects_invalid_host_port(tmp_path: Path, port: str) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+
+    result = _run_install(pkg, bin_dir, host_port=port)
+
+    assert result.returncode != 0
+    assert "必须为 1–65535" in result.stderr
+    assert not (pkg / ".compose.runtime.yaml").exists()
+    assert "load " not in (bin_dir / "docker.log").read_text(encoding="utf-8")
 
 
 def test_fresh_https_install_reaches_center_info_generation(tmp_path: Path) -> None:

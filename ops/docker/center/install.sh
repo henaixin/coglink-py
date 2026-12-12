@@ -11,6 +11,7 @@
 #   ADMIN_USER           初始管理员账号（默认 admin）
 #   ADMIN_PASSWORD       初始管理员密码（默认见 DEFAULT_ADMIN_PASSWORD）
 #   COGLINK_EDGE_ENROLL_TOKEN 可选，预设首次部署使用的 edge 登记令牌
+#   COGLINK_CENTER_HOST_PORT 可选，宿主机发布端口；省略时复用上次端口或默认 8080
 #   ROTATE_CREDENTIALS=1 容器未运行且尚无 center-info 时重新生成 edge 登记令牌
 #   SKIP_SECRETS=1       完全不生成凭据（自行维护 tokens.*）
 #   WAIT_SECONDS         等待 /admin/login 就绪的秒数（默认 90）
@@ -43,6 +44,7 @@ COMPOSE_FILE="$HERE/compose.yaml"
 CONFIG="$HERE/center.yaml"
 EXAMPLE="$HERE/center.yaml.example"
 DATA_DIR="$HERE/data"
+HOST_PORT_STATE="$DATA_DIR/.install-state"
 SECRET_KEY="$DATA_DIR/secret_key"
 CONFIG_IN_CONTAINER="/etc/coglink/center.yaml"
 
@@ -133,8 +135,37 @@ has_checksum() {
 }
 has_checksum "$IMAGE_REL" || die "SHA256SUMS 未覆盖镜像包：$IMAGE_REL"
 has_checksum "manifest.json" || die "SHA256SUMS 未覆盖 manifest.json"
+has_checksum "compose.yaml" || die "SHA256SUMS 未覆盖 compose.yaml"
 ( cd "$HERE" && sha256sum -c SHA256SUMS ) \
   || die "SHA256SUMS 校验失败：拒绝载入镜像"
+
+# 只从已校验的模板生成运行配置。保留原包文件，重跑时仍可逐项校验。
+host_port_override=""
+if [ "${COGLINK_CENTER_HOST_PORT+x}" ] || [ -e "$HOST_PORT_STATE" ]; then
+  if [ "${COGLINK_CENTER_HOST_PORT+x}" ]; then
+    host_port_override="$COGLINK_CENTER_HOST_PORT"
+  else
+    host_port_override="$(cat "$HOST_PORT_STATE")"
+  fi
+  [[ "$host_port_override" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$host_port_override" -le 65535 ] \
+    || die "COGLINK_CENTER_HOST_PORT 或 data/.install-state 必须为 1–65535 的十进制端口"
+
+  # 放在包根目录，使 Compose 项目名及相对挂载路径保持一致。
+  runtime_tmp="$(mktemp "$HERE/.compose.runtime.XXXXXX")"
+  if ! awk -v port="$host_port_override" '
+    /^[[:space:]]+ports: \["8080:8080"\][[:space:]]*$/ {
+      sub(/8080:8080/, port ":8080")
+      count++
+    }
+    { print }
+    END { exit(count != 1) }
+  ' "$COMPOSE_FILE" >"$runtime_tmp"; then
+    rm -f "$runtime_tmp"
+    die "compose.yaml 缺少唯一的 center 端口映射，无法应用宿主机端口"
+  fi
+  COMPOSE_FILE="$HERE/.compose.runtime.yaml"
+  mv -f "$runtime_tmp" "$COMPOSE_FILE"
+fi
 
 docker load -i "$IMAGE_TAR" | sed 's/^/   /'
 
@@ -338,7 +369,7 @@ center_info_https() {
   esac
 }
 
-HOST_PORT="$(compose_host_port)"
+HOST_PORT="${host_port_override:-$(compose_host_port)}"
 HOST_PORT="${HOST_PORT:-$CONTAINER_PORT}"
 if ss -ltn 2>/dev/null | tail -n +2 | grep -qE "[:.]${HOST_PORT}[[:space:]]"; then
   if docker ps --filter "publish=${HOST_PORT}" --format '{{.Names}}' 2>/dev/null | grep -q .; then
@@ -352,6 +383,11 @@ if ! dc up -d; then
   warn "compose up 失败，最近日志："
   dc logs --tail 40 center 2>&1 | sed 's/^/   /' || true
   exit 1
+fi
+if [ -n "$host_port_override" ]; then
+  state_tmp="$(mktemp "$HOST_PORT_STATE.XXXXXX")"
+  printf '%s\n' "$host_port_override" >"$state_tmp"
+  mv -f "$state_tmp" "$HOST_PORT_STATE"
 fi
 
 # 容器起来后用 docker inspect 的真实映射端口校正（compose 只写容器端口时也能拿到）
@@ -400,7 +436,7 @@ elif grep -q '已存在管理员' "$ADMIN_LOG"; then
 else
   warn "管理员初始化失败，完整日志：$ADMIN_LOG"
   die "管理员未创建。修好后可重跑本脚本，或手动执行：
-   ${COMPOSE[*]} -f compose.yaml exec -T center coglink-center create-admin --config ${CONFIG_IN_CONTAINER} --username ${ADMIN_USER}"
+   ${COMPOSE[*]} -f ${COMPOSE_FILE##*/} exec -T center coglink-center create-admin --config ${CONFIG_IN_CONTAINER} --username ${ADMIN_USER}"
 fi
 
 # ---------------------------------------------------------------- [8/9]
@@ -505,10 +541,10 @@ if [ -f "$DATA_DIR/credentials.txt" ]; then
 fi
 log ""
 log "   常用命令（在 $HERE 下执行）："
-log "     ${COMPOSE[*]} -f compose.yaml ps"
-log "     ${COMPOSE[*]} -f compose.yaml logs -f --tail 50 center"
-log "     ${COMPOSE[*]} -f compose.yaml restart center"
-log "     ${COMPOSE[*]} -f compose.yaml down"
+log "     ${COMPOSE[*]} -f ${COMPOSE_FILE##*/} ps"
+log "     ${COMPOSE[*]} -f ${COMPOSE_FILE##*/} logs -f --tail 50 center"
+log "     ${COMPOSE[*]} -f ${COMPOSE_FILE##*/} restart center"
+log "     ${COMPOSE[*]} -f ${COMPOSE_FILE##*/} down"
 if [ "$admin_password" = "$DEFAULT_ADMIN_PASSWORD" ]; then
   log ""
   warn "当前用的是默认密码，请登录后立刻修改"
