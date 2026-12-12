@@ -571,6 +571,7 @@ def test_no_install_scripts_binaries_or_forbidden_files(
         "center_id",
         "version",
         "public_url",
+        "public_url_without_port",
         "ca_pem",
         "admin_token",
     ],
@@ -587,13 +588,18 @@ def test_bad_center_info_fails(
         payload["version"] = "1.0.0"
     elif mutate == "public_url":
         payload["server"]["public_url"] = "/relative"
+    elif mutate == "public_url_without_port":
+        payload["server"]["public_url"] = "https://center.example"
     elif mutate == "ca_pem":
         payload["tls"]["ca_pem"] = "not a certificate"
     elif mutate == "admin_token":
         payload["tokens"].pop("admin_token")
 
     info = _write_center_info(tmp_path / f"bad-{mutate}.yaml", payload)
-    with pytest.raises(exporter.ExportError):
+    message = (
+        "server.public_url 必须是 https://host:port" if mutate.startswith("public_url") else None
+    )
+    with pytest.raises(exporter.ExportError, match=message):
         _export(exporter, info, tmp_path / "out")
 
 

@@ -627,6 +627,7 @@ def test_version_mismatch_fails(
         "center_id",
         "version",
         "public_url",
+        "public_url_without_port",
         "edge_ws_url",
         "edge_enroll_url",
         "tls_verify",
@@ -649,6 +650,8 @@ def test_bad_center_info_fails(
         payload["version"] = "1.0.0"
     elif mutate == "public_url":
         payload["server"]["public_url"] = "/relative"
+    elif mutate == "public_url_without_port":
+        payload["server"]["public_url"] = "https://center.example"
     elif mutate == "edge_ws_url":
         payload["server"]["edge_ws_url"] = "https://center.example/ws"
     elif mutate == "edge_enroll_url":
@@ -664,7 +667,10 @@ def test_bad_center_info_fails(
 
     info = _write_center_info(tmp_path / f"bad-{mutate}.yaml", payload)
     binary = _binary(tmp_path, "linux-x86_64")
-    with pytest.raises(exporter.ExportError):
+    message = (
+        "server.public_url 必须是 https://host:port" if mutate.startswith("public_url") else None
+    )
+    with pytest.raises(exporter.ExportError, match=message):
         _export(
             exporter,
             info,

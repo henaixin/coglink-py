@@ -36,13 +36,17 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import urlsplit
 
 import yaml
 
 from coglink.common.time import utc_now_rfc3339
 
 ROOT: Final = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.verify_v2_packages import VerifyError, validate_center_url  # noqa: E402
+
 DEFAULT_CLIENT_SKILLS_SOURCE: Final = ROOT / "ops" / "packaging" / "skills"
 DEFAULT_ADMIN_SKILL_SOURCE: Final = ROOT / "ops" / "packaging" / "admin-skill"
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
@@ -143,26 +147,6 @@ def _validate_version(value: str) -> str:
     return version
 
 
-def _validate_https_url(value: str) -> str:
-    url = value.strip()
-    if not url or any(char.isspace() for char in url):
-        raise ExportError("center-info.server.public_url 必须是非空绝对 https URL")
-    try:
-        split = urlsplit(url)
-        _ = split.port
-    except ValueError:
-        raise ExportError("center-info.server.public_url 端口无效") from None
-    if split.scheme != "https" or not split.netloc:
-        raise ExportError("center-info.server.public_url 必须是绝对 https URL")
-    if split.username is not None or split.password is not None:
-        raise ExportError("center-info.server.public_url 不得包含用户名或密码")
-    if split.query or split.fragment:
-        raise ExportError("center-info.server.public_url 不得包含 query 或 fragment")
-    if split.path not in {"", "/"}:
-        raise ExportError("center-info.server.public_url 不得包含路径")
-    return url
-
-
 def _canonical_pem(value: str) -> str:
     if _PEM_CERT_RE.search(value) is None:
         raise ExportError("center-info.tls.ca_pem 缺少 PEM CERTIFICATE 块")
@@ -199,9 +183,10 @@ def _load_center_info(
     public_url = ca_pem = ""
     if require_admin or not require_token_free or "server" in data:
         server = _require_mapping(data.get("server"), "center-info.server")
-        public_url = _validate_https_url(
-            _require_text(server.get("public_url"), "server.public_url")
-        )
+        try:
+            public_url = validate_center_url(server.get("public_url"), "server.public_url")
+        except VerifyError as exc:
+            raise ExportError(str(exc)) from None
     if require_admin or not require_token_free:
         tls = _require_mapping(data.get("tls"), "center-info.tls")
         ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))

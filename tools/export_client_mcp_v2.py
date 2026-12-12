@@ -38,6 +38,11 @@ import yaml
 from coglink.common.time import utc_now_rfc3339
 
 ROOT: Final = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.verify_v2_packages import VerifyError, validate_center_url  # noqa: E402
+
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
 CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
@@ -197,9 +202,10 @@ def _load_center_info(
     api_version = _require_text(data.get("api_version"), "center-info.api_version")
 
     server = _require_mapping(data.get("server"), "center-info.server")
-    public_url = _validate_https_url(
-        _require_text(server.get("public_url"), "server.public_url"), "server.public_url"
-    )
+    try:
+        public_url = validate_center_url(server.get("public_url"), "server.public_url")
+    except VerifyError as exc:
+        raise ExportError(str(exc)) from None
     client_ws_url = _validate_ws_url(
         _require_text(server.get("client_ws_url"), "server.client_ws_url")
     )

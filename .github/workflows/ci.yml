@@ -202,7 +202,7 @@ jobs:
           edge_version=$(uv run --frozen --no-sync python -c 'from tools.verify_v2_packages import DEFAULT_RELEASE, load_release; print(load_release(DEFAULT_RELEASE).group_version("edge"))')
           uv run --frozen --no-sync python tools/build_center_info.py \
             --center-yaml "$tmp/center.yaml" \
-            --public-url https://center.example.com \
+            --public-url https://center.example.com:443 \
             --ca-file ops/packaging/certs/coglink-center-ca.crt \
             --version "$center_version" \
             --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
@@ -375,7 +375,7 @@ jobs:
 
           uv run --frozen --all-extras python tools/build_center_info.py \
             --center-yaml "$tmp/center.yaml" \
-            --public-url https://center.example.com \
+            --public-url https://center.example.com:443 \
             --ca-file ops/packaging/certs/coglink-center-ca.crt \
             --version "$center_version" \
             --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \

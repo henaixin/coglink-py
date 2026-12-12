@@ -510,7 +510,8 @@ def _validate_manifest_identity(
     return center_id
 
 
-def _validate_center_url(value: object, label: str) -> str:
+def validate_center_url(value: object, label: str) -> str:
+    """Validate and normalize the public URL used for v2 package delivery."""
     if value is None or (isinstance(value, str) and not value.strip()):
         raise VerifyError(f"{label} 缺失或为空")
     if isinstance(value, str):
@@ -535,7 +536,7 @@ def _validate_center_url(value: object, label: str) -> str:
 
 
 def _check_center_url(value: object, label: str, expected: str) -> None:
-    actual = _validate_center_url(value, label)
+    actual = validate_center_url(value, label)
     if actual != expected:
         raise VerifyError(f"{label} 不匹配：实际 {actual!r}，期望 {expected!r}")
 
@@ -729,7 +730,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         expected_center_url = (
-            _validate_center_url(args.expect_center_url, "--expect-center-url")
+            validate_center_url(args.expect_center_url, "--expect-center-url")
             if args.expect_center_url is not None
             else None
         )
