@@ -195,14 +195,24 @@ def _validate_ca_pem(value: str) -> str:
 
 
 def _load_center_info(
-    path: Path, version: str, *, edge_token_placeholder: bool = False
+    path: Path, version: str, *, edge_token_placeholder: bool = False,
+    require_token_free: bool = False,
 ) -> CenterInfo:
+    if require_token_free and not edge_token_placeholder:
+        raise ExportError("--require-token-free 必须与 --edge-token-placeholder 一起使用")
     text = _read_text(path.expanduser(), "center-info.yaml")
     try:
         loaded = yaml.safe_load(text)
     except yaml.YAMLError:
         raise ExportError(f"center-info.yaml 解析失败：{path}") from None
     data = _require_mapping(loaded, "center-info.yaml")
+    if require_token_free:
+        tokens = data.get("tokens")
+        if not isinstance(tokens, dict) or tokens.keys() != {"client_id"}:
+            raise ExportError(
+                "CENTER_INFO_PUBLIC_B64 解码后的 center-info.tokens 必须仅包含 client_id；"
+                "请在部署时通过可执行文件旁的 edge.yaml 提供注册令牌"
+            )
 
     if data.get("schema") != CENTER_INFO_SCHEMA:
         raise ExportError(f"center-info.schema 必须是 {CENTER_INFO_SCHEMA}")
@@ -566,6 +576,7 @@ def export_edge(
     edge_name: str = "edge",
     edge_config_out: Path | None = None,
     edge_token_placeholder: bool = False,
+    require_token_free: bool = False,
     putty_dir: Path | None = None,
     force: bool = False,
     windows_variant: str | None = None,
@@ -581,6 +592,7 @@ def export_edge(
         center_info,
         version if center_version is None else _validate_version(center_version),
         edge_token_placeholder=edge_token_placeholder,
+        require_token_free=require_token_free,
     )
     binary = binary.expanduser()
     if windows_variant is not None and (
@@ -669,6 +681,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="渲染全零注册令牌；导出 zip 时校验二进制已内嵌占位符",
     )
+    parser.add_argument(
+        "--require-token-free",
+        action="store_true",
+        help="要求 center-info.tokens 仅包含 client_id；须与 --edge-token-placeholder 一起使用",
+    )
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出文件")
     args = parser.parse_args(argv)
 
@@ -689,6 +706,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.version if args.center_version is None else args.center_version
                 ),
                 edge_token_placeholder=args.edge_token_placeholder,
+                require_token_free=args.require_token_free,
             )
             name = args.edge_name.strip()
             if not name:
@@ -711,6 +729,7 @@ def main(argv: list[str] | None = None) -> int:
             edge_name=args.edge_name,
             edge_config_out=args.edge_config_out,
             edge_token_placeholder=args.edge_token_placeholder,
+            require_token_free=args.require_token_free,
             putty_dir=args.putty_dir,
             force=args.force,
             windows_variant=args.windows_variant,
