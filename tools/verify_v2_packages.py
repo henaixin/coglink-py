@@ -191,7 +191,7 @@ def _validate_artifact_filename(value: str) -> str:
     return value
 
 
-def _artifact_template(component: str, platform: str) -> str:
+def _artifact_template(key: str, component: str, platform: str) -> str:
     if component == "center":
         return f"CogLink-Center-<version>-{platform}.zip"
     if component == "client-mcp":
@@ -201,7 +201,8 @@ def _artifact_template(component: str, platform: str) -> str:
     if component == "admin":
         return "CogLink-Admin-<version>.zip"
     if component == "edge":
-        return f"CogLink-Edge-<version>-{platform}.zip"
+        suffix = "-console" if key == "edge-windows-console" else ""
+        return f"CogLink-Edge-<version>-{platform}{suffix}.zip"
     raise VerifyError(f"未知组件：{component}")
 
 
@@ -234,8 +235,10 @@ def load_release(path: Path) -> ReleaseSpec:
         platform = _require_text(item.get("platform"), f"components.{key}.platform")
         if platform not in _COMPONENT_PLATFORMS[component]:
             raise VerifyError(f"components.{key}.platform 不合法：{platform}")
+        if key == "edge-windows-console" and (component, platform) != ("edge", "windows-x86_64"):
+            raise VerifyError("edge-windows-console 必须是 Windows edge 组件")
         artifact = _require_text(item.get("artifact"), f"components.{key}.artifact")
-        expected_template = _artifact_template(component, platform)
+        expected_template = _artifact_template(key, component, platform)
         if artifact != expected_template:
             raise VerifyError(f"components.{key}.artifact 不符合命名规则：期望 {expected_template}")
         center_bound = item.get("center_bound")
@@ -353,7 +356,8 @@ def _check_skill_file(relative: str, *, component: str) -> None:
         raise VerifyError(f"Skill 内含二进制/密钥文件：{relative}")
 
 
-def _check_component_tree(component: str, platform: str, payload: set[str]) -> None:
+def _check_component_tree(spec: ComponentSpec, payload: set[str]) -> None:
+    component, platform = spec.component, spec.platform
     if component == "center":
         images = sorted(path for path in payload if path.startswith("images/"))
         if len(images) != 1:
@@ -409,6 +413,11 @@ def _check_component_tree(component: str, platform: str, payload: set[str]) -> N
         binaries = _EDGE_BINARIES.get(platform)
         if binaries is None:
             raise VerifyError("edge 平台不合法")
+        if spec.key == "edge-windows-console":
+            binaries = binaries - {"coglink-edge.exe"}
+        elif platform == "windows-x86_64" and "coglink-edge-console.exe" not in payload:
+            # Historical Windows ZIPs included both executables.
+            binaries = binaries - {"coglink-edge-console.exe"}
         _assert_exact(payload, binaries)
         return
 
@@ -623,7 +632,7 @@ def verify_package(
         manifest = _parse_manifest(_read_entry(bundle, files["manifest.json"]))
         center_id = _validate_manifest_identity(manifest, spec, release, expected_center_id)
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
-        _check_component_tree(spec.component, spec.platform, payload)
+        _check_component_tree(spec, payload)
 
         try:
             sums_text = _read_entry(bundle, files["SHA256SUMS"]).decode("utf-8")

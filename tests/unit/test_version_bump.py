@@ -39,7 +39,7 @@ def legacy_repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_initialize_previews_then_stamps_all_nine_entries(
+def test_initialize_previews_then_stamps_all_ten_entries(
     legacy_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(version_bump, "ROOT", legacy_repo)
@@ -52,7 +52,7 @@ def test_initialize_previews_then_stamps_all_nine_entries(
     after = _snapshot(legacy_repo)
     manifest = yaml.safe_load(after["release.yaml"])
     assert manifest["version"] == "2.0.0"
-    assert len(manifest["components"]) == 9
+    assert len(manifest["components"]) == 10
     assert {spec.pop("version") for spec in manifest["components"].values()} == {"2.0.0"}
     assert manifest["components"] == yaml.safe_load(before["release.yaml"])["components"]
     assert before["release-v1.yaml"] == after["release-v1.yaml"]
@@ -138,6 +138,7 @@ def test_bump_updates_delivery_and_center_metadata(
         "edge-linux": edge,
         "edge-linux-arm64": edge,
         "edge-windows": edge,
+        "edge-windows-console": edge,
     }
     assert tomllib.loads(after["pyproject.toml"].decode())["project"]["version"] == center
     lock = tomllib.loads(after["uv.lock"].decode())

@@ -51,32 +51,41 @@ def test_release_center_workflow_inputs_and_job() -> None:
     workflow = _load_workflow()
     triggers = workflow.get("on", workflow.get(True))
     assert isinstance(triggers, dict)
-    assert set(triggers) == {"workflow_dispatch"}
+    assert set(triggers) == {"workflow_dispatch", "push", "pull_request"}
 
     inputs = triggers["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"version", "arch", "public_url", "ca_cert_b64", "release_tag"}
+    assert set(inputs) == {
+        "version",
+        "arch",
+        "public_url",
+        "ca_cert_b64",
+        "release_tag",
+        "center_version",
+        "center_id",
+        "environment",
+    }
     assert inputs["version"]["required"] is True
     assert inputs["arch"] == {
-        "description": "Center image architecture",
+        "description": "Center image architecture or admin export",
         "required": True,
         "default": "amd64",
         "type": "choice",
-        "options": ["amd64", "arm64"],
+        "options": ["amd64", "arm64", "admin"],
     }
-    assert inputs["public_url"]["required"] is True
+    assert inputs["public_url"]["required"] is False
     assert inputs["ca_cert_b64"]["required"] is False
     assert inputs["release_tag"]["required"] is False
 
-    assert workflow["permissions"] == {"contents": "write"}
-    assert set(workflow["jobs"]) == {"release-center"}
+    assert workflow["permissions"] == {"contents": "read"}
     job = _job(workflow)
     assert job["runs-on"] == "ubuntu-latest"
 
-    text = WORKFLOW.read_text(encoding="utf-8").lower()
+    assert job["permissions"] == {"contents": "write"}
+    text = str(job).lower()
     assert "tools/build_center_package.py" in text
     assert "softprops/action-gh-release" in text
-    for forbidden in ("client", "admin", "edge"):
-        assert forbidden not in text
+    assert "tools/export_skills_v2.py" not in text
+    assert "--step admin" in str(workflow["jobs"]["build-admin"])
 
 
 def test_release_action_uploads_only_the_new_zip() -> None:
@@ -298,7 +307,7 @@ def test_workflow_does_not_echo_secret_material() -> None:
 
 def test_embedded_bash_blocks_parse() -> None:
     workflow = _load_workflow()
-    for job in workflow["jobs"].values():
+    for job_id, job in workflow["jobs"].items():
         for index, step in enumerate(job["steps"]):
             if "run" not in step:
                 continue
@@ -309,7 +318,7 @@ def test_embedded_bash_blocks_parse() -> None:
                 capture_output=True,
                 check=False,
             )
-            assert result.returncode == 0, f"{job['name']} step {index}: {result.stderr}"
+            assert result.returncode == 0, f"{job_id} step {index}: {result.stderr}"
 
 
 def test_delivery_doc_covers_combined_download_and_verification() -> None:

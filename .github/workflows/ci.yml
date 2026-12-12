@@ -149,16 +149,7 @@ jobs:
           uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-client
           dist/coglink-client --version
           tar -C dist -czf dist/coglink-client-linux-x86_64.tar.gz coglink-client
-      - uses: actions/upload-artifact@v4
-        id: upload-client
-        continue-on-error: true
-        with:
-          name: coglink-client-linux-x86_64
-          path: dist/coglink-client-linux-x86_64.tar.gz
-          if-no-files-found: error
-          retention-days: 1
       - uses: actions/cache/save@v4
-        if: steps.upload-client.outcome == 'failure'
         with:
           path: dist/coglink-client-linux-x86_64.tar.gz
           key: coglink-abi-${{ 'client' }}-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -257,16 +248,7 @@ jobs:
           PY
           dist/coglink-edge --version
           tar -C dist -czf "dist/coglink-edge-$COGLINK_TARGET_PLATFORM.tar.gz" coglink-edge
-      - uses: actions/upload-artifact@v4
-        id: upload-edge
-        continue-on-error: true
-        with:
-          name: coglink-edge-${{ matrix.platform }}
-          path: dist/coglink-edge-${{ matrix.platform }}.tar.gz
-          if-no-files-found: error
-          retention-days: 1
       - uses: actions/cache/save@v4
-        if: steps.upload-edge.outcome == 'failure'
         with:
           path: dist/coglink-edge-${{ matrix.platform }}.tar.gz
           key: coglink-abi-edge-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -300,15 +282,7 @@ jobs:
       SOURCE_RUN: ${{ github.run_id }}
       SOURCE_ATTEMPT: ${{ github.run_attempt }}
     steps:
-      - name: Download this run's CI archive
-        id: download
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: ${{ env.PACKAGE }}
-          path: dist
       - name: Match the manylinux cache compression
-        if: steps.download.outcome == 'failure'
         shell: bash
         run: |
           # The builders' cache uses gzip. Hide the host's zstd from the cache action.
@@ -317,7 +291,6 @@ jobs:
           chmod +x "$cache_bin/zstd"
           printf '%s\n' "$cache_bin" >> "$GITHUB_PATH"
       - name: Restore this run's CI archive from cache
-        if: steps.download.outcome == 'failure'
         uses: actions/cache/restore@v4
         with:
           path: dist/${{ env.PACKAGE }}.tar.gz
@@ -451,13 +424,23 @@ jobs:
           uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" \
             --version "$edge_version" --center-version "$center_version" \
-            --platform windows-x86_64 \
+            --platform windows-x86_64 --windows-variant gui \
             --binary dist/coglink-edge.exe \
             --out "$tmp/packages" \
             --edge-name ci-windows-edge \
             --putty-dir build/putty/win64
 
+          uv run --frozen --all-extras python tools/export_edge_v2.py \
+            --center-info "$tmp/center-info.yaml" \
+            --version "$edge_version" --center-version "$center_version" \
+            --platform windows-x86_64 --windows-variant console \
+            --binary dist/coglink-edge-console.exe \
+            --out "$tmp/packages" \
+            --edge-name ci-windows-edge \
+            --putty-dir build/putty/win64
+
           uv run --frozen --all-extras python tools/verify_v2_packages.py \
-            --entry client-mcp-windows --entry client-skill --entry admin --entry edge-windows \
+            --entry client-mcp-windows --entry client-skill --entry admin \
+            --entry edge-windows --entry edge-windows-console \
             --packages "$tmp/packages" \
             --expect-center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV

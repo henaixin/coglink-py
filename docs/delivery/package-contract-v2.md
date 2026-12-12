@@ -53,7 +53,9 @@
 | `CogLink-Center-<version>-linux-amd64.zip` | `center` | `linux-amd64` | 否 | 否 | zip |
 | `CogLink-Center-<version>-linux-arm64.zip` | `center` | `linux-arm64` | 否 | 否 | zip |
 | `CogLink-Edge-<version>-linux-x86_64.zip` | `edge` | `linux-x86_64` | 是 | 是，内嵌二进制 | zip |
+| `CogLink-Edge-<version>-linux-arm64.zip` | `edge` | `linux-arm64` | 是 | 是，内嵌二进制 | zip |
 | `CogLink-Edge-<version>-windows-x86_64.zip` | `edge` | `windows-x86_64` | 是 | 是，内嵌二进制 | zip |
+| `CogLink-Edge-<version>-windows-x86_64-console.zip` | `edge` | `windows-x86_64` | 是 | 是，内嵌二进制 | zip |
 | `CogLink-Client-MCP-<version>-linux-x86_64.zip` | `client-mcp` | `linux-x86_64` | 是 | 否，登记模板 | zip |
 | `CogLink-Client-MCP-<version>-windows-x86_64.zip` | `client-mcp` | `windows-x86_64` | 是 | 否，登记模板 | zip |
 | `CogLink-Client-Skill-<version>.zip` | `client-skill` | `any` | 是（带 `center_id`） | 否 | zip |
@@ -64,7 +66,8 @@
 - `<version>` 取自 `release.yaml` 的对应组件，与 manifest 和适用的二进制 `--version` 一致。`pyproject.toml` 的发行版本跟随 center。
 - 解压后的顶层目录名等于压缩包去掉扩展名，例如
   `CogLink-Edge-<version>-linux-x86_64/`；Windows 对应
-  `CogLink-Edge-<version>-windows-x86_64/`。
+  `CogLink-Edge-<version>-windows-x86_64/`（GUI）或
+  `CogLink-Edge-<version>-windows-x86_64-console/`。
 - Center 的架构段只能用 `linux-amd64`、`linux-arm64`；一个包只含一个架构的镜像。
 - client MCP 与 edge 的架构段使用 `linux-x86_64` 或 `windows-x86_64`；两种平台包均属
   v2 范围，同一版本按平台分别出包。client Skill 与 admin 无架构段。
@@ -113,7 +116,7 @@ CogLink-Center-<version>-linux-amd64/
   `data/secret_key` 的备份提示必须保留。
 - arm64 包与 amd64 包目录树完全相同，仅镜像 tar 名、镜像架构和 `manifest.platform` 不同。
 
-### 3.2 Edge（单可执行文件）
+### 3.2 Edge
 
 ```text
 CogLink-Edge-<version>-linux-x86_64/
@@ -125,17 +128,26 @@ CogLink-Edge-<version>-linux-x86_64/
 ```text
 CogLink-Edge-<version>-windows-x86_64/
 ├── coglink-edge.exe
+├── putty/
+├── manifest.json
+└── SHA256SUMS
+```
+
+```text
+CogLink-Edge-<version>-windows-x86_64-console/
+├── coglink-edge-console.exe
+├── putty/
 ├── manifest.json
 └── SHA256SUMS
 ```
 
 约束：
 
-- Linux 包内 `coglink-edge` 权限 `0755`；Windows 包内可执行文件只有 `coglink-edge.exe`，
-  其 manifest `mode` 记为 `0755`；两种包除 manifest/checksums 外都不得再有第二个可执行文件。
+- Linux 包中的 `coglink-edge` 权限为 `0755`。ARM64 包使用 `linux-arm64` 目录名与平台值。
+- Windows 的 GUI 与 console 主程序单独装包，各带 `putty/` 下的 `plink.exe`、`pscp.exe`、
+  `puttygen.exe` 和 `LICENSE.txt`。可执行文件的 manifest `mode` 为 `0755`，许可证为 `0644`。
+  校验器兼容旧 GUI ZIP 同时包含两个主程序的结构。
 - 不得包含 `edge.yaml`、`certs/`、`install.sh`、`start.sh`、`skills/`、MCP 配置或源码。
-- Windows edge 包不得包含 YAML、CA、安装脚本或 Skill；上述内容只能内嵌在
-  `coglink-edge.exe` 中。
 - center URL、enroll URL、`edge_enroll` 令牌与 CA 全部在构建期嵌入。
 - 不提供“替换包内 YAML 即换配置”的升级路径；改 URL、令牌或 CA 必须重新构建/导出。
 - Windows `.exe` 必须在 Windows runner/主机上用 PyInstaller 构建；不得用 Linux 交叉
@@ -543,7 +555,7 @@ python tools/export_packages.py \
 | `files[]` | 是 | 每项含 `path`、`size`、`sha256`、`mode` |
 
 Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[].path`
-使用实际文件名（`bin/coglink-client.exe`、`coglink-edge.exe`）。Windows 包内
+使用实际文件名（`bin/coglink-client.exe`、`coglink-edge.exe` 或 `coglink-edge-console.exe`）。Windows 包内
 `.exe` 的 `mode` 记为 `0755`，解压到 Windows 后不使用 POSIX 权限位。
 
 ### 7.3 SHA256SUMS
@@ -623,7 +635,7 @@ curl --fail --cacert certs/coglink-center-ca.crt https://center.example.com/admi
 | V7 | Center 无源码 | 包内无 `Dockerfile`、`src/`、`migrations/`、`pyproject.toml`；compose 无 `build:` | 任一命中 |
 | V8 | client MCP 配置 | 仅一份 `config/client.yaml`；无 MCP JSON/TOML；`load_client_config` 通过 | 多配置或解析失败 |
 | V9 | admin 配置 | 仅有 `admin.yaml`；无顶层 `connect/`、`openapi/`、`prompts/`、`install.sh`、MCP | 任一命中 |
-| V10 | edge 单文件 | 包内只有 `coglink-edge`（Linux）或 `coglink-edge.exe`（Windows）+ manifest/checksums；无 YAML/CA/install/skill | 任一命中 |
+| V10 | edge 包文件集 | 按 §3.2 核对主程序、Windows PuTTY 和校验文件 | 文件缺失或多余 |
 | V11 | edge 内嵌可用 | 用导出时的 center 执行 `enroll`/`status`；不得依赖外部配置 | 需要外部 YAML 才可启动 |
 | V12 | 秘密落点 | 通用 `client-mcp` 的 `client.yaml` 不含 client token；`admin.yaml` 含 admin token；client-skill/center 不含令牌 | 令牌越界 |
 | V13 | CA 一致 | `center-info.tls.ca_pem` == 各包内 CA/内嵌 CA；`openssl x509` 可解析 | 任意不一致 |
@@ -631,7 +643,7 @@ curl --fail --cacert certs/coglink-center-ca.crt https://center.example.com/admi
 | V15 | `center_id` 绑定 | 同一批导出包的 `manifest.center_id` 相同，且与 center-info 一致 | 混包 |
 | V16 | Windows 产物来源 | Windows client MCP 与 edge 的 `.exe` 由 Windows runner/主机上的 PyInstaller 生成 | 使用 Linux 交叉编译或伪造 `.exe` |
 
-### 10.1 九项产物版本断言
+### 10.1 十项产物版本断言
 
 | 清单条目 | ZIP 内层目录名 | `manifest.json` 版本 | `--version` | `METADATA` |
 |---|---|---|---|---|
@@ -643,7 +655,8 @@ curl --fail --cacert certs/coglink-center-ca.crt https://center.example.com/admi
 | `admin` | 校验器 | 校验器 | 不适用，无可执行入口 | 不适用，无 Python 发行版 |
 | `edge-linux` | 校验器 | 校验器 | Linux onefile | onefile 内 CogLink 发行版 |
 | `edge-linux-arm64` | 校验器 | 校验器 | ARM64 onefile | onefile 内 CogLink 发行版 |
-| `edge-windows` | 校验器 | 校验器 | console onefile，窗口版无 stdout | 窗口版和 console onefile 各自校验 |
+| `edge-windows` | 校验器 | 校验器 | 窗口版无 stdout，检查退出码 | 窗口版 onefile 内 CogLink 发行版 |
+| `edge-windows-console` | 校验器 | 校验器 | console onefile | console onefile 内 CogLink 发行版 |
 
 Windows PR 打包验证在工作副本分别推进 client 一次、edge 两次，再编译、导出并校验 ZIP。这样能发现把 center 或另一个组件的版本写入二进制、发行元数据或 manifest 的错误。
 
@@ -679,7 +692,9 @@ components:
   client-skill:          { component: client-skill, platform: any }
   admin:                 { component: admin,        platform: any }
   edge-linux:            { component: edge,         platform: linux-x86_64 }
+  edge-linux-arm64:      { component: edge,         platform: linux-arm64 }
   edge-windows:          { component: edge,         platform: windows-x86_64 }
+  edge-windows-console:  { component: edge,         platform: windows-x86_64 }
 ```
 
 迁移门禁：
@@ -698,7 +713,7 @@ components:
 | client MCP | `linux-x86_64`、`windows-x86_64` | 每平台独立预编译包；Windows 包用 `coglink-client.exe`，不含 skills |
 | client Skill | `any` | 纯文档，无平台差异 |
 | admin | `any` | 纯文档 + YAML，无平台差异 |
-| edge | `linux-x86_64`、`windows-x86_64` | 每平台独立单文件包；Windows 包用 `coglink-edge.exe` |
+| edge | `linux-x86_64`、`linux-arm64`、`windows-x86_64` | Linux 分架构出包，Windows 分 GUI 和 console 出包 |
 
 Windows 说明：v2 支持 `windows-x86_64` 的 client MCP 与 edge，manifest 平台值固定为
 `windows-x86_64`，可执行文件为 `.exe`。Windows PyInstaller 产物必须在 Windows

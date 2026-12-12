@@ -688,6 +688,39 @@ def test_windows_putty_dir_sets_zip_and_manifest_modes(
         ).read_bytes()
 
 
+@pytest.mark.parametrize(("variant", "component", "name"), [
+    ("gui", "edge-windows", "coglink-edge.exe"),
+    ("console", "edge-windows-console", "coglink-edge-console.exe"),
+])
+def test_split_windows_export_passes_verifier(
+    exporter: ModuleType, center_info: Path, tmp_path: Path, putty_payload: Path,
+    variant: str, component: str, name: str,
+) -> None:
+    from tools import verify_v2_packages
+
+    binary = tmp_path / name
+    binary.write_bytes(b"MZfixture")
+    out = tmp_path / "out"
+    assert exporter.main([
+        "--center-info", str(center_info), "--version", VERSION, "--platform", "windows-x86_64",
+        "--binary", str(binary), "--out", str(out), "--putty-dir", str(putty_payload),
+        "--windows-variant", variant,
+    ]) == 0
+    [archive] = out.glob("*.zip")
+    assert {entry.split("/", 1)[1] for entry in _zip_entries(archive)} == {
+        name, "manifest.json", "SHA256SUMS", *(f"putty/{p.name}" for p in putty_payload.iterdir())
+    }
+    release = verify_v2_packages.load_release(verify_v2_packages.DEFAULT_RELEASE)
+    spec = next(spec for spec in release.components if spec.key == component)
+    assert archive.name == spec.artifact.replace("<version>", VERSION)
+    # The fixture may use a different version than the checked-in manifest.
+    from dataclasses import replace
+
+    verify_v2_packages.verify_package(
+        replace(spec, version=VERSION), release, out, expected_center_id=None
+    )
+
+
 @pytest.mark.parametrize("invalid", ["LICENSE.txt", "plink.exe"])
 def test_invalid_windows_putty_payload_produces_no_zip(
     exporter: ModuleType, center_info: Path, tmp_path: Path, putty_payload: Path, invalid: str,

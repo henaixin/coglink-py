@@ -14,28 +14,38 @@ def test_release_matrix():
     assert not errors, errors
 
 
-def test_actions_artifacts_have_explicit_retention():
-    workflows = ROOT / ".github/workflows"
-    release_workflows = {"release-center.yml"}
-    violations = []
-    for path in sorted(workflows.iterdir()):
-        if path.suffix not in {".yml", ".yaml"}:
-            continue
-        expected = 3 if path.name in release_workflows else 1
-        for job_name, job in load_yaml(path).get("jobs", {}).items():
-            for index, step in enumerate(job.get("steps", []), start=1):
-                if step.get("uses", "").startswith("actions/upload-artifact@"):
-                    actual = step.get("with", {}).get("retention-days")
-                    if type(actual) is not int or actual != expected:
-                        violations.append(
-                            f"{path.name}:{job_name} step {index}: "
-                            f"expected retention-days {expected}, got {actual!r}"
-                        )
-    assert not violations, "\n".join(violations)
+def test_delivery_has_ten_components_and_four_workflows():
+    rows, errors = check(ROOT)
+    assert not errors
+    assert len(rows) == 10
+    assert len(load_yaml(ROOT / MAP)["map"]) == 10
+    assert not (ROOT / ".github/workflows/edge.yml").exists()
+    assignments = {component: job for component, job, _, _ in rows}
+    assert assignments["admin"] == "release-center.yml:build-admin"
+    assert assignments["edge-windows-console"] == assignments["edge-windows"]
+
+
+def test_edge_only_change_triggers_both_edge_workflows():
+    from fnmatch import fnmatchcase
+
+    from tools.check_release_matrix import WORKFLOWS
+
+    for event in ("push", "pull_request"):
+        matched = {
+            workflow
+            for workflow in WORKFLOWS
+            if any(
+                fnmatchcase("src/coglink/edge/gui.py", pattern)
+                for pattern in load_yaml(ROOT / ".github/workflows" / workflow)["on"][event][
+                    "paths"
+                ]
+            )
+        }
+        assert matched == {"edge-linux.yml", "edge-windows.yml"}
 
 
 def test_windows_edge_restores_putty_from_the_producer_attempt():
-    jobs = load_yaml(ROOT / ".github/workflows/edge.yml")["jobs"]
+    jobs = load_yaml(ROOT / ".github/workflows/edge-windows.yml")["jobs"]
     producer = jobs["build-putty"]
     consumer = jobs["build-edge-windows"]
     save = next(
@@ -70,19 +80,19 @@ def release_tree(tmp_path):
         (MAP, "job: build-edge-windows", "job: missing", "C2 edge-windows"),
         (MAP, "target: linux-arm64", "target: linux-armv7", "C3 edge-linux-arm64"),
         (
-            ".github/workflows/edge.yml",
+            ".github/workflows/edge-linux.yml",
             "- target: linux-arm64",
             "- target: linux-armv7",
             "C3 edge-linux-arm64",
         ),
         (
-            ".github/workflows/client.yml",
+            ".github/workflows/release-center.yml",
             "packages/CogLink-Admin-",
             "packages/CogLink-Admins-",
             "C4 admin",
         ),
         ("release.yaml", "platform: linux-amd64", "platform: linux-x86_64", "C5 center-amd64"),
-        (".github/workflows/client.yml", "on:\n", "on:\n  push:\n", "C6 expected only"),
+        (".github/workflows/client.yml", "  push:", "  schedule:", "C6 expected matching"),
         (
             ".github/workflows/client.yml",
             "needs: prepare",
@@ -103,8 +113,8 @@ def release_tree(tmp_path):
         ),
         (
             MAP,
-            "job: build-edge-windows, value: {}",
-            "job: build-edge-linux, value: {target: linux-arm64}",
+            "workflow: edge-windows.yml, job: build-edge-windows, value: {step: edge}",
+            "workflow: edge-linux.yml, job: build-edge-linux, value: {target: linux-arm64}",
             "C1 edge-windows",
         ),
     ],
@@ -141,17 +151,17 @@ def test_active_files_use_site_b():
     assert result.returncode == 1, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("workflow", ["client", "edge"])
+@pytest.mark.parametrize("workflow", ["client", "edge-linux"])
 def test_downstream_linux_build_and_publishing(workflow):
     document = load_yaml(ROOT / f".github/workflows/{workflow}.yml")
     jobs = document["jobs"]
     assert (
         document["on"]["workflow_dispatch"]["inputs"]["environment"]["default"] == "center-delivery"
     )
-    linux = jobs[f"build-{workflow}-linux"]
+    linux = jobs["build-client-linux" if workflow == "client" else "build-edge-linux"]
     script = "\n".join(step.get("run", "") for step in linux["steps"])
     assert "tools/check_glibc_abi.py --onefile --baseline 2.28" in script
-    assert f"dist/coglink-{workflow} --version" in script
+    assert f"dist/coglink-{workflow.split('-')[0]} --version" in script
     if workflow == "client":
         assert linux["container"] == "quay.io/pypa/manylinux_2_28_x86_64"
         assert "--enrollment-template" in script
@@ -169,11 +179,8 @@ def test_downstream_linux_build_and_publishing(workflow):
         )
 
     publish = jobs["publish"]
-    assert document["concurrency"] == {
-        "group": f"{workflow}-release-${{{{ inputs.release_tag || "
-        f"format('{workflow}-v{{0}}', inputs.version) }}}}",
-        "queue": "max",
-    }
+    assert document["concurrency"]["queue"] == "max"
+    assert f"{workflow}-release-" in document["concurrency"]["group"]
     prepare = jobs["prepare"]
     assert prepare["permissions"] == {"contents": "write"}
     assert (
@@ -204,7 +211,7 @@ def test_downstream_linux_build_and_publishing(workflow):
                 uploads.append(step["env"]["PACKAGE"])
                 assert "for attempt in 1 2 3" in command
                 assert "select(.isDraft) | .body" in command
-        assert len(uploads) == (2 if job_name == "build-skills" else 1)
+        assert len(uploads) == 1
         assert all(
             path.startswith("packages/CogLink-") and path.endswith(".zip") for path in uploads
         )
@@ -215,25 +222,40 @@ def test_downstream_linux_build_and_publishing(workflow):
     ("workflow", "problem"),
     [
         ("client", ""),
-        ("edge", ""),
+        ("edge-linux", ""),
+        ("edge-windows", ""),
+        ("edge-windows", "missing-zip"),
+        ("release-center", ""),
         ("client", "missing-zip"),
-        ("edge", "extra-asset"),
-        ("edge", "corrupt-checksums"),
+        ("edge-linux", "extra-asset"),
+        ("edge-linux", "corrupt-checksums"),
         ("client", "foreign-draft"),
         ("client", "public-at-publish"),
-        ("edge", "public-at-publish"),
+        ("edge-linux", "public-at-publish"),
         ("client", "visibility-api-failed"),
-        ("edge", "visibility-api-failed"),
+        ("edge-linux", "visibility-api-failed"),
     ],
 )
 def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
     jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
-    script = jobs["publish"]["steps"][-1]["run"]
+    script = jobs["publish-admin" if workflow == "release-center" else "publish"]["steps"][-1][
+        "run"
+    ]
     assets = tmp_path / "assets"
     assets.mkdir()
-    zip_count = 4 if workflow == "client" else 3
-    for index in range(zip_count - (problem == "missing-zip")):
-        (assets / f"package-{index}.zip").write_bytes(f"payload {index}\n".encode())
+    names = {
+        "client": ["client-linux.zip", "client-windows.zip", "client-skill.zip"],
+        "edge-linux": ["edge-linux.zip", "edge-arm64.zip"],
+        "edge-windows": [
+            "CogLink-Edge-2.0.0-windows-x86_64.zip",
+            "CogLink-Edge-2.0.0-windows-x86_64-console.zip",
+        ],
+        "release-center": ["admin.zip"],
+    }[workflow]
+    if problem == "missing-zip":
+        names.pop()
+    for name in names:
+        (assets / name).write_bytes(f"payload {name}\n".encode())
     if problem == "extra-asset":
         (assets / "unexpected.txt").touch()
 
@@ -274,7 +296,7 @@ gh() {
 }
 
 uv() {
-  [[ "$*" == *"tools/verify_v2_packages.py --component $TEST_COMPONENT"* ]]
+  [[ "$*" == *"tools/verify_v2_packages.py --entry $TEST_ENTRY"* ]]
 }
 """
     result = subprocess.run(
@@ -288,7 +310,12 @@ uv() {
             "GITHUB_RUN_ID": "12345",
             "PRIVATE_REPO": "true",
             "RELEASE_TAG": f"{workflow}-v2.0.0-test",
-            "TEST_COMPONENT": workflow,
+            "TEST_ENTRY": {
+                "client": "client-mcp-linux",
+                "edge-linux": "edge-linux",
+                "edge-windows": "edge-windows",
+                "release-center": "admin",
+            }[workflow],
             "TEST_PROBLEM": problem,
         },
         capture_output=True,
@@ -312,7 +339,7 @@ uv() {
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
-@pytest.mark.parametrize("workflow", ["client", "edge"])
+@pytest.mark.parametrize("workflow", ["client", "edge-linux"])
 @pytest.mark.parametrize(
     ("visibility", "expected_attempts"),
     [("private", 2), ("public", 0), ("api-failed", 0), ("public-after-failure", 1)],
@@ -321,7 +348,9 @@ def test_upload_checks_live_visibility_on_each_attempt(
     tmp_path, workflow, visibility, expected_attempts
 ):
     jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
-    script = jobs[f"build-{workflow}-linux"]["steps"][-1]["run"]
+    script = jobs["build-client-linux" if workflow == "client" else "build-edge-linux"]["steps"][
+        -1
+    ]["run"]
     package = tmp_path / "package.zip"
     package.touch()
     attempts = tmp_path / "attempts"

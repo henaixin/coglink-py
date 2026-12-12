@@ -1,6 +1,6 @@
 # Per-center v2 出包 CI/CD
 
-`client.yml` 与 `edge.yml` 分别发布 site-b 的下游包到私有 GitHub Release。
+`client.yml`、`edge-linux.yml`、`edge-windows.yml` 与 `release-center.yml` 的 admin 模式发布 site-b 的下游包到私有 GitHub Release。
 `client-mcp` 使用一次性登记码初始化，通用包仅绑定目标 center 的地址和 CA。
 
 ## 1. 输入
@@ -11,7 +11,7 @@
 | `center_version` | 是 | string | 目标 `center-info.yaml` 中的已部署 center 版本 |
 | `center_id` | 是 | string | 与 `center-info.yaml` 一致的 26 字符 ULID |
 | `environment` | 是 | string，默认 `center-delivery` | 保存 `CENTER_INFO_B64` 的 GitHub Environment |
-| `release_tag` | 否 | string | 默认 `client-v<version>` 或 `edge-v<version>` |
+| `release_tag` | 否 | string | `client-v<version>`、`edge-linux-v<version>`、`edge-windows-v<version>` 或 `center-v<version>-admin-<center_id>` |
 
 ## 2. GitHub Environment 配置
 
@@ -41,7 +41,7 @@ CI 日志，也不要提交到仓库。工作流只在 job 的临时目录解码
 ## 3. 派发
 
 工作流进入默认分支后，可分别派发。组件版本取自 `release.yaml`。center 的版本和 ID 取自现场的 `center-info.yaml`。
-选择需要发布的工作流，下面的示例派发两条：
+选择需要发布的工作流。admin 传 `arch=admin`，`version` 使用清单中的 admin 版本。
 
 ```bash
 CLIENT_VERSION='2.0.0'
@@ -50,27 +50,33 @@ CENTER_VERSION='2.0.0'
 CENTER_ID='01ARZ3NDEKTSV4RRFFQ69G5FAV'
 gh workflow run client.yml --ref master -f version="$CLIENT_VERSION" \
   -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
-gh workflow run edge.yml --ref master -f version="$EDGE_VERSION" \
+gh workflow run edge-linux.yml --ref master -f version="$EDGE_VERSION" \
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+gh workflow run edge-windows.yml --ref master -f version="$EDGE_VERSION" \
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+gh workflow run release-center.yml --ref master -f arch=admin -f version="$CLIENT_VERSION" \
   -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
 ```
 
-用 `gh run list --workflow client.yml` 或 `gh run list --workflow edge.yml` 查询运行。
+用 `gh run list --workflow <工作流文件名>` 查询运行。
 同一 tag 的工作流全程排队执行。构建作业直接将 ZIP 上传到此次运行的 Release 草稿。
 发布作业从草稿下载 ZIP，核对资产集合和包内容，上传并复核 `SHA256SUMS` 和 `BUILD-REPORT.md` 后转为正式 Release。
 
 ## 4. 构建和发布
 
-- `client.yml` 构建 Linux x86_64 和 Windows x86_64 client MCP，并导出 `client-skill` 与 `admin`。
-- `edge.yml` 构建 Linux x86_64、Linux ARM64 和 Windows x86_64 edge。ARM64 为无 Qt 版本，Windows 内置 PuTTY。
+- `client.yml` 构建 Linux x86_64 和 Windows x86_64 client MCP，并导出 `client-skill`。
+- `edge-linux.yml` 分别构建 Linux x86_64 和 Linux ARM64。ARM64 为无 Qt 版本。
+- `edge-windows.yml` 在同一 Windows job 构建 GUI 和 console 版，分别装入两个 ZIP，均内置 PuTTY。
+- `release-center.yml` 的 `arch=admin` 导出目标站点的 admin 包，发布到独立的 `center-v<version>-admin-<center_id>`。
 - Linux 二进制在 manylinux_2_28 容器构建，通过 glibc ABI 门禁并执行 `--version`。Windows 原生构建。
 - 发布前按本次组件从 `release.yaml` 选取交付条目，使用 `tools/verify_v2_packages.py` 校验全部 ZIP 和目标 `center_id`。
 
 `export-center-bundles.yml` 自 2026-12-11 起弃用。旧入口仍可手动派发并写入正式 Release，
-日常发布请使用上述两条 v2 工作流。
+日常发布请使用上述 v2 工作流。
 
 ## 5. 产物与校验
 
-client 和 edge 使用独立 tag，各自聚合本组件的 ZIP。以下为两条线的资产清单：
+各 tag 聚合对应交付组件的 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`。下列文件覆盖四条线：
 
 ```text
 CogLink-Client-MCP-<version>-linux-x86_64.zip
@@ -80,6 +86,7 @@ CogLink-Edge-<version>-linux-x86_64.zip
 CogLink-Edge-<version>-linux-arm64.zip
 CogLink-Client-MCP-<version>-windows-x86_64.zip
 CogLink-Edge-<version>-windows-x86_64.zip
+CogLink-Edge-<version>-windows-x86_64-console.zip
 SHA256SUMS
 BUILD-REPORT.md
 ```
