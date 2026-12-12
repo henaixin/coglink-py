@@ -202,7 +202,7 @@ jobs:
           uv run --frozen python tools/verify_v2_packages.py \
             --component center --entry "center-$ARCH" --packages "dist/$VERSION"
 
-      - name: Publish private GitHub Release
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -213,9 +213,9 @@ jobs:
           body: |
             CogLink center package for version `${{ inputs.version }}` (`${{ inputs.arch }}`).
 
-            This release lives in the private repository. Additional component packages are
-            delivered by the phase 2 workflow. `SHA256SUMS` and `BUILD-REPORT.md` are
-            regenerated from all center packages attached to this tag after each run.
+            Additional component packages are delivered by their release workflows.
+            `SHA256SUMS` and `BUILD-REPORT.md` are regenerated from all center packages
+            attached to this tag after each run.
           files: |
             dist/${{ inputs.version }}/CogLink-Center-${{ inputs.version }}-linux-${{ inputs.arch }}.zip
           fail_on_unmatched_files: true
@@ -330,7 +330,11 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          [[ "$PRIVATE_REPO" == true ]] || { echo 'A private repository is required' >&2; exit 1; }
+          # The current Admin exporter embeds a management token in admin.yaml.
+          if [[ "$PRIVATE_REPO" != true ]]; then
+            echo 'The credential-bearing Admin package requires a private repository' >&2
+            exit 1
+          fi
           uv run --frozen python tools/verify_v2_packages.py --component client --check-version "$VERSION"
           [[ "$CENTER_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
             echo 'A three-part center_version is required for the admin export' >&2

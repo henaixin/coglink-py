@@ -102,13 +102,11 @@ jobs:
       - name: Validate dispatch inputs
         id: inputs
         env:
-          PRIVATE_REPO: ${{ github.event.repository.private }}
           VERSION: ${{ inputs.version }}
           CENTER_ID: ${{ inputs.center_id }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          [[ "$PRIVATE_REPO" == true ]] || { echo 'A private repository is required' >&2; exit 1; }
           uv run --frozen python tools/verify_v2_packages.py --component client --check-version "$VERSION"
           center_id="${CENTER_ID^^}"
           [[ "$center_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || { echo 'Invalid center_id ULID' >&2; exit 1; }
@@ -212,12 +210,29 @@ jobs:
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
           test -f "$PACKAGE"
+          uv run --frozen --no-sync python - "$PACKAGE" <<'PYTHON'
+          import re
+          import sys
+          from zipfile import BadZipFile, ZipFile
+
+          token = re.compile(rb"edge_enroll-[0-9a-f]{32}|admin-[0-9a-f]{32}|client_token")
+          try:
+              with ZipFile(sys.argv[1]) as archive:
+                  matches = [
+                      member.filename
+                      for member in archive.infolist()
+                      if not member.is_dir() and token.search(archive.read(member))
+                  ]
+          except (BadZipFile, OSError, RuntimeError, ValueError):
+              sys.exit("Could not scan release ZIP for tokens")
+          if matches:
+              print("Release ZIP contains token markers in:", file=sys.stderr)
+              for name in matches:
+                  safe_name = token.sub(b"[redacted]", name.encode()).decode()
+                  print(f"  {safe_name!r}", file=sys.stderr)
+              sys.exit(1)
+          PYTHON
           for attempt in 1 2 3; do
-            if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
-              echo 'Could not confirm the repository is private. Upload stopped.' >&2
-              exit 1
-            fi
             if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
               exit 0
             fi
@@ -396,9 +411,4 @@ jobs:
             --dir "$release_dir/metadata"
           cmp "$release_dir/SHA256SUMS" "$release_dir/metadata/SHA256SUMS"
           cmp "$release_dir/BUILD-REPORT.md" "$release_dir/metadata/BUILD-REPORT.md"
-          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
-            echo 'Could not confirm the repository is private. Publication stopped.' >&2
-            exit 1
-          fi
           gh release edit "$RELEASE_TAG" --draft=false
