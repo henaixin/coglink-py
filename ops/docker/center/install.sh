@@ -11,6 +11,7 @@
 #   ADMIN_USER           初始管理员账号（默认 admin）
 #   ADMIN_PASSWORD       初始管理员密码（默认见 DEFAULT_ADMIN_PASSWORD）
 #   COGLINK_EDGE_ENROLL_TOKEN 可选，预设首次部署使用的 edge 登记令牌
+#   COGLINK_ADMIN_TOKEN_FILE 可选，从文件导入预置的管理端 Bearer 令牌
 #   COGLINK_CENTER_HOST_PORT 可选，宿主机发布端口；省略时复用上次端口或默认 8080
 #   ROTATE_CREDENTIALS=1 容器未运行且尚无 center-info 时重新生成 edge 登记令牌
 #   SKIP_SECRETS=1       完全不生成凭据（自行维护 tokens.*）
@@ -18,7 +19,7 @@
 #
 # 首次部署会创建管理员 admin，登录后请立刻改密码；凭据汇总在 data/credentials.txt。
 # 首次安装还会生成 data/center-info.yaml（v2 导出唯一输入，0600）：center_id 之后不再变化，
-# 令牌复用 center.yaml；admin token 由 center CLI 签发，只写文件、不打印。
+# 令牌复用 center.yaml；admin token 由 center CLI 签发或导入，只写文件、不打印。
 # 若 server.public_url 不是 https：基础安装继续，但跳过 center-info 生成（v2 导出要求 HTTPS）；
 # 已有 center-info 时则直接失败，避免保留与当前配置不一致的导出信息。
 # 读取凭据前关闭 xtrace，包括调用方通过 bash -x 启动的情况。
@@ -27,6 +28,41 @@ set -euo pipefail
 unset ENROLL_INPUT
 ENROLL_INPUT="${COGLINK_EDGE_ENROLL_TOKEN:-}"
 unset COGLINK_EDGE_ENROLL_TOKEN
+
+die() { printf 'xx %s\n' "$*" >&2; exit 1; }
+admin_token_input="${COGLINK_ADMIN_TOKEN_FILE:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --admin-token-file)
+      [[ "${2:-}" && "$2" != --* ]] || die "--admin-token-file 需要文件路径"
+      admin_token_input="$2"
+      shift 2 ;;
+    -h|--help)
+      cat <<'EOF'
+用法：install.sh [--admin-token-file <f>]
+
+  --admin-token-file <f>  导入单行预置 admin token（也可用 COGLINK_ADMIN_TOKEN_FILE）
+  -h, --help              显示本帮助
+EOF
+      exit 0 ;;
+    *) die "未知参数：$1" ;;
+  esac
+done
+
+unset preset_admin_token
+preset_admin_token=""
+if [ -n "$admin_token_input" ]; then
+  [ -f "$admin_token_input" ] && [ -r "$admin_token_input" ] \
+    || die "预置 admin token 文件不存在或不可读"
+  # 在切换到部署目录前读取，保证相对路径以执行目录为准。
+  preset_admin_token="$(LC_ALL=C awk '
+    /[^[:space:]]/ { count++; token = $0 }
+    END {
+      if (count != 1 || length(token) < 20 || token ~ /[^A-Za-z0-9._~+\/=-]/) exit 1
+      print token
+    }
+  ' <"$admin_token_input")" || die "预置 admin token 文件必须包含单行合法的 Bearer 令牌"
+fi
 
 cd "$(dirname "$0")"
 HERE="$(pwd)"
@@ -51,7 +87,6 @@ CONFIG_IN_CONTAINER="/etc/coglink/center.yaml"
 log()  { printf '%s\n' "$*"; }
 step() { printf '\n== [%s] %s\n' "$1" "$2"; }
 warn() { printf '!! %s\n' "$*" >&2; }
-die()  { printf 'xx %s\n' "$*" >&2; exit 1; }
 trap 'warn "安装中断（第 ${LINENO} 行），请把上面的报错一起发出来"' ERR
 
 # 锁定部署目录 inode，进程退出时自动释放，无需清理锁文件。
@@ -361,6 +396,15 @@ mint_admin_token() {
   unset token
 }
 
+register_preset_admin_token() {
+  [ -n "$preset_admin_token" ] || return 0
+  if ! printf '%s\n' "$preset_admin_token" | dc exec -T center coglink-center create-admin-token \
+       --config "$CONFIG_IN_CONTAINER" --role admin --expires-days 90 --from-stdin >/dev/null; then
+    die "预置 admin token 导入失败，未覆盖现有令牌"
+  fi
+  log "   已确认预置 admin token（只保存哈希，不打印）"
+}
+
 #: center-info / v2 导出只接受 https 对外地址（通常是 TLS 反向代理）。
 center_info_https() {
   case "$1" in
@@ -462,10 +506,16 @@ if ! center_info_https "$CENTER_INFO_PUBLIC_URL"; then
   warn "server.public_url 不是 https（当前：${CENTER_INFO_PUBLIC_URL:-<空>}），跳过 center-info.yaml 生成。"
   warn "v2 center-info / 导出要求 HTTPS 对外地址（通常是 TLS 反向代理）。"
   warn "基础安装继续；配置 HTTPS 后重跑本脚本即可补生成。"
-elif [ "${SKIP_SECRETS:-0}" = "1" ] && [ ! -f "$CENTER_INFO" ] && [ -z "${ADMIN_TOKEN_FILE:-}" ]; then
+  register_preset_admin_token
+elif [ "${SKIP_SECRETS:-0}" = "1" ] && [ ! -f "$CENTER_INFO" ] \
+     && [ -z "${ADMIN_TOKEN_FILE:-}" ] && [ -z "$preset_admin_token" ]; then
   log "   SKIP_SECRETS=1：跳过 center-info.yaml 生成（不会伪造令牌或 admin 凭据）"
   log "   自行维护 tokens.* 后，设置 ADMIN_TOKEN_FILE=/path/admin.token 重跑可生成"
 elif [ -f "$CENTER_INFO" ]; then
+  if [ -n "$preset_admin_token" ] \
+     && [ "$(yaml_value "$CENTER_INFO" tokens admin_token)" != "$preset_admin_token" ]; then
+    die "预置 admin token 与 data/center-info.yaml 不一致，已保留旧文件"
+  fi
   [ -f "$CENTER_INFO_GEN" ] || die "缺少 gen-center-info.sh，部署包不完整"
   CENTER_INFO_CA="$(center_ca_file)" || die "找不到 center CA 证书（应为 certs/coglink-center-ca.crt，可用 CENTER_CA_FILE 指定）"
   CENTER_INFO_VERSION="$(center_version)" || die "无法确定 center 版本（manifest.json 缺失或 CENTER_VERSION 未渲染）"
@@ -476,6 +526,7 @@ elif [ -f "$CENTER_INFO" ]; then
    确认要更换 center_id / URL / 令牌或 CA，请先备份并移走旧文件，再显式重跑；
    不要直接覆盖，否则已导出的 client/edge/admin 包会与 center 不匹配。"
   fi
+  register_preset_admin_token
   log "   已校验 data/center-info.yaml（保留 center_id 和管理员令牌）"
 else
   [ -f "$CENTER_INFO_GEN" ] || die "缺少 gen-center-info.sh，部署包不完整"
@@ -488,19 +539,23 @@ else
     --version "$CENTER_INFO_VERSION" \
     --public-url "$(yaml_value "$CONFIG" server public_url)"
 
-  if [ -n "${ADMIN_TOKEN_FILE:-}" ]; then
+  if [ -z "$preset_admin_token" ] && [ -n "${ADMIN_TOKEN_FILE:-}" ]; then
     [ -f "$ADMIN_TOKEN_FILE" ] || die "ADMIN_TOKEN_FILE 不存在：$ADMIN_TOKEN_FILE"
     CENTER_INFO_ADMIN="$ADMIN_TOKEN_FILE"
     log "   使用显式提供的 ADMIN_TOKEN_FILE 作为 admin token"
   else
+    register_preset_admin_token
     CENTER_INFO_ADMIN="$(mktemp "${TMPDIR:-/tmp}/coglink-center-info-admin.XXXXXX")"
     chmod 600 "$CENTER_INFO_ADMIN"
     CENTER_INFO_TMP="$CENTER_INFO_ADMIN"
-    if ! mint_admin_token "$CENTER_INFO_ADMIN"; then
+    if [ -n "$preset_admin_token" ]; then
+      printf '%s\n' "$preset_admin_token" >"$CENTER_INFO_ADMIN"
+    elif ! mint_admin_token "$CENTER_INFO_ADMIN"; then
       rm -f "$CENTER_INFO_TMP"
       die "admin token 签发失败，center-info.yaml 未生成"
+    else
+      log "   已签发 DB-backed admin token（只写入临时 0600 文件，不打印）"
     fi
-    log "   已签发 DB-backed admin token（只写入临时 0600 文件，不打印）"
   fi
 
   if ! bash "$CENTER_INFO_GEN" \
@@ -515,7 +570,7 @@ else
   if [ -n "$CENTER_INFO_TMP" ]; then rm -f "$CENTER_INFO_TMP"; fi
   log "   已生成 data/center-info.yaml（0600；内容不打印）"
 fi
-unset CENTER_INFO_ADMIN CENTER_INFO_TMP
+unset CENTER_INFO_ADMIN CENTER_INFO_TMP preset_admin_token
 
 # ---------------------------------------------------------------- [9/9]
 step 9/9 "完成"
