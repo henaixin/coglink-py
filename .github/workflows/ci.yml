@@ -279,8 +279,7 @@ jobs:
       PACKAGE: coglink-${{ matrix.component }}-${{ matrix.platform }}
       BINARY: coglink-${{ matrix.component }}
       DOCKER_PLATFORM: ${{ matrix.docker-platform }}
-      SOURCE_RUN: ${{ github.run_id }}
-      SOURCE_ATTEMPT: ${{ github.run_attempt }}
+      ARCHIVE_CACHE_PREFIX: coglink-abi-${{ matrix.component }}-${{ matrix.platform }}-${{ github.run_id }}-
     steps:
       - name: Match the manylinux cache compression
         shell: bash
@@ -291,19 +290,24 @@ jobs:
           chmod +x "$cache_bin/zstd"
           printf '%s\n' "$cache_bin" >> "$GITHUB_PATH"
       - name: Restore this run's CI archive from cache
+        id: archive
         uses: actions/cache/restore@v4
         with:
           path: dist/${{ env.PACKAGE }}.tar.gz
-          key: coglink-abi-${{ matrix.component }}-${{ matrix.platform }}-${{ env.SOURCE_RUN }}-${{ env.SOURCE_ATTEMPT }}
+          key: ${{ env.ARCHIVE_CACHE_PREFIX }}${{ github.run_attempt }}
+          # A smoke-only rerun uses the archive built in an earlier attempt of this run.
+          restore-keys: ${{ env.ARCHIVE_CACHE_PREFIX }}
           fail-on-cache-miss: true
       - name: Run the archived binary on Debian 10
+        env:
+          ARCHIVE_CACHE_KEY: ${{ steps.archive.outputs.cache-matched-key }}
         shell: bash
         run: |
           set -euo pipefail
           archive="dist/$PACKAGE.tar.gz"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          printf 'Source run=%s attempt=%s archive=%s\n' "$SOURCE_RUN" "$SOURCE_ATTEMPT" "$archive"
+          printf 'Source cache=%s archive=%s\n' "$ARCHIVE_CACHE_KEY" "$archive"
           sha256sum "$archive"
           tar -xzf "$archive" -C "$tmp" "$BINARY"
           test -x "$tmp/$BINARY"

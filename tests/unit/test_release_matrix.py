@@ -4,9 +4,10 @@ import hashlib
 import os
 import shutil
 import subprocess
+from fnmatch import fnmatchcase
 
 import pytest
-from tools.check_release_matrix import MAP, ROOT, check, load_yaml
+from tools.check_release_matrix import MAP, ROOT, WORKFLOWS, check, load_yaml, render
 
 
 def test_release_matrix():
@@ -25,23 +26,65 @@ def test_delivery_has_ten_components_and_four_workflows():
     assert assignments["edge-windows-console"] == assignments["edge-windows"]
 
 
-def test_edge_only_change_triggers_both_edge_workflows():
-    from fnmatch import fnmatchcase
-
-    from tools.check_release_matrix import WORKFLOWS
-
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("src/coglink/edge/gui.py", {"edge-linux.yml", "edge-windows.yml"}),
+        ("ops/packaging/edge.example.yaml", {"edge-linux.yml", "edge-windows.yml"}),
+        ("ops/packaging/admin-skill/coglink-admin/SKILL.md", {"release-center.yml"}),
+        ("ops/packaging/skills/coglink/SKILL.md", {"client.yml"}),
+        ("ops/packaging/putty/LICENSE.txt", {"edge-windows.yml"}),
+    ],
+)
+def test_release_paths_are_scoped_to_the_component(path, expected):
     for event in ("push", "pull_request"):
-        matched = {
-            workflow
-            for workflow in WORKFLOWS
-            if any(
-                fnmatchcase("src/coglink/edge/gui.py", pattern)
-                for pattern in load_yaml(ROOT / ".github/workflows" / workflow)["on"][event][
-                    "paths"
-                ]
-            )
-        }
-        assert matched == {"edge-linux.yml", "edge-windows.yml"}
+        matched = set()
+        for workflow in WORKFLOWS:
+            paths = load_yaml(ROOT / ".github/workflows" / workflow)["on"][event]["paths"]
+            for pattern in paths:
+                if fnmatchcase(path, pattern.removeprefix("!")):
+                    if pattern.startswith("!"):
+                        matched.discard(workflow)
+                    else:
+                        matched.add(workflow)
+        assert matched == expected
+
+
+def test_debian_smoke_rerun_can_restore_the_producer_attempt():
+    jobs = load_yaml(ROOT / ".github/workflows/ci.yml")["jobs"]
+    smoke = jobs["packaging-linux-debian-smoke"]
+    restore = next(
+        step for step in smoke["steps"] if "actions/cache/restore@" in step.get("uses", "")
+    )
+    run = smoke["steps"][-1]
+    assert run["env"]["ARCHIVE_CACHE_KEY"] == (
+        f"${{{{ steps.{restore['id']}.outputs.cache-matched-key }}}}"
+    )
+    assert restore["with"]["fail-on-cache-miss"] is True
+
+    for row in smoke["strategy"]["matrix"]["include"]:
+        job = jobs[f"packaging-linux-{row['component']}"]
+        save = next(step for step in job["steps"] if "actions/cache/save@" in step.get("uses", ""))
+        namespace = {"github.run_id": "123", "matrix.platform": row["platform"]}
+        producer_key = render(
+            save["with"]["key"].replace("${{ 'client' }}", "client"),
+            {
+                **namespace,
+                "github.run_attempt": "1",
+            },
+        )
+        prefix = render(
+            smoke["env"]["ARCHIVE_CACHE_PREFIX"],
+            {
+                **namespace,
+                "matrix.component": row["component"],
+            },
+        )
+        rerun = {**namespace, "github.run_attempt": "2", "env.ARCHIVE_CACHE_PREFIX": prefix}
+        assert render(restore["with"]["key"], rerun) == prefix + "2"
+        fallback = render(restore["with"]["restore-keys"], rerun)
+        assert fallback + "1" == producer_key
+        assert not producer_key.replace("-123-", "-1234-").startswith(fallback)
 
 
 def test_windows_edge_restores_putty_from_the_producer_attempt():
