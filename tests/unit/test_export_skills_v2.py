@@ -247,6 +247,99 @@ def test_client_skill_contains_no_secrets(
     assert "-----BEGIN CERTIFICATE-----" not in joined
 
 
+@pytest.mark.parametrize("strict", [True, False])
+def test_client_skill_cli_accepts_token_free_metadata(
+    exporter: ModuleType, tmp_path: Path, strict: bool
+) -> None:
+    payload = _center_info_payload()
+    payload["tokens"] = {"client_id": CLIENT_ID}
+    if strict:
+        payload.pop("server")
+        payload.pop("tls")
+    info = _write_center_info(tmp_path / "center-info.yaml", payload)
+    out = tmp_path / "out"
+    args = ["--center-info", str(info), "--version", VERSION, "--out", str(out),
+            "--step", "client-skill"]
+    if strict:
+        args.append("--require-token-free")
+
+    assert exporter.main(args) == 0
+    archive = out / f"CogLink-Client-Skill-{VERSION}.zip"
+    _assert_zip_shape(archive)
+    if strict:
+        with zipfile.ZipFile(archive) as bundle:
+            for name in bundle.namelist():
+                content = bundle.read(name)
+                assert CLIENT_ID.encode("ascii") not in content
+                assert not re.search(
+                    rb"edge_enroll-|admin-[0-9a-f]{32}|client_token|BEGIN .*PRIVATE KEY",
+                    content,
+                ), name
+            docs = bundle.read(f"{archive.stem}/skills/remote/references/actions.md")
+            assert "客户端令牌 无效".encode() in docs
+
+
+@pytest.mark.parametrize("step_args", [[], ["--step", "admin"]])
+@pytest.mark.parametrize("strict", [True, False])
+def test_admin_export_rejects_token_free_input(
+    exporter: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    step_args: list[str],
+    strict: bool,
+) -> None:
+    payload = _center_info_payload()
+    payload["tokens"] = {"client_id": CLIENT_ID}
+    info = _write_center_info(tmp_path / "center-info.yaml", payload)
+    out = tmp_path / "out"
+    args = ["--center-info", str(info), "--version", VERSION, "--out", str(out), *step_args]
+    if strict:
+        args.append("--require-token-free")
+
+    assert exporter.main(args) == 1
+    message = "仅支持 --step client-skill" if strict else "center-info.tokens.admin_token"
+    assert message in capsys.readouterr().err
+    assert not list(out.glob("*.zip"))
+
+
+@pytest.mark.parametrize("key", ["client_token", "edge_enroll_token", "admin_token", "extra_key"])
+def test_strict_client_skill_rejects_extra_token_keys(
+    exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str
+) -> None:
+    payload = _center_info_payload()
+    payload["tokens"] = {"client_id": CLIENT_ID, key: None}
+    info = _write_center_info(tmp_path / "center-info.yaml", payload)
+    out = tmp_path / "out"
+    assert exporter.main([
+        "--center-info", str(info), "--version", VERSION, "--out", str(out),
+        "--step", "client-skill", "--require-token-free",
+    ]) == 1
+    assert re.search("CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64", capsys.readouterr().err)
+    assert not list(out.glob("*.zip"))
+
+
+def test_strict_client_skill_rejects_embedded_token(
+    exporter: ModuleType, tmp_path: Path
+) -> None:
+    payload = _center_info_payload()
+    payload["tokens"] = {"client_id": CLIENT_ID}
+    info = _write_center_info(tmp_path / "center-info.yaml", payload)
+    source = tmp_path / "skills"
+    source.mkdir()
+    (source / "SKILL.md").write_text(f"# Skill\n\n{ADMIN_TOKEN}\n", encoding="utf-8")
+    out = tmp_path / "out"
+    with pytest.raises(exporter.ExportError, match="包内不得包含令牌或私钥"):
+        exporter._export_selected(
+            center_info=info,
+            out=out,
+            version=VERSION,
+            client_skills_source=source,
+            steps=("client-skill",),
+            require_token_free=True,
+        )
+    assert not list(out.glob("*.zip"))
+
+
 def test_admin_exact_zip_tree_and_yaml(
     exporter: ModuleType, center_info: Path, tmp_path: Path
 ) -> None:

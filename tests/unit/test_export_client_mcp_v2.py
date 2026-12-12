@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import stat
 import sys
 import zipfile
@@ -338,12 +339,17 @@ def test_enrollment_template_contains_no_client_identity_or_token(
     }
 
 
-def test_cli_enrollment_template_flag(
+@pytest.mark.parametrize("platform", list(PLATFORM_PATHS))
+def test_cli_enrollment_template_with_token_free_input(
     exporter: ModuleType,
-    center_info: Path,
     tmp_path: Path,
     elf_binary: Path,
+    pe_binary: Path,
+    platform: str,
 ) -> None:
+    payload = _center_info_payload()
+    payload["tokens"] = {"client_id": CLIENT_ID}
+    center_info = _write_center_info(tmp_path / "center-info.yaml", payload)
     out = tmp_path / "template-cli-out"
     code = exporter.main(
         [
@@ -352,22 +358,73 @@ def test_cli_enrollment_template_flag(
             "--version",
             VERSION,
             "--platform",
-            "linux-x86_64",
+            platform,
             "--binary",
-            str(elf_binary),
+            str(_binary_for(platform, elf_binary, pe_binary)),
             "--out",
             str(out),
             "--enrollment-template",
+            "--require-token-free",
         ]
     )
 
-    archive = out / f"CogLink-Client-MCP-{VERSION}-linux-x86_64.zip"
+    archive = out / f"CogLink-Client-MCP-{VERSION}-{platform}.zip"
     assert code == 0
     config = yaml.safe_load(
         _zip_read(archive, f"{archive.stem}/config/client.yaml").decode("utf-8")
     )
     assert config["client"]["id"] == "__enroll__"
     assert config["credentials"]["token"] == ""
+    with zipfile.ZipFile(archive) as bundle:
+        for name in bundle.namelist():
+            assert not re.search(
+                rb"edge_enroll-|admin-[0-9a-f]{32}|client_token|BEGIN .*PRIVATE KEY",
+                bundle.read(name),
+            ), name
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("client_token", "CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64"),
+        ("edge_enroll_token", "CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64"),
+        ("admin_token", "CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64"),
+        ("extra_key", "CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64"),
+        ("no_template", "--enrollment-template"),
+        ("version", "center-info.version"),
+        ("tls", "center-info.tls.verify"),
+        ("embedded_token", "包内不得包含令牌或私钥"),
+    ],
+)
+def test_require_token_free_rejects_invalid_input_or_package(
+    exporter: ModuleType, tmp_path: Path, elf_binary: Path, case: str, message: str
+) -> None:
+    payload = _center_info_payload()
+    tokens = {"client_id": CLIENT_ID}
+    if case in {"client_token", "edge_enroll_token", "admin_token", "extra_key"}:
+        tokens[case] = ""
+    elif case == "version":
+        payload["version"] = "1.0.0"
+    elif case == "tls":
+        payload["tls"]["verify"] = False
+    elif case == "embedded_token":
+        with elf_binary.open("ab") as binary:
+            binary.write(ADMIN_TOKEN.encode("ascii"))
+    payload["tokens"] = tokens
+    info = _write_center_info(tmp_path / "center-info.yaml", payload)
+    out = tmp_path / "out"
+
+    with pytest.raises(exporter.ExportError, match=message):
+        _export(
+            exporter,
+            info,
+            out,
+            platform="linux-x86_64",
+            binary=elf_binary,
+            enrollment_template=case != "no_template",
+            require_token_free=True,
+        )
+    assert not list(out.glob("*.zip"))
 
 
 def test_exported_enrollment_template_can_be_consumed_by_init(
