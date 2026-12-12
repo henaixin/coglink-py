@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -21,13 +22,8 @@ from coglink.common.config import EdgeConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 EDGE_BINARY = ROOT / "dist" / "coglink-edge"
-#: 编译期只认 `ops/packaging/edge.yaml`；测试内置的那枚就从这份 yaml 读，
-#: 保证「二进制里内嵌的」与「center 库里登记的」是同一个值。
-EDGE_TOKEN = str(
-    yaml.safe_load((ROOT / "ops" / "packaging" / "edge.yaml").read_text(encoding="utf-8"))[
-        "tokens"
-    ]["edge_token"]
-)
+#: 运行时配置与输出检查共用同一枚测试令牌。
+EDGE_TOKEN = f"edge_enroll-{secrets.token_hex(16)}"
 
 
 def _release_version() -> str:
