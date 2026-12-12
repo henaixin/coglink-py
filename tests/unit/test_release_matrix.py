@@ -33,7 +33,8 @@ def test_delivery_has_ten_components_and_four_workflows():
         ("ops/packaging/edge.example.yaml", {"edge-linux.yml", "edge-windows.yml"}),
         ("ops/packaging/admin-skill/coglink-admin/SKILL.md", {"release-center.yml"}),
         ("ops/packaging/skills/coglink/SKILL.md", {"client.yml"}),
-        ("ops/packaging/putty/LICENSE.txt", {"edge-windows.yml"}),
+        ("tools/build_putty.py", {"edge-windows.yml"}),
+        ("tools/putty.lock.json", {"edge-windows.yml"}),
     ],
 )
 def test_release_paths_are_scoped_to_the_component(path, expected):
