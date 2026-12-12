@@ -4,6 +4,21 @@
 
 从 [AGENTS.md](AGENTS.md) 接手。当前版本、验收基线与下一步见[项目状态](docs/workflow/项目状态.md)。历史设计规格见 `docs/refactor/`（只读）。
 
+## 部署与升级（傻瓜教程）
+
+不读源码、只照着敲命令，看 [`docs/quickstart/`](docs/quickstart/README.md)：
+
+| 场景 | 文档 |
+|---|---|
+| center 全新部署 | [01-center-deploy.md](docs/quickstart/01-center-deploy.md) |
+| client 安装并连上 center | [02-client-install.md](docs/quickstart/02-client-install.md) |
+| edge 安装、换令牌、升级 | [03-edge-token-and-rebuild.md](docs/quickstart/03-edge-token-and-rebuild.md) |
+| center 升级到 2.1.0 | [06-center-upgrade.md](docs/quickstart/06-center-upgrade.md) |
+| client 换新 center / 新 CA | [07-client-upgrade.md](docs/quickstart/07-client-upgrade.md) |
+
+设计与验收判据见 [`docs/refactor/08-部署与升级.md`](docs/refactor/08-部署与升级.md)。
+下面的「起三端」是**开发调试**用法，不是装包流程。
+
 ## 前置条件
 
 - 开发与 CI 使用 Python 3.12。包元数据声明 `requires-python >=3.11`。
