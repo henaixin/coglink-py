@@ -172,7 +172,7 @@ def _canonical_pem(value: str) -> str:
 
 
 def _load_center_info(
-    path: Path, version: str, *, require_admin: bool, require_token_free: bool
+    path: Path, version: str, *, require_admin: bool = True, require_token_free: bool = False
 ) -> CenterInfo:
     text = _read_text(path.expanduser(), "center-info.yaml")
     try:
