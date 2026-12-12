@@ -1,7 +1,7 @@
 """启动时把 `center.yaml` 里的 tokens 同步进库（R15 / R20）。
 
-改 yaml → 重启即可换 token：配置是唯一入口，库里只保留派生结果。
-`principal_id` 固定，重复同步天然幂等；token 未变时整行不写，`created_at` 保持不变。
+改 yaml → 重启即可同步配置中的令牌与登录密码。
+固定身份沿用原记录，管理令牌按指纹保留到期与撤销状态。
 
 R20：控制端身份可以随部署生成（`tokens.client_id`）。`principal` 行固定（`principal_id`
 不变），改动时**就地更新** `entity_id`，不会让设备配额统计把同一个人算成两台；
@@ -11,15 +11,94 @@ R20：控制端身份可以随部署生成（`tokens.client_id`）。`principal`
 
 from __future__ import annotations
 
-from coglink.common.config import CenterConfig
-from coglink.common.credentials import fingerprint_secret, hash_secret
+import sqlite3
+from datetime import timedelta
+
+from coglink.center.admin.tokens import TOKEN_PREFIX_LENGTH
+from coglink.common.config import CenterAdmin, CenterConfig
+from coglink.common.credentials import (
+    CredentialError,
+    PasswordPolicyError,
+    fingerprint_secret,
+    hash_secret,
+    validate_admin_password,
+    verify_secret,
+)
 from coglink.common.db import SingleWriter
 from coglink.common.enrollment import DEFAULT_MAX_USES
-from coglink.common.time import utc_now_rfc3339
+from coglink.common.ids import new_ulid
+from coglink.common.time import to_rfc3339, utc_now, utc_now_rfc3339
 
 #: 配置驱动的固定 principal 行；`entity_id` 可由 `tokens.client_id` 覆盖。
 CLIENT_ID = "config-client"
 ENROLL_ID = "config-edge-enroll"
+
+
+def validate_startup_credentials(config: CenterConfig) -> None:
+    errors = []
+    tokens = config.tokens
+    zeros = "0" * 32
+    if tokens is not None and (
+        tokens.edge_enroll == f"edge_enroll-{zeros}" or tokens.admin == f"admin-{zeros}"
+    ):
+        errors.append("请替换 <包目录>/center.yaml 的 tokens.edge_enroll 与 tokens.admin")
+    if config.admin is not None:
+        password = config.admin.password.get_secret_value()
+        try:
+            validate_admin_password(password)
+        except PasswordPolicyError as exc:
+            reason = "密码仍为默认值，" if password == "coglink" else ""
+            errors.append(f"请设置 center.yaml 的 admin.password：{reason}{exc.message}")
+    if errors:
+        raise CredentialError("\n".join(errors))
+
+
+async def sync_admin(config: CenterConfig, admin_db: SingleWriter) -> None:
+    admin = config.admin
+    token = config.tokens.admin if config.tokens is not None else None
+    if admin is None and token is None:
+        return
+
+    def work(conn: sqlite3.Connection) -> None:
+        if admin is not None:
+            _sync_admin_password(conn, admin)
+        if token is not None:
+            now = utc_now()
+            conn.execute(
+                "INSERT INTO admin_token"
+                " (token_id, name, token_hash, role, enabled, created_at, prefix, expires_at)"
+                " VALUES (?, 'config-admin', ?, 'admin', 1, ?, ?, ?)"
+                " ON CONFLICT(token_hash) DO NOTHING",
+                (
+                    new_ulid(),
+                    fingerprint_secret(token),
+                    to_rfc3339(now),
+                    token[:TOKEN_PREFIX_LENGTH],
+                    to_rfc3339(now + timedelta(days=config.security.admin_token_ttl_days)),
+                ),
+            )
+
+    await admin_db.transaction(work)
+
+
+def _sync_admin_password(conn: sqlite3.Connection, admin: CenterAdmin) -> None:
+    password = admin.password.get_secret_value()
+    row = conn.execute(
+        "SELECT user_id, password_hash FROM admin_user WHERE role = 'admin'"
+        " ORDER BY (username = ?) DESC, enabled DESC, created_at, user_id LIMIT 1",
+        (admin.username,),
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO admin_user (user_id, username, password_hash, role, enabled, created_at)"
+            " VALUES (?, ?, ?, 'admin', 1, ?)",
+            (new_ulid(), admin.username, hash_secret(password), utc_now_rfc3339()),
+        )
+    elif not verify_secret(str(row["password_hash"]), password):
+        conn.execute(
+            "UPDATE admin_user SET password_hash = ? WHERE user_id = ?",
+            (hash_secret(password), row["user_id"]),
+        )
 
 
 async def sync_tokens(
@@ -121,7 +200,8 @@ async def _sync_edge_enroll(forward_db: SingleWriter, token: str) -> None:
     ):
         await forward_db.execute(
             "UPDATE edge_enroll_token SET token_hash = ?, batch_label = 'config',"
-            " enabled = 1, max_uses = ?, expires_at = NULL"
+            " enabled = 1, max_uses = ?, expires_at = NULL,"
+            " used_count = CASE WHEN token_hash = ? THEN used_count ELSE 0 END"
             " WHERE enroll_id = ?",
-            (digest, DEFAULT_MAX_USES, ENROLL_ID),
+            (digest, DEFAULT_MAX_USES, digest, ENROLL_ID),
         )

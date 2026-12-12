@@ -53,7 +53,18 @@ knowledge:
   max_bundle_mb: 200
   max_submission_files: 200
   allow_markdown_only: true
+  compat_client_scan: false
 
 logging:
   level: "info"
   dir: "/var/log/coglink"
+
+# 部署前在实例 center.yaml 中替换两个占位符。
+tokens:
+  edge_enroll: "edge_enroll-00000000000000000000000000000000"
+  admin: "admin-00000000000000000000000000000000"
+
+# 管理页初始账号及登录密码。部署前设置至少 8 位的密码。
+admin:
+  username: "admin"
+  password: "coglink"

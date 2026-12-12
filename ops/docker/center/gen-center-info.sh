@@ -46,7 +46,7 @@ usage() {
   --version <v>           本次 center 发布版本（生成 / --validate 必填）
   --center-id <ulid>      指定 26 位 ULID；省略时生成新值
   --public-url <url>      覆盖 center.yaml 的 server.public_url（必须是 https）
-  --admin-token-file <f>  admin Bearer token（生成时必填；文件只含一行）
+  --admin-token-file <f>  admin Bearer token（兼容旧配置；文件只含一行）
   --validate              只校验输入，不写文件、不需要 admin token
   --verify                校验已有 center-info.yaml 与本次输入是否一致
   --refresh-version       配合 --verify：更新版本，并清除已取消配置的 client_token
@@ -325,9 +325,12 @@ else
   warn "用 --server-cert-file 或 CENTER_TLS_CERT_FILE 指定站点证书链以启用校验"
 fi
 
-ADMIN_TOKEN=""
-if [ "$VERIFY" -eq 0 ] && [ "$VALIDATE" -eq 0 ]; then
-  [ -n "$ADMIN_TOKEN_FILE" ] || fail "缺少 --admin-token-file（admin token 由 center CLI 签发后传入）"
+ADMIN_TOKEN="$(yaml_get "$CENTER_YAML" tokens admin)"
+if [ -n "$ADMIN_TOKEN" ]; then
+  [[ "$ADMIN_TOKEN" =~ ^admin-[0-9a-f]{32}$ && ! "$ADMIN_TOKEN" =~ ^admin-0{32}$ ]] \
+    || fail "请在 center.yaml 的 tokens.admin 填入真实管理令牌"
+elif [ "$VERIFY" -eq 0 ] && [ "$VALIDATE" -eq 0 ]; then
+  [ -n "$ADMIN_TOKEN_FILE" ] || fail "缺少 tokens.admin 或 --admin-token-file"
   [ -f "$ADMIN_TOKEN_FILE" ] || fail "admin token 文件不存在：$ADMIN_TOKEN_FILE"
   _admin_lines="$(grep -c -v '^[[:space:]]*$' "$ADMIN_TOKEN_FILE" || true)"
   [ "$_admin_lines" -eq 1 ] || fail "admin token 文件必须只包含一行：$ADMIN_TOKEN_FILE"
@@ -341,7 +344,7 @@ fi
 check_existing() {
   [ -f "$OUT" ] || fail "center-info.yaml 不存在：$OUT（--verify 需要已有文件）"
 
-  local existing_id existing_ca
+  local existing_id existing_ca existing_admin
   existing_id="$(yaml_top_get "$OUT" center_id)"
   valid_ulid "$existing_id" || fail "已有 center-info.yaml 的 center_id 必须是 26 位 ULID"
 
@@ -359,8 +362,10 @@ check_existing() {
   fi
   [ "$(yaml_get "$OUT" tokens edge_enroll_token)" = "$EDGE_TOKEN" ] \
     || fail "已有 center-info.yaml 的 tokens.edge_enroll_token 与 center.yaml 不一致"
-  [ -n "$(yaml_get "$OUT" tokens admin_token)" ] \
-    || fail "已有 center-info.yaml 缺少 tokens.admin_token"
+  existing_admin="$(yaml_get "$OUT" tokens admin_token)"
+  [ -n "$existing_admin" ] || fail "已有 center-info.yaml 缺少 tokens.admin_token"
+  [ -z "$ADMIN_TOKEN" ] || [ "$existing_admin" = "$ADMIN_TOKEN" ] \
+    || fail "已有 center-info.yaml 的 tokens.admin_token 与 center.yaml 不一致"
 
   existing_ca="$(yaml_ca "$OUT")"
   [ "$existing_ca" = "$CA_PEM" ] \

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -119,6 +120,41 @@ def test_naming_and_compose_selection(
     assert "@VERSION@" not in install
     assert f'CENTER_VERSION="{VERSION}"' in install
     assert "gen-center-info.sh" in install
+
+
+def _key_paths(mapping: dict, prefix: str = "") -> set[str]:
+    paths = set()
+    for key, value in mapping.items():
+        path = f"{prefix}{key}"
+        paths.add(path)
+        if isinstance(value, dict):
+            paths.update(_key_paths(value, f"{path}."))
+    return paths
+
+
+def test_center_templates_have_the_same_keys_and_package_uses_placeholders(
+    builder: ModuleType, tmp_path: Path, image_tar: Path
+) -> None:
+    archive = _build(builder, tmp_path, image_tar)
+    docker = ROOT / "ops" / "docker"
+    templates = (
+        docker / "center.yaml",
+        docker / "center" / "center.yaml.example",
+        ROOT / "ops" / "examples" / "center.yaml",
+    )
+    sources = [yaml.safe_load(path.read_text(encoding="utf-8")) for path in templates]
+    source_keys = _key_paths(sources[0])
+    for source in sources[1:]:
+        assert _key_paths(source) == source_keys
+
+    with zipfile.ZipFile(archive) as bundle:
+        packaged = yaml.safe_load(bundle.read(f"{archive.stem}/center.yaml.example"))
+    assert _key_paths(packaged) == source_keys
+    for template in [*sources, packaged]:
+        tokens = template["tokens"]
+        assert set(tokens) == {"edge_enroll", "admin"}
+        for purpose in tokens:
+            assert re.fullmatch(rf"{purpose}-0{{32}}", tokens[purpose]), f"{purpose} 非占位符"
 
 
 def test_exact_tree_and_no_build_or_source_files(
