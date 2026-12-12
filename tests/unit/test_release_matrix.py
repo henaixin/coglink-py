@@ -4,7 +4,9 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 from fnmatch import fnmatchcase
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from tools.check_release_matrix import MAP, ROOT, WORKFLOWS, check, load_yaml, render
@@ -277,10 +279,8 @@ def test_downstream_linux_build_and_publishing(workflow):
         ("edge-linux", "extra-asset"),
         ("edge-linux", "corrupt-checksums"),
         ("client", "foreign-draft"),
-        ("client", "public-at-publish"),
-        ("edge-linux", "public-at-publish"),
-        ("client", "visibility-api-failed"),
-        ("edge-linux", "visibility-api-failed"),
+        ("release-center", "public-at-publish"),
+        ("release-center", "visibility-api-failed"),
     ],
 )
 def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
@@ -309,7 +309,7 @@ def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
     fake_commands = r"""
 gh() {
   if [[ "$1" == api ]]; then
-    [[ "$2" == "repos/$GITHUB_REPOSITORY" ]]
+    [[ "$TEST_ENTRY" == admin && "$2" == "repos/$GITHUB_REPOSITORY" ]] || return 2
     case "$TEST_PROBLEM" in
       public-at-publish) echo false ;;
       visibility-api-failed) echo true; return 1 ;;
@@ -355,7 +355,6 @@ uv() {
             "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_REPOSITORY": "example/coglink",
             "GITHUB_RUN_ID": "12345",
-            "PRIVATE_REPO": "true",
             "RELEASE_TAG": f"{workflow}-v2.0.0-test",
             "TEST_ENTRY": {
                 "client": "client-mcp-linux",
@@ -386,32 +385,47 @@ uv() {
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
-@pytest.mark.parametrize("workflow", ["client", "edge-linux"])
 @pytest.mark.parametrize(
-    ("visibility", "expected_attempts"),
-    [("private", 2), ("public", 0), ("api-failed", 0), ("public-after-failure", 1)],
+    ("workflow", "job"),
+    [
+        ("client", "build-client-linux"),
+        ("client", "build-client-windows"),
+        ("client", "build-skills"),
+        ("edge-linux", "build-edge-linux"),
+        ("edge-windows", "build-edge-windows"),
+    ],
 )
-def test_upload_checks_live_visibility_on_each_attempt(
-    tmp_path, workflow, visibility, expected_attempts
-):
+@pytest.mark.parametrize("problem", ["", "edge", "admin", "client", "invalid-zip"])
+def test_upload_scans_release_zip_before_attempting_upload(tmp_path, workflow, job, problem):
     jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
-    script = jobs["build-client-linux" if workflow == "client" else "build-edge-linux"]["steps"][
-        -1
-    ]["run"]
+    uploads = [
+        step["run"] for step in jobs[job]["steps"] if step.get("name", "").startswith("Upload ")
+    ]
+    assert len(uploads) == (2 if workflow == "edge-windows" else 1)
+    assert len(set(uploads)) == 1  # Both Windows Edge packages use the same upload script.
     package = tmp_path / "package.zip"
-    package.touch()
+    marker = {
+        "": b"",
+        "edge": b"edge_enroll-" + b"0" * 31 + b"1",
+        "admin": b"admin-" + b"b" * 32,
+        "client": b"client_token",
+        "invalid-zip": b"",
+    }[problem]
+    payload = b"\0binary fixture\0" + marker
+    if workflow.startswith("edge-"):
+        payload += b"\0template: edge_enroll-" + b"0" * 32
+    if problem == "invalid-zip":
+        package.write_bytes(b"This is not a ZIP file")
+    else:
+        with ZipFile(package, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("payload/config.bin", payload)
+            if marker:
+                archive.writestr(f"payload/{marker.decode()}.txt", marker)
     attempts = tmp_path / "attempts"
     attempts.touch()
     fake_commands = r"""
 gh() {
   case "$1:$2" in
-    api:repos/example/coglink)
-      case "$TEST_VISIBILITY" in
-        public) echo false ;;
-        api-failed) echo true; return 1 ;;
-        public-after-failure) if [[ -s "$ATTEMPTS" ]]; then echo false; else echo true; fi ;;
-        private) echo true ;;
-      esac ;;
     release:view) echo "Build run: https://github.com/example/coglink/actions/runs/12345" ;;
     release:upload)
       if [[ ! -s "$ATTEMPTS" ]]; then
@@ -423,10 +437,14 @@ gh() {
   esac
 }
 
+uv() {
+  [[ "$1 $2 $3 $4" == "run --frozen --no-sync python" ]] || return 2
+  "$TEST_PYTHON" "${@:5}"
+}
 sleep() { :; }
 """
     result = subprocess.run(
-        ["bash", "-c", fake_commands + script],
+        ["bash", "-c", fake_commands + uploads[0]],
         env={
             **os.environ,
             "ATTEMPTS": str(attempts),
@@ -435,14 +453,62 @@ sleep() { :; }
             "GITHUB_RUN_ID": "12345",
             "PACKAGE": str(package),
             "RELEASE_TAG": f"{workflow}-v2.0.0-test",
-            "TEST_VISIBILITY": visibility,
+            "TEST_PYTHON": sys.executable,
         },
         capture_output=True,
         text=True,
     )
-    assert len(attempts.read_text(encoding="utf-8").splitlines()) == expected_attempts
-    if visibility == "private":
+    if not problem:
         assert result.returncode == 0, result.stderr
+        assert attempts.read_text(encoding="utf-8").splitlines() == ["attempt", "attempt"]
     else:
         assert result.returncode != 0
-        assert "Could not confirm the repository is private" in result.stderr
+        assert not attempts.read_bytes()
+        if marker:
+            assert "payload/config.bin" in result.stderr
+            assert "payload/[redacted].txt" in result.stderr
+            assert marker.decode() not in result.stdout + result.stderr
+        else:
+            assert "Could not scan release ZIP for tokens" in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
+@pytest.mark.parametrize("workflow", ["client", "edge-linux", "edge-windows", "release-center"])
+def test_release_preflight_with_public_repository(tmp_path, workflow):
+    jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
+    if workflow == "release-center":
+        step_name = "Resolve release tag"
+        steps = next(
+            job["steps"]
+            for job in jobs.values()
+            if any(step.get("name") == step_name for step in job["steps"])
+        )
+    else:
+        step_name = "Validate dispatch inputs"
+        steps = jobs["prepare"]["steps"]
+    step = next(step for step in steps if step.get("name") == step_name)
+    assert "PRIVATE_REPO" not in step["env"]
+    output = tmp_path / "github-output"
+    center_id = "01M8BRG6CXZ1GEE5CCFVXZQ3V8"
+    result = subprocess.run(
+        ["bash", "-c", 'uv() { "$TEST_PYTHON" "${@:4}"; }\n' + step["run"]],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "CENTER_ID": center_id,
+            "GITHUB_OUTPUT": str(output),
+            "INPUT_RELEASE_TAG": "",
+            "PRIVATE_REPO": "false",
+            "RELEASE_TAG": "",
+            "TEST_PYTHON": sys.executable,
+            "VERSION": "2.0.0",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    prefix = "center" if workflow == "release-center" else workflow
+    expected = [f"tag={prefix}-v2.0.0"]
+    if workflow != "release-center":
+        expected.append(f"center_id={center_id}")
+    assert output.read_text(encoding="utf-8").splitlines() == expected

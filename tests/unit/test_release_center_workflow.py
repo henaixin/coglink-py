@@ -105,7 +105,10 @@ def test_release_action_uploads_only_the_new_zip() -> None:
     assert with_["overwrite_files"] is False
     assert with_["draft"] is False
     assert with_["prerelease"] is False
-    assert "private" in with_["body"].lower()
+    assert "Additional component packages are delivered by their release workflows." in (
+        with_["body"]
+    )
+    assert "private" not in with_["body"].lower()
 
 
 def test_aggregation_downloads_and_combines_all_center_zips() -> None:
