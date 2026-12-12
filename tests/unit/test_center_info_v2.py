@@ -24,6 +24,12 @@ CLIENT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 CLIENT_TOKEN = "client-" + "a" * 32
 EDGE_TOKEN = "edge_enroll-" + "b" * 32
 ADMIN_TOKEN = "admin-" + "c" * 32
+ADMIN_PASSWORD = "site-specific-password"
+EXPECTED_TOKENS = {
+    "edge_enroll": "__EDGE_ENROLL_TOKEN__",
+    "admin_token": "__ADMIN_TOKEN__",
+    "admin_passwd": "coglink",
+}
 CA_PEM = """-----BEGIN CERTIFICATE-----
 MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAwDQYJKoZIhvcNAQEL
 -----END CERTIFICATE-----
@@ -51,16 +57,15 @@ class Inputs:
     ca_file: Path
 
 
-def _write_center_yaml(path: Path, tokens: dict[str, str] | None = None) -> None:
+def _write_center_yaml(path: Path) -> None:
     payload = {
         "version": 1,
-        "tokens": tokens
-        if tokens is not None
-        else {
+        "tokens": {
             "client_id": CLIENT_ID,
             "client": CLIENT_TOKEN,
             "edge_enroll": EDGE_TOKEN,
-            "admin": ADMIN_TOKEN,
+            "admin_token": ADMIN_TOKEN,
+            "admin_passwd": ADMIN_PASSWORD,
         },
     }
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
@@ -153,7 +158,10 @@ def test_schema_fields_and_derived_urls(
         "edge_enroll_url": "https://center.example:10083/api/v1/edge/enroll",
     }
     assert data["tls"] == {"verify": True, "ca_pem": CA_PEM}
-    assert data["tokens"] == {"client_id": CLIENT_ID}
+    assert data["tokens"] == EXPECTED_TOKENS
+    raw = out.read_text(encoding="utf-8")
+    for value in ("edge_enroll-", CLIENT_ID, CLIENT_TOKEN, ADMIN_TOKEN, ADMIN_PASSWORD):
+        assert value not in raw
 
 
 def test_output_and_created_parent_permissions(
@@ -189,26 +197,18 @@ def test_invalid_center_id_fails(
         _generate(builder, inputs, tmp_path / "bad-id.yaml", center_id=center_id)
 
 
-@pytest.mark.parametrize("state", ["missing", "empty"])
-def test_missing_or_empty_tokens_fail(
+@pytest.mark.parametrize(
+    "center_yaml", ["version: 1\n", "tokens: {}\n", "tokens:\n  client_id: ''\n"]
+)
+def test_tokens_are_independent_of_center_config(
     builder: ModuleType,
     inputs: Inputs,
     tmp_path: Path,
-    state: str,
+    center_yaml: str,
 ) -> None:
-    tokens = {
-        "client_id": CLIENT_ID,
-        "client": CLIENT_TOKEN,
-        "edge_enroll": EDGE_TOKEN,
-    }
-    if state == "missing":
-        tokens.pop("client_id")
-    else:
-        tokens["client_id"] = "  "
-    _write_center_yaml(inputs.center_yaml, tokens)
-
-    with pytest.raises(builder.CenterInfoError, match=r"tokens\.client_id"):
-        _generate(builder, inputs, tmp_path / "missing-token.yaml")
+    inputs.center_yaml.write_text(center_yaml, encoding="utf-8")
+    out = _generate(builder, inputs, tmp_path / "template.yaml")
+    assert _load(out)["tokens"] == EXPECTED_TOKENS
 
 
 @pytest.mark.parametrize(
@@ -275,13 +275,13 @@ def test_cli_prints_path_only_and_does_not_leak_secrets(
     for secret in (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN, CA_PEM.strip()):
         assert secret not in captured.out
         assert secret not in captured.err
-    assert _load(out)["tokens"] == {"client_id": CLIENT_ID}
+    assert _load(out)["tokens"] == EXPECTED_TOKENS
 
 
 def test_cli_failure_does_not_leak_other_secrets(
     builder: ModuleType, inputs: Inputs, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _write_center_yaml(inputs.center_yaml, {"admin": ADMIN_TOKEN})
+    inputs.center_yaml.write_text(f"tokens: [{ADMIN_TOKEN}\n", encoding="utf-8")
     code = builder.main(
         [
             "--center-yaml",
@@ -326,3 +326,15 @@ def test_version_defaults_to_pyproject(
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert _load(out)["version"] == project["project"]["version"]
+
+
+def test_version_follows_pyproject_on_regeneration(
+    builder: ModuleType, inputs: Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(builder, "ROOT", tmp_path)
+    project = tmp_path / "pyproject.toml"
+    out = tmp_path / "template.yaml"
+    for version in ("2.0.0", "2.0.1"):
+        project.write_text(f'[project]\nversion = "{version}"\n', encoding="utf-8")
+        _generate(builder, inputs, out, version=None, force=True)
+        assert _load(out)["version"] == version

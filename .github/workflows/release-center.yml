@@ -153,6 +153,11 @@ jobs:
               ;;
           esac
           uv run --frozen python tools/verify_v2_packages.py --component center --check-version "$VERSION"
+          template_version=$(uv run --frozen python -c 'from tools.build_center_info import pyproject_version; print(pyproject_version())')
+          if [[ "$template_version" != "$VERSION" ]]; then
+            echo 'center-info.version 默认值（pyproject.toml）必须与 center 包版本一致' >&2
+            exit 1
+          fi
           tag="${INPUT_RELEASE_TAG:-center-v${VERSION}}"
           [[ "$tag" == "center-v$VERSION" || "$tag" == "center-v$VERSION-"?* ]]
           [[ "$tag" != "center-v$VERSION-admin-"* ]]

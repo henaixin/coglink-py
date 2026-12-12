@@ -20,6 +20,16 @@ ROOT = Path(__file__).resolve().parents[2]
 VERSION = coglink.__version__
 CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 OTHER_CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+CENTER_INFO = f"""\
+schema: coglink.center-info/v1
+version: "{VERSION}"
+tokens:
+  edge_enroll: __EDGE_ENROLL_TOKEN__
+  admin_token: __ADMIN_TOKEN__
+  admin_passwd: coglink
+"""
+EDGE_ENROLL_TOKEN = "edge_enroll-" + "a1" * 16
+ADMIN_TOKEN = "admin-" + "b2" * 16
 
 SPECS = {
     "center-amd64": {
@@ -326,6 +336,46 @@ def _one_component(
     _build_package(packages, key, **build)
     code, output = _run(verifier, release, packages, capsys)
     return code, output, release, packages
+
+
+@pytest.mark.parametrize("key", ["center-amd64", "client-skill", "edge-linux"])
+def test_package_accepts_center_info_template(
+    verifier: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str
+) -> None:
+    payload = _payload(key)
+    payload["center-info.yaml"] = (CENTER_INFO.encode(), 0o600)
+    code, output, *_ = _one_component(verifier, tmp_path, capsys, key, payload=payload)
+    assert code == 0, output
+
+
+@pytest.mark.parametrize(
+    ("center_info", "error"),
+    [
+        (CENTER_INFO.replace("__EDGE_ENROLL_TOKEN__", EDGE_ENROLL_TOKEN), "含真令牌"),
+        (f"{CENTER_INFO}# {EDGE_ENROLL_TOKEN}\n", "含真令牌"),
+        (f'{CENTER_INFO}extra: "\\x65{EDGE_ENROLL_TOKEN[1:]}"\n', "含真令牌"),
+        (CENTER_INFO.replace("__ADMIN_TOKEN__", ADMIN_TOKEN), "含真令牌"),
+        (CENTER_INFO.replace("admin_passwd: coglink", "admin_passwd: changed"), "模板值不符"),
+        (f"{CENTER_INFO}  client_id: legacy\n", "模板值不符"),
+        (CENTER_INFO.replace(f'version: "{VERSION}"', 'version: "9.9.9"'), "与包版本"),
+        (f"{CENTER_INFO}extra: [{ADMIN_TOKEN}\n", "有效的 UTF-8 YAML"),
+    ],
+)
+def test_package_rejects_invalid_center_info_without_printing_tokens(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    center_info: str,
+    error: str,
+) -> None:
+    key = "center-amd64"
+    payload = _payload(key)
+    payload["center-info.yaml"] = (center_info.encode(), 0o600)
+    code, output, *_ = _one_component(verifier, tmp_path, capsys, key, payload=payload)
+    assert code == 1
+    assert error in output
+    assert EDGE_ENROLL_TOKEN not in output
+    assert ADMIN_TOKEN not in output
 
 
 def test_repo_release_v2_manifest_is_valid(verifier: ModuleType) -> None:
