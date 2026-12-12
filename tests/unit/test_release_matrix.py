@@ -220,6 +220,10 @@ def test_downstream_linux_build_and_publishing(workflow):
         ("edge", "extra-asset"),
         ("edge", "corrupt-checksums"),
         ("client", "foreign-draft"),
+        ("client", "public-at-publish"),
+        ("edge", "public-at-publish"),
+        ("client", "visibility-api-failed"),
+        ("edge", "visibility-api-failed"),
     ],
 )
 def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
@@ -235,6 +239,15 @@ def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
 
     fake_commands = r"""
 gh() {
+  if [[ "$1" == api ]]; then
+    [[ "$2" == "repos/$GITHUB_REPOSITORY" ]]
+    case "$TEST_PROBLEM" in
+      public-at-publish) echo false ;;
+      visibility-api-failed) echo true; return 1 ;;
+      *) echo true ;;
+    esac
+    return
+  fi
   [[ "$1" == release && "$3" == "$RELEASE_TAG" ]]
   case "$2:${5:-}" in
     view:isDraft,body)
@@ -273,6 +286,7 @@ uv() {
             "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_REPOSITORY": "example/coglink",
             "GITHUB_RUN_ID": "12345",
+            "PRIVATE_REPO": "true",
             "RELEASE_TAG": f"{workflow}-v2.0.0-test",
             "TEST_COMPONENT": workflow,
             "TEST_PROBLEM": problem,
@@ -283,6 +297,9 @@ uv() {
     if problem:
         assert result.returncode != 0
         assert not (tmp_path / "published").exists()
+        if problem in {"public-at-publish", "visibility-api-failed"}:
+            assert (assets / "SHA256SUMS").is_file()
+            assert "Could not confirm the repository is private" in result.stderr
     else:
         assert result.returncode == 0, result.stderr
         assert (tmp_path / "published").exists()
@@ -292,3 +309,64 @@ uv() {
             for asset in assets.iterdir()
             if asset.name != "SHA256SUMS"
         }
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
+@pytest.mark.parametrize("workflow", ["client", "edge"])
+@pytest.mark.parametrize(
+    ("visibility", "expected_attempts"),
+    [("private", 2), ("public", 0), ("api-failed", 0), ("public-after-failure", 1)],
+)
+def test_upload_checks_live_visibility_on_each_attempt(
+    tmp_path, workflow, visibility, expected_attempts
+):
+    jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
+    script = jobs[f"build-{workflow}-linux"]["steps"][-1]["run"]
+    package = tmp_path / "package.zip"
+    package.touch()
+    attempts = tmp_path / "attempts"
+    attempts.touch()
+    fake_commands = r"""
+gh() {
+  case "$1:$2" in
+    api:repos/example/coglink)
+      case "$TEST_VISIBILITY" in
+        public) echo false ;;
+        api-failed) echo true; return 1 ;;
+        public-after-failure) if [[ -s "$ATTEMPTS" ]]; then echo false; else echo true; fi ;;
+        private) echo true ;;
+      esac ;;
+    release:view) echo "Build run: https://github.com/example/coglink/actions/runs/12345" ;;
+    release:upload)
+      if [[ ! -s "$ATTEMPTS" ]]; then
+        echo attempt >> "$ATTEMPTS"
+        return 1
+      fi
+      echo attempt >> "$ATTEMPTS" ;;
+    *) return 2 ;;
+  esac
+}
+
+sleep() { :; }
+"""
+    result = subprocess.run(
+        ["bash", "-c", fake_commands + script],
+        env={
+            **os.environ,
+            "ATTEMPTS": str(attempts),
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": "example/coglink",
+            "GITHUB_RUN_ID": "12345",
+            "PACKAGE": str(package),
+            "RELEASE_TAG": f"{workflow}-v2.0.0-test",
+            "TEST_VISIBILITY": visibility,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert len(attempts.read_text(encoding="utf-8").splitlines()) == expected_attempts
+    if visibility == "private":
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+        assert "Could not confirm the repository is private" in result.stderr

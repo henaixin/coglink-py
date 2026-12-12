@@ -165,6 +165,11 @@ jobs:
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
           test -f "$PACKAGE"
           for attempt in 1 2 3; do
+            if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+              echo 'Could not confirm the repository is private. Upload stopped.' >&2
+              exit 1
+            fi
             if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
               exit 0
             fi
@@ -348,4 +353,9 @@ jobs:
             --dir "$release_dir/metadata"
           cmp "$release_dir/SHA256SUMS" "$release_dir/metadata/SHA256SUMS"
           cmp "$release_dir/BUILD-REPORT.md" "$release_dir/metadata/BUILD-REPORT.md"
+          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+            echo 'Could not confirm the repository is private. Publication stopped.' >&2
+            exit 1
+          fi
           gh release edit "$RELEASE_TAG" --draft=false
