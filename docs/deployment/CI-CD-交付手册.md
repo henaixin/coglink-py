@@ -208,17 +208,18 @@ Edge 或 Admin 令牌轮换后仍可通过清单校验。若地址、CA 或 `cli
 
 ## 5. 阶段 C：按站点导出下游包
 
-| 产物 | 构建时实际读取的文件 | 凭据来源 |
+| 产物 | 构建时实际读取的文件 | 消费字段与运行时输入 |
 |---|---|---|
-| Center 安装 ZIP | `release-center.yml` 调用 `tools/build_center_package.py`，打包 `ops/docker/center/center.yaml.example` | 现场 `center.yaml` |
-| Client MCP（Linux/Windows）和 client-skill | `client.yml` 解码 `CENTER_INFO_PUBLIC_B64` 到临时 `center-info.yaml`，交给各导出器 | MCP 首次激活时兑换终端令牌，skill 无凭据 |
-| Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 解码同一元数据，导出器渲染临时 `edge.yaml` 供 `tools/build.py` 内嵌 | 首次登记前在可执行文件旁配置完整的独立 `edge.yaml`，其中 `tokens.edge_token` 与站点 `center.yaml` 的 `tokens.edge_enroll` 一致 |
-| Admin ZIP | `release-center.yml` 的 `arch=admin` 解码站点元数据，并将 `ADMIN_TOKEN` 写入临时的单行令牌文件，向导出器传入 `--admin-token-file` | 对应站点有效的 Admin 令牌，写入私有 Admin ZIP 内的 `admin.yaml` |
+| Center 安装 ZIP | `release-center.yml` 调用 `tools/build_center_package.py`，读取并打包 `ops/docker/center/center.yaml.example` | 构建器把派发的 `public_url` 写入示例的 `server.public_url`。部署时由站点提供实际的 `center.yaml`。 |
+| Client MCP（Linux/Windows） | `client.yml` 解码 `CENTER_INFO_PUBLIC_B64` 到临时 `center-info.yaml`，传给 `tools/export_client_mcp_v2.py` | `schema`、`version`、`center_id`、`api_version`、`server.public_url`、`server.api_url`、`server.client_ws_url`、`tls.verify`、`tls.ca_pem`，并校验 `tokens.client_id`。包内为登记模板，终端凭据在首次激活时兑换。 |
+| client-skill | `client.yml` 从同一来源生成临时 `center-info.yaml`，传给 `tools/export_skills_v2.py --step client-skill` | `schema`、`version`、`center_id`、`api_version`，并校验 `tokens` 仅含 `client_id`。ZIP 内不含 `tokens.*`。 |
+| Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 解码同一元数据，导出器渲染临时 `edge.yaml` 供 `tools/build.py` 内嵌 | `schema`、`version`、`center_id`、`api_version`、`server.public_url`、`server.edge_ws_url`、`server.edge_enroll_url`、`tls.verify`、`tls.ca_pem`，并校验 `tokens` 键集。内嵌 `tokens.edge_token` 为占位符。首次登记前，在可执行文件旁配置完整的独立 `edge.yaml`，其中 `tokens.edge_token` 取自站点 `center.yaml` 的 `tokens.edge_enroll`。 |
+| Admin ZIP | `release-center.yml` 的 `arch=admin` 解码 `CENTER_INFO_PUBLIC_B64` 到临时 `center-info.yaml`，另将 `ADMIN_TOKEN` 写入临时单行文件，经 `--admin-token-file` 传入 | `schema`、`version`、`center_id`、`api_version`、`server.public_url`、`tls.ca_pem`，并校验 `tokens.client_id`。独立提供的 Admin 令牌写入私有 Admin ZIP 的 `admin.yaml`。 |
 
 按站点执行切换：
 
 1. 在维护者控制的环境准备独立的 Admin 令牌和 Edge 运行时配置。用新版安装器或上面的迁移命令生成公开清单，检查 `center_id` 与旧清单一致，`tokens` 的键集只有 `client_id`。
-2. 将 `CENTER_INFO_PUBLIC_B64` 写入相应的 GitHub Environment，例如 `center-delivery`。用 `gh secret set CENTER_INFO_PUBLIC_B64 --env "$ENVIRONMENT" --repo "$REPO" < <(base64 < data/center-info.yaml | tr -d '\n')` 从文件读取。分别为需要导出 Admin 的站点环境配置 `ADMIN_TOKEN`。先保留旧 Secret 供回滚使用。
+2. 将 `CENTER_INFO_PUBLIC_B64` 写入相应的 GitHub Environment，例如 `center-site-b`。用 `gh secret set CENTER_INFO_PUBLIC_B64 --env "$ENVIRONMENT" --repo "$REPO" < <(base64 < data/center-info.yaml | tr -d '\n')` 从文件读取。分别为需要导出 Admin 的站点环境配置 `ADMIN_TOKEN`。先保留旧 Secret 供回滚到旧版工作流时使用。
 3. 用实际的 `center_version`、`center_id` 和各组件版本验收 Client、Edge 和独立 Admin 的构建。解包检查 Client 与 Edge 无真实令牌；用独立 `edge.yaml` 验证首次登记；检查 Admin 包仅在 `admin.yaml` 中携带对应令牌。
 4. `export-center-bundles.yml` 仍为已弃用的手动入口，只适用于 Center、Client、Edge 使用同一发布版本的组合导出。继续使用该入口的站点用相同的公开元数据和独立 Admin Secret 验证它，Windows-only 派发无 Admin 导出。待全部在用入口和回滚范围确认后，再移除旧的共享 Secret。
 
@@ -324,7 +325,7 @@ coglink-client doctor --config config/client.yaml
 
 | 现象 | 常见原因 | 处理 |
 |---|---|---|
-| `CENTER_INFO_PUBLIC_B64 missing` 或 `ADMIN_TOKEN missing` | Environment 选错、secret 名称错误或未配置 | 确认 `environment=center-delivery`，并在对应 Environment 写入 secret |
+| `CENTER_INFO_PUBLIC_B64 missing` 或 `ADMIN_TOKEN missing` | Environment 选错、secret 名称错误或未配置 | 确认派发选择了目标站点的 Environment，例如 `environment=center-site-b`，并在该 Environment 写入所需 secret |
 | admin API 返回 401 / 包已过 TTL | admin token 过期（默认 90 天） | 重新签发 admin token，更新 `ADMIN_TOKEN` 并使用新 tag 重新导出 |
 | `center-info center_id does not match` | 派发 `center_id` 与 secret 中的 center-info 不一致 | 从目标 center 的 `data/center-info.yaml` 读取准确 ULID；不要修改 secret 绕过校验 |
 | `center-info version does not match` | `center_version` 与 center-info 不一致 | 使用现场 center 版本；升级 center 后刷新 center-info |
