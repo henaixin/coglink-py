@@ -36,6 +36,10 @@ on:
         description: Edge version declared in release.yaml
         required: true
         type: string
+      center_url:
+        description: "Target Center HTTPS URL with port from deployment records, e.g. https://42.4.50.11:8083"
+        required: true
+        type: string
       center_version:
         description: Deployed center version recorded in center-info.yaml
         required: true
@@ -200,6 +204,7 @@ jobs:
       - run: uv sync --frozen --extra edge
       - name: Build and export edge
         env:
+          CENTER_URL: ${{ inputs.center_url }}
           CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
         run: |
           set -euo pipefail
@@ -209,6 +214,8 @@ jobs:
           [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
           printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
           unset CENTER_INFO_PUBLIC_B64
+          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+            --center-info "$tmp/center-info.yaml" --expect-center-url "$CENTER_URL"
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --edge-token-placeholder --require-token-free \
@@ -281,7 +288,6 @@ jobs:
   publish:
     needs: [prepare, build-edge-windows]
     runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
     timeout-minutes: 20
     permissions:
       contents: write
@@ -299,14 +305,11 @@ jobs:
       - run: uv sync --frozen
       - name: Verify draft release assets and publish
         env:
-          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          CENTER_URL: ${{ inputs.center_url }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           export LC_ALL=C
-          center_url=$(printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode | \
-            uv run --frozen --no-sync python -c 'import sys; from tools.verify_v2_packages import read_center_public_url; print(read_center_public_url(sys.stdin))')
-          unset CENTER_INFO_PUBLIC_B64
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
 
@@ -322,7 +325,7 @@ jobs:
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
             --entry edge-windows --entry edge-windows-console \
             --packages "$release_dir" --expect-center-id "$CENTER_ID" \
-            --expect-center-url "$center_url"
+            --expect-center-url "$CENTER_URL"
 
           (
             cd "$release_dir"

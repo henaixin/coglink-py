@@ -55,6 +55,10 @@ on:
         description: "Optional base64-encoded PEM center CA; defaults to the repository CA"
         required: false
         type: string
+      center_url:
+        description: "Target Center HTTPS URL with port from deployment records, e.g. https://42.4.50.11:8083"
+        required: true
+        type: string
       center_version:
         description: Deployed center version recorded in center-info.yaml (admin only)
         required: false
@@ -397,6 +401,7 @@ jobs:
       - run: uv sync --frozen
       - name: Export admin
         env:
+          CENTER_URL: ${{ inputs.center_url }}
           CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
           ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
         run: |
@@ -410,6 +415,8 @@ jobs:
           [[ -n "$ADMIN_TOKEN" ]] || { echo 'ADMIN_TOKEN missing' >&2; exit 1; }
           printf '%s\n' "$ADMIN_TOKEN" > "$tmp/admin.token"
           unset CENTER_INFO_PUBLIC_B64 ADMIN_TOKEN
+          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+            --center-info "$tmp/center-info.yaml" --expect-center-url "$CENTER_URL"
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
             --center-info "$tmp/center-info.yaml" --admin-token-file "$tmp/admin.token" \
@@ -461,6 +468,7 @@ jobs:
       - run: uv sync --frozen
       - name: Verify draft release assets and publish
         env:
+          CENTER_URL: ${{ inputs.center_url }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -479,7 +487,8 @@ jobs:
           fi
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
             --entry admin \
-            --packages "$release_dir" --expect-center-id "$CENTER_ID"
+            --packages "$release_dir" --expect-center-id "$CENTER_ID" \
+            --expect-center-url "$CENTER_URL"
 
           (
             cd "$release_dir"

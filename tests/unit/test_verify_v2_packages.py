@@ -560,17 +560,17 @@ def test_expect_center_url_match_passes(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    keys = ["edge-linux", "client-mcp-linux", "client-skill", "center-amd64"]
+    keys = ["edge-linux", "client-mcp-linux", "client-skill", "admin", "center-amd64"]
     release = _write_release(tmp_path, keys)
     packages = tmp_path / "packages"
     for key in keys[:-1]:
         _build_package(packages, key, manifest_overrides={"center": {"public_url": CENTER_URL}})
     _build_package(packages, "center-amd64")
 
-    code, output = _run(verifier, release, packages, capsys, expect_center_url=CENTER_URL)
+    code, output = _run(verifier, release, packages, capsys, expect_center_url=CENTER_URL + "/")
 
     assert code == 0, output
-    assert "4 package(s)" in output
+    assert "5 package(s)" in output
 
 
 def test_expect_center_url_mismatch_fails(
@@ -612,6 +612,74 @@ def test_expect_center_url_missing_fails(
 
     assert code == 1
     assert "manifest.center.public_url 缺失或为空" in output
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://center.example:8083",
+        "https://user@center.example:8083",
+        "https://center.example:8083/api/v1",
+        "https://center.example:8083?foo=bar",
+        "https://center.example:8083#fragment",
+        "https://center.example",
+        "https://center.example:0",
+    ],
+)
+def test_expect_center_url_invalid_fails(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    url: str,
+) -> None:
+    release = _write_release(tmp_path, ["edge-linux"])
+
+    code, output = _run(verifier, release, tmp_path, capsys, expect_center_url=url)
+
+    assert code == 1
+    assert "--expect-center-url 必须是 https://host:port" in output
+    assert url not in output
+
+
+def test_exported_package_rejects_mixed_center_info(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tools import export_skills_v2
+
+    center_info = tmp_path / "center-info.yaml"
+    center_info.write_text(
+        yaml.safe_dump({
+            "schema": "coglink.center-info/v1",
+            "center_id": CENTER_ID,
+            "version": VERSION,
+            "api_version": "v1",
+            "server": {"public_url": OTHER_CENTER_URL + "/"},
+            "tokens": {"client_id": "fixture-client"},
+        }),
+        encoding="utf-8",
+    )
+    packages = tmp_path / "packages"
+    release = _write_release(tmp_path, ["client-skill"])
+    assert export_skills_v2.main([
+        "--step", "client-skill", "--require-token-free", "--center-info", str(center_info),
+        "--center-version", VERSION, "--version", VERSION, "--out", str(packages),
+    ]) == 0
+    capsys.readouterr()
+
+    code, output = _run(
+        verifier, release, packages, capsys,
+        expect_center_id=CENTER_ID, expect_center_url=CENTER_URL,
+    )
+    assert code == 1
+    assert f"实际 {OTHER_CENTER_URL!r}，期望 {CENTER_URL!r}" in output
+
+    code, output = _run(
+        verifier, release, packages, capsys,
+        expect_center_id=CENTER_ID, expect_center_url=OTHER_CENTER_URL,
+    )
+    assert code == 0, output
 
 
 def test_bad_checksum_fails(

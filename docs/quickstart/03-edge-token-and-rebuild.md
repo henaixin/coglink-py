@@ -89,17 +89,21 @@ base64 -w0 center-info.yaml | gh secret set CENTER_INFO_PUBLIC_B64 --env center-
 
 ### B2. 派发构建
 
+从目标 Center 的部署记录取公开 HTTPS 地址，填写包含端口的 `center_url`。
+
 ```bash
 gh workflow run edge-linux.yml --ref master \
   -f version=<新版本> \
   -f center_version=<center 版本> \
   -f center_id=<26 位 center_id> \
+  -f center_url='https://<目标 Center 主机>:<端口>' \
   -f environment=center-site-b
 
 gh workflow run edge-windows.yml --ref master \
   -f version=<新版本> \
   -f center_version=<center 版本> \
   -f center_id=<26 位 center_id> \
+  -f center_url='https://<目标 Center 主机>:<端口>' \
   -f environment=center-site-b
 ```
 

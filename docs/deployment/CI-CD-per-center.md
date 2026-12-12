@@ -42,20 +42,22 @@ CI 日志，也不要提交到仓库。工作流只在 job 的临时目录解码
 
 工作流进入默认分支后，可分别派发。组件版本取自 `release.yaml`。center 的版本和 ID 取自现场的 `center-info.yaml`。
 选择需要发布的工作流。admin 传 `arch=admin`，`version` 使用清单中的 admin 版本。
+从目标 Center 的部署记录取公开 HTTPS 地址作为 `center_url`，必须写明端口。
 
 ```bash
 CLIENT_VERSION='2.0.0'
 EDGE_VERSION='2.0.0'
 CENTER_VERSION='2.0.0'
 CENTER_ID='01ARZ3NDEKTSV4RRFFQ69G5FAV'
+CENTER_URL='https://center.example.com:443'
 gh workflow run client.yml --ref master -f version="$CLIENT_VERSION" \
-  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f center_url="$CENTER_URL" -f environment=center-delivery
 gh workflow run edge-linux.yml --ref master -f version="$EDGE_VERSION" \
-  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f center_url="$CENTER_URL" -f environment=center-delivery
 gh workflow run edge-windows.yml --ref master -f version="$EDGE_VERSION" \
-  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f center_url="$CENTER_URL" -f environment=center-delivery
 gh workflow run release-center.yml --ref master -f arch=admin -f version="$CLIENT_VERSION" \
-  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f center_url="$CENTER_URL" -f environment=center-delivery
 ```
 
 用 `gh run list --workflow <工作流文件名>` 查询运行。
