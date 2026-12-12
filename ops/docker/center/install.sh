@@ -511,7 +511,7 @@ elif [ "${SKIP_SECRETS:-0}" = "1" ] && [ ! -f "$CENTER_INFO" ] \
      && [ -z "${ADMIN_TOKEN_FILE:-}" ] && [ -z "$preset_admin_token" ]; then
   log "   SKIP_SECRETS=1：跳过 center-info.yaml 生成（不会伪造令牌或 admin 凭据）"
   log "   自行维护 tokens.* 后，设置 ADMIN_TOKEN_FILE=/path/admin.token 重跑可生成"
-elif [ -f "$CENTER_INFO" ]; then
+elif [ -f "$CENTER_INFO" ]; then (
   if [ -n "$preset_admin_token" ] \
      && [ "$(yaml_value "$CENTER_INFO" tokens admin_token)" != "$preset_admin_token" ]; then
     die "预置 admin token 与 data/center-info.yaml 不一致，已保留旧文件"
@@ -519,15 +519,26 @@ elif [ -f "$CENTER_INFO" ]; then
   [ -f "$CENTER_INFO_GEN" ] || die "缺少 gen-center-info.sh，部署包不完整"
   CENTER_INFO_CA="$(center_ca_file)" || die "找不到 center CA 证书（应为 certs/coglink-center-ca.crt，可用 CENTER_CA_FILE 指定）"
   CENTER_INFO_VERSION="$(center_version)" || die "无法确定 center 版本（manifest.json 缺失或 CENTER_VERSION 未渲染）"
+  verify_out="$CENTER_INFO"
+  if [ -n "$preset_admin_token" ]; then
+    # 先校验和刷新副本，令牌导入成功后再发布。副本与正式清单位于同一文件系统。
+    verify_out="$(mktemp "$DATA_DIR/.center-info.XXXXXX")"
+    trap 'rm -f -- "$verify_out"' EXIT
+    cat -- "$CENTER_INFO" >"$verify_out"
+  fi
   if ! bash "$CENTER_INFO_GEN" --verify --refresh-version \
          --center-yaml "$CONFIG" --ca-file "$CENTER_INFO_CA" \
-         --version "$CENTER_INFO_VERSION" --out "$CENTER_INFO"; then
+         --version "$CENTER_INFO_VERSION" --out "$verify_out"; then
     die "data/center-info.yaml 与本次安装输入不一致，已保留旧文件。
    确认要更换 center_id / URL / 令牌或 CA，请先备份并移走旧文件，再显式重跑；
    不要直接覆盖，否则已导出的 client/edge/admin 包会与 center 不匹配。"
   fi
   register_preset_admin_token
+  if [ -n "$preset_admin_token" ] && ! cmp -s -- "$verify_out" "$CENTER_INFO"; then
+    mv -f -- "$verify_out" "$CENTER_INFO"
+  fi
   log "   已校验 data/center-info.yaml（保留 center_id 和管理员令牌）"
+)
 else
   [ -f "$CENTER_INFO_GEN" ] || die "缺少 gen-center-info.sh，部署包不完整"
   CENTER_INFO_VERSION="$(center_version)" || die "无法确定 center 版本（manifest.json 缺失或 CENTER_VERSION 未渲染）"

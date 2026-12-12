@@ -189,7 +189,8 @@ def _fake_install_package(
         "        shift\n"
         '        case "$*" in\n'
         "          *create-admin-token*--from-stdin*)\n"
-        '            cmp -s "$COGLINK_TEST_ADMIN_TOKEN_FILE" -; exit $? ;;\n'
+        '            cmp -s "$COGLINK_TEST_ADMIN_TOKEN_FILE" - || exit 1\n'
+        '            exit "${COGLINK_TEST_ADMIN_IMPORT_STATUS:-0}" ;;\n'
         "          *create-admin-token*)\n"
         f"            printf '%s\\n' '{{\"token\":\"{ADMIN_TOKEN}\"}}'\n"
         "            exit 0\n"
@@ -251,6 +252,7 @@ def _run_install(
     trace: bool = False,
     preset_file: Path | None = None,
     preset_via_env: bool = False,
+    preset_import_status: int = 0,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.pop("ADMIN_TOKEN_FILE", None)
@@ -263,6 +265,7 @@ def _run_install(
     args: list[str] = []
     if preset_file is not None:
         env["COGLINK_TEST_ADMIN_TOKEN_FILE"] = str(preset_file)
+        env["COGLINK_TEST_ADMIN_IMPORT_STATUS"] = str(preset_import_status)
         if preset_via_env:
             env["COGLINK_ADMIN_TOKEN_FILE"] = str(preset_file)
         else:
@@ -896,6 +899,7 @@ def test_install_preset_admin_token(tmp_path: Path, prebuilt: bool) -> None:
         assert token not in result.stdout + result.stderr
         assert _load_center_info(info, VERSION).admin_token == token
         assert stat.S_IMODE(info.stat().st_mode) == 0o600
+        assert list(info.parent.glob(".center-info.*")) == []
     calls = (bin_dir / "docker.log").read_text(encoding="utf-8")
     assert token not in calls
     assert calls.count("create-admin-token") == calls.count("--from-stdin") == 2
@@ -909,6 +913,28 @@ def test_install_preset_admin_token(tmp_path: Path, prebuilt: bool) -> None:
     assert "与 data/center-info.yaml 不一致" in conflict.stderr
     assert info.read_bytes() == before
     assert (bin_dir / "docker.log").read_text().count("--from-stdin") == 2
+
+
+def test_install_preserves_old_center_info_when_preset_admin_token_import_fails(
+    tmp_path: Path,
+) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    config, _, token_file = _stage(tmp_path)
+    shutil.copy2(config, pkg / "center.yaml")
+    generated, old_info = _generate(
+        pkg, config, pkg / "certs" / "coglink-center-ca.crt", token_file, "--version", "2.0.0"
+    )
+    assert generated.returncode == 0, generated.stderr
+    before = old_info.read_bytes()
+    assert _load_center_info(old_info, "2.0.0").admin_token == ADMIN_TOKEN
+
+    result = _run_install(pkg, bin_dir, preset_file=token_file, preset_import_status=1)
+
+    assert result.returncode != 0
+    assert "预置 admin token 导入失败" in result.stderr
+    assert old_info.read_bytes() == before
+    assert list(old_info.parent.glob(".center-info.*")) == []
+    assert ADMIN_TOKEN not in result.stdout + result.stderr
 
 
 def test_install_rejects_multiline_preset_admin_token_before_docker(tmp_path: Path) -> None:

@@ -11,6 +11,7 @@ import io
 import json
 import secrets
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -148,3 +149,16 @@ def test_preset_admin_token_hash_and_bearer_auth(
     assert "冲突" in conflict.err
     assert wrong_token not in conflict.out + conflict.err
     assert _rows(admin_db, query) == before_retry
+
+    with closing(sqlite3.connect(admin_db, isolation_level=None)) as conn:
+        conn.execute(
+            "UPDATE admin_token SET expires_at = ? WHERE token_id = ?",
+            ("2020-01-01T00:00:00.000Z", row["token_id"]),
+        )
+    expired = _rows(admin_db, query)
+    monkeypatch.setattr("sys.stdin", io.StringIO(token))
+    assert main(args) == 1
+    rejected = capsys.readouterr()
+    assert "不可用" in rejected.err
+    assert token not in rejected.out + rejected.err
+    assert _rows(admin_db, query) == expired
