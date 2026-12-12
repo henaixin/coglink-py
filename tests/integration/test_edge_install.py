@@ -18,6 +18,7 @@ import contextlib
 import importlib.util
 import json
 import os
+import secrets
 import signal
 import socket
 import sqlite3
@@ -42,13 +43,8 @@ from coglink.common.time import utc_now_rfc3339
 
 ROOT = Path(__file__).resolve().parents[2]
 EDGE_BINARY = ROOT / "dist" / "coglink-edge"
-#: 测试自己的「内置令牌」：与构建脚本注入的是同一条读取路径，值由本用例掌握。
-#: 同 test_edge_binary：编译期内嵌的就是 `ops/packaging/edge.yaml` 里的那一枚。
-EDGE_TOKEN = str(
-    yaml.safe_load((ROOT / "ops" / "packaging" / "edge.yaml").read_text(encoding="utf-8"))[
-        "tokens"
-    ]["edge_token"]
-)
+#: 运行时配置、Center 测试库和输出检查共用同一枚测试令牌。
+EDGE_TOKEN = f"edge_enroll-{secrets.token_hex(16)}"
 CENTER_TIMEOUT_S = 15.0
 
 
