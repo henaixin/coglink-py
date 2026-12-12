@@ -239,7 +239,8 @@ def _mask(value: object, *, key: str) -> object:
     if isinstance(value, Mapping):
         return {
             str(k): (
-                MASK if key == "tokens" and k in {"admin", "edge_enroll"} else _mask(v, key=str(k))
+                MASK if key == "tokens" and k in {"admin", "client", "edge_enroll"}
+                else _mask(v, key=str(k))
             )
             for k, v in value.items()
         }
@@ -556,7 +557,10 @@ def _read_raw(path: Path) -> dict[str, object]:
     try:
         loaded = yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        raise ConfigError([("path", f"{path} 不是合法 YAML：{exc}")], source=str(path)) from exc
+        # PyYAML 的异常文本会包含原始行，其中可能有明文凭据。
+        mark = exc.problem_mark if isinstance(exc, yaml.MarkedYAMLError) else None
+        location = f"（第 {mark.line + 1} 行、第 {mark.column + 1} 列）" if mark else ""
+        raise ConfigError([("path", f"{path} 不是合法 YAML{location}")], source=str(path)) from None
     if loaded is None:
         raise ConfigError([("path", f"{path} 是空配置")], source=str(path))
     if not isinstance(loaded, dict):

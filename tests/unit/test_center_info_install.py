@@ -188,6 +188,7 @@ def _fake_install_package(
         '    case "$1" in\n'
         '      -f) compose_file="$2"; shift 2 ;;\n'
         "      version) printf 'Docker Compose version v2.24.0\\n'; exit 0 ;;\n"
+        "      config) printf 'coglink-center:test\\n'; exit 0 ;;\n"
         "      exec) exit 23 ;;\n"
         "      ps) exit 0 ;;\n"
         "      up)\n"
@@ -205,6 +206,11 @@ def _fake_install_package(
         "fi\n"
         'case "${1:-}" in\n'
         "  load) printf 'Loaded image\\n'; exit 0 ;;\n"
+        "  run)\n"
+        '    [ "$2 $3 $4 $5 $6 $7 $8 $9 ${10} ${11}" = "--rm -i --network none --pull never '
+        '--entrypoint coglink-center coglink-center:test check-config" ] || exit 24\n'
+        '    shift 10\n'
+        '    exec "$COGLINK_TEST_PYTHON" -m coglink.center "$@" ;;\n'
         "  ps|inspect) exit 0 ;;\n"
         "esac\n"
         "exit 0\n"
@@ -246,6 +252,7 @@ def _run_install(
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     env["WAIT_SECONDS"] = "5"
     env["COGLINK_DOCKER_LOG"] = str(bin_dir / "docker.log")
+    env["COGLINK_TEST_PYTHON"] = sys.executable
     return subprocess.run(
         ["bash", *(["-x"] if trace else []), str(pkg / "install.sh"), *args],
         stdin=subprocess.DEVNULL,
@@ -883,13 +890,13 @@ def test_install_copies_template_without_injecting_credentials(tmp_path: Path) -
     assert "tokens.edge_enroll 与 tokens.admin" in check.stderr
     assert "密码仍为默认值" in check.stderr
     assert not config.exists()
-    assert not (bin_dir / "docker.log").exists()
+    assert not (pkg / "data").exists()
 
     result = _run_install(pkg, bin_dir)
     assert result.returncode != 0
     assert config.read_bytes() == example.read_bytes()
     assert stat.S_IMODE(config.stat().st_mode) == 0o600
-    assert "load " not in (bin_dir / "docker.log").read_text()
+    assert "up -d" not in (bin_dir / "docker.log").read_text()
 
     payload["tokens"] = {"edge_enroll": EDGE_TOKEN, "admin": ADMIN_TOKEN}
     payload["admin"]["password"] = "fixture-password"
@@ -898,6 +905,44 @@ def test_install_copies_template_without_injecting_credentials(tmp_path: Path) -
     assert _run_install(pkg, bin_dir).returncode == 0
     assert "  center.yaml.example\n" in (pkg / "SHA256SUMS").read_text()
     assert "  center.yaml\n" not in (pkg / "SHA256SUMS").read_text()
+
+
+@pytest.mark.parametrize("flow", [False, True], ids=["section-comments", "flow-mappings"])
+def test_install_check_reads_yaml_like_center(tmp_path: Path, flow: bool) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    config = pkg / "center.yaml"
+    source = (pkg / "center.yaml.example").read_text(encoding="utf-8")
+    if flow:
+        data = yaml.safe_load(source)
+        sections = {key: data.pop(key) for key in ("tokens", "admin")}
+        text = yaml.safe_dump(data) + yaml.safe_dump(sections, default_flow_style=None)
+    else:
+        text = source.replace("tokens:\n", "tokens: # Credentials\n")
+        text = text.replace("\nadmin:\n", "\nadmin: # Login\n")
+    config.write_text(text, encoding="utf-8")
+
+    result = _run_install(pkg, bin_dir, args=("--check",))
+
+    assert result.returncode != 0
+    assert "请替换" in result.stderr
+    assert "tokens.edge_enroll 与 tokens.admin" in result.stderr
+    assert "密码仍为默认值" in result.stderr
+    assert not (pkg / "data").exists()
+    assert "up -d" not in (bin_dir / "docker.log").read_text()
+
+
+def test_install_check_rejects_malformed_yaml_without_printing_credential(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    config = pkg / "center.yaml"
+    secret = "fake-password-with-unclosed-yaml-quote"
+    text = config.read_text(encoding="utf-8").replace("fixture-password", f'"{secret}')
+    config.write_text(text, encoding="utf-8")
+
+    result = _run_install(pkg, bin_dir, args=("--check",))
+
+    assert result.returncode != 0
+    assert "不是合法 YAML" in result.stderr
+    assert secret not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("empty_yaml", ['""', "null", " # 未预设"])

@@ -33,6 +33,7 @@ from pydantic import ValidationError
 from coglink import __version__
 from coglink.center.app import create_app
 from coglink.center.backup import BackupError, create_backup, restore_backup
+from coglink.center.tokens_sync import validate_startup_credentials
 from coglink.common.atomic_write import atomic_write_text
 from coglink.common.config import (
     CONFIG_PATH_ENV,
@@ -229,6 +230,9 @@ def main(argv: list[str] | None = None) -> int:
     if args_list and args_list[0] in INIT_CONFIG_COMMANDS:
         return _init_config(args_list[1:])
 
+    if args_list and args_list[0] == "check-config":
+        return _check_config(args_list[1:])
+
     # 兼容 `08` §四 的 `coglink-center serve`：serve 只是默认行为的显式写法。
     if args_list and args_list[0] == "serve":
         args_list = args_list[1:]
@@ -254,6 +258,24 @@ def main(argv: list[str] | None = None) -> int:
         # `request_id` 记日志（ERR-002），两套输出并存只会让排障时对不上号。
         access_log=False,
     )
+    return 0
+
+
+def _check_config(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="coglink-center check-config", description="校验 Center 配置和启动凭据。"
+    )
+    parser.add_argument("--config", type=Path, help=CONFIG_HELP)
+    args = parser.parse_args(argv)
+    config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
+    if config is None:
+        return 2
+    try:
+        validate_startup_credentials(config)
+    except CredentialError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print("Center 配置校验通过")
     return 0
 
 

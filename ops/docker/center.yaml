@@ -3,7 +3,7 @@ server:
   host: "0.0.0.0"
   port: 8080
   public_url: "http://127.0.0.1:8080"
-  trust_proxy: false
+  trust_proxy: true
   max_body_mb: 32
 storage:
   admin_db: "/data/admin.db"
@@ -35,6 +35,7 @@ knowledge:
   max_bundle_mb: 200
   max_submission_files: 200
   allow_markdown_only: true
+  compat_client_scan: false
 logging:
   level: "info"
   dir: "/data/logs"

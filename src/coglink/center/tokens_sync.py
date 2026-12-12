@@ -35,17 +35,22 @@ ENROLL_ID = "config-edge-enroll"
 
 
 def validate_startup_credentials(config: CenterConfig) -> None:
+    errors = []
     tokens = config.tokens
     zeros = "0" * 32
     if tokens is not None and (
         tokens.edge_enroll == f"edge_enroll-{zeros}" or tokens.admin == f"admin-{zeros}"
     ):
-        raise CredentialError("请替换 <包目录>/center.yaml 的 tokens.edge_enroll 与 tokens.admin")
+        errors.append("请替换 <包目录>/center.yaml 的 tokens.edge_enroll 与 tokens.admin")
     if config.admin is not None:
+        password = config.admin.password.get_secret_value()
         try:
-            validate_admin_password(config.admin.password.get_secret_value())
+            validate_admin_password(password)
         except PasswordPolicyError as exc:
-            raise CredentialError(f"请设置 center.yaml 的 admin.password：{exc.message}") from None
+            reason = "密码仍为默认值，" if password == "coglink" else ""
+            errors.append(f"请设置 center.yaml 的 admin.password：{reason}{exc.message}")
+    if errors:
+        raise CredentialError("\n".join(errors))
 
 
 async def sync_admin(config: CenterConfig, admin_db: SingleWriter) -> None:

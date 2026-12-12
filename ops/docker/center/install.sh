@@ -18,7 +18,7 @@ while [ "$#" -gt 0 ]; do
       cat <<'EOF'
 用法：install.sh [--check]
 
-  --check     检查 center.yaml（未生成时检查模板）的凭据占位符与默认密码
+  --check     用包内镜像校验 center.yaml（未生成时检查模板），不启动服务
   -h, --help  显示本帮助
 EOF
       exit 0 ;;
@@ -63,28 +63,13 @@ yaml_value() {  # $1=文件 $2=段 $3=键
   ' "$1"
 }
 
-check_credentials() {
-  local file="$1" edge_token admin_token status=0
-  edge_token="$(yaml_value "$file" tokens edge_enroll)"
-  admin_token="$(yaml_value "$file" tokens admin)"
-  if [[ "$edge_token" =~ ^edge_enroll-0{32}$ || "$admin_token" =~ ^admin-0{32}$ ]]; then
-    warn "请替换 $CONFIG 的 tokens.edge_enroll 与 tokens.admin"
-    status=1
-  fi
-  if [ "$(yaml_value "$file" admin password)" = "coglink" ]; then
-    warn "admin.password 密码仍为默认值，请在 $CONFIG 设置至少 8 位的密码"
-    status=1
-  fi
-  return "$status"
+check_config() {
+  local image
+  image="$(dc config --images center)"
+  [ -n "$image" ] || die "compose.yaml 缺少 center 镜像"
+  docker run --rm -i --network none --pull never --entrypoint coglink-center "$image" \
+    check-config --config /dev/stdin <"$1"
 }
-
-if [ "$CHECK" -eq 1 ]; then
-  check_file="$CONFIG"
-  [ -f "$check_file" ] || check_file="$EXAMPLE"
-  [ -f "$check_file" ] || die "缺少 center.yaml 与 center.yaml.example"
-  check_credentials "$check_file" || exit 1
-  exit 0
-fi
 
 # 锁定部署目录 inode，进程退出时自动释放，无需清理锁文件。
 command -v flock >/dev/null 2>&1 || die "未找到 flock，请安装系统 util-linux"
@@ -96,7 +81,9 @@ flock -n -E 75 "$install_lock" || {
 
 step 1/6 "检查 docker / compose / curl"
 command -v docker >/dev/null 2>&1 || die "未找到 docker，请先安装 Docker Engine"
-command -v curl   >/dev/null 2>&1 || die "未找到 curl，无法探测服务就绪（yum install -y curl）"
+if [ "$CHECK" -eq 0 ]; then
+  command -v curl >/dev/null 2>&1 || die "未找到 curl，无法探测服务就绪（yum install -y curl）"
+fi
 [ -f "$COMPOSE_FILE" ] || die "缺少 compose.yaml，请在发布包根目录执行本脚本"
 
 # compose v2：优先插件 docker compose，其次独立二进制 docker-compose。
@@ -170,6 +157,14 @@ has_checksum "center.yaml.example" || die "SHA256SUMS 未覆盖 center.yaml.exam
 ( cd "$HERE" && sha256sum -c SHA256SUMS ) \
   || die "SHA256SUMS 校验失败：拒绝载入镜像"
 
+if [ "$CHECK" -eq 1 ]; then
+  check_file="$CONFIG"
+  [ -f "$check_file" ] || check_file="$EXAMPLE"
+  docker load -i "$IMAGE_TAR" | sed 's/^/   /'
+  check_config "$check_file" || exit 1
+  exit 0
+fi
+
 # 只从已校验的模板生成运行配置。保留原包文件，重跑时仍可逐项校验。
 host_port_override=""
 if [ "${COGLINK_CENTER_HOST_PORT+x}" ] || [ -e "$HOST_PORT_STATE" ]; then
@@ -224,9 +219,9 @@ normalize_config() {
     log "   已把容器内路径统一到 /data/*（备份 ${backup##*/}）"
   fi
 }
-check_credentials "$CONFIG" || exit 1
-normalize_config "$CONFIG"
 docker load -i "$IMAGE_TAR" | sed 's/^/   /'
+check_config "$CONFIG" || exit 1
+normalize_config "$CONFIG"
 
 step 4/6 "准备会话签名密钥"
 # 程序只要求“非空字节”，缺失或为空都会拒绝启动，且绝不自动生成。
