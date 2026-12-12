@@ -51,6 +51,8 @@ def workflow_outputs(workflow, jobs, inputs):
                 paths = step["with"]["path"]
             elif action.startswith("softprops/action-gh-release@"):
                 paths = step["with"]["files"]
+            elif 'gh release upload "$RELEASE_TAG" "$PACKAGE"' in step.get("run", ""):
+                paths = step["env"]["PACKAGE"]
             else:
                 continue
             uploads.extend(

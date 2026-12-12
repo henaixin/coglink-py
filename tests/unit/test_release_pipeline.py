@@ -40,6 +40,14 @@ def _release_version() -> str:
 
 _PACK_VERSION = _release_version()
 
+
+@pytest.mark.parametrize("workflow", ["client.yml", "edge.yml"])
+def test_v2_release_workflows_do_not_use_actions_artifacts(workflow: str) -> None:
+    source = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
+    assert "upload-artifact" not in source
+    assert "download-artifact" not in source
+
+
 FAKE_BINARY = (
     f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo {_PACK_VERSION}; exit 0; fi\nexit 0\n'
 )

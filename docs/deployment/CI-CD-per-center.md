@@ -55,7 +55,8 @@ gh workflow run edge.yml --ref master -f version="$EDGE_VERSION" \
 ```
 
 用 `gh run list --workflow client.yml` 或 `gh run list --workflow edge.yml` 查询运行。
-同一 tag 的发布步骤排队执行，每次发布后按 Release 中全部 ZIP 重算聚合清单。
+同一 tag 的工作流全程排队执行。构建作业直接将 ZIP 上传到此次运行的 Release 草稿。
+发布作业从草稿下载 ZIP，核对资产集合和包内容，上传并复核 `SHA256SUMS` 和 `BUILD-REPORT.md` 后转为正式 Release。
 
 ## 4. 构建和发布
 
@@ -136,9 +137,9 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 - 轮换后旧 tag 下的包整体失效。建议发布新的 `release_tag`，并删除或明确标记旧
   Release；不要同时分发新旧两套 per-center 包。
 - `center_id` 变化等同新 center，必须使用新 center 的 center-info 和 tag。
-- Release 继承仓库可见性；仓库必须保持 private。Actions artifact 保留 3 天，到期自动回收，Release
-  长期保留，权限按仓库成员控制。
-- 发布前先确认 tag 对应关系。同一 `release_tag` 下的同名 ZIP 会拒绝覆盖。
+- Release 继承仓库可见性。仓库必须保持 private，下载权限按仓库成员控制。
+- 发布前先确认 tag 对应关系。失败时可在原运行中重跑失败作业，覆盖仅限该运行的草稿资产。
+  重新派发请使用新 tag。已发布的 tag 拒绝再次上传。
 
 ## 7. 排障
 

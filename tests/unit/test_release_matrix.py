@@ -1,5 +1,7 @@
 """Static release contracts and regression tests for their shared checker."""
 
+import hashlib
+import os
 import shutil
 import subprocess
 
@@ -14,7 +16,7 @@ def test_release_matrix():
 
 def test_actions_artifacts_have_explicit_retention():
     workflows = ROOT / ".github/workflows"
-    release_workflows = {"release-center.yml", "client.yml", "edge.yml"}
+    release_workflows = {"release-center.yml"}
     violations = []
     for path in sorted(workflows.iterdir()):
         if path.suffix not in {".yml", ".yaml"}:
@@ -167,14 +169,28 @@ def test_downstream_linux_build_and_publishing(workflow):
         )
 
     publish = jobs["publish"]
-    assert publish["concurrency"] == {
-        "group": "clients-release-${{ needs.prepare.outputs.tag }}",
+    assert document["concurrency"] == {
+        "group": f"{workflow}-release-${{{{ inputs.release_tag || "
+        f"format('{workflow}-v{{0}}', inputs.version) }}}}",
         "queue": "max",
     }
+    prepare = jobs["prepare"]
+    assert prepare["permissions"] == {"contents": "write"}
+    assert (
+        'gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA"'
+        in prepare["steps"][-1]["run"]
+    )
     assert publish["permissions"] == {"contents": "write"}
+    publish_script = publish["steps"][-1]["run"]
+    assert 'gh release download "$RELEASE_TAG"' in publish_script
+    assert "tools/verify_v2_packages.py" in publish_script
+    assert 'cmp "$release_dir/SHA256SUMS"' in publish_script
+    assert publish_script.rstrip().endswith('gh release edit "$RELEASE_TAG" --draft=false')
     for job_name, job in jobs.items():
-        if not job_name.startswith("build-"):
+        if not job_name.startswith("build-") or job_name == "build-putty":
             continue
+        assert job["permissions"] == {"contents": "write"}
+        uploads = []
         for step in job["steps"]:
             command = step.get("run", "")
             if "CENTER_INFO_B64" in step.get("env", {}):
@@ -184,6 +200,95 @@ def test_downstream_linux_build_and_publishing(workflow):
                 )
                 assert "trap 'rm -rf \"$tmp\"' EXIT" in command
                 assert "set -x" not in command
-            if step.get("uses", "").startswith("actions/upload-artifact@"):
-                assert step["with"]["path"].startswith("packages/CogLink-")
-                assert step["with"]["path"].endswith(".zip")
+            if 'gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber' in command:
+                uploads.append(step["env"]["PACKAGE"])
+                assert "for attempt in 1 2 3" in command
+                assert "select(.isDraft) | .body" in command
+        assert len(uploads) == (2 if job_name == "build-skills" else 1)
+        assert all(
+            path.startswith("packages/CogLink-") and path.endswith(".zip") for path in uploads
+        )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
+@pytest.mark.parametrize(
+    ("workflow", "problem"),
+    [
+        ("client", ""),
+        ("edge", ""),
+        ("client", "missing-zip"),
+        ("edge", "extra-asset"),
+        ("edge", "corrupt-checksums"),
+        ("client", "foreign-draft"),
+    ],
+)
+def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
+    jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
+    script = jobs["publish"]["steps"][-1]["run"]
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    zip_count = 4 if workflow == "client" else 3
+    for index in range(zip_count - (problem == "missing-zip")):
+        (assets / f"package-{index}.zip").write_bytes(f"payload {index}\n".encode())
+    if problem == "extra-asset":
+        (assets / "unexpected.txt").touch()
+
+    fake_commands = r"""
+gh() {
+  [[ "$1" == release && "$3" == "$RELEASE_TAG" ]]
+  case "$2:${5:-}" in
+    view:isDraft,body)
+      if [[ "$TEST_PROBLEM" != foreign-draft ]]; then
+        printf 'Build run: %s/%s/actions/runs/%s\n' \
+          "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+      fi ;;
+    view:assets)
+      for asset in "$ASSETS"/*; do basename "$asset"; done ;;
+    download:'*.zip') cp "$ASSETS"/*.zip "${!#}/" ;;
+    download:SHA256SUMS)
+      cp "$ASSETS"/{SHA256SUMS,BUILD-REPORT.md} "${!#}/"
+      if [[ "$TEST_PROBLEM" == corrupt-checksums ]]; then
+        echo corrupt >> "${!#}/SHA256SUMS"
+      fi ;;
+    upload:*)
+      [[ "$6" == --clobber ]]
+      cp "$4" "$5" "$ASSETS/" ;;
+    edit:*)
+      [[ "$4" == --draft=false ]]
+      touch "$ASSETS/../published" ;;
+    *) return 2 ;;
+  esac
+}
+
+uv() {
+  [[ "$*" == *"tools/verify_v2_packages.py --component $TEST_COMPONENT"* ]]
+}
+"""
+    result = subprocess.run(
+        ["bash", "-c", fake_commands + script],
+        env={
+            **os.environ,
+            "ASSETS": str(assets),
+            "CENTER_ID": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": "example/coglink",
+            "GITHUB_RUN_ID": "12345",
+            "RELEASE_TAG": f"{workflow}-v2.0.0-test",
+            "TEST_COMPONENT": workflow,
+            "TEST_PROBLEM": problem,
+        },
+        capture_output=True,
+        text=True,
+    )
+    if problem:
+        assert result.returncode != 0
+        assert not (tmp_path / "published").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "published").exists()
+        sums = (assets / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+        assert set(sums) == {
+            f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}"
+            for asset in assets.iterdir()
+            if asset.name != "SHA256SUMS"
+        }
