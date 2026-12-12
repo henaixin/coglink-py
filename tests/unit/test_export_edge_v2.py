@@ -488,30 +488,43 @@ def test_arm_config_bootstrap_without_binaries(
     assert not list(tmp_path.glob("*.zip"))
 
 
+@pytest.mark.parametrize(("platform", "variant", "binary_name"), [
+    ("linux-x86_64", None, "coglink-edge"),
+    ("linux-arm64", None, "coglink-edge"),
+    ("windows-x86_64", "gui", "coglink-edge.exe"),
+    ("windows-x86_64", "console", WINDOWS_CONSOLE),
+])
 def test_placeholder_export_checks_embedded_token(
-    exporter: ModuleType, center_info: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    putty_payload: Path, platform: str, variant: str | None, binary_name: str,
 ) -> None:
-    info = yaml.safe_load(center_info.read_text(encoding="utf-8"))
-    del info["tokens"]
-    _write_center_info(center_info, info)
+    info = _center_info_payload()
+    info["tokens"] = {"client_id": CLIENT_ID}
+    center_info = _write_center_info(tmp_path / "center-info.yaml", info)
     config = tmp_path / "edge.yaml"
     placeholder = "edge_enroll-" + "0" * 32
     args = [
-        "--center-info", str(center_info), "--version", VERSION, "--platform", "linux-x86_64",
-        "--edge-token-placeholder",
+        "--center-info", str(center_info), "--version", VERSION, "--platform", platform,
+        "--edge-token-placeholder", "--require-token-free",
     ]
     assert exporter.main([*args, "--edge-config-out", str(config)]) == 0
     rendered = config.read_text(encoding="utf-8")
-    assert yaml.safe_load(rendered)["tokens"]["edge_token"] == placeholder
+    parsed = yaml.safe_load(rendered)
+    assert parsed["tokens"] == {"edge_token": placeholder}
+    assert parsed["center"]["ws_url"] == EDGE_WS_URL
+    assert parsed["center"]["enroll_url"] == EDGE_ENROLL_URL
+    assert parsed["center"]["ca_pem"] == CA_PEM
 
-    binary = tmp_path / "coglink-edge"
+    binary = tmp_path / binary_name
     pkg = tmp_path / "edge.pkg"
     out = tmp_path / "out"
     package_args = [*args, "--binary", str(binary), "--out", str(out)]
+    if variant is not None:
+        package_args += ["--windows-variant", variant, "--putty-dir", str(putty_payload)]
 
     config.write_text(rendered.replace(placeholder, EDGE_TOKEN), encoding="utf-8")
     CArchiveWriter(str(pkg), [("edge.yaml", str(config), True, "x")], "libpython.so")
-    binary.write_bytes(b"\x7fELF" + pkg.read_bytes())
+    binary.write_bytes(PLATFORM[platform]["magic"] + pkg.read_bytes())
     assert exporter.main(package_args) == 1
     error = capsys.readouterr().err
     assert "--edge-token-placeholder" in error
@@ -520,17 +533,55 @@ def test_placeholder_export_checks_embedded_token(
 
     config.write_text(rendered, encoding="utf-8")
     CArchiveWriter(str(pkg), [("edge.yaml", str(config), True, "x")], "libpython.so")
-    binary.write_bytes(b"\x7fELF" + pkg.read_bytes())
+    binary.write_bytes(PLATFORM[platform]["magic"] + pkg.read_bytes())
     assert exporter.main(package_args) == 0
     [zip_path] = out.glob("*.zip")
     with zipfile.ZipFile(zip_path) as bundle:
         manifest = json.loads(bundle.read(f"{zip_path.stem}/manifest.json"))
         assert manifest["secrets"] == {"embedded": False, "rotation": "edit-yaml"}
-        unpacked = bundle.extract(f"{zip_path.stem}/coglink-edge", tmp_path / "unpacked")
+        assert manifest["center_id"] == CENTER_ID
+        for name in bundle.namelist():
+            assert Path(name).name not in {"center-info.yaml", "edge.yaml", "edge_token.txt"}
+        unpacked = bundle.extract(f"{zip_path.stem}/{binary_name}", tmp_path / "unpacked")
     archive = CArchiveReader(unpacked)
     assert re.findall(rb"edge_enroll-[0-9a-f]{32}", archive.extract("edge.yaml")) == [
         placeholder.encode()
     ]
+
+
+@pytest.mark.parametrize(("token_key", "token_value"), [
+    ("client_token", CLIENT_TOKEN),
+    ("edge_enroll_token", EDGE_TOKEN),
+    ("admin_token", ADMIN_TOKEN),
+])
+def test_token_free_export_rejects_credential_fields(
+    exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    token_key: str, token_value: str,
+) -> None:
+    payload = _center_info_payload()
+    payload["tokens"] = {"client_id": CLIENT_ID, token_key: token_value}
+    center_info = _write_center_info(tmp_path / "center-info.yaml", payload)
+    config = tmp_path / "edge.yaml"
+    assert exporter.main([
+        "--center-info", str(center_info), "--version", VERSION, "--platform", "linux-x86_64",
+        "--edge-token-placeholder", "--require-token-free", "--edge-config-out", str(config),
+    ]) == 1
+    error = capsys.readouterr().err
+    assert "CENTER_INFO_PUBLIC_B64" in error
+    assert token_value not in error
+    assert not config.exists()
+
+
+def test_token_free_export_requires_placeholder_flag(
+    exporter: ModuleType, center_info: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = tmp_path / "edge.yaml"
+    assert exporter.main([
+        "--center-info", str(center_info), "--version", VERSION, "--platform", "linux-x86_64",
+        "--require-token-free", "--edge-config-out", str(config),
+    ]) == 1
+    assert "--edge-token-placeholder" in capsys.readouterr().err
+    assert not config.exists()
 
 
 def test_windows_config_bootstrap_writes_config_before_edge_is_built(

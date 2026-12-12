@@ -45,7 +45,7 @@ on:
         required: true
         type: string
       environment:
-        description: Environment containing CENTER_INFO_B64
+        description: Environment containing CENTER_INFO_PUBLIC_B64
         required: true
         type: string
         default: center-delivery
@@ -202,25 +202,28 @@ jobs:
       - run: uv sync --frozen --extra edge
       - name: Build and export edge
         env:
-          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
         run: |
           set -euo pipefail
           umask 077
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_B64" ]] || { echo 'CENTER_INFO_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"
-          unset CENTER_INFO_B64
+          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
+          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          unset CENTER_INFO_PUBLIC_B64
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --edge-token-placeholder --require-token-free \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
             --platform "$TARGET" --edge-config-out "$tmp/edge.yaml"
           uv run --frozen --no-sync python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml"
           uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --edge-token-placeholder --require-token-free \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
             --platform "$TARGET" --windows-variant gui --binary dist/coglink-edge.exe \
             --out packages --putty-dir build/putty/win64
           uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --edge-token-placeholder --require-token-free \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
             --platform "$TARGET" --windows-variant console --binary dist/coglink-edge-console.exe \
             --out packages --putty-dir build/putty/win64
