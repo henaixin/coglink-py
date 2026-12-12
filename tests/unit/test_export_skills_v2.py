@@ -401,6 +401,7 @@ def test_manifest_fields(exporter: ModuleType, center_info: Path, tmp_path: Path
     assert client_manifest["component"] == "client-skill"
     assert client_manifest["platform"] == "any"
     assert client_manifest["center_id"] == CENTER_ID
+    assert client_manifest["center"] == {"public_url": PUBLIC_URL}
     assert client_manifest["version"] == VERSION
     assert client_manifest["api_version"] == "v1"
     assert client_manifest["secrets"] == {"embedded": False, "rotation": "none"}
@@ -412,6 +413,7 @@ def test_manifest_fields(exporter: ModuleType, center_info: Path, tmp_path: Path
     assert admin_manifest["component"] == "admin"
     assert admin_manifest["platform"] == "any"
     assert admin_manifest["center_id"] == CENTER_ID
+    assert admin_manifest["center"] == {"public_url": PUBLIC_URL}
     assert admin_manifest["secrets"] == {"embedded": True, "rotation": "edit-yaml"}
 
 

@@ -25,6 +25,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -462,6 +463,7 @@ def _validate_manifest_identity(
     spec: ComponentSpec,
     release: ReleaseSpec,
     expected_center_id: str | None,
+    expected_center_url: str | None,
 ) -> str | None:
     checks = {
         "schema": PACKAGE_SCHEMA,
@@ -501,7 +503,51 @@ def _validate_manifest_identity(
         raise VerifyError("manifest.center_id 必须是非空 ULID")
     if expected_center_id is not None and center_id.upper() != expected_center_id.upper():
         raise VerifyError("manifest.center_id 与其他包或 --expect-center-id 不一致")
+    if expected_center_url is not None:
+        center = manifest.get("center")
+        public_url = center.get("public_url") if isinstance(center, dict) else None
+        _check_center_url(public_url, "manifest.center.public_url", expected_center_url)
     return center_id
+
+
+def _validate_center_url(value: object, label: str) -> str:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise VerifyError(f"{label} 缺失或为空")
+    if isinstance(value, str):
+        url = value.strip()
+        try:
+            parsed = urlsplit(url)
+            port = parsed.port
+            if (
+                parsed.scheme == "https"
+                and parsed.hostname
+                and port
+                and parsed.username is None
+                and parsed.path in {"", "/"}
+                and "?" not in url
+                and "#" not in url
+                and not any(char.isspace() or not char.isprintable() for char in url)
+            ):
+                return url.removesuffix("/")
+        except ValueError:
+            pass
+    raise VerifyError(f"{label} 必须是 https://host:port，且不含凭据、路径、查询参数或片段")
+
+
+def _check_center_url(value: object, label: str, expected: str) -> None:
+    actual = _validate_center_url(value, label)
+    if actual != expected:
+        raise VerifyError(f"{label} 不匹配：实际 {actual!r}，期望 {expected!r}")
+
+
+def _verify_center_info(path: Path, expected: str) -> None:
+    try:
+        loaded = yaml.safe_load(_read_text(path.expanduser(), "center-info"))
+    except (UnicodeError, yaml.YAMLError):
+        raise VerifyError("center-info 无法解析") from None
+    data = _require_mapping(loaded, "center-info")
+    server = _require_mapping(data.get("server"), "center-info.server")
+    _check_center_url(server.get("public_url"), "center-info.server.public_url", expected)
 
 
 def _validate_manifest_files(
@@ -584,6 +630,7 @@ def verify_package(
     release: ReleaseSpec,
     packages_dir: Path,
     expected_center_id: str | None,
+    expected_center_url: str | None = None,
 ) -> str | None:
     artifact = spec.artifact.replace("<version>", spec.version)
     archive = packages_dir / artifact
@@ -630,7 +677,9 @@ def verify_package(
             raise VerifyError("缺少 SHA256SUMS")
 
         manifest = _parse_manifest(_read_entry(bundle, files["manifest.json"]))
-        center_id = _validate_manifest_identity(manifest, spec, release, expected_center_id)
+        center_id = _validate_manifest_identity(
+            manifest, spec, release, expected_center_id, expected_center_url
+        )
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
         _check_component_tree(spec, payload)
 
@@ -664,14 +713,30 @@ def verify_package(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="校验 CogLink v2 交付包")
     parser.add_argument("--release", type=Path, default=DEFAULT_RELEASE)
-    parser.add_argument("--packages", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--packages", type=Path)
+    source.add_argument("--center-info", type=Path, help="构建前校验 center-info 的公开端点")
     parser.add_argument("--component", choices=sorted(set(GROUPS.values())))
     parser.add_argument("--entry", action="append", help="仅校验指定的清单条目，可重复传入")
     parser.add_argument("--check-version", help="断言 --component 的发布版本")
     parser.add_argument("--expect-center-id", default=None)
+    parser.add_argument("--expect-center-url", help="断言绑定 Center 的包的公开 HTTPS 端点")
     args = parser.parse_args(argv)
+    if args.center_info is not None and args.expect_center_url is None:
+        parser.error("--center-info requires --expect-center-url")
+    if args.expect_center_url is not None and args.packages is None and args.center_info is None:
+        parser.error("--expect-center-url requires --packages or --center-info")
 
     try:
+        expected_center_url = (
+            _validate_center_url(args.expect_center_url, "--expect-center-url")
+            if args.expect_center_url is not None
+            else None
+        )
+        if args.center_info is not None and expected_center_url is not None:
+            _verify_center_info(args.center_info, expected_center_url)
+            print("OK   center-info.server.public_url")
+            return 0
         release = load_release(args.release)
         if args.check_version is not None:
             if args.component is None:
@@ -683,7 +748,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{args.component}={expected}")
                 return 0
     except VerifyError as exc:
-        print(f"FAIL release: {exc}")
+        source_label = "center-info" if args.center_info is not None else "release"
+        print(f"FAIL {source_label}: {exc}")
         return 1
 
     expected_center_id = args.expect_center_id
@@ -714,7 +780,11 @@ def main(argv: list[str] | None = None) -> int:
         artifact = spec.artifact.replace("<version>", spec.version)
         try:
             center_id = verify_package(
-                spec, release, packages_dir, expected_center_id=expected_center_id
+                spec,
+                release,
+                packages_dir,
+                expected_center_id=expected_center_id,
+                expected_center_url=expected_center_url,
             )
         except VerifyError as exc:
             print(f"FAIL {artifact}: {exc}")

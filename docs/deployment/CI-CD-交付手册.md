@@ -78,6 +78,7 @@ tag 构建 `amd64` 和 `arm64`，工作流会聚合两个包的校验和与构�
 | `version` | 是 | `2.0.0` | center 版本；决定包名与输出目录 `dist/<version>` |
 | `arch` | 是 | `amd64` | choice：`amd64` / `arm64` |
 | `public_url` | 是 | `https://center.example.com` | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息 |
+| `center_url` | 是 | `https://center.example.com:443` | 派发必填，取自部署记录，含显式端口。`arch=admin` 时用作端点校验的独立期望值 |
 | `ca_cert_b64` | 否 | `<base64 单行公开 PEM>` | 仅公开 CA/服务器证书 PEM；省略时使用仓库默认 CA |
 | `release_tag` | 否 | `center-v2.0.0` | 默认 `center-v<version>` |
 
@@ -112,6 +113,7 @@ gh workflow run release-center.yml \
   -f version=2.0.0 \
   -f arch="$ARCH" \
   -f public_url="$PUBLIC_URL" \
+  -f center_url="$PUBLIC_URL" \
   -f ca_cert_b64="$CA_B64" \
   -f release_tag=center-v2.0.0
 ```
@@ -219,7 +221,7 @@ Edge 或 Admin 令牌轮换后仍可通过清单校验。若地址、CA 或 `cli
 
 1. 在维护者控制的环境准备独立的 Admin 令牌和 Edge 运行时配置。用新版安装器或上面的迁移命令生成公开清单，检查 `center_id` 与旧清单一致，`tokens` 的键集只有 `client_id`。
 2. 将 `CENTER_INFO_PUBLIC_B64` 写入相应的 GitHub Environment，例如 `center-delivery`。用 `gh secret set CENTER_INFO_PUBLIC_B64 --env "$ENVIRONMENT" --repo "$REPO" < <(base64 < data/center-info.yaml | tr -d '\n')` 从文件读取。分别为需要导出 Admin 的站点环境配置 `ADMIN_TOKEN`。先保留旧 Secret 供回滚使用。
-3. 用实际的 `center_version`、`center_id` 和各组件版本验收 Client、Edge 和独立 Admin 的构建。解包检查 Client 与 Edge 无真实令牌；用独立 `edge.yaml` 验证首次登记；检查 Admin 包仅在 `admin.yaml` 中携带对应令牌。
+3. 用实际的 `center_version`、`center_id` 和各组件版本验收 Client、Edge 和独立 Admin 的构建。派发时从目标 Center 的部署记录填写 `center_url`，格式为 `https://host:port`，例如 `https://42.4.50.11:8083`。HTTPS 默认端口也要显式写 `:443`。构建前比对发布环境的 `server.public_url`，发布前比对 ZIP 的 `manifest.center.public_url`。解包检查 Client 与 Edge 无真实令牌，用独立 `edge.yaml` 验证首次登记，检查 Admin 包仅在 `admin.yaml` 中携带对应令牌。
 4. `export-center-bundles.yml` 仍为已弃用的手动入口，只适用于 Center、Client、Edge 使用同一发布版本的组合导出。继续使用该入口的站点用相同的公开元数据和独立 Admin Secret 验证它，Windows-only 派发无 Admin 导出。待全部在用入口和回滚范围确认后，再移除旧的共享 Secret。
 
 正式工作流发布到私有仓库 Release，提供 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`。
@@ -364,6 +366,7 @@ coglink-client doctor --config config/client.yaml
 ### per-center 导出
 
 - [ ] `center_version`、`center_id` 与目标 `center-info.yaml` 一致，`version` 与本组件清单一致
+- [ ] `center_url` 来自目标 Center 的部署记录，含端口，且与所选环境的 center-info 公开地址一致
 - [ ] `environment` 与站点匹配
 - [ ] admin token 未过期，剩余有效期满足交付窗口
 - [ ] 已记录本次使用的同站点已验收 center 版本

@@ -62,9 +62,12 @@ def test_release_center_workflow_inputs_and_job() -> None:
         "release_tag",
         "center_version",
         "center_id",
+        "center_url",
         "environment",
     }
     assert inputs["version"]["required"] is True
+    assert inputs["center_url"]["required"] is True
+    assert inputs["center_url"]["type"] == "string"
     assert inputs["arch"] == {
         "description": "Center image architecture or admin export",
         "required": True,

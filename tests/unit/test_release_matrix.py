@@ -1,5 +1,6 @@
 """Static release contracts and regression tests for their shared checker."""
 
+import base64
 import hashlib
 import os
 import shutil
@@ -139,6 +140,7 @@ def release_tree(tmp_path):
         ),
         ("release.yaml", "platform: linux-amd64", "platform: linux-x86_64", "C5 center-amd64"),
         (".github/workflows/client.yml", "  push:", "  schedule:", "C6 expected matching"),
+        (".github/workflows/client.yml", "      center_url:", "      url:", "C6 expected matching"),
         (
             ".github/workflows/client.yml",
             "needs: prepare",
@@ -248,6 +250,7 @@ def test_downstream_linux_build_and_publishing(workflow):
             command = step.get("run", "")
             if job_name == "build-admin" and step.get("name") == "Export admin":
                 assert step["env"] == {
+                    "CENTER_URL": "${{ inputs.center_url }}",
                     "CENTER_INFO_PUBLIC_B64": "${{ secrets.CENTER_INFO_PUBLIC_B64 }}",
                     "ADMIN_TOKEN": "${{ secrets.ADMIN_TOKEN }}",
                 }
@@ -268,6 +271,71 @@ def test_downstream_linux_build_and_publishing(workflow):
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
 @pytest.mark.parametrize(
+    ("workflow", "job"),
+    [
+        ("client", "build-client-linux"),
+        ("client", "build-client-windows"),
+        ("client", "build-skills"),
+        ("edge-linux", "build-edge-linux"),
+        ("edge-windows", "build-edge-windows"),
+        ("release-center", "build-admin"),
+    ],
+)
+@pytest.mark.parametrize("matches", [True, False])
+def test_center_url_checked_before_build_or_export(tmp_path, workflow, job, matches):
+    jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
+    steps = jobs[job]["steps"]
+    index, step = next(
+        (index, step)
+        for index, step in enumerate(steps)
+        if "CENTER_INFO_PUBLIC_B64" in step.get("env", {})
+    )
+    assert all("tools/build.py" not in previous.get("run", "") for previous in steps[:index])
+    assert step["env"]["CENTER_URL"] == "${{ inputs.center_url }}"
+    actual = "https://old-center.example:10083"
+    expected = actual + "/" if matches else "https://target-center.example:8083"
+    fake_uv = r'''
+uv() {
+  if [[ "$5" == tools/verify_v2_packages.py ]]; then
+    "$TEST_PYTHON" "$TEST_ROOT/$5" "${@:6}"
+  else
+    echo 'build or export invoked'
+    return 93
+  fi
+}
+'''
+    result = subprocess.run(
+        ["bash", "-c", fake_uv + step["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "CENTER_INFO_PUBLIC_B64": base64.b64encode(
+                f"server: {{public_url: {actual}}}\n".encode()
+            ).decode(),
+            "CENTER_URL": expected,
+            "CENTER_VERSION": "2.0.0",
+            "VERSION": "2.0.0",
+            "TARGET": "linux-x86_64",
+            "ADMIN_TOKEN": "synthetic-value",
+            "RUNNER_TEMP": str(tmp_path),
+            "TEST_ROOT": str(ROOT),
+            "TEST_PYTHON": sys.executable,
+        },
+        capture_output=True,
+        text=True,
+    )
+    if matches:
+        assert result.returncode == 93, result.stdout + result.stderr
+        assert "OK   center-info.server.public_url" in result.stdout
+        assert "build or export invoked" in result.stdout
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"实际 {actual!r}，期望 {expected!r}" in result.stdout
+        assert "build or export invoked" not in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
+@pytest.mark.parametrize(
     ("workflow", "problem"),
     [
         ("client", ""),
@@ -276,6 +344,7 @@ def test_downstream_linux_build_and_publishing(workflow):
         ("edge-windows", "missing-zip"),
         ("release-center", ""),
         ("client", "missing-zip"),
+        ("client", "wrong-center-url"),
         ("edge-linux", "extra-asset"),
         ("edge-linux", "corrupt-checksums"),
         ("client", "foreign-draft"),
@@ -285,9 +354,14 @@ def test_downstream_linux_build_and_publishing(workflow):
 )
 def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
     jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
-    script = jobs["publish-admin" if workflow == "release-center" else "publish"]["steps"][-1][
-        "run"
-    ]
+    publish = jobs["publish-admin" if workflow == "release-center" else "publish"]
+    assert "environment" not in publish
+    step = publish["steps"][-1]
+    assert step["env"] == {
+        "CENTER_URL": "${{ inputs.center_url }}",
+        "GH_TOKEN": "${{ github.token }}",
+    }
+    script = step["run"]
     assets = tmp_path / "assets"
     assets.mkdir()
     names = {
@@ -343,15 +417,22 @@ gh() {
 }
 
 uv() {
-  [[ "$*" == *"tools/verify_v2_packages.py --entry $TEST_ENTRY"* ]]
+  [[ "$*" == *"tools/verify_v2_packages.py --entry $TEST_ENTRY"* ]] || return 2
+  [[ "$*" == *"--expect-center-url https://center.example:8083" ]] || return 2
+  if [[ "$TEST_PROBLEM" == wrong-center-url ]]; then
+    echo 'mock verifier rejected the center URL' >&2
+    return 1
+  fi
 }
 """
     result = subprocess.run(
         ["bash", "-c", fake_commands + script],
+        cwd=ROOT,
         env={
             **os.environ,
             "ASSETS": str(assets),
             "CENTER_ID": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "CENTER_URL": "https://center.example:8083",
             "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_REPOSITORY": "example/coglink",
             "GITHUB_RUN_ID": "12345",
@@ -370,6 +451,8 @@ uv() {
     if problem:
         assert result.returncode != 0
         assert not (tmp_path / "published").exists()
+        if problem == "wrong-center-url":
+            assert "mock verifier rejected the center URL" in result.stderr
         if problem in {"public-at-publish", "visibility-api-failed"}:
             assert (assets / "SHA256SUMS").is_file()
             assert "Could not confirm the repository is private" in result.stderr

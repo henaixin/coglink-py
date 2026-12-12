@@ -13,7 +13,9 @@ WORKFLOWS = ("release-center.yml", "client.yml", "edge-linux.yml", "edge-windows
 V1_WORKFLOW = ".github/workflows/export-center-bundles.yml"
 V1_FILES = (V1_WORKFLOW, "release-v1.yaml", "tools/build_center_arm64.sh")
 MAP = "tools/release_matrix_map.yaml"
-DISPATCH_INPUTS = {"version", "center_version", "center_id", "environment", "release_tag"}
+DISPATCH_INPUTS = {
+    "version", "center_version", "center_id", "center_url", "environment", "release_tag",
+}
 
 
 class UniqueKeysLoader(yaml.SafeLoader):
@@ -140,6 +142,7 @@ def check(root, release_file="release.yaml", map_file=MAP):
             else {}
         )
         version = inputs.get("version", {})
+        center_url = inputs.get("center_url", {})
         if (
             set(triggers) != {"workflow_dispatch", "push", "pull_request"}
             or not inputs.keys() >= DISPATCH_INPUTS
@@ -148,6 +151,8 @@ def check(root, release_file="release.yaml", map_file=MAP):
             != (triggers.get("pull_request") or {}).get("paths")
             or version.get("type") != "string"
             or version.get("required") is not True
+            or center_url.get("type") != "string"
+            or center_url.get("required") is not True
         ):
             fail(
                 "C6", file, "expected matching push/pull_request paths and standard dispatch inputs"

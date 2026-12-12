@@ -36,6 +36,10 @@ on:
         description: Edge version declared in release.yaml
         required: true
         type: string
+      center_url:
+        description: "Target Center HTTPS URL with port from deployment records, e.g. https://42.4.50.11:8083"
+        required: true
+        type: string
       center_version:
         description: Deployed center version recorded in center-info.yaml
         required: true
@@ -200,6 +204,7 @@ jobs:
       - run: uv sync --frozen --extra edge
       - name: Build and export edge
         env:
+          CENTER_URL: ${{ inputs.center_url }}
           CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
         run: |
           set -euo pipefail
@@ -209,6 +214,8 @@ jobs:
           [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
           printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
           unset CENTER_INFO_PUBLIC_B64
+          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+            --center-info "$tmp/center-info.yaml" --expect-center-url "$CENTER_URL"
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --edge-token-placeholder --require-token-free \
@@ -298,6 +305,7 @@ jobs:
       - run: uv sync --frozen
       - name: Verify draft release assets and publish
         env:
+          CENTER_URL: ${{ inputs.center_url }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -316,7 +324,8 @@ jobs:
           fi
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
             --entry edge-windows --entry edge-windows-console \
-            --packages "$release_dir" --expect-center-id "$CENTER_ID"
+            --packages "$release_dir" --expect-center-id "$CENTER_ID" \
+            --expect-center-url "$CENTER_URL"
 
           (
             cd "$release_dir"

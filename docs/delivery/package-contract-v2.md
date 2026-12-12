@@ -493,6 +493,7 @@ Edge 使用 `tools/export_edge_v2.py --edge-token-placeholder --require-token-fr
   "component": "client-mcp",
   "version": "<version>",
   "center_id": "<center_id 或 null>",
+  "center": {"public_url": "https://center.example.com:443"},
   "api_version": "v1",
   "platform": "linux-x86_64",
   "built_at": "<RFC 3339>",
@@ -519,6 +520,7 @@ Edge 使用 `tools/export_edge_v2.py --edge-token-placeholder --require-token-fr
 | `component` | 是 | 第 7.1 节的枚举 |
 | `version` | 是 | 发布版本 |
 | `center_id` | 是 | center 基础包写 `null`；其余写非空 ULID |
+| `center.public_url` | 传 `--expect-center-url` 时对绑定 center 的包必填 | 导出时取 `center-info.server.public_url`。发布校验接受显式端口的 HTTPS 地址，可带单个尾斜杠。凭据、路径、查询串和片段均不允许 |
 | `api_version` | 是 | 当前固定 `v1` |
 | `platform` | 是 | 第 7.1 节的枚举 |
 | `built_at` | 是 | RFC 3339 |
@@ -531,6 +533,8 @@ Edge 使用 `tools/export_edge_v2.py --edge-token-placeholder --require-token-fr
 Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[].path`
 使用实际文件名（`bin/coglink-client.exe`、`coglink-edge.exe` 或 `coglink-edge-console.exe`）。Windows 包内
 `.exe` 的 `mode` 记为 `0755`，解压到 Windows 后不使用 POSIX 权限位。
+
+`center` 对象只包含 `public_url`。发布校验将其与发布人指定的 `center_url` 比较，比较前去掉尾斜杠。未传 `--expect-center-url` 时沿用原有的包校验规则。
 
 ### 7.3 SHA256SUMS
 
