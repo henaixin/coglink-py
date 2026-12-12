@@ -1,7 +1,7 @@
-# CogLink CI/CD 交付手册（site-b Runbook）
+# CogLink CI/CD 交付手册（生产环境）
 
 > 适用范围：center 基础包发布、center 部署、按 center 导出通用 client MCP /
-> client skill / admin / edge，以及 site-b 的交付与排障。
+> client skill / admin / edge，以及生产环境的交付与排障。
 >
 > 事实来源：`.github/workflows/release-center.yml`、
 > `.github/workflows/client.yml`、`.github/workflows/edge-linux.yml`、`.github/workflows/edge-windows.yml`、`ops/docker/center/install.sh`、
@@ -56,11 +56,11 @@ center 及其 `center-info.yaml`，直接执行阶段 C。
 含各自凭据的包。
 
 旧的分工说明见 `docs/deployment/CI-CD-center.md` 与
-`docs/deployment/CI-CD-per-center.md`；本文是 site-b 操作入口。
+`docs/deployment/CI-CD-per-center.md`；本文是生产环境操作入口。
 
-## 2. site-b 拓扑与身份边界
+## 2. 生产环境拓扑与身份边界
 
-site-b 使用独立 center 实例、26 位 ULID、HTTPS 地址、Nginx 公开证书和 token 集合。
+生产环境使用独立 center 实例、26 位 ULID、HTTPS 地址、Nginx 公开证书和 token 集合。
 center、client、Linux edge 和 Windows edge 分别使用 `center-v<version>`、`client-v<version>`、
 `edge-linux-v<version>` 和 `edge-windows-v<version>`。admin 使用 `center-v<version>-admin-<center_id>`。
 历史下游 tag `site-b-clients-v<version>-<center_id>` 用于旧资产对照。
@@ -85,7 +85,7 @@ tag 构建 `amd64` 和 `arm64`，工作流会聚合两个包的校验和与构�
 把私钥或中间文件放进仓库：
 
 ```bash
-base64 -w0 /secure/site-b/coglink-center-ca.crt
+base64 -w0 /secure/deployment/coglink-center-ca.crt
 ```
 
 ### 3.2 明确不是构建输入
@@ -100,19 +100,19 @@ base64 -w0 /secure/site-b/coglink-center-ca.crt
 
 ### 3.3 派发命令
 
-site-b（独立公开证书；下方为占位符，不包含真实证书内容）：
+生产环境使用独立公开证书。将示例中的地址和证书路径替换为实际值。
 
 ```bash
 ARCH=arm64  # 再用 amd64 运行一次以补齐两套资产
-SITE_B_PUBLIC_URL='https://<site-b-host>:<port>'
-SITE_B_CA_B64="$(base64 -w0 /secure/site-b/coglink-center-ca.crt)"
+PUBLIC_URL='https://<生产环境主机>:<端口>'
+CA_B64="$(base64 -w0 /secure/deployment/coglink-center-ca.crt)"
 
 gh workflow run release-center.yml \
   --ref master \
   -f version=2.0.0 \
   -f arch="$ARCH" \
-  -f public_url="$SITE_B_PUBLIC_URL" \
-  -f ca_cert_b64="$SITE_B_CA_B64" \
+  -f public_url="$PUBLIC_URL" \
+  -f ca_cert_b64="$CA_B64" \
   -f release_tag=center-v2.0.0
 ```
 
@@ -349,17 +349,17 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 ### 首次 center 构建
 
 - [ ] 确认 `version`、`arch`、`public_url` 与站点对应关系
-- [ ] 使用 site-b 独立公开证书
+- [ ] 使用生产环境的公开证书
 - [ ] `ca_cert_b64` 只含公开 PEM，不含 `PRIVATE KEY`
 - [ ] `release_tag` 使用 `center-v<version>`
 - [ ] 同一站点的 center Release 含 amd64 与 arm64 两个 v2 zip、`SHA256SUMS` 和 `BUILD-REPORT.md`
 - [ ] `sha256sum -c SHA256SUMS` 通过
 
-### site-b
+### 生产环境
 
-- [ ] center 包使用 site-b 独立公开证书构建
+- [ ] center 包使用生产环境的公开证书构建
 - [ ] center 包下载并校验通过
-- [ ] `center.yaml` 的 `server.public_url` 为 site-b 实际 HTTPS 地址
+- [ ] `center.yaml` 的 `server.public_url` 为生产环境的实际 HTTPS 地址
 - [ ] `ADMIN_PASSWORD` 在部署时设置，未进入构建输入
 - [ ] `/admin/login` 返回 200
 - [ ] `data/center-info.yaml` 权限为 `0600`

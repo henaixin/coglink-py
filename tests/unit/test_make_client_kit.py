@@ -128,7 +128,6 @@ def _run(
     values: dict[str, object] = {
         "mcp": inputs["mcp"],
         "skill": inputs["skill"],
-        "site": "site-b",
         "center_id": CENTER_ID,
         "public_url": PUBLIC_URL,
         "version": VERSION,
@@ -138,17 +137,8 @@ def _run(
     values.update(overrides)
     force = bool(values.pop("force", False))
     argv: list[str] = []
-    for name in (
-        "mcp",
-        "skill",
-        "site",
-        "center_id",
-        "public_url",
-        "version",
-        "out",
-        "install_doc",
-    ):
-        argv.extend([f"--{name.replace('_', '-')}", str(values[name])])
+    for name, value in values.items():
+        argv.extend([f"--{name.replace('_', '-')}", str(value)])
     if force:
         argv.append("--force")
     return tool.main(argv)
@@ -168,13 +158,20 @@ def _expected_names(inputs: dict[str, Path]) -> set[str]:
     }
 
 
+@pytest.mark.parametrize(
+    ("site_args", "expected_site"), [({}, "prod"), ({"site": "custom"}, "custom")]
+)
 def test_happy_path_exact_files_metadata_and_hashes(
-    tool: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tool: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    site_args: dict[str, str],
+    expected_site: str,
 ) -> None:
     inputs = _valid_inputs(tmp_path)
     out = tmp_path / "kit"
 
-    assert _run(tool, inputs, out) == 0
+    assert _run(tool, inputs, out, **site_args) == 0
 
     assert {path.name for path in out.iterdir()} == _expected_names(inputs)
     assert all(path.is_file() for path in out.iterdir())
@@ -184,7 +181,7 @@ def test_happy_path_exact_files_metadata_and_hashes(
     assert not (out / inputs["mcp"].stem).exists()
 
     expected_info = (
-        "site=site-b\n"
+        f"site={expected_site}\n"
         f"center_id={CENTER_ID}\n"
         f"public_url={PUBLIC_URL}\n"
         f"version={VERSION}\n"
@@ -203,6 +200,7 @@ def test_happy_path_exact_files_metadata_and_hashes(
     assert "manifest.json" not in expected_sums
 
     summary = capsys.readouterr()
+    assert f"  site: {expected_site}" in summary.out.splitlines()
     assert CENTER_ID in summary.out
     assert "linux-x86_64" in summary.out
     assert str(out / inputs["mcp"].name) in summary.out
@@ -349,7 +347,7 @@ def test_force_is_idempotent_and_regenerates_metadata(
     second = {path.name: path.read_bytes() for path in out.iterdir()}
 
     assert first == second
-    assert first["KIT-INFO.txt"].decode("utf-8").startswith("site=site-b\n")
+    assert first["KIT-INFO.txt"].decode("utf-8").startswith("site=prod\n")
     assert len(first["KIT-SHA256SUMS"].decode("utf-8").splitlines()) == 2
 
 

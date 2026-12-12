@@ -130,7 +130,7 @@ print(call("GET", "/admin/overview").decode())
 | 签发批次 | `POST /admin/edge/enroll-tokens` |
 | 撤销批次 | `DELETE /admin/edge/enroll-tokens/{enroll_id}` |
 
-签发 body 示例：`{"batch":"site-b","max_uses":100,"expires_days":365}`。
+签发 body 示例：`{"batch":"prod","max_uses":100,"expires_days":365}`。
 `batch` 必填；`max_uses` 取 1~1000000（默认 1000）；`expires_days` 取 1~3650
 （默认 365），也可改用 `expires_at`。响应里的明文 `token` **只出现一次**，列表
 只返回批次元数据与用量。

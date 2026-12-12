@@ -1,6 +1,6 @@
 # Per-center v2 出包 CI/CD
 
-`client.yml`、`edge-linux.yml`、`edge-windows.yml` 与 `release-center.yml` 的 admin 模式发布 site-b 的下游包到私有 GitHub Release。
+`client.yml`、`edge-linux.yml`、`edge-windows.yml` 与 `release-center.yml` 的 admin 模式发布生产环境的下游包到私有 GitHub Release。
 `client-mcp` 使用一次性登记码初始化，通用包仅绑定目标 center 的地址和 CA。
 
 ## 1. 输入
@@ -16,8 +16,8 @@
 ## 2. GitHub Environment 配置
 
 1. 打开仓库 **Settings → Environments**，创建或选择 `center-delivery`。工作流派发时
-   的 `environment` 输入必须与这里完全一致。若站点 secret 已保存在 `center-site-b`，
-   派发时显式传入 `environment=center-site-b`。
+   的 `environment` 输入必须与这里完全一致。若生产环境的 secret 已保存在
+   `center-site-b`（沿用历史命名），派发时显式传入 `environment=center-site-b`。
 2. 在该 Environment 中新增 **Secret**：
    - 名称：`CENTER_INFO_B64`
    - 值：目标 center 的 `center-info.yaml` 全文的 base64 单行内容
