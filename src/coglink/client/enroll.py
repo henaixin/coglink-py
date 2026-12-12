@@ -41,7 +41,9 @@ def _verify_for_ca(ca_pem: str | None) -> ssl.SSLContext | bool:
     if ca_pem is None or not ca_pem.strip():
         return True
     try:
-        return ssl.create_default_context(cadata=ca_pem)
+        context = ssl.create_default_context(cadata=ca_pem)
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+        return context
     except (ssl.SSLError, ValueError):
         raise EnrollmentError(
             "center.ca_pem 不是可用的 CA 证书；请从目标 center 重新获取通用 client 包"

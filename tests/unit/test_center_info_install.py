@@ -11,6 +11,8 @@ import json
 import os
 import platform
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -21,6 +23,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from coglink.common.certs import inline_ca_context
 from coglink.common.config import CenterConfig
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -304,10 +307,20 @@ def tls_certificates(tmp_path_factory: pytest.TempPathFactory) -> Path:
     def openssl(*args: str) -> None:
         subprocess.run(["openssl", *args], cwd=directory, capture_output=True, check=True)
 
+    ca_extensions = (
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier=hash\n"
+    )
+    (directory / "root.cnf").write_text(
+        "[req]\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\n[ca]\n" + ca_extensions,
+        encoding="utf-8",
+    )
     # 两张 CA 使用相同的 subject，确保脚本验证签名，而非只比较签发者名称。
     for name in ("site", "package"):
         openssl(
             "req",
+            "-config",
+            "root.cnf",
             "-x509",
             "-newkey",
             "rsa:2048",
@@ -350,6 +363,43 @@ def tls_certificates(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "-out",
         "server.crt",
     )
+    openssl(
+        "req",
+        "-new",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-subj",
+        "/CN=Intermediate CA",
+        "-keyout",
+        "intermediate.key",
+        "-out",
+        "intermediate.csr",
+    )
+    for name, issuer, csr, extensions in (
+        ("intermediate", "site", "intermediate", ca_extensions),
+        ("chained-leaf", "intermediate", "server", "subjectAltName=DNS:center.example\n"),
+    ):
+        extfile = directory / f"{name}.ext"
+        extfile.write_text(extensions + "authorityKeyIdentifier=keyid:always\n", encoding="utf-8")
+        openssl(
+            "x509",
+            "-req",
+            "-in",
+            f"{csr}.csr",
+            "-CA",
+            f"{issuer}.crt",
+            "-CAkey",
+            f"{issuer}.key",
+            "-set_serial",
+            "2",
+            "-days",
+            "2",
+            "-extfile",
+            extfile.name,
+            "-out",
+            f"{name}.crt",
+        )
     return directory
 
 
@@ -409,6 +459,47 @@ def test_site_tls_chain_guards_center_info(
         assert data["tls"]["ca_pem"] == expected_ca.read_text(encoding="utf-8")
         if mode == "override":
             assert "警告（--allow-ca-mismatch）" in result.stderr
+
+
+@pytest.mark.parametrize("anchor", ["site", "intermediate", "chained-leaf", "leaf-in-bundle"])
+def test_center_info_tls_with_intermediate_ca(
+    tmp_path: Path, tls_certificates: Path, anchor: str
+) -> None:
+    center_yaml, _, admin_file = _stage(tmp_path)
+    leaf = tls_certificates / "chained-leaf.crt"
+    intermediate = tls_certificates / "intermediate.crt"
+    site_chain = tmp_path / "proxy.pem"
+    site_chain.write_bytes(leaf.read_bytes() + intermediate.read_bytes())
+    ca_file = tls_certificates / f"{anchor}.crt"
+    if anchor == "leaf-in-bundle":
+        ca_file = tmp_path / "ca-bundle.pem"
+        ca_file.write_bytes(intermediate.read_bytes() + leaf.read_bytes())
+
+    result, out = _generate(
+        tmp_path, center_yaml, ca_file, admin_file, "--server-cert-file", site_chain
+    )
+
+    if anchor in {"chained-leaf", "leaf-in-bundle"}:
+        assert result.returncode != 0
+        assert "CA 文件含有站点叶证书" in result.stderr
+        assert not out.exists()
+        return
+
+    assert result.returncode == 0, result.stderr
+    data = yaml.safe_load(out.read_text(encoding="utf-8"))
+    exported_ca = data["tls"]["ca_pem"]
+    assert exported_ca == ca_file.read_text(encoding="utf-8")
+
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(site_chain, tls_certificates / "server.key")
+    client_context = inline_ca_context(exported_ca)
+    server_socket, client_socket = socket.socketpair()
+    with server_socket, client_socket, ThreadPoolExecutor(max_workers=1) as pool:
+        server_socket.settimeout(5)
+        client_socket.settimeout(5)
+        server = pool.submit(server_context.wrap_socket, server_socket, server_side=True)
+        with client_context.wrap_socket(client_socket, server_hostname="center.example"):
+            server.result(timeout=5).close()
 
 
 def test_generates_contract_v1_and_reuses_center_tokens(tmp_path: Path) -> None:
@@ -711,6 +802,7 @@ def test_fresh_https_install_reaches_center_info_generation(tmp_path: Path) -> N
     assert result.returncode == 0, result.stderr + result.stdout
     assert "center-info 输入校验通过" in result.stdout
     assert "已生成 data/center-info.yaml" in result.stdout
+    assert "未校验证书链，正在使用交付包内 CA" in result.stderr
 
     info = pkg / "data" / "center-info.yaml"
     assert info.exists()

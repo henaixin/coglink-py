@@ -267,6 +267,7 @@ CA_PEM="$(cat "$CA_FILE")"
 case "$CA_PEM" in *"BEGIN CERTIFICATE"*) : ;; *) fail "CA 文件缺少 PEM CERTIFICATE 块：$CA_FILE" ;; esac
 case "$CA_PEM" in *"END CERTIFICATE"*) : ;; *) fail "CA 文件缺少 PEM CERTIFICATE 块：$CA_FILE" ;; esac
 case "$CA_PEM" in *"PRIVATE KEY"*) fail "CA 文件不得包含私钥：$CA_FILE" ;; esac
+case "$CA_PEM" in *"BEGIN TRUSTED CERTIFICATE"*) fail "CA 文件请使用标准 PEM CERTIFICATE 块：$CA_FILE" ;; esac
 
 cert_fingerprint() {
   local result
@@ -278,17 +279,32 @@ cert_fingerprint() {
 if [ -n "$SERVER_CERT_FILE" ]; then
   server_fp="$(cert_fingerprint "$SERVER_CERT_FILE")" || fail "站点 TLS 证书 PEM 无法解析"
   ca_fp="$(cert_fingerprint "$CA_FILE")" || fail "CA 文件 PEM 无法解析：$CA_FILE"
-  if ! openssl verify -purpose sslserver -trusted "$CA_FILE" \
-      -untrusted "$SERVER_CERT_FILE" "$SERVER_CERT_FILE" >/dev/null 2>&1; then
+  server_pem="$(openssl x509 -in "$SERVER_CERT_FILE" -outform PEM 2>/dev/null)" \
+    || fail "站点 TLS 证书 PEM 无法解析"
+  # -partial_chain 也能直接信任叶证书。忽略 PEM 折行和空白，检查整个 CA bundle。
+  if awk '
+    /-----BEGIN CERTIFICATE-----/ { body = ""; in_cert = 1; next }
+    /-----END CERTIFICATE-----/ {
+      if (NR == FNR) leaf = body
+      else if (body == leaf) found = 1
+      in_cert = 0
+    }
+    in_cert { gsub(/[[:space:]]/, ""); body = body $0 }
+    END { exit !found }
+  ' <(printf '%s\n' "$server_pem") "$CA_FILE"; then
+    fail "CA 文件含有站点叶证书；请提供站点 CA PEM（叶证书 SHA-256=$server_fp）"
+  fi
+  if ! openssl verify -partial_chain -purpose sslserver -trusted "$CA_FILE" \
+      -untrusted "$SERVER_CERT_FILE" <(printf '%s\n' "$server_pem") >/dev/null 2>&1; then
     # 若证书链含签发证书，或运维提供了同目录的 ca.crt，可报告签发者指纹。
     issuer_fp=""
     issuer_pem="$(awk '/BEGIN CERTIFICATE/ {n++} n == 2 {print} n == 2 && /END CERTIFICATE/ {exit}' \
       "$SERVER_CERT_FILE")"
     if [ -n "$issuer_pem" ] && openssl verify -partial_chain \
-        -trusted <(printf '%s\n' "$issuer_pem") "$SERVER_CERT_FILE" >/dev/null 2>&1; then
+        -trusted <(printf '%s\n' "$issuer_pem") <(printf '%s\n' "$server_pem") >/dev/null 2>&1; then
       issuer_fp="$(cert_fingerprint <(printf '%s\n' "$issuer_pem"))"
     elif [ -f "$SITE_CA_FILE" ] && openssl verify -partial_chain -trusted "$SITE_CA_FILE" \
-        "$SERVER_CERT_FILE" >/dev/null 2>&1; then
+        <(printf '%s\n' "$server_pem") >/dev/null 2>&1; then
       issuer_fp="$(cert_fingerprint "$SITE_CA_FILE")"
     fi
     message="站点 TLS 证书链校验失败；候选 CA SHA-256=$ca_fp"
@@ -300,6 +316,13 @@ if [ -n "$SERVER_CERT_FILE" ]; then
     [ "$ALLOW_CA_MISMATCH" -eq 1 ] || fail "$message"
     warn "警告（--allow-ca-mismatch）：$message"
   fi
+else
+  if [ "$CA_FILE" -ef "$DEPLOY_DIR/certs/coglink-center-ca.crt" ]; then
+    warn "警告：找不到站点 TLS 证书，未校验证书链，正在使用交付包内 CA：$CA_FILE"
+  else
+    warn "警告：找不到站点 TLS 证书，未校验证书链，正在使用指定的 CA：$CA_FILE"
+  fi
+  warn "用 --server-cert-file 或 CENTER_TLS_CERT_FILE 指定站点证书链以启用校验"
 fi
 
 ADMIN_TOKEN=""
