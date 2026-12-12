@@ -244,11 +244,14 @@ def test_downstream_linux_build_and_publishing(workflow):
         uploads = []
         for step in job["steps"]:
             command = step.get("run", "")
-            if "CENTER_INFO_B64" in step.get("env", {}):
-                assert (
-                    'printf \'%s\' "$CENTER_INFO_B64" | base64 --decode > "$tmp/center-info.yaml"'
-                    in command
-                )
+            if job_name == "build-admin" and step.get("name") == "Export admin":
+                assert step["env"] == {
+                    "CENTER_INFO_PUBLIC_B64": "${{ secrets.CENTER_INFO_PUBLIC_B64 }}",
+                    "ADMIN_TOKEN": "${{ secrets.ADMIN_TOKEN }}",
+                }
+                assert '--admin-token-file "$tmp/admin.token"' in command
+                assert 'unset CENTER_INFO_PUBLIC_B64 ADMIN_TOKEN' in command
+                assert "umask 077" in command
                 assert "trap 'rm -rf \"$tmp\"' EXIT" in command
                 assert "set -x" not in command
             if 'gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber' in command:

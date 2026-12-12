@@ -376,7 +376,7 @@ if ! center_info_https "$CENTER_INFO_PUBLIC_URL"; then
   warn "server.public_url 不是 https（当前：${CENTER_INFO_PUBLIC_URL:-<空>}），跳过 center-info.yaml 生成。"
   warn "v2 center-info / 导出要求 HTTPS 对外地址（通常是 TLS 反向代理）。"
   warn "基础安装继续；配置 HTTPS 后重跑本脚本即可补生成。"
-elif [ -f "$CENTER_INFO" ] || [ -n "$(yaml_value "$CONFIG" tokens admin)" ]; then
+else
   [ -f "$CENTER_INFO_GEN" ] || die "缺少 gen-center-info.sh，部署包不完整"
   CENTER_INFO_CA="$(center_ca_file)" || die "找不到 center CA 证书（可用 CENTER_CA_FILE 指定）"
   CENTER_INFO_VERSION="$(center_version)" || die "无法确定 center 版本"
@@ -385,15 +385,13 @@ elif [ -f "$CENTER_INFO" ] || [ -n "$(yaml_value "$CONFIG" tokens admin)" ]; the
       --center-yaml "$CONFIG" --ca-file "$CENTER_INFO_CA" \
       --version "$CENTER_INFO_VERSION" --out "$CENTER_INFO" \
       || die "data/center-info.yaml 与当前部署不一致，已保留旧文件。请按部署手册刷新导出清单。"
-    log "   已校验 data/center-info.yaml（保留 center_id 和管理员令牌）"
+    log "   已校验 data/center-info.yaml（保留 center_id）"
   else
     bash "$CENTER_INFO_GEN" --center-yaml "$CONFIG" --ca-file "$CENTER_INFO_CA" \
       --version "$CENTER_INFO_VERSION" --out "$CENTER_INFO" \
       || die "center-info.yaml 生成失败"
     log "   已生成 data/center-info.yaml（0600；内容不打印）"
   fi
-else
-  warn "旧配置未设置 tokens.admin，跳过导出清单生成。"
 fi
 
 log "安装完成"
@@ -410,7 +408,7 @@ if [ -n "$CLIENT_ID_SHOWN" ]; then
   log "   client_id   : $CLIENT_ID_SHOWN"
 fi
 if [ -f "$DATA_DIR/center-info.yaml" ]; then
-  log "   导出输入    : $DATA_DIR/center-info.yaml（0600，含令牌，勿外传）"
+  log "   导出输入    : $DATA_DIR/center-info.yaml（0600，无令牌站点元数据）"
   log "   v2 导出    : 在源码仓库按 CI/CD 交付手册执行导出工具"
 else
   log "   v2 导出    : 先生成 data/center-info.yaml，再在源码仓库按 CI/CD 交付手册执行导出工具"

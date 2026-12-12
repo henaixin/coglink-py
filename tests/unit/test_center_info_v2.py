@@ -49,7 +49,6 @@ def builder() -> ModuleType:
 class Inputs:
     center_yaml: Path
     ca_file: Path
-    admin_token_file: Path
 
 
 def _write_center_yaml(path: Path, tokens: dict[str, str] | None = None) -> None:
@@ -61,6 +60,7 @@ def _write_center_yaml(path: Path, tokens: dict[str, str] | None = None) -> None
             "client_id": CLIENT_ID,
             "client": CLIENT_TOKEN,
             "edge_enroll": EDGE_TOKEN,
+            "admin": ADMIN_TOKEN,
         },
     }
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
@@ -72,9 +72,7 @@ def inputs(tmp_path: Path) -> Inputs:
     _write_center_yaml(center_yaml)
     ca_file = tmp_path / "ca.crt"
     ca_file.write_text(CA_PEM, encoding="utf-8")
-    admin_token_file = tmp_path / "admin.token"
-    admin_token_file.write_text(f"{ADMIN_TOKEN}\n", encoding="utf-8")
-    return Inputs(center_yaml=center_yaml, ca_file=ca_file, admin_token_file=admin_token_file)
+    return Inputs(center_yaml=center_yaml, ca_file=ca_file)
 
 
 def _generate(builder: ModuleType, inputs: Inputs, out: Path, **overrides: object) -> Path:
@@ -82,7 +80,6 @@ def _generate(builder: ModuleType, inputs: Inputs, out: Path, **overrides: objec
         "center_yaml": inputs.center_yaml,
         "public_url": PUBLIC_URL,
         "ca_file": inputs.ca_file,
-        "admin_token_file": inputs.admin_token_file,
         "out": out,
         "version": VERSION,
         "center_id": CENTER_ID,
@@ -156,12 +153,7 @@ def test_schema_fields_and_derived_urls(
         "edge_enroll_url": "https://center.example:10083/api/v1/edge/enroll",
     }
     assert data["tls"] == {"verify": True, "ca_pem": CA_PEM}
-    assert data["tokens"] == {
-        "client_id": CLIENT_ID,
-        "client_token": CLIENT_TOKEN,
-        "edge_enroll_token": EDGE_TOKEN,
-        "admin_token": ADMIN_TOKEN,
-    }
+    assert data["tokens"] == {"client_id": CLIENT_ID}
 
 
 def test_output_and_created_parent_permissions(
@@ -197,13 +189,11 @@ def test_invalid_center_id_fails(
         _generate(builder, inputs, tmp_path / "bad-id.yaml", center_id=center_id)
 
 
-@pytest.mark.parametrize("key", ["client_id", "client", "edge_enroll"])
 @pytest.mark.parametrize("state", ["missing", "empty"])
 def test_missing_or_empty_tokens_fail(
     builder: ModuleType,
     inputs: Inputs,
     tmp_path: Path,
-    key: str,
     state: str,
 ) -> None:
     tokens = {
@@ -212,12 +202,12 @@ def test_missing_or_empty_tokens_fail(
         "edge_enroll": EDGE_TOKEN,
     }
     if state == "missing":
-        tokens.pop(key)
+        tokens.pop("client_id")
     else:
-        tokens[key] = "  "
+        tokens["client_id"] = "  "
     _write_center_yaml(inputs.center_yaml, tokens)
 
-    with pytest.raises(builder.CenterInfoError, match=key):
+    with pytest.raises(builder.CenterInfoError, match=r"tokens\.client_id"):
         _generate(builder, inputs, tmp_path / "missing-token.yaml")
 
 
@@ -258,14 +248,6 @@ def test_bad_ca_fails(
         _generate(builder, inputs, tmp_path / "bad-ca.yaml")
 
 
-def test_empty_admin_token_file_fails(
-    builder: ModuleType, inputs: Inputs, tmp_path: Path
-) -> None:
-    inputs.admin_token_file.write_text("\n", encoding="utf-8")
-    with pytest.raises(builder.CenterInfoError, match="admin token"):
-        _generate(builder, inputs, tmp_path / "bad-admin.yaml")
-
-
 def test_cli_prints_path_only_and_does_not_leak_secrets(
     builder: ModuleType, inputs: Inputs, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -278,8 +260,6 @@ def test_cli_prints_path_only_and_does_not_leak_secrets(
             PUBLIC_URL,
             "--ca-file",
             str(inputs.ca_file),
-            "--admin-token-file",
-            str(inputs.admin_token_file),
             "--version",
             VERSION,
             "--center-id",
@@ -295,13 +275,13 @@ def test_cli_prints_path_only_and_does_not_leak_secrets(
     for secret in (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN, CA_PEM.strip()):
         assert secret not in captured.out
         assert secret not in captured.err
-    assert _load(out)["tokens"]["admin_token"] == ADMIN_TOKEN
+    assert _load(out)["tokens"] == {"client_id": CLIENT_ID}
 
 
 def test_cli_failure_does_not_leak_other_secrets(
     builder: ModuleType, inputs: Inputs, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    inputs.admin_token_file.write_text("\n", encoding="utf-8")
+    _write_center_yaml(inputs.center_yaml, {"admin": ADMIN_TOKEN})
     code = builder.main(
         [
             "--center-yaml",
@@ -310,8 +290,6 @@ def test_cli_failure_does_not_leak_other_secrets(
             PUBLIC_URL,
             "--ca-file",
             str(inputs.ca_file),
-            "--admin-token-file",
-            str(inputs.admin_token_file),
             "--version",
             VERSION,
             "--out",

@@ -1,4 +1,4 @@
-# 已弃用，勿改（2026-12-11）。仅保留手动派发，内置凭据门禁随 v1 归档。
+# 已弃用（2026-12-11）。仅保留手动派发；新发布使用独立工作流。
 name: Export center bundles
 
 on:
@@ -26,7 +26,7 @@ on:
           - linux
           - windows
       environment:
-        description: "GitHub Environment that holds CENTER_INFO_B64"
+        description: "GitHub Environment with CENTER_INFO_PUBLIC_B64 and ADMIN_TOKEN (Linux Admin export only)"
         required: true
         default: center-delivery
         type: string
@@ -57,7 +57,7 @@ jobs:
         if: ${{ !github.event.repository.private }}
         run: |
           set -euo pipefail
-          echo "::error title=Private repository required::Per-center bundles contain embedded credentials and must not be exported from a public repository." >&2
+          echo "::error title=Private repository required::Per-center bundles must be exported from a private repository." >&2
           exit 1
 
       - name: Check out source
@@ -74,13 +74,13 @@ jobs:
 
       - name: Validate inputs and decode center info
         env:
-          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
           CENTER_ID_INPUT: ${{ inputs.center_id }}
           ENVIRONMENT_NAME: ${{ inputs.environment }}
         run: |
           set -euo pipefail
-          if [[ -z "${CENTER_INFO_B64:-}" ]]; then
-            echo "::error title=CENTER_INFO_B64 missing::GitHub Environment '${ENVIRONMENT_NAME}' does not provide the CENTER_INFO_B64 secret." >&2
+          if [[ -z "${CENTER_INFO_PUBLIC_B64:-}" ]]; then
+            echo "::error title=CENTER_INFO_PUBLIC_B64 missing::GitHub Environment '${ENVIRONMENT_NAME}' does not provide the CENTER_INFO_PUBLIC_B64 secret." >&2
             exit 1
           fi
           if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$VERSION" == *..* ]]; then
@@ -113,26 +113,21 @@ jobs:
 
           import yaml
 
-          raw = os.environ.get("CENTER_INFO_B64", "")
+          raw = os.environ.get("CENTER_INFO_PUBLIC_B64", "")
           compact = "".join(raw.split())
           if not compact:
-              raise SystemExit("CENTER_INFO_B64 is empty")
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 is empty")
           try:
               payload = base64.b64decode(compact, validate=True)
           except Exception:
-              raise SystemExit("CENTER_INFO_B64 is not valid base64") from None
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 is not valid base64") from None
           if not payload:
-              raise SystemExit("CENTER_INFO_B64 decoded to an empty file")
-
-          target = Path(sys.argv[1])
-          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, "wb") as handle:
-              handle.write(payload)
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 decoded to an empty file")
 
           try:
               data = yaml.safe_load(payload.decode("utf-8"))
           except Exception:
-              raise SystemExit("CENTER_INFO_B64 does not decode to UTF-8 YAML") from None
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 does not decode to UTF-8 YAML") from None
           if not isinstance(data, dict):
               raise SystemExit("center-info.yaml must be a YAML mapping")
           expected_center_id = sys.argv[2].upper()
@@ -141,6 +136,14 @@ jobs:
               raise SystemExit("center-info center_id does not match the center_id input")
           if data.get("version") != sys.argv[3]:
               raise SystemExit("center-info version does not match the version input")
+          tokens = data.get("tokens")
+          if not isinstance(tokens, dict) or tokens.keys() != {"client_id"}:
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 tokens must contain only client_id")
+
+          target = Path(sys.argv[1])
+          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "wb") as handle:
+              handle.write(payload)
           PY
           chmod 600 "$info"
           test -s "$info"
@@ -148,12 +151,13 @@ jobs:
           printf 'CENTER_ID=%s\n' "$center_id" >> "$GITHUB_ENV"
 
       - name: Build Linux client
-        run: uv run --frozen --all-extras python tools/build.py --only client
+        run: uv run --frozen --all-extras python tools/build.py --v2 --only client
 
       - name: Render Linux edge config
         run: |
           set -euo pipefail
           uv run --frozen --all-extras python tools/export_edge_v2.py \
+            --edge-token-placeholder --require-token-free \
             --center-info "$EXPORT_DIR/center-info.yaml" \
             --version "$VERSION" \
             --platform linux-x86_64 \
@@ -166,7 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           uv run --frozen --all-extras python tools/build.py \
-            --only edge \
+            --v2 --only edge \
             --edge-config "$EXPORT_DIR/edge.yaml"
 
       - name: Export Linux packages
@@ -178,18 +182,35 @@ jobs:
             --platform linux-x86_64 \
             --binary dist/coglink-client \
             --out "$EXPORT_DIR/packages" \
-            --enrollment-template
+            --enrollment-template --require-token-free
           uv run --frozen --all-extras python tools/export_skills_v2.py \
             --center-info "$EXPORT_DIR/center-info.yaml" \
             --version "$VERSION" \
-            --out "$EXPORT_DIR/packages"
+            --out "$EXPORT_DIR/packages" --step client-skill --require-token-free
           uv run --frozen --all-extras python tools/export_edge_v2.py \
+            --edge-token-placeholder --require-token-free \
             --center-info "$EXPORT_DIR/center-info.yaml" \
             --version "$VERSION" \
             --platform linux-x86_64 \
             --binary dist/coglink-edge \
             --out "$EXPORT_DIR/packages" \
             --edge-name "$SITE"
+
+      - name: Export Linux Admin package
+        env:
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          [[ -n "$ADMIN_TOKEN" ]] || { echo 'ADMIN_TOKEN missing' >&2; exit 1; }
+          token_file=$(mktemp "$EXPORT_DIR/admin.XXXXXX")
+          trap 'rm -f "$token_file"' EXIT
+          printf '%s\n' "$ADMIN_TOKEN" > "$token_file"
+          unset ADMIN_TOKEN
+          uv run --frozen --all-extras python tools/export_skills_v2.py --step admin \
+            --center-info "$EXPORT_DIR/center-info.yaml" --admin-token-file "$token_file" \
+            --version "$VERSION" --out "$EXPORT_DIR/packages"
 
       - name: Verify Linux package subset
         run: |
@@ -283,7 +304,7 @@ jobs:
         if: ${{ !github.event.repository.private }}
         run: |
           set -euo pipefail
-          echo "::error title=Private repository required::Per-center bundles contain embedded credentials and must not be exported from a public repository." >&2
+          echo "::error title=Private repository required::Per-center bundles must be exported from a private repository." >&2
           exit 1
 
       - name: Check out source
@@ -300,13 +321,13 @@ jobs:
 
       - name: Validate inputs and decode center info
         env:
-          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
           CENTER_ID_INPUT: ${{ inputs.center_id }}
           ENVIRONMENT_NAME: ${{ inputs.environment }}
         run: |
           set -euo pipefail
-          if [[ -z "${CENTER_INFO_B64:-}" ]]; then
-            echo "::error title=CENTER_INFO_B64 missing::GitHub Environment '${ENVIRONMENT_NAME}' does not provide the CENTER_INFO_B64 secret." >&2
+          if [[ -z "${CENTER_INFO_PUBLIC_B64:-}" ]]; then
+            echo "::error title=CENTER_INFO_PUBLIC_B64 missing::GitHub Environment '${ENVIRONMENT_NAME}' does not provide the CENTER_INFO_PUBLIC_B64 secret." >&2
             exit 1
           fi
           if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$VERSION" == *..* ]]; then
@@ -339,26 +360,21 @@ jobs:
 
           import yaml
 
-          raw = os.environ.get("CENTER_INFO_B64", "")
+          raw = os.environ.get("CENTER_INFO_PUBLIC_B64", "")
           compact = "".join(raw.split())
           if not compact:
-              raise SystemExit("CENTER_INFO_B64 is empty")
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 is empty")
           try:
               payload = base64.b64decode(compact, validate=True)
           except Exception:
-              raise SystemExit("CENTER_INFO_B64 is not valid base64") from None
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 is not valid base64") from None
           if not payload:
-              raise SystemExit("CENTER_INFO_B64 decoded to an empty file")
-
-          target = Path(sys.argv[1])
-          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, "wb") as handle:
-              handle.write(payload)
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 decoded to an empty file")
 
           try:
               data = yaml.safe_load(payload.decode("utf-8"))
           except Exception:
-              raise SystemExit("CENTER_INFO_B64 does not decode to UTF-8 YAML") from None
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 does not decode to UTF-8 YAML") from None
           if not isinstance(data, dict):
               raise SystemExit("center-info.yaml must be a YAML mapping")
           expected_center_id = sys.argv[2].upper()
@@ -367,6 +383,14 @@ jobs:
               raise SystemExit("center-info center_id does not match the center_id input")
           if data.get("version") != sys.argv[3]:
               raise SystemExit("center-info version does not match the version input")
+          tokens = data.get("tokens")
+          if not isinstance(tokens, dict) or tokens.keys() != {"client_id"}:
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 tokens must contain only client_id")
+
+          target = Path(sys.argv[1])
+          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "wb") as handle:
+              handle.write(payload)
           PY
           chmod 600 "$info"
           test -s "$info"
@@ -377,6 +401,7 @@ jobs:
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --edge-token-placeholder --require-token-free \
             --center-info "$EXPORT_DIR/center-info.yaml" \
             --version "$VERSION" \
             --platform linux-arm64 \
@@ -389,13 +414,14 @@ jobs:
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/build.py \
-            --only edge \
+            --v2 --only edge --no-gui \
             --edge-config "$EXPORT_DIR/edge.yaml"
 
       - name: Export Linux ARM64 edge package
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --edge-token-placeholder --require-token-free \
             --center-info "$EXPORT_DIR/center-info.yaml" \
             --version "$VERSION" \
             --platform linux-arm64 \
@@ -515,7 +541,7 @@ jobs:
         if: ${{ !github.event.repository.private }}
         run: |
           set -euo pipefail
-          echo "::error title=Private repository required::Per-center bundles contain embedded credentials and must not be exported from a public repository." >&2
+          echo "::error title=Private repository required::Per-center bundles must be exported from a private repository." >&2
           exit 1
 
       - name: Check out source
@@ -542,13 +568,13 @@ jobs:
 
       - name: Validate inputs and decode center info
         env:
-          CENTER_INFO_B64: ${{ secrets.CENTER_INFO_B64 }}
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
           CENTER_ID_INPUT: ${{ inputs.center_id }}
           ENVIRONMENT_NAME: ${{ inputs.environment }}
         run: |
           set -euo pipefail
-          if [[ -z "${CENTER_INFO_B64:-}" ]]; then
-            echo "::error title=CENTER_INFO_B64 missing::GitHub Environment '${ENVIRONMENT_NAME}' does not provide the CENTER_INFO_B64 secret." >&2
+          if [[ -z "${CENTER_INFO_PUBLIC_B64:-}" ]]; then
+            echo "::error title=CENTER_INFO_PUBLIC_B64 missing::GitHub Environment '${ENVIRONMENT_NAME}' does not provide the CENTER_INFO_PUBLIC_B64 secret." >&2
             exit 1
           fi
           if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$VERSION" == *..* ]]; then
@@ -581,26 +607,21 @@ jobs:
 
           import yaml
 
-          raw = os.environ.get("CENTER_INFO_B64", "")
+          raw = os.environ.get("CENTER_INFO_PUBLIC_B64", "")
           compact = "".join(raw.split())
           if not compact:
-              raise SystemExit("CENTER_INFO_B64 is empty")
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 is empty")
           try:
               payload = base64.b64decode(compact, validate=True)
           except Exception:
-              raise SystemExit("CENTER_INFO_B64 is not valid base64") from None
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 is not valid base64") from None
           if not payload:
-              raise SystemExit("CENTER_INFO_B64 decoded to an empty file")
-
-          target = Path(sys.argv[1])
-          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, "wb") as handle:
-              handle.write(payload)
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 decoded to an empty file")
 
           try:
               data = yaml.safe_load(payload.decode("utf-8"))
           except Exception:
-              raise SystemExit("CENTER_INFO_B64 does not decode to UTF-8 YAML") from None
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 does not decode to UTF-8 YAML") from None
           if not isinstance(data, dict):
               raise SystemExit("center-info.yaml must be a YAML mapping")
           expected_center_id = sys.argv[2].upper()
@@ -609,6 +630,14 @@ jobs:
               raise SystemExit("center-info center_id does not match the center_id input")
           if data.get("version") != sys.argv[3]:
               raise SystemExit("center-info version does not match the version input")
+          tokens = data.get("tokens")
+          if not isinstance(tokens, dict) or tokens.keys() != {"client_id"}:
+              raise SystemExit("CENTER_INFO_PUBLIC_B64 tokens must contain only client_id")
+
+          target = Path(sys.argv[1])
+          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "wb") as handle:
+              handle.write(payload)
           PY
           chmod 600 "$info"
           test -s "$info"
@@ -616,12 +645,13 @@ jobs:
           printf 'CENTER_ID=%s\n' "$center_id" >> "$GITHUB_ENV"
 
       - name: Build Windows client
-        run: uv run --frozen --no-sync python tools/build.py --only client
+        run: uv run --frozen --no-sync python tools/build.py --v2 --only client
 
       - name: Render Windows edge config
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --edge-token-placeholder --require-token-free \
             --center-info "$EXPORT_DIR/center-info.yaml" \
             --version "$VERSION" \
             --platform windows-x86_64 \
@@ -634,7 +664,7 @@ jobs:
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/build.py \
-            --only edge \
+            --v2 --only edge \
             --edge-config "$EXPORT_DIR/edge.yaml"
 
       - name: Restore Windows PuTTY
@@ -669,8 +699,9 @@ jobs:
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
             --out "$EXPORT_DIR/packages" \
-            --enrollment-template
+            --enrollment-template --require-token-free
           uv run --frozen --no-sync python tools/export_edge_v2.py \
+            --edge-token-placeholder --require-token-free \
             --center-info "$EXPORT_DIR/center-info.yaml" \
             --version "$VERSION" \
             --platform windows-x86_64 \

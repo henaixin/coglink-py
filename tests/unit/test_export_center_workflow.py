@@ -74,7 +74,10 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
     assert inputs["platforms"]["default"] == "all"
     assert inputs["platforms"]["options"] == ["all", "linux", "windows"]
     assert inputs["environment"] == {
-        "description": "GitHub Environment that holds CENTER_INFO_B64",
+        "description": (
+            "GitHub Environment with CENTER_INFO_PUBLIC_B64 and ADMIN_TOKEN "
+            "(Linux Admin export only)"
+        ),
         "required": True,
         "default": "center-delivery",
         "type": "string",
@@ -113,17 +116,18 @@ def test_build_jobs_use_environment_and_expected_runners() -> None:
 def test_secret_is_read_from_environment_and_never_echoed() -> None:
     workflow = _load_workflow()
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert text.count("${{ secrets.CENTER_INFO_B64 }}") == 3
-    assert "CENTER_INFO_B64 missing" in text
-    assert "CENTER_INFO_B64" in text
+    assert text.count("${{ secrets.CENTER_INFO_PUBLIC_B64 }}") == 3
+    assert "CENTER_INFO_PUBLIC_B64 missing" in text
+    assert "CENTER_INFO_B64" not in text
+    assert text.count("${{ secrets.ADMIN_TOKEN }}") == 1
     assert "0o600" in text
     assert "chmod 600" in text
 
     lowered = text.lower()
     assert "set -x" not in lowered
-    assert 'echo "$center_info_b64"' not in lowered
-    assert "printf '%s' \"$center_info_b64\"" not in lowered
-    assert "echo ${center_info_b64}" not in lowered
+    assert 'echo "$center_info_public_b64"' not in lowered
+    assert "printf '%s' \"$center_info_public_b64\"" not in lowered
+    assert "echo ${center_info_public_b64}" not in lowered
 
     for name in ("linux-export", "linux-arm-export", "windows-export"):
         job = _job(workflow, name)
@@ -132,7 +136,7 @@ def test_secret_is_read_from_environment_and_never_echoed() -> None:
         ]
         assert len(decode_steps) == 1
         env = decode_steps[0]["env"]
-        assert env["CENTER_INFO_B64"] == "${{ secrets.CENTER_INFO_B64 }}"
+        assert env["CENTER_INFO_PUBLIC_B64"] == "${{ secrets.CENTER_INFO_PUBLIC_B64 }}"
         assert env["ENVIRONMENT_NAME"] == "${{ inputs.environment }}"
 
 
@@ -141,7 +145,7 @@ def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
     linux = _job(workflow, "linux-export")
     runs = _run_text(linux)
 
-    assert "uv run --frozen --all-extras python tools/build.py --only client" in runs
+    assert "uv run --frozen --all-extras python tools/build.py --v2 --only client" in runs
     assert "tools/export_edge_v2.py" in runs
     assert "--binary dist/coglink-client" in runs
     assert '--edge-config-out "$EXPORT_DIR/edge.yaml"' in runs
@@ -150,9 +154,16 @@ def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
     assert '--only edge' in runs
     assert '--edge-config "$EXPORT_DIR/edge.yaml"' in runs
     assert "tools/export_client_mcp_v2.py" in runs
-    assert "--enrollment-template" in runs
+    assert "--enrollment-template --require-token-free" in runs
+    assert runs.count("--edge-token-placeholder --require-token-free") == 2
     assert '--client-name "$SITE"' not in runs
-    assert "tools/export_skills_v2.py" in runs
+    assert "--step client-skill --require-token-free" in runs
+    admin_step = next(
+        step for step in _steps(linux) if step["name"] == "Export Linux Admin package"
+    )
+    assert admin_step["env"] == {"ADMIN_TOKEN": "${{ secrets.ADMIN_TOKEN }}"}
+    assert '--admin-token-file "$token_file"' in admin_step["run"]
+    assert "umask 077" in admin_step["run"]
     assert "tools/verify_v2_packages.py" in runs
     assert '--expect-center-id "$CENTER_ID"' in runs
     assert 'keep = ("client-mcp-linux", "client-skill", "admin", "edge-linux")' in runs
@@ -167,7 +178,7 @@ def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
 
     assert '.venv/Scripts/python.exe' in runs
     assert 'uv pip install --python "$py" "PySide6>=6.6"' in runs
-    assert "uv run --frozen --no-sync python tools/build.py --only client" in runs
+    assert "uv run --frozen --no-sync python tools/build.py --v2 --only client" in runs
     assert "dist/coglink-client.exe" in runs
     assert "--platform windows-x86_64" in runs
     assert '--edge-config-out "$EXPORT_DIR/edge.yaml"' in runs
@@ -176,7 +187,8 @@ def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
     assert '--edge-config "$EXPORT_DIR/edge.yaml"' in runs
     assert "dist/coglink-edge.exe" in runs
     assert "tools/export_client_mcp_v2.py" in runs
-    assert "--enrollment-template" in runs
+    assert "--enrollment-template --require-token-free" in runs
+    assert runs.count("--edge-token-placeholder --require-token-free") == 2
     assert '--client-name "$SITE"' not in runs
     assert "tools/export_edge_v2.py" in runs
     assert 'keep = ("client-mcp-windows", "edge-windows")' in runs
