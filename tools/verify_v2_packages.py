@@ -6,6 +6,7 @@ Checks each component archive without unpacking it to disk:
 * one top-level directory equal to the zip stem;
 * `manifest.json` identity, component/platform/version, center binding;
 * exact component file tree (extra files are failures);
+* center-info template placeholders and version, when included;
 * `SHA256SUMS` covers every file except itself with matching hashes;
 * `manifest.files[]` size/hash/mode match the actual entries;
 * safe zip entries (no traversal, absolute paths, symlinks, or duplicates).
@@ -36,6 +37,7 @@ DEFAULT_RELEASE: Final = ROOT / "release.yaml"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.build_center_info import TOKEN_TEMPLATE  # noqa: E402
 from tools.version_bump import GROUPS, SEMVER  # noqa: E402
 
 _CHUNK_SIZE: Final = 1024 * 1024
@@ -43,6 +45,8 @@ _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _HEX_RE: Final = re.compile(r"[0-9a-f]{64}")
 _MODE_RE: Final = re.compile(r"[0-7]{4}")
 _DRIVE_RE: Final = re.compile(r"^[A-Za-z]:")
+_CENTER_INFO_PATH: Final = "center-info.yaml"
+_EDGE_ENROLL_TOKEN_RE: Final = re.compile(r"edge_enroll-[0-9a-fA-F]{32}")
 
 _COMPONENT_PLATFORMS: Final = {
     "center": frozenset({"linux-amd64", "linux-arm64"}),
@@ -306,6 +310,8 @@ def _zip_mode(info: zipfile.ZipInfo) -> int:
 def _expected_mode(component: str, platform: str, relative: str) -> int:
     if relative in {"manifest.json", "SHA256SUMS"}:
         return 0o644
+    if relative == _CENTER_INFO_PATH:
+        return 0o600
     if component == "center":
         if relative in {
             "install.sh",
@@ -579,6 +585,29 @@ def _validate_checksums(
         )
 
 
+def _validate_center_info(data: bytes, version: str) -> None:
+    try:
+        text = data.decode("utf-8")
+        if _EDGE_ENROLL_TOKEN_RE.search(text) or any(
+            isinstance(token, yaml.ScalarToken) and _EDGE_ENROLL_TOKEN_RE.search(token.value)
+            for token in yaml.scan(text)
+        ):
+            raise VerifyError("包内 center-info 含真令牌（edge_enroll）")
+        info = yaml.safe_load(text)
+    except (UnicodeDecodeError, yaml.YAMLError):
+        raise VerifyError("包内 center-info 必须是有效的 UTF-8 YAML") from None
+
+    if not isinstance(info, dict):
+        raise VerifyError("包内 center-info 必须是 YAML 映射")
+    if info.get("tokens") != TOKEN_TEMPLATE:
+        raise VerifyError(
+            "包内 center-info 含真令牌或模板值不符；"
+            "tokens 必须使用 edge_enroll、admin_token 占位符及默认 admin_passwd"
+        )
+    if info.get("version") != version:
+        raise VerifyError(f"包内 center-info.version 必须与包版本 {version} 一致")
+
+
 def verify_package(
     spec: ComponentSpec,
     release: ReleaseSpec,
@@ -632,7 +661,9 @@ def verify_package(
         manifest = _parse_manifest(_read_entry(bundle, files["manifest.json"]))
         center_id = _validate_manifest_identity(manifest, spec, release, expected_center_id)
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
-        _check_component_tree(spec, payload)
+        _check_component_tree(spec, payload - {_CENTER_INFO_PATH})
+        if _CENTER_INFO_PATH in files:
+            _validate_center_info(_read_entry(bundle, files[_CENTER_INFO_PATH]), spec.version)
 
         try:
             sums_text = _read_entry(bundle, files["SHA256SUMS"]).decode("utf-8")

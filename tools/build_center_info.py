@@ -3,7 +3,7 @@
 
 Contract: `docs/delivery/package-contract-v2.md` §4.
 
-The file records the center identity, URLs and CA for per-center exports.
+The deployment template records the center identity, URLs and CA.
 It is written with mode 0600 inside
 a 0700 parent directory (when this tool creates the parent).
 """
@@ -30,6 +30,11 @@ ROOT: Final = Path(__file__).resolve().parents[1]
 DEFAULT_OUT: Final = ROOT / "data" / "center-info.yaml"
 SCHEMA: Final = "coglink.center-info/v1"
 API_VERSION: Final = "v1"
+TOKEN_TEMPLATE: Final = {
+    "edge_enroll": "__EDGE_ENROLL_TOKEN__",
+    "admin_token": "__ADMIN_TOKEN__",
+    "admin_passwd": "coglink",
+}
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
@@ -60,7 +65,7 @@ def _read_text(path: Path, label: str) -> str:
     return text
 
 
-def _load_center_yaml(path: Path) -> dict[str, Any]:
+def _validate_center_yaml(path: Path) -> None:
     text = _read_text(path, "center.yaml")
     try:
         loaded = yaml.safe_load(text)
@@ -68,14 +73,6 @@ def _load_center_yaml(path: Path) -> dict[str, Any]:
         raise CenterInfoError(f"center.yaml 解析失败：{path}") from None
     if not isinstance(loaded, dict):
         raise CenterInfoError(f"center.yaml 必须是映射：{path}")
-    return loaded
-
-
-def _token(tokens: dict[str, Any], key: str) -> str:
-    value = tokens.get(key)
-    if not isinstance(value, str) or not value.strip():
-        raise CenterInfoError(f"center.yaml 缺少非空 tokens.{key}")
-    return value.strip()
 
 
 def _parse_public_url(value: str) -> SplitResult:
@@ -124,7 +121,9 @@ def _validate_version(value: str) -> str:
     return version
 
 
-def pyproject_version(root: Path = ROOT) -> str:
+def pyproject_version(root: Path | None = None) -> str:
+    if root is None:
+        root = ROOT
     path = root / "pyproject.toml"
     try:
         with path.open("rb") as handle:
@@ -192,10 +191,7 @@ def build_center_info(
 ) -> Path:
     """Validate inputs, write `center-info.yaml`, and return its path."""
     split = _parse_public_url(public_url)
-    center = _load_center_yaml(center_yaml.expanduser())
-    tokens = center.get("tokens")
-    if not isinstance(tokens, dict):
-        raise CenterInfoError("center.yaml 缺少 tokens 映射")
+    _validate_center_yaml(center_yaml.expanduser())
 
     destination = out.expanduser()
     existing = None
@@ -223,9 +219,7 @@ def build_center_info(
             "verify": True,
             "ca_pem": _read_ca_pem(ca_file.expanduser()),
         },
-        "tokens": {
-            "client_id": _token(tokens, "client_id"),
-        },
+        "tokens": TOKEN_TEMPLATE,
     }
 
     if isinstance(existing, dict) and isinstance(existing.get("generated_at"), str):
@@ -246,7 +240,7 @@ def build_center_info(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="生成 v2 center-info.yaml 导出清单")
     parser.add_argument("--center-yaml", type=Path, required=True)
-    parser.add_argument("--public-url", required=True, help="例如 https://host:10083")
+    parser.add_argument("--public-url", required=True, help="例如 https://host:8083")
     parser.add_argument("--ca-file", type=Path, required=True)
     parser.add_argument(
         "--version", default=None, help="默认读取 pyproject.toml 的 project.version"

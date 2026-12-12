@@ -197,7 +197,7 @@ jobs:
           umask 077
 
           # All values are fixtures for a reserved domain; no deployment secrets are used.
-          printf 'tokens:\n  client_id: ci-linux-client\n' > "$tmp/center.yaml"
+          printf 'version: 1\n' > "$tmp/center.yaml"
           center_version=$(uv run --frozen --no-sync python -c 'from tools.verify_v2_packages import DEFAULT_RELEASE, load_release; print(load_release(DEFAULT_RELEASE).version)')
           edge_version=$(uv run --frozen --no-sync python -c 'from tools.verify_v2_packages import DEFAULT_RELEASE, load_release; print(load_release(DEFAULT_RELEASE).group_version("edge"))')
           uv run --frozen --no-sync python tools/build_center_info.py \
@@ -206,7 +206,10 @@ jobs:
             --ca-file ops/packaging/certs/coglink-center-ca.crt \
             --version "$center_version" \
             --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
-            --out "$tmp/center-info.yaml"
+            --out "$tmp/center-info-template.yaml"
+          # The legacy edge exporter still consumes a client_id-only test fixture.
+          sed '/^tokens:$/,$d' "$tmp/center-info-template.yaml" > "$tmp/center-info.yaml"
+          printf 'tokens:\n  client_id: ci-linux-client\n' >> "$tmp/center-info.yaml"
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --edge-token-placeholder --require-token-free \
             --center-info "$tmp/center-info.yaml" \
@@ -355,7 +358,7 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           umask 077
 
-          printf 'tokens:\n  client_id: ci-windows-client\n' > "$tmp/center.yaml"
+          printf 'version: 1\n' > "$tmp/center.yaml"
           uv run --frozen --all-extras python -c 'import secrets; print("admin-" + secrets.token_hex(16))' > "$tmp/admin.token"
           # Exercise the real packaging path with three distinct component versions.
           uv run --frozen --all-extras python tools/version_bump.py --component client --impact patch
@@ -379,7 +382,10 @@ jobs:
             --ca-file ops/packaging/certs/coglink-center-ca.crt \
             --version "$center_version" \
             --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
-            --out "$tmp/center-info.yaml"
+            --out "$tmp/center-info-template.yaml"
+          # The legacy exporters still consume a client_id-only test fixture.
+          sed '/^tokens:$/,$d' "$tmp/center-info-template.yaml" > "$tmp/center-info.yaml"
+          printf 'tokens:\n  client_id: ci-windows-client\n' >> "$tmp/center-info.yaml"
 
           uv run --frozen --all-extras python tools/build.py --v2 --only client
 
