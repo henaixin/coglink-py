@@ -536,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
         "--ca-file",
         type=Path,
         default=None,
-        help="替换包内 center CA 的 PEM 证书；默认使用 ops/packaging/certs/coglink-center-ca.crt",
+        help="部署交付时请提供站点 CA 的 PEM；省略时包内仅附本地体验用证书",
     )
     parser.add_argument(
         "--public-url",
@@ -555,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
         help="输出目录（默认 dist/<版本>）",
     )
     args = parser.parse_args(argv)
+    if args.ca_file is None:
+        print("警告：包内 CA 仅供本地体验；部署前须指定站点 CA。", file=sys.stderr)
 
     out = args.out if args.out is not None else ROOT / "dist" / args.version
     try:

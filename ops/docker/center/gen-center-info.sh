@@ -3,7 +3,7 @@
 #
 # 由 `install.sh` 在首次安装成功后调用；也可单独运行：
 #   ./gen-center-info.sh --center-yaml ./center.yaml \
-#                        --ca-file ./certs/coglink-center-ca.crt \
+#                        --ca-file /path/to/site-ca.crt --server-cert-file /path/to/fullchain.pem \
 #                        --admin-token-file /run/coglink-admin.token \
 #                        --version 1.2.3 --out ./data/center-info.yaml
 #
@@ -12,7 +12,7 @@
 #   - admin token 必须由 `coglink-center create-admin-token` 在 center 运行后签发，
 #     再以 0600 文件传入；本脚本不接触数据库，也不在 stdout/日志打印任何令牌或 CA。
 #   - 已有 center-info.yaml 默认不覆盖；--verify 只比较输入是否一致，--force 才允许重写。
-#   - 纯 bash + awk + coreutils：安装机只需要 docker 与 curl，不依赖 python。
+#   - 不依赖 Python；发现站点证书时使用 OpenSSL 校验证书链。
 set +x
 set -euo pipefail
 
@@ -21,6 +21,8 @@ API_VERSION="v1"
 
 CENTER_YAML=""
 CA_FILE=""
+SERVER_CERT_FILE="${CENTER_TLS_CERT_FILE:-}"
+ALLOW_CA_MISMATCH=0
 ADMIN_TOKEN_FILE=""
 OUT=""
 VERSION=""
@@ -34,10 +36,12 @@ REFRESH_VERSION=0
 
 usage() {
   cat <<'EOF'
-用法：gen-center-info.sh --center-yaml <f> --ca-file <f> [--out <f>] [选项]
+用法：gen-center-info.sh --center-yaml <f> [--ca-file <f>] [--out <f>] [选项]
 
-  --center-yaml <f>       center.yaml（必填）：只读取 tokens.* 与 server.public_url
-  --ca-file <f>           center CA 证书 PEM（必填）
+  --center-yaml <f>       center.yaml（必填）
+  --ca-file <f>           站点信任锚 PEM；省略时仅使用通过站点证书链校验的候选 CA
+  --server-cert-file <f>  站点 TLS 证书链 PEM（叶证书在首位；也可用 CENTER_TLS_CERT_FILE）
+  --allow-ca-mismatch     显式允许证书链校验失败，并在 stderr 警告
   --out <f>               center-info.yaml 输出路径（生成 / --verify 必填；--validate 可省略）
   --version <v>           本次 center 发布版本（生成 / --validate 必填）
   --center-id <ulid>      指定 26 位 ULID；省略时生成新值
@@ -55,6 +59,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --center-yaml)      CENTER_YAML="${2:-}"; shift 2 ;;
     --ca-file)          CA_FILE="${2:-}"; shift 2 ;;
+    --server-cert-file) SERVER_CERT_FILE="${2:-}"; shift 2 ;;
+    --allow-ca-mismatch) ALLOW_CA_MISMATCH=1; shift ;;
     --admin-token-file) ADMIN_TOKEN_FILE="${2:-}"; shift 2 ;;
     --out)              OUT="${2:-}"; shift 2 ;;
     --version)          VERSION="${2:-}"; shift 2 ;;
@@ -73,13 +79,11 @@ fail() { printf 'xx %s\n' "$*" >&2; exit 1; }
 warn() { printf '!! %s\n' "$*" >&2; }
 
 [ -n "$CENTER_YAML" ] || { echo "缺少 --center-yaml" >&2; exit 2; }
-[ -n "$CA_FILE" ] || { echo "缺少 --ca-file" >&2; exit 2; }
 if [ -z "$OUT" ] && { [ "$VALIDATE" -eq 0 ] || [ "$VERIFY" -eq 1 ]; }; then
   echo "缺少 --out" >&2
   exit 2
 fi
 [ -f "$CENTER_YAML" ] || fail "center 配置不存在：$CENTER_YAML"
-[ -f "$CA_FILE" ] || fail "CA 文件不存在：$CA_FILE"
 [ "$VERIFY" -eq 1 ] || [ -n "$VERSION" ] || fail "缺少 --version"
 [ "$REFRESH_VERSION" -eq 0 ] || [ -n "$VERSION" ] || fail "--refresh-version 需要 --version"
 [ "$REFRESH_VERSION" -eq 0 ] || [ "$VERIFY" -eq 1 ] \
@@ -232,11 +236,94 @@ if [ "$VERIFY" -eq 0 ]; then
   valid_version "$VERSION" || fail "版本号不合法：${VERSION:-<空>}"
 fi
 
+# 离线读取站点证书，避免把网络探测结果当成信任来源。
+DEPLOY_DIR="$(dirname "$CENTER_YAML")"
+if [ -z "$SERVER_CERT_FILE" ]; then
+  SERVER_CERT_FILE="$(yaml_get "$CENTER_YAML" tls cert_file)"
+  case "$SERVER_CERT_FILE" in
+    /*|'') ;;
+    *) SERVER_CERT_FILE="$DEPLOY_DIR/$SERVER_CERT_FILE" ;;
+  esac
+fi
+if [ -z "$SERVER_CERT_FILE" ]; then
+  for cert in "$DEPLOY_DIR/server.crt" "$DEPLOY_DIR/certs/server.crt"; do
+    if [ -f "$cert" ]; then SERVER_CERT_FILE="$cert"; break; fi
+  done
+fi
+SITE_CA_FILE=""
+if [ -n "$SERVER_CERT_FILE" ]; then
+  [ -f "$SERVER_CERT_FILE" ] || fail "站点 TLS 证书文件不存在：$SERVER_CERT_FILE"
+  command -v openssl >/dev/null || fail "校验站点 TLS 证书需要 openssl"
+  SITE_CA_FILE="$(dirname "$SERVER_CERT_FILE")/ca.crt"
+fi
+if [ -z "$CA_FILE" ]; then
+  [ -n "$SERVER_CERT_FILE" ] || fail "缺少 --ca-file；请指定站点 CA PEM"
+  CA_FILE="$DEPLOY_DIR/certs/coglink-center-ca.crt"
+  if [ ! -f "$CA_FILE" ]; then CA_FILE="$SITE_CA_FILE"; fi
+fi
+[ -f "$CA_FILE" ] || fail "CA 文件不存在：$CA_FILE；请用 --ca-file 指定站点 CA PEM"
 CA_PEM="$(cat "$CA_FILE")"
 [ -n "$CA_PEM" ] || fail "CA 文件为空：$CA_FILE"
 case "$CA_PEM" in *"BEGIN CERTIFICATE"*) : ;; *) fail "CA 文件缺少 PEM CERTIFICATE 块：$CA_FILE" ;; esac
 case "$CA_PEM" in *"END CERTIFICATE"*) : ;; *) fail "CA 文件缺少 PEM CERTIFICATE 块：$CA_FILE" ;; esac
 case "$CA_PEM" in *"PRIVATE KEY"*) fail "CA 文件不得包含私钥：$CA_FILE" ;; esac
+case "$CA_PEM" in *"BEGIN TRUSTED CERTIFICATE"*) fail "CA 文件请使用标准 PEM CERTIFICATE 块：$CA_FILE" ;; esac
+
+cert_fingerprint() {
+  local result
+  result="$(openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null)" || return 1
+  printf '%s\n' "${result#*=}"
+}
+
+# -trusted 仅信任候选 PEM，-untrusted 提供反代证书链中的中间证书。
+if [ -n "$SERVER_CERT_FILE" ]; then
+  server_fp="$(cert_fingerprint "$SERVER_CERT_FILE")" || fail "站点 TLS 证书 PEM 无法解析"
+  ca_fp="$(cert_fingerprint "$CA_FILE")" || fail "CA 文件 PEM 无法解析：$CA_FILE"
+  server_pem="$(openssl x509 -in "$SERVER_CERT_FILE" -outform PEM 2>/dev/null)" \
+    || fail "站点 TLS 证书 PEM 无法解析"
+  # -partial_chain 也能直接信任叶证书。忽略 PEM 折行和空白，检查整个 CA bundle。
+  if awk '
+    /-----BEGIN CERTIFICATE-----/ { body = ""; in_cert = 1; next }
+    /-----END CERTIFICATE-----/ {
+      if (NR == FNR) leaf = body
+      else if (body == leaf) found = 1
+      in_cert = 0
+    }
+    in_cert { gsub(/[[:space:]]/, ""); body = body $0 }
+    END { exit !found }
+  ' <(printf '%s\n' "$server_pem") "$CA_FILE"; then
+    fail "CA 文件含有站点叶证书；请提供站点 CA PEM（叶证书 SHA-256=$server_fp）"
+  fi
+  if ! openssl verify -partial_chain -purpose sslserver -trusted "$CA_FILE" \
+      -untrusted "$SERVER_CERT_FILE" <(printf '%s\n' "$server_pem") >/dev/null 2>&1; then
+    # 若证书链含签发证书，或运维提供了同目录的 ca.crt，可报告签发者指纹。
+    issuer_fp=""
+    issuer_pem="$(awk '/BEGIN CERTIFICATE/ {n++} n == 2 {print} n == 2 && /END CERTIFICATE/ {exit}' \
+      "$SERVER_CERT_FILE")"
+    if [ -n "$issuer_pem" ] && openssl verify -partial_chain \
+        -trusted <(printf '%s\n' "$issuer_pem") <(printf '%s\n' "$server_pem") >/dev/null 2>&1; then
+      issuer_fp="$(cert_fingerprint <(printf '%s\n' "$issuer_pem"))"
+    elif [ -f "$SITE_CA_FILE" ] && openssl verify -partial_chain -trusted "$SITE_CA_FILE" \
+        <(printf '%s\n' "$server_pem") >/dev/null 2>&1; then
+      issuer_fp="$(cert_fingerprint "$SITE_CA_FILE")"
+    fi
+    message="站点 TLS 证书链校验失败；候选 CA SHA-256=$ca_fp"
+    if [ -n "$issuer_fp" ]; then
+      message="$message；站点签发证书 SHA-256=$issuer_fp"
+    else
+      message="$message；站点叶证书 SHA-256=$server_fp（缺少签发证书，无法获取其指纹）"
+    fi
+    [ "$ALLOW_CA_MISMATCH" -eq 1 ] || fail "$message"
+    warn "警告（--allow-ca-mismatch）：$message"
+  fi
+else
+  if [ "$CA_FILE" -ef "$DEPLOY_DIR/certs/coglink-center-ca.crt" ]; then
+    warn "警告：找不到站点 TLS 证书，未校验证书链，正在使用交付包内 CA：$CA_FILE"
+  else
+    warn "警告：找不到站点 TLS 证书，未校验证书链，正在使用指定的 CA：$CA_FILE"
+  fi
+  warn "用 --server-cert-file 或 CENTER_TLS_CERT_FILE 指定站点证书链以启用校验"
+fi
 
 ADMIN_TOKEN=""
 if [ "$VERIFY" -eq 0 ] && [ "$VALIDATE" -eq 0 ]; then

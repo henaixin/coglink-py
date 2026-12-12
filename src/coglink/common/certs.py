@@ -114,6 +114,7 @@ def inline_ca_context(ca_pem: str) -> ssl.SSLContext:
 
     context = ssl.create_default_context()
     _load_inline_ca(context, ca_pem)
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     return context
 
 
