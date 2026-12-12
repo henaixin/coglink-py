@@ -340,15 +340,26 @@ def test_enrollment_template_contains_no_client_identity_or_token(
 
 
 @pytest.mark.parametrize("platform", list(PLATFORM_PATHS))
+@pytest.mark.parametrize(
+    "tokens", [None, {}, {"client_id": CLIENT_ID}], ids=["absent", "empty", "legacy"]
+)
+@pytest.mark.parametrize(
+    "token_free_flags", [[], ["--require-token-free"]], ids=["template", "strict"]
+)
 def test_cli_enrollment_template_with_token_free_input(
     exporter: ModuleType,
     tmp_path: Path,
     elf_binary: Path,
     pe_binary: Path,
     platform: str,
+    tokens: dict[str, str] | None,
+    token_free_flags: list[str],
 ) -> None:
     payload = _center_info_payload()
-    payload["tokens"] = {"client_id": CLIENT_ID}
+    if tokens is None:
+        del payload["tokens"]
+    else:
+        payload["tokens"] = tokens
     center_info = _write_center_info(tmp_path / "center-info.yaml", payload)
     out = tmp_path / "template-cli-out"
     code = exporter.main(
@@ -364,7 +375,7 @@ def test_cli_enrollment_template_with_token_free_input(
             "--out",
             str(out),
             "--enrollment-template",
-            "--require-token-free",
+            *token_free_flags,
         ]
     )
 
@@ -374,6 +385,7 @@ def test_cli_enrollment_template_with_token_free_input(
         _zip_read(archive, f"{archive.stem}/config/client.yaml").decode("utf-8")
     )
     assert config["client"]["id"] == "__enroll__"
+    assert config["knowledge"]["node_id"] == "__enroll__"
     assert config["credentials"]["token"] == ""
     with zipfile.ZipFile(archive) as bundle:
         for name in bundle.namelist():
@@ -384,12 +396,53 @@ def test_cli_enrollment_template_with_token_free_input(
 
 
 @pytest.mark.parametrize(
+    "tokens", [None, {}, {"client_token": CLIENT_TOKEN}], ids=["absent", "empty", "token-only"]
+)
+def test_cli_non_template_requires_client_id(
+    exporter: ModuleType,
+    tmp_path: Path,
+    elf_binary: Path,
+    capsys: pytest.CaptureFixture[str],
+    tokens: dict[str, str] | None,
+) -> None:
+    payload = _center_info_payload()
+    if tokens is None:
+        del payload["tokens"]
+    else:
+        payload["tokens"] = tokens
+    center_info = _write_center_info(tmp_path / "center-info.yaml", payload)
+    out = tmp_path / "out"
+
+    code = exporter.main(
+        [
+            "--center-info",
+            str(center_info),
+            "--version",
+            VERSION,
+            "--platform",
+            "linux-x86_64",
+            "--binary",
+            str(elf_binary),
+            "--out",
+            str(out),
+        ]
+    )
+
+    assert code == 1
+    assert "非模板模式必须提供 center-info.tokens.client_id" in capsys.readouterr().err
+    assert not list(out.glob("*.zip"))
+
+
+@pytest.mark.parametrize(
     ("case", "message"),
     [
         ("client_token", "CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64"),
         ("edge_enroll_token", "CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64"),
         ("admin_token", "CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64"),
         ("extra_key", "CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64"),
+        ("null_tokens", "center-info.tokens必须是映射"),
+        ("blank_client_id", "center-info.tokens.client_id必须是非空字符串"),
+        ("numeric_client_id", "center-info.tokens.client_id必须是非空字符串"),
         ("no_template", "--enrollment-template"),
         ("version", "center-info.version"),
         ("tls", "center-info.tls.verify"),
@@ -400,9 +453,15 @@ def test_require_token_free_rejects_invalid_input_or_package(
     exporter: ModuleType, tmp_path: Path, elf_binary: Path, case: str, message: str
 ) -> None:
     payload = _center_info_payload()
-    tokens = {"client_id": CLIENT_ID}
+    tokens: dict[str, object] | None = {"client_id": CLIENT_ID}
     if case in {"client_token", "edge_enroll_token", "admin_token", "extra_key"}:
         tokens[case] = ""
+    elif case == "null_tokens":
+        tokens = None
+    elif case == "blank_client_id":
+        tokens["client_id"] = " "
+    elif case == "numeric_client_id":
+        tokens["client_id"] = 42
     elif case == "version":
         payload["version"] = "1.0.0"
     elif case == "tls":

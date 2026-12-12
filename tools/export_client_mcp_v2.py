@@ -212,15 +212,17 @@ def _load_center_info(
         raise ExportError("center-info.tls.verify 必须为 true")
     ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))
 
-    tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
-    if require_token_free and tokens.keys() != {"client_id"}:
+    tokens = _require_mapping(data.get("tokens", {}), "center-info.tokens")
+    if require_token_free and tokens.keys() - {"client_id"}:
         raise ExportError(
-            "center-info.tokens 必须只包含 client_id；"
+            "center-info.tokens 若提供，只允许 client_id；"
             "请改用 CENTER_INFO_PUBLIC_B64（client）与 EDGE_ENROLL_B64（edge）"
         )
-    client_id = _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
+    client_id = ""
+    if "client_id" in tokens:
+        client_id = _require_text(tokens["client_id"], "center-info.tokens.client_id")
     client_token = ""
-    if not enrollment_template:
+    if not enrollment_template and client_id:
         client_token = _require_text(tokens.get("client_token"), "center-info.tokens.client_token")
     return CenterInfo(
         center_id=center_id,
@@ -265,6 +267,8 @@ def _render_client_yaml(
         node_id = ENROLL_PLACEHOLDER
         credentials = {"token_store": "inline", "token": ""}
     else:
+        if not info.client_id:
+            raise ExportError("非模板模式必须提供 center-info.tokens.client_id")
         client = {"id": info.client_id, "name": client_name}
         node_id = info.client_id
         credentials = {"token_store": "inline", "token": info.client_token}
