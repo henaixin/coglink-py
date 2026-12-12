@@ -502,8 +502,11 @@ class EdgeLogging(_Section):
     dir: str = Field(min_length=1)
 
 
+EDGE_TOKEN_PLACEHOLDER: Final = "edge_enroll-" + "0" * 32
+
+
 class EdgeTokens(_Section):
-    """构建期内嵌进 edge 二进制的注册令牌（`tokens.edge_token`）。
+    """外部或内嵌 edge 配置的注册令牌（`tokens.edge_token`）。
 
     与 center 的 `tokens.edge_enroll` 同形：`edge_enroll-<32 位小写十六进制>`。
     只用于首启登记，设备身份仍落在 `device.json`。
@@ -554,6 +557,8 @@ def _read_raw(path: Path) -> dict[str, object]:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise ConfigError([("path", f"无法读取配置文件 {path}：{exc}")], source=str(path)) from exc
+    except UnicodeDecodeError:
+        raise ConfigError([("path", f"{path} 必须使用 UTF-8 编码")], source=str(path)) from None
     try:
         loaded = yaml.safe_load(text)
     except yaml.YAMLError as exc:

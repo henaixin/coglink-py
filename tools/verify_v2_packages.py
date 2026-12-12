@@ -57,7 +57,7 @@ _SECRETS: Final = {
     "client-mcp": frozenset({(True, "edit-yaml"), (False, "enrollment")}),
     "client-skill": frozenset({(False, "none")}),
     "admin": frozenset({(True, "edit-yaml")}),
-    "edge": frozenset({(True, "rebuild")}),
+    "edge": frozenset({(True, "rebuild"), (False, "edit-yaml")}),
 }
 
 _BINARY_PATHS: Final = {

@@ -36,6 +36,7 @@ from coglink.actions.tcp_probe import tcp_probe
 from coglink.common.certs import install_bundled_ca, ssl_context_for
 from coglink.common.config import (
     CONFIG_PATH_ENV,
+    EDGE_TOKEN_PLACEHOLDER,
     ConfigError,
     EdgeConfig,
     load_edge_config,
@@ -74,7 +75,9 @@ logger = get_logger(__name__)
 
 #: 内嵌配置在 PyInstaller 解包根下的文件名（`--add-data edge.yaml:.`）。
 EMBEDDED_CONFIG_NAME: Final = "edge.yaml"
-CONFIG_HELP: Final = f"配置文件路径（--config > ${CONFIG_PATH_ENV} > 内嵌 {EMBEDDED_CONFIG_NAME}）"
+CONFIG_HELP: Final = (
+    f"配置文件路径（--config > ${CONFIG_PATH_ENV} > 程序目录/edge.yaml > 内嵌 edge.yaml）"
+)
 
 #: 本版本的 agent 标识（`05` §3.2 的 `client_version`）。
 CLIENT_VERSION: Final = __version__
@@ -143,8 +146,7 @@ def embedded_config_path() -> Path:
     """返回内嵌 `edge.yaml` 的位置（P14-008/009/021）。
 
     冻结产物只认 `sys._MEIPASS`（PyInstaller onefile 解包根）；源码树里退回构建期
-    配置文件 `ops/packaging/edge.yaml`。**绝不**在当前目录或 `/etc` 下寻找同名文件
-    ——外部放一份同名 `edge.yaml` 也不生效。
+    配置文件 `ops/packaging/edge.yaml`。
     """
     meipass = getattr(sys, "_MEIPASS", None)
     if isinstance(meipass, str) and meipass:
@@ -153,7 +155,21 @@ def embedded_config_path() -> Path:
 
 
 def resolve_default_config_path() -> Path:
-    """未显式给 `--config` 且无 `$COGLINK_CONFIG` 时的默认：内嵌配置。"""
+    """冻结产物优先使用可执行文件同目录的配置。"""
+    if getattr(sys, "frozen", False) and (directory := program_dir()) is not None:
+        candidate = directory / EMBEDDED_CONFIG_NAME
+        try:
+            candidate.lstat()
+            if not candidate.is_file():
+                raise ConfigError([("path", "外部配置必须指向普通文件")], source=str(candidate))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ConfigError(
+                [("path", f"无法访问外部配置 {candidate}：{exc}")], source=str(candidate)
+            ) from exc
+        else:
+            return candidate
     return embedded_config_path()
 
 
@@ -168,7 +184,7 @@ def config_sha256() -> str:
 
 
 class _VersionAction(argparse.Action):
-    """`--version`：版本号后追加内嵌配置摘要（P14-008）。"""
+    """`--version` 在 stdout 输出版本号，在 stderr 输出内嵌配置摘要。"""
 
     def __init__(self, option_strings: list[str], dest: str, **kwargs: Any) -> None:  # type: ignore[explicit-any]
         super().__init__(option_strings, dest, nargs=0, **kwargs)
@@ -180,8 +196,11 @@ class _VersionAction(argparse.Action):
         values: object,
         option_string: str | None = None,
     ) -> None:
-        # `--version` 只输出版本号（契约：verify_pack 精确比对）；配置指纹见 `status`。
+        # stdout 保留版本号单行契约，指纹写入 stderr。
         print(__version__)
+        if sys.stderr is not None:
+            with contextlib.suppress(SystemExit):  # 源码环境可能没有构建配置。
+                print(f"config_sha256={config_sha256()[:12]}", file=sys.stderr)
         parser.exit()
 
 
@@ -707,7 +726,7 @@ def build_parser() -> argparse.ArgumentParser:
     enroll.add_argument(
         "--token",
         default=None,
-        help="注册令牌明文；不传则读构建期内置令牌",
+        help="注册令牌明文；不传则读配置中的 tokens.edge_token",
     )
     enroll.add_argument("--replace", action="store_true", help="使用显式令牌替换既有设备身份")
     enroll.add_argument("--center", default=None, help="center 基址（默认取 center.enroll_url）")
@@ -754,11 +773,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "licenses":
         return print_licenses("edge", as_json=args.as_json)
 
-    config_path = resolve_config_path(args.config, resolve_default_config_path)
+    config_path = None
     try:
+        config_path = resolve_config_path(args.config, resolve_default_config_path)
         config: EdgeConfig = load_edge_config(config_path)
+        if config.tokens and config.tokens.edge_token.get_secret_value() == EDGE_TOKEN_PLACEHOLDER:
+            directory = program_dir() if getattr(sys, "frozen", False) else None
+            deployment_path = directory / EMBEDDED_CONFIG_NAME if directory else config_path
+            raise ConfigError(
+                [("tokens.edge_token", f"请在 {deployment_path} 填入真实注册令牌")],
+                source=str(config_path),
+            )
     except ConfigError as exc:
-        print(f"配置无效：{config_path}", file=sys.stderr)
+        print(f"配置无效：{exc.source or config_path or EMBEDDED_CONFIG_NAME}", file=sys.stderr)
         for field, reason in exc.errors:
             detail = _CENTER_URL_CONFIG_HINTS.get(field, reason)
             print(f"  {field}: {detail}", file=sys.stderr)
@@ -772,7 +799,8 @@ def main(argv: list[str] | None = None) -> int:
         config,
         state_dir=state_dir,
         external_config=args.config is not None
-        or bool(os.environ.get(CONFIG_PATH_ENV, "").strip()),
+        or bool(os.environ.get(CONFIG_PATH_ENV, "").strip())
+        or config_path != embedded_config_path(),
     )
 
     if args.command == "enroll":
