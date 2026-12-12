@@ -341,3 +341,5 @@ def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> 
         timer.start(2000)
 
     return int(app.exec())
+
+# 路径触发验证（临时，PR 关闭后删除此分支）
