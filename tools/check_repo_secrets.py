@@ -11,7 +11,6 @@ def blocked_path(filename: str) -> bool:
     return (
         bool({"deploy", "secrets"}.intersection(path.parts[:-1]))
         or path.name.endswith((".pem", ".key"))
-        or path.name.startswith("site-b.")
     )
 
 

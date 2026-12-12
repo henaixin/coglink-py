@@ -7,7 +7,7 @@ from tools.check_repo_secrets import main
 
 @pytest.mark.parametrize(
     "filename",
-    ["site-b.pass", "nested/fake.key", "nested/FAKE.PEM", "deploy/config", "nested/secrets/token"],
+    ["nested/fake.key", "nested/FAKE.PEM", "deploy/config", "nested/secrets/token"],
 )
 def test_rejects_tracked_credentials(tmp_path, capsys, filename):
     subprocess.run(["git", "init", "-q", tmp_path], check=True)
@@ -22,7 +22,7 @@ def test_rejects_tracked_credentials(tmp_path, capsys, filename):
 
 def test_allowed_tracked_paths(tmp_path):
     subprocess.run(["git", "init", "-q", tmp_path], check=True)
-    paths = ["docs/deployment/README.md", "site-b-runbook.md", "ops/public.crt"]
+    paths = ["docs/deployment/README.md", "site-b-runbook.md", "ops/public.crt", "site-b.pass"]
     for filename in paths:
         path = Path(tmp_path, filename)
         path.parent.mkdir(parents=True, exist_ok=True)

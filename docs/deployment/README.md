@@ -7,7 +7,7 @@
 ## 按任务找文档
 
 1. **中心部署 / 升级**：[交付与部署手册](交付与部署手册.md)（现场操作；§四之六 为 1.4.x v2 包升级，§五之二 为客户端管理/待发布）、[CI-CD-center](CI-CD-center.md)（center Release 流水线）
-2. **site-b 交付 Runbook**：[CI-CD-交付手册](CI-CD-交付手册.md)
+2. **生产环境交付 Runbook**：[CI-CD-交付手册](CI-CD-交付手册.md)
 3. **per-center 客户端 / Edge 包导出**：[CI-CD-per-center](CI-CD-per-center.md)
 4. **Agent 自安装**：[agent-client-install](agent-client-install.md)
 5. **一次性登记码**：[client-登记码-使用教程](client-登记码-使用教程.md)
@@ -18,7 +18,7 @@
 ## 先看哪个
 
 - 第一次构建并部署 center：先看 1 的 `CI-CD-center`，再按 `交付与部署手册` 现场安装。
-- site-b 发布：直接看 2 的总 Runbook。
+- 生产环境发布见第 2 项。
 - 已有 center、准备导出客户端与 Edge 包：看 3。
 - 只处理终端接入：按 4 → 5 → 6 的顺序看。
 - 由发送方生成一次性 client kit：看 7。
