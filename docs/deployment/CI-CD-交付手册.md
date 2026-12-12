@@ -219,7 +219,8 @@ test "$(stat -c '%a' data/center-info.yaml)" = 600
 
 将目标 center 的 `CENTER_INFO_B64` 写入 GitHub Environment `center-delivery`，
 然后按需派发 `client.yml` 或 `edge.yml`。工作流输入、secret 配置及派发命令见
-[Per-center v2 出包手册](CI-CD-per-center.md)。两条线分别在各自的 Release 聚合 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`。
+[Per-center v2 出包手册](CI-CD-per-center.md)。两条线分别将 ZIP 直接上传到各自的私有仓库 Release 草稿，
+校验 ZIP 和聚合清单后发布。正式 Release 提供 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`。
 
 `export-center-bundles.yml` 自 2026-12-11 起弃用，旧凭据门禁随 v1 归档。
 旧入口仍可手动派发并写入正式 Release。

@@ -28,8 +28,18 @@ on:
 permissions:
   contents: read
 
+# Serialize the whole draft lifecycle for dispatches targeting the same tag.
+concurrency:
+  group: client-release-${{ inputs.release_tag || format('client-v{0}', inputs.version) }}
+  queue: max
+
+env:
+  GH_REPO: ${{ github.repository }}
+
 jobs:
   prepare:
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     outputs:
       tag: ${{ steps.inputs.outputs.tag }}
@@ -59,9 +69,34 @@ jobs:
           [[ "$tag" != -* ]] && git check-ref-format "refs/tags/$tag" || { echo 'Invalid release tag' >&2; exit 1; }
           printf 'tag=%s\ncenter_id=%s\n' "$tag" "$center_id" >> "$GITHUB_OUTPUT"
 
+      - name: Prepare draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.inputs.outputs.tag }}
+          VERSION: ${{ inputs.version }}
+          CENTER_ID: ${{ steps.inputs.outputs.center_id }}
+        run: |
+          set -euo pipefail
+          notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if release=$(gh release view "$RELEASE_TAG" --json isDraft,body \
+            --jq 'select(.isDraft) | .body' 2>&1); then
+            [[ "$release" == "$notes" ]] || {
+              echo 'Release tag is already in use. Rerun the original failed jobs or choose a new tag.' >&2
+              exit 1
+            }
+          elif [[ "$release" == 'release not found' ]]; then
+            gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
+              --title "CogLink Client v$VERSION — site-b — $CENTER_ID" --notes "$notes"
+          else
+            printf '%s\n' "$release" >&2
+            exit 1
+          fi
+
   build-client-linux:
     name: Build client-linux ${{ inputs.version }}
     needs: prepare
+    permissions:
+      contents: write
     environment: ${{ inputs.environment }}
     runs-on: ubuntu-22.04
     container: quay.io/pypa/manylinux_2_28_x86_64
@@ -70,6 +105,7 @@ jobs:
       run:
         shell: bash
     env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       PYTHONUTF8: "1"
       UV_MANAGED_PYTHON: "1"
       VERSION: ${{ inputs.version }}
@@ -104,18 +140,51 @@ jobs:
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
             --platform "$TARGET" --binary dist/coglink-client --out packages --enrollment-template
-      - uses: actions/upload-artifact@v4
+      - name: Install GitHub CLI in the build container
+        run: |
+          set -euo pipefail
+          version=2.105.0
+          arch=amd64
+          sha=79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f
+          mkdir -p "$RUNNER_TEMP/gh-cli"
+          cd "$RUNNER_TEMP/gh-cli"
+          archive="gh_${version}_linux_${arch}"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/cli/cli/releases/download/v${version}/${archive}.tar.gz" -o gh.tar.gz
+          printf '%s  gh.tar.gz\n' "$sha" | sha256sum --check --status
+          tar -xzf gh.tar.gz "$archive/bin/gh"
+          echo "$PWD/$archive/bin" >> "$GITHUB_PATH"
+      - name: Upload client-mcp ZIP to draft release
         id: client-mcp
-        with:
-          name: delivery-linux-x86_64
-          path: packages/CogLink-Client-MCP-${{ inputs.version }}-linux-x86_64.zip
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: packages/CogLink-Client-MCP-${{ inputs.version }}-linux-x86_64.zip
+        run: &upload_zip |
+          set -euo pipefail
+          notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
+          test -f "$PACKAGE"
+          for attempt in 1 2 3; do
+            if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+              echo 'Could not confirm the repository is private. Upload stopped.' >&2
+              exit 1
+            fi
+            if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
+              exit 0
+            fi
+            if (( attempt < 3 )); then
+              echo "Upload attempt $attempt failed, retrying" >&2
+              sleep "$((attempt * 10))"
+            fi
+          done
+          exit 1
 
   build-client-windows:
     name: Build client-windows ${{ inputs.version }}
     needs: prepare
+    permissions:
+      contents: write
     environment: ${{ inputs.environment }}
     runs-on: windows-latest
     timeout-minutes: 45
@@ -123,6 +192,7 @@ jobs:
       run:
         shell: bash
     env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       PYTHONUTF8: "1"
       VERSION: ${{ inputs.version }}
       CENTER_VERSION: ${{ inputs.center_version }}
@@ -154,18 +224,18 @@ jobs:
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
             --platform "$TARGET" --binary dist/coglink-client.exe --out packages --enrollment-template
-      - uses: actions/upload-artifact@v4
+      - name: Upload client-mcp ZIP to draft release
         id: client-mcp
-        with:
-          name: delivery-windows-x86_64
-          path: packages/CogLink-Client-MCP-${{ inputs.version }}-windows-x86_64.zip
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: packages/CogLink-Client-MCP-${{ inputs.version }}-windows-x86_64.zip
+        run: *upload_zip
 
   build-skills:
     name: Build skills ${{ inputs.version }}
     needs: prepare
+    permissions:
+      contents: write
     environment: ${{ inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -173,6 +243,7 @@ jobs:
       run:
         shell: bash
     env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       PYTHONUTF8: "1"
       VERSION: ${{ inputs.version }}
       CENTER_VERSION: ${{ inputs.center_version }}
@@ -199,34 +270,26 @@ jobs:
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_skills_v2.py \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
-      - uses: actions/upload-artifact@v4
+      - name: Upload client-skill ZIP to draft release
         id: client-skill
-        with:
-          name: delivery-client-skill
-          path: packages/CogLink-Client-Skill-${{ inputs.version }}.zip
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
-      - uses: actions/upload-artifact@v4
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: packages/CogLink-Client-Skill-${{ inputs.version }}.zip
+        run: *upload_zip
+      - name: Upload admin ZIP to draft release
         id: admin
-        with:
-          name: delivery-admin
-          path: packages/CogLink-Admin-${{ inputs.version }}.zip
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: packages/CogLink-Admin-${{ inputs.version }}.zip
+        run: *upload_zip
 
   publish:
     needs: [prepare, build-client-linux, build-client-windows, build-skills]
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    concurrency:
-      group: clients-release-${{ needs.prepare.outputs.tag }}
-      queue: max
     permissions:
       contents: write
     env:
-      VERSION: ${{ inputs.version }}
       CENTER_ID: ${{ needs.prepare.outputs.center_id }}
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     steps:
@@ -238,33 +301,29 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - run: uv sync --frozen
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: delivery-*
-          merge-multiple: true
-          path: packages
-      - name: Verify v2 packages
-        run: |
-          set -euo pipefail
-          uv run --frozen --no-sync python tools/verify_v2_packages.py \
-            --component client --packages packages --expect-center-id "$CENTER_ID"
-      - name: Publish private release and regenerate metadata
+      - name: Verify draft release assets and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" \
-              --title "CogLink Client v$VERSION — site-b — $CENTER_ID"
-          fi
-          gh release upload "$RELEASE_TAG" packages/*.zip
+          export LC_ALL=C
+          notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
 
           release_dir=$(mktemp -d)
           trap 'rm -rf "$release_dir"' EXIT
           gh release download "$RELEASE_TAG" --pattern '*.zip' --dir "$release_dir"
+          shopt -s nullglob
+          zips=("$release_dir"/*.zip)
+          if (( ${#zips[@]} != 4 )); then
+            echo 'Expected exactly 4 client ZIP assets' >&2
+            exit 1
+          fi
+          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+            --component client --packages "$release_dir" --expect-center-id "$CENTER_ID"
+
           (
             cd "$release_dir"
-            export LC_ALL=C
             {
               printf '# CogLink Client Release Build Report\n\n'
               printf 'Release `%s`, updated by %s\n\n' "$RELEASE_TAG" \
@@ -280,3 +339,23 @@ jobs:
           )
           gh release upload "$RELEASE_TAG" "$release_dir/SHA256SUMS" \
             "$release_dir/BUILD-REPORT.md" --clobber
+
+          expected=$(cd "$release_dir" && printf '%s\n' *.zip BUILD-REPORT.md SHA256SUMS | sort)
+          actual=$(gh release view "$RELEASE_TAG" --json assets \
+            --jq '.assets[] | if .state == "uploaded" then .name else "not uploaded: " + .name end' | sort)
+          if [[ "$actual" != "$expected" ]]; then
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true
+            echo 'Unexpected release asset set or upload state' >&2
+            exit 1
+          fi
+          mkdir "$release_dir/metadata"
+          gh release download "$RELEASE_TAG" --pattern SHA256SUMS --pattern BUILD-REPORT.md \
+            --dir "$release_dir/metadata"
+          cmp "$release_dir/SHA256SUMS" "$release_dir/metadata/SHA256SUMS"
+          cmp "$release_dir/BUILD-REPORT.md" "$release_dir/metadata/BUILD-REPORT.md"
+          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+            echo 'Could not confirm the repository is private. Publication stopped.' >&2
+            exit 1
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false

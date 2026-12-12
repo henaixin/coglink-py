@@ -28,8 +28,18 @@ on:
 permissions:
   contents: read
 
+# Serialize the whole draft lifecycle for dispatches targeting the same tag.
+concurrency:
+  group: edge-release-${{ inputs.release_tag || format('edge-v{0}', inputs.version) }}
+  queue: max
+
+env:
+  GH_REPO: ${{ github.repository }}
+
 jobs:
   prepare:
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     outputs:
       tag: ${{ steps.inputs.outputs.tag }}
@@ -59,6 +69,29 @@ jobs:
           [[ "$tag" != -* ]] && git check-ref-format "refs/tags/$tag" || { echo 'Invalid release tag' >&2; exit 1; }
           printf 'tag=%s\ncenter_id=%s\n' "$tag" "$center_id" >> "$GITHUB_OUTPUT"
 
+      - name: Prepare draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.inputs.outputs.tag }}
+          VERSION: ${{ inputs.version }}
+          CENTER_ID: ${{ steps.inputs.outputs.center_id }}
+        run: |
+          set -euo pipefail
+          notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if release=$(gh release view "$RELEASE_TAG" --json isDraft,body \
+            --jq 'select(.isDraft) | .body' 2>&1); then
+            [[ "$release" == "$notes" ]] || {
+              echo 'Release tag is already in use. Rerun the original failed jobs or choose a new tag.' >&2
+              exit 1
+            }
+          elif [[ "$release" == 'release not found' ]]; then
+            gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
+              --title "CogLink Edge v$VERSION — site-b — $CENTER_ID" --notes "$notes"
+          else
+            printf '%s\n' "$release" >&2
+            exit 1
+          fi
+
   build-putty:
     name: Build Windows PuTTY
     needs: prepare
@@ -86,6 +119,8 @@ jobs:
   build-edge-linux:
     name: Build edge ${{ inputs.version }} (${{ matrix.target }})
     needs: prepare
+    permissions:
+      contents: write
     environment: ${{ inputs.environment }}
     strategy:
       fail-fast: false
@@ -104,6 +139,7 @@ jobs:
       run:
         shell: bash
     env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       PYTHONUTF8: "1"
       UV_MANAGED_PYTHON: "1"
       VERSION: ${{ inputs.version }}
@@ -148,18 +184,54 @@ jobs:
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
             --platform "$TARGET" --binary dist/coglink-edge --out packages
-      - uses: actions/upload-artifact@v4
+      - name: Install GitHub CLI in the build container
+        run: |
+          set -euo pipefail
+          version=2.105.0
+          case "$(uname -m)" in
+            x86_64) arch=amd64; sha=79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f ;;
+            aarch64) arch=arm64; sha=b1278c75107423d818f1937fd92cafc9e5e9b606631568f68d7fb816f5885a02 ;;
+            *) echo 'Unsupported GitHub CLI architecture' >&2; exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/gh-cli"
+          cd "$RUNNER_TEMP/gh-cli"
+          archive="gh_${version}_linux_${arch}"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/cli/cli/releases/download/v${version}/${archive}.tar.gz" -o gh.tar.gz
+          printf '%s  gh.tar.gz\n' "$sha" | sha256sum --check --status
+          tar -xzf gh.tar.gz "$archive/bin/gh"
+          echo "$PWD/$archive/bin" >> "$GITHUB_PATH"
+      - name: Upload edge ZIP to draft release
         id: edge
-        with:
-          name: delivery-${{ matrix.target }}
-          path: packages/CogLink-Edge-${{ inputs.version }}-${{ matrix.target }}.zip
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: packages/CogLink-Edge-${{ inputs.version }}-${{ matrix.target }}.zip
+        run: &upload_zip |
+          set -euo pipefail
+          notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
+          test -f "$PACKAGE"
+          for attempt in 1 2 3; do
+            if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+              echo 'Could not confirm the repository is private. Upload stopped.' >&2
+              exit 1
+            fi
+            if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
+              exit 0
+            fi
+            if (( attempt < 3 )); then
+              echo "Upload attempt $attempt failed, retrying" >&2
+              sleep "$((attempt * 10))"
+            fi
+          done
+          exit 1
 
   build-edge-windows:
     name: Build edge-windows ${{ inputs.version }}
     needs: [prepare, build-putty]
+    permissions:
+      contents: write
     environment: ${{ inputs.environment }}
     runs-on: windows-latest
     timeout-minutes: 45
@@ -167,6 +239,7 @@ jobs:
       run:
         shell: bash
     env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       PYTHONUTF8: "1"
       VERSION: ${{ inputs.version }}
       CENTER_VERSION: ${{ inputs.center_version }}
@@ -206,26 +279,20 @@ jobs:
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
             --platform "$TARGET" --binary dist/coglink-edge.exe --out packages --putty-dir build/putty/win64
-      - uses: actions/upload-artifact@v4
+      - name: Upload edge ZIP to draft release
         id: edge
-        with:
-          name: delivery-windows-x86_64
-          path: packages/CogLink-Edge-${{ inputs.version }}-windows-x86_64.zip
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: packages/CogLink-Edge-${{ inputs.version }}-windows-x86_64.zip
+        run: *upload_zip
 
   publish:
     needs: [prepare, build-edge-linux, build-edge-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    concurrency:
-      group: clients-release-${{ needs.prepare.outputs.tag }}
-      queue: max
     permissions:
       contents: write
     env:
-      VERSION: ${{ inputs.version }}
       CENTER_ID: ${{ needs.prepare.outputs.center_id }}
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     steps:
@@ -237,33 +304,29 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - run: uv sync --frozen
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: delivery-*
-          merge-multiple: true
-          path: packages
-      - name: Verify v2 packages
-        run: |
-          set -euo pipefail
-          uv run --frozen --no-sync python tools/verify_v2_packages.py \
-            --component edge --packages packages --expect-center-id "$CENTER_ID"
-      - name: Publish private release and regenerate metadata
+      - name: Verify draft release assets and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" \
-              --title "CogLink Edge v$VERSION — site-b — $CENTER_ID"
-          fi
-          gh release upload "$RELEASE_TAG" packages/*.zip
+          export LC_ALL=C
+          notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
 
           release_dir=$(mktemp -d)
           trap 'rm -rf "$release_dir"' EXIT
           gh release download "$RELEASE_TAG" --pattern '*.zip' --dir "$release_dir"
+          shopt -s nullglob
+          zips=("$release_dir"/*.zip)
+          if (( ${#zips[@]} != 3 )); then
+            echo 'Expected exactly 3 edge ZIP assets' >&2
+            exit 1
+          fi
+          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+            --component edge --packages "$release_dir" --expect-center-id "$CENTER_ID"
+
           (
             cd "$release_dir"
-            export LC_ALL=C
             {
               printf '# CogLink Edge Release Build Report\n\n'
               printf 'Release `%s`, updated by %s\n\n' "$RELEASE_TAG" \
@@ -279,3 +342,23 @@ jobs:
           )
           gh release upload "$RELEASE_TAG" "$release_dir/SHA256SUMS" \
             "$release_dir/BUILD-REPORT.md" --clobber
+
+          expected=$(cd "$release_dir" && printf '%s\n' *.zip BUILD-REPORT.md SHA256SUMS | sort)
+          actual=$(gh release view "$RELEASE_TAG" --json assets \
+            --jq '.assets[] | if .state == "uploaded" then .name else "not uploaded: " + .name end' | sort)
+          if [[ "$actual" != "$expected" ]]; then
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true
+            echo 'Unexpected release asset set or upload state' >&2
+            exit 1
+          fi
+          mkdir "$release_dir/metadata"
+          gh release download "$RELEASE_TAG" --pattern SHA256SUMS --pattern BUILD-REPORT.md \
+            --dir "$release_dir/metadata"
+          cmp "$release_dir/SHA256SUMS" "$release_dir/metadata/SHA256SUMS"
+          cmp "$release_dir/BUILD-REPORT.md" "$release_dir/metadata/BUILD-REPORT.md"
+          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+            echo 'Could not confirm the repository is private. Publication stopped.' >&2
+            exit 1
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false
