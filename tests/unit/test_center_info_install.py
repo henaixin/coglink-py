@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import platform
+import secrets
 import shutil
 import socket
 import ssl
@@ -17,11 +18,13 @@ import stat
 import subprocess
 import sys
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 import yaml
+from tools.export_skills_v2 import _load_center_info
 
 from coglink.common.certs import inline_ca_context
 from coglink.common.config import CenterConfig
@@ -185,6 +188,9 @@ def _fake_install_package(
         "      exec)\n"
         "        shift\n"
         '        case "$*" in\n'
+        "          *create-admin-token*--from-stdin*)\n"
+        '            cmp -s "$COGLINK_TEST_ADMIN_TOKEN_FILE" - || exit 1\n'
+        '            exit "${COGLINK_TEST_ADMIN_IMPORT_STATUS:-0}" ;;\n'
         "          *create-admin-token*)\n"
         f"            printf '%s\\n' '{{\"token\":\"{ADMIN_TOKEN}\"}}'\n"
         "            exit 0\n"
@@ -244,6 +250,9 @@ def _run_install(
     edge_token: str | None = None,
     host_port: str | None = None,
     trace: bool = False,
+    preset_file: Path | None = None,
+    preset_via_env: bool = False,
+    preset_import_status: int = 0,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.pop("ADMIN_TOKEN_FILE", None)
@@ -252,6 +261,15 @@ def _run_install(
     env.pop("SKIP_SECRETS", None)
     env.pop("COGLINK_EDGE_ENROLL_TOKEN", None)
     env.pop("COGLINK_CENTER_HOST_PORT", None)
+    env.pop("COGLINK_ADMIN_TOKEN_FILE", None)
+    args: list[str] = []
+    if preset_file is not None:
+        env["COGLINK_TEST_ADMIN_TOKEN_FILE"] = str(preset_file)
+        env["COGLINK_TEST_ADMIN_IMPORT_STATUS"] = str(preset_import_status)
+        if preset_via_env:
+            env["COGLINK_ADMIN_TOKEN_FILE"] = str(preset_file)
+        else:
+            args = ["--admin-token-file", preset_file.name]
     if edge_token is not None:
         env["COGLINK_EDGE_ENROLL_TOKEN"] = edge_token
     if host_port is not None:
@@ -262,7 +280,8 @@ def _run_install(
     env["WAIT_SECONDS"] = "5"
     env["COGLINK_DOCKER_LOG"] = str(bin_dir / "docker.log")
     return subprocess.run(
-        ["bash", *(["-x"] if trace else []), str(pkg / "install.sh")],
+        ["bash", *(["-x"] if trace else []), str(pkg / "install.sh"), *args],
+        cwd=preset_file.parent if preset_file else None,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -823,7 +842,113 @@ def test_fresh_https_install_reaches_center_info_generation(tmp_path: Path) -> N
 
     calls = (bin_dir / "docker.log").read_text(encoding="utf-8").splitlines()
     assert sum("create-admin-token" in line for line in calls) == 1
+    assert not any("--from-stdin" in line for line in calls)
     assert sum("coglink-center create-admin " in line for line in calls) == 1
+
+
+@pytest.mark.parametrize("prebuilt", [False, True])
+def test_install_preset_admin_token(tmp_path: Path, prebuilt: bool) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    config = pkg / "center.yaml"
+    _write_center_yaml(config)
+    token_file = tmp_path / "admin.token"
+    token = secrets.token_hex(32)
+    token_file.write_text(f"{token}\n", encoding="utf-8")
+    info = pkg / "data" / "center-info.yaml"
+    if prebuilt:
+        ca = pkg / "certs" / "coglink-center-ca.crt"
+        args = (
+            "--center-yaml", config, "--admin-token-file", token_file, "--ca-file", ca,
+            "--center-id", CENTER_ID, "--version", "2.0.0", "--out", info,
+        )
+        assert _run(*args, "--validate").returncode == 0
+        assert not info.exists()
+        offline = _run(*args)
+        assert offline.returncode == 0, offline.stderr
+        assert token not in offline.stdout + offline.stderr
+        assert not (bin_dir / "docker.log").exists()
+        assert _load_center_info(info, "2.0.0").center_id == CENTER_ID
+        assert set(yaml.safe_load(info.read_text())["tokens"]) == {
+            "client_id", "client_token", "edge_enroll_token", "admin_token",
+        }
+        packages = tmp_path / "packages"
+        commands = (
+            ["export_skills_v2.py", "--center-info", str(info), "--center-version", "2.0.0",
+             "--version", "2.0.0", "--out", str(packages)],
+            ["verify_v2_packages.py", "--packages", str(packages), "--expect-center-id",
+             CENTER_ID, "--entry", "client-skill", "--entry", "admin"],
+        )
+        for script, *flags in commands:
+            checked = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / script), *flags],
+                cwd=ROOT, capture_output=True, text=True, check=False, timeout=15,
+            )
+            assert token not in checked.stdout + checked.stderr
+            assert checked.returncode == 0, checked.stdout + checked.stderr
+        for archive in packages.glob("*.zip"):
+            with zipfile.ZipFile(archive) as exported:
+                for metadata in ("manifest.json", "SHA256SUMS"):
+                    assert token.encode() not in exported.read(f"{archive.stem}/{metadata}")
+
+    for _ in range(2):
+        result = _run_install(
+            pkg, bin_dir, skip_secrets=False, trace=True, preset_file=token_file,
+            preset_via_env=prebuilt,
+        )
+        assert result.returncode == 0, result.stderr + result.stdout
+        assert token not in result.stdout + result.stderr
+        assert _load_center_info(info, VERSION).admin_token == token
+        assert stat.S_IMODE(info.stat().st_mode) == 0o600
+        assert list(info.parent.glob(".center-info.*")) == []
+    calls = (bin_dir / "docker.log").read_text(encoding="utf-8")
+    assert token not in calls
+    assert calls.count("create-admin-token") == calls.count("--from-stdin") == 2
+    assert token not in (pkg / "manifest.json").read_text()
+    assert token not in (pkg / "SHA256SUMS").read_text()
+
+    before = info.read_bytes()
+    token_file.write_text(secrets.token_hex(32), encoding="utf-8")
+    conflict = _run_install(pkg, bin_dir, preset_file=token_file)
+    assert conflict.returncode != 0
+    assert "与 data/center-info.yaml 不一致" in conflict.stderr
+    assert info.read_bytes() == before
+    assert (bin_dir / "docker.log").read_text().count("--from-stdin") == 2
+
+
+def test_install_preserves_old_center_info_when_preset_admin_token_import_fails(
+    tmp_path: Path,
+) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    config, _, token_file = _stage(tmp_path)
+    shutil.copy2(config, pkg / "center.yaml")
+    generated, old_info = _generate(
+        pkg, config, pkg / "certs" / "coglink-center-ca.crt", token_file, "--version", "2.0.0"
+    )
+    assert generated.returncode == 0, generated.stderr
+    before = old_info.read_bytes()
+    assert _load_center_info(old_info, "2.0.0").admin_token == ADMIN_TOKEN
+
+    result = _run_install(pkg, bin_dir, preset_file=token_file, preset_import_status=1)
+
+    assert result.returncode != 0
+    assert "预置 admin token 导入失败" in result.stderr
+    assert old_info.read_bytes() == before
+    assert list(old_info.parent.glob(".center-info.*")) == []
+    assert ADMIN_TOKEN not in result.stdout + result.stderr
+
+
+def test_install_rejects_multiline_preset_admin_token_before_docker(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    token = secrets.token_hex(32)
+    token_file = tmp_path / "admin.token"
+    token_file.write_text(f"{token}\n{token}\n", encoding="utf-8")
+
+    result = _run_install(pkg, bin_dir, trace=True, preset_file=token_file)
+
+    assert result.returncode != 0
+    assert "必须包含单行" in result.stderr
+    assert token not in result.stdout + result.stderr
+    assert not (bin_dir / "docker.log").exists()
 
 
 @pytest.mark.parametrize("empty_yaml", ['""', "null", " # 未预设"])
