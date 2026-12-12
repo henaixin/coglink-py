@@ -343,6 +343,7 @@ jobs:
   publish:
     needs: [prepare, build-client-linux, build-client-windows, build-skills]
     runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
     timeout-minutes: 20
     permissions:
       contents: write
@@ -360,10 +361,14 @@ jobs:
       - run: uv sync --frozen
       - name: Verify draft release assets and publish
         env:
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           export LC_ALL=C
+          center_url=$(printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode | \
+            uv run --frozen --no-sync python -c 'import sys; from tools.verify_v2_packages import read_center_public_url; print(read_center_public_url(sys.stdin))')
+          unset CENTER_INFO_PUBLIC_B64
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
 
@@ -378,7 +383,8 @@ jobs:
           fi
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
             --entry client-mcp-linux --entry client-mcp-windows --entry client-skill \
-            --packages "$release_dir" --expect-center-id "$CENTER_ID"
+            --packages "$release_dir" --expect-center-id "$CENTER_ID" \
+            --expect-center-url "$center_url"
 
           (
             cd "$release_dir"

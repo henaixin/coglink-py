@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[2]
 VERSION = coglink.__version__
 CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 OTHER_CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+CENTER_URL = "https://center.example:8083"
+OTHER_CENTER_URL = "https://other.example:10083"
 
 SPECS = {
     "center-amd64": {
@@ -305,10 +307,13 @@ def _run(
     capsys: pytest.CaptureFixture[str],
     *,
     expect_center_id: str | None = None,
+    expect_center_url: str | None = None,
 ) -> tuple[int, str]:
     argv = ["--release", str(release), "--packages", str(packages)]
     if expect_center_id is not None:
         argv.extend(["--expect-center-id", expect_center_id])
+    if expect_center_url is not None:
+        argv.extend(["--expect-center-url", expect_center_url])
     code = verifier.main(argv)
     captured = capsys.readouterr()
     return code, captured.out + captured.err
@@ -548,6 +553,65 @@ def test_expect_center_id_mismatch_fails(
 
     assert code == 1
     assert "manifest.center_id" in output
+
+
+def test_expect_center_url_match_passes(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    keys = ["edge-linux", "client-mcp-linux", "client-skill", "center-amd64"]
+    release = _write_release(tmp_path, keys)
+    packages = tmp_path / "packages"
+    for key in keys[:-1]:
+        _build_package(packages, key, manifest_overrides={"center": {"public_url": CENTER_URL}})
+    _build_package(packages, "center-amd64")
+
+    code, output = _run(verifier, release, packages, capsys, expect_center_url=CENTER_URL)
+
+    assert code == 0, output
+    assert "4 package(s)" in output
+
+
+def test_expect_center_url_mismatch_fails(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    release = _write_release(tmp_path, ["edge-linux"])
+    packages = tmp_path / "packages"
+    _build_package(
+        packages, "edge-linux", manifest_overrides={"center": {"public_url": OTHER_CENTER_URL}}
+    )
+
+    code, output = _run(
+        verifier,
+        release,
+        packages,
+        capsys,
+        expect_center_id=CENTER_ID,
+        expect_center_url=CENTER_URL,
+    )
+
+    assert code == 1
+    assert "manifest.center.public_url 不匹配" in output
+    assert OTHER_CENTER_URL in output
+    assert CENTER_URL in output
+
+
+def test_expect_center_url_missing_fails(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    release = _write_release(tmp_path, ["client-mcp-linux"])
+    packages = tmp_path / "packages"
+    _build_package(packages, "client-mcp-linux")
+
+    code, output = _run(verifier, release, packages, capsys, expect_center_url=CENTER_URL)
+
+    assert code == 1
+    assert "manifest.center.public_url 缺失或为空" in output
 
 
 def test_bad_checksum_fails(

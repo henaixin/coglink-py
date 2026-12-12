@@ -197,11 +197,12 @@ def _load_center_info(
     api_version = _require_text(data.get("api_version"), "center-info.api_version")
 
     public_url = ca_pem = ""
-    if require_admin or not require_token_free:
+    if require_admin or not require_token_free or "server" in data:
         server = _require_mapping(data.get("server"), "center-info.server")
         public_url = _validate_https_url(
             _require_text(server.get("public_url"), "server.public_url")
         )
+    if require_admin or not require_token_free:
         tls = _require_mapping(data.get("tls"), "center-info.tls")
         ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))
 
@@ -444,6 +445,8 @@ def _write_manifest(
         "secrets": {"embedded": embedded, "rotation": rotation},
         "files": _manifest_files(package),
     }
+    if info.public_url:
+        payload["center"] = {"public_url": info.public_url}
     (package / "manifest.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

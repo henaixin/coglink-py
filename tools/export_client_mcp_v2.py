@@ -391,6 +391,7 @@ def _write_manifest(
         "component": "client-mcp",
         "version": version,
         "center_id": info.center_id,
+        "center": {"public_url": info.public_url},
         "api_version": info.api_version,
         "platform": platform,
         "built_at": utc_now_rfc3339(),

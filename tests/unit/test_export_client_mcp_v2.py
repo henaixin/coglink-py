@@ -520,6 +520,7 @@ def test_manifest_fields_and_checksums(
     assert manifest["component"] == "client-mcp"
     assert manifest["version"] == VERSION
     assert manifest["center_id"] == CENTER_ID
+    assert manifest["center"] == {"public_url": PUBLIC_URL}
     assert manifest["api_version"] == "v1"
     assert manifest["platform"] == platform
     assert isinstance(manifest["built_at"], str) and manifest["built_at"]

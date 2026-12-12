@@ -1,5 +1,6 @@
 """Static release contracts and regression tests for their shared checker."""
 
+import base64
 import hashlib
 import os
 import shutil
@@ -276,6 +277,7 @@ def test_downstream_linux_build_and_publishing(workflow):
         ("edge-windows", "missing-zip"),
         ("release-center", ""),
         ("client", "missing-zip"),
+        ("client", "wrong-center-url"),
         ("edge-linux", "extra-asset"),
         ("edge-linux", "corrupt-checksums"),
         ("client", "foreign-draft"),
@@ -343,15 +345,31 @@ gh() {
 }
 
 uv() {
-  [[ "$*" == *"tools/verify_v2_packages.py --entry $TEST_ENTRY"* ]]
+  if [[ "$5" == -c ]]; then
+    "$TEST_PYTHON" "${@:5}"
+    return
+  fi
+  [[ "$*" == *"tools/verify_v2_packages.py --entry $TEST_ENTRY"* ]] || return 2
+  if [[ "$TEST_ENTRY" != admin ]]; then
+    [[ "$*" == *"--expect-center-url $TEST_CENTER_URL" ]] || return 2
+  fi
+  if [[ "$TEST_PROBLEM" == wrong-center-url ]]; then
+    echo 'mock verifier rejected the center URL' >&2
+    return 1
+  fi
 }
 """
+    center_url = "https://center.example:8083"
     result = subprocess.run(
         ["bash", "-c", fake_commands + script],
+        cwd=ROOT,
         env={
             **os.environ,
             "ASSETS": str(assets),
             "CENTER_ID": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "CENTER_INFO_PUBLIC_B64": base64.b64encode(
+                f"server: {{public_url: {center_url}}}".encode()
+            ).decode(),
             "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_REPOSITORY": "example/coglink",
             "GITHUB_RUN_ID": "12345",
@@ -363,6 +381,8 @@ uv() {
                 "release-center": "admin",
             }[workflow],
             "TEST_PROBLEM": problem,
+            "TEST_CENTER_URL": center_url,
+            "TEST_PYTHON": sys.executable,
         },
         capture_output=True,
         text=True,
@@ -370,6 +390,8 @@ uv() {
     if problem:
         assert result.returncode != 0
         assert not (tmp_path / "published").exists()
+        if problem == "wrong-center-url":
+            assert "mock verifier rejected the center URL" in result.stderr
         if problem in {"public-at-publish", "visibility-api-failed"}:
             assert (assets / "SHA256SUMS").is_file()
             assert "Could not confirm the repository is private" in result.stderr

@@ -24,7 +24,8 @@ import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TextIO
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -462,6 +463,7 @@ def _validate_manifest_identity(
     spec: ComponentSpec,
     release: ReleaseSpec,
     expected_center_id: str | None,
+    expected_center_url: str | None,
 ) -> str | None:
     checks = {
         "schema": PACKAGE_SCHEMA,
@@ -501,7 +503,48 @@ def _validate_manifest_identity(
         raise VerifyError("manifest.center_id 必须是非空 ULID")
     if expected_center_id is not None and center_id.upper() != expected_center_id.upper():
         raise VerifyError("manifest.center_id 与其他包或 --expect-center-id 不一致")
+    if expected_center_url is not None:
+        center = manifest.get("center")
+        public_url = center.get("public_url") if isinstance(center, dict) else None
+        actual = _validate_center_url(public_url, "manifest.center.public_url")
+        if actual != expected_center_url:
+            raise VerifyError(
+                f"manifest.center.public_url 不匹配：实际 {actual!r}，期望 {expected_center_url!r}"
+            )
     return center_id
+
+
+def _validate_center_url(value: object, label: str) -> str:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise VerifyError(f"{label} 缺失或为空")
+    if isinstance(value, str):
+        url = value.strip()
+        try:
+            parsed = urlsplit(url)
+            _ = parsed.port
+            if (
+                parsed.scheme == "https"
+                and parsed.hostname
+                and parsed.username is None
+                and "?" not in url
+                and "#" not in url
+                and not any(char.isspace() or not char.isprintable() for char in url)
+            ):
+                return url
+        except ValueError:
+            pass
+    raise VerifyError(f"{label} 必须是绝对 HTTPS URL，且不含凭据、查询参数或片段")
+
+
+def read_center_public_url(stream: TextIO) -> str:
+    """Read the public endpoint from release input without logging the YAML."""
+    try:
+        loaded = yaml.safe_load(stream)
+    except (UnicodeError, yaml.YAMLError):
+        raise VerifyError("center-info 无法解析") from None
+    data = _require_mapping(loaded, "center-info")
+    server = _require_mapping(data.get("server"), "center-info.server")
+    return _validate_center_url(server.get("public_url"), "center-info.server.public_url")
 
 
 def _validate_manifest_files(
@@ -584,6 +627,7 @@ def verify_package(
     release: ReleaseSpec,
     packages_dir: Path,
     expected_center_id: str | None,
+    expected_center_url: str | None = None,
 ) -> str | None:
     artifact = spec.artifact.replace("<version>", spec.version)
     archive = packages_dir / artifact
@@ -630,7 +674,9 @@ def verify_package(
             raise VerifyError("缺少 SHA256SUMS")
 
         manifest = _parse_manifest(_read_entry(bundle, files["manifest.json"]))
-        center_id = _validate_manifest_identity(manifest, spec, release, expected_center_id)
+        center_id = _validate_manifest_identity(
+            manifest, spec, release, expected_center_id, expected_center_url
+        )
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
         _check_component_tree(spec, payload)
 
@@ -669,9 +715,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--entry", action="append", help="仅校验指定的清单条目，可重复传入")
     parser.add_argument("--check-version", help="断言 --component 的发布版本")
     parser.add_argument("--expect-center-id", default=None)
+    parser.add_argument("--expect-center-url", help="断言绑定 Center 的包的公开 HTTPS 端点")
     args = parser.parse_args(argv)
+    if args.expect_center_url is not None and args.packages is None:
+        parser.error("--expect-center-url requires --packages")
 
     try:
+        expected_center_url = (
+            _validate_center_url(args.expect_center_url, "--expect-center-url")
+            if args.expect_center_url is not None
+            else None
+        )
         release = load_release(args.release)
         if args.check_version is not None:
             if args.component is None:
@@ -714,7 +768,11 @@ def main(argv: list[str] | None = None) -> int:
         artifact = spec.artifact.replace("<version>", spec.version)
         try:
             center_id = verify_package(
-                spec, release, packages_dir, expected_center_id=expected_center_id
+                spec,
+                release,
+                packages_dir,
+                expected_center_id=expected_center_id,
+                expected_center_url=expected_center_url,
             )
         except VerifyError as exc:
             print(f"FAIL {artifact}: {exc}")
