@@ -237,7 +237,12 @@ def _mask(value: object, *, key: str) -> object:
     if key in SENSITIVE_KEYS:
         return MASK
     if isinstance(value, Mapping):
-        return {str(k): _mask(v, key=str(k)) for k, v in value.items()}
+        return {
+            str(k): (
+                MASK if key == "tokens" and k in {"admin", "edge_enroll"} else _mask(v, key=str(k))
+            )
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [_mask(item, key=key) for item in value]
     if isinstance(value, SecretStr):
@@ -366,10 +371,9 @@ class CenterLogging(_Section):
 
 
 class CenterTokens(_Section):
-    """内嵌进被控端构建配置的令牌（只有 center 有这个段）。
+    """Center 启动时同步的登记与管理 API 令牌。
 
-    `edge_enroll` 的格式固定为 `<purpose>-<32 hex>`，purpose 恒为 `edge_enroll`；
-    管理页不走这里，登录用会话，因此没有 `admin_ui` 之类的子键。
+    `edge_enroll` 与 `admin` 的格式固定为 `<purpose>-<32 hex>`。
 
     R20：`client_id` 让部署脚本能签发**随机身份**的控制端——它同时是
     `principal.role='client'.entity_id` 与 `kb_node.node_id`。不写则沿用旧行为
@@ -377,6 +381,7 @@ class CenterTokens(_Section):
     """
 
     edge_enroll: str
+    admin: str | None = Field(default=None, repr=False)
     #: 客户端令牌；center 启动时同步进库。不限前缀，兼容存量 43 字符 base64url。
     client: str | None = None
     #: 该令牌对应的控制端身份；为空时用 `config-client`。
@@ -387,6 +392,13 @@ class CenterTokens(_Section):
     def _check_edge_enroll(cls, value: str) -> str:
         if not re.fullmatch(r"edge_enroll-[0-9a-f]{32}", value):
             raise ValueError("tokens.edge_enroll 必须是 edge_enroll-<32 位小写十六进制>")
+        return value
+
+    @field_validator("admin")
+    @classmethod
+    def _check_admin(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"admin-[0-9a-f]{32}", value):
+            raise ValueError("tokens.admin 必须是 admin-<32 位小写十六进制>")
         return value
 
     @field_validator("client")
@@ -410,6 +422,11 @@ class CenterTokens(_Section):
         return value
 
 
+class CenterAdmin(_Section):
+    username: str = Field(default="admin", min_length=1)
+    password: SecretStr
+
+
 class CenterConfig(_Config):
     server: CenterServer
     storage: CenterStorage
@@ -420,6 +437,7 @@ class CenterConfig(_Config):
     logging: CenterLogging
     #: 没有内嵌令牌的存量配置仍可加载；生成器总会写出该段。
     tokens: CenterTokens | None = None
+    admin: CenterAdmin | None = None
 
 
 # -------------------------------------------------------------------- edge-agent
@@ -838,7 +856,19 @@ def load_client_layers(
 def load_center_layers(
     path: str | Path, *, env: Mapping[str, str] | None = None
 ) -> LoadedConfig[CenterConfig]:
-    return _load_layers(CenterConfig, path, env=env, target="center")
+    file_only = {
+        ("tokens", "edge_enroll"),
+        ("tokens", "admin"),
+        ("admin", "username"),
+        ("admin", "password"),
+    }
+    overrides = {
+        name: value
+        for name, value in _environ(env).items()
+        if not name.startswith(f"{ENV_PREFIX}{ENV_SEPARATOR}")
+        or tuple(name.lower().split(ENV_SEPARATOR)[1:]) not in file_only
+    }
+    return _load_layers(CenterConfig, path, env=overrides, target="center")
 
 
 def load_edge_layers(

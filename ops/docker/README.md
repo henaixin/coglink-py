@@ -4,7 +4,7 @@
 
 ## 一、构建与启动
 
-把 center 包解压到任意目录后，**在该包根目录**执行（需要 docker + compose）：
+把 center 包解压到任意目录后，**在该包根目录**替换 `center.yaml` 中的 `tokens.edge_enroll`、`tokens.admin` 全零占位符和 `admin.password` 默认值。将实例配置权限设为 `0600`，准备 `data/secret_key`，然后用 Docker 与 Compose 启动：
 
 ```bash
 cd coglink-center-1.0.0
@@ -21,17 +21,7 @@ docker compose up -d
 包内已带 `pyproject.toml`、`src/` 与 `migrations/`，`build.context` 固定为 `.`，
 不引用包外源码，也不依赖开发机路径。
 
-建首个管理员（非交互）：
-
-```bash
-printf '<你的密码>\n' | docker exec -i coglink-center \
-  python -m coglink.center create-user --config /etc/coglink/center.yaml \
-  --username admin --role admin --password-stdin
-```
-
-> `create-admin` 只认交互输入，非交互场景用 `create-user --password-stdin`。
-
-打开 `http://<宿主机IP>:8080/admin` 登录。
+Center 首次启动时创建配置指定的管理员。打开 `http://<宿主机IP>:8080/admin` 登录。
 
 ## 二、构建时踩到的三个坑（按遇到顺序）
 
@@ -100,6 +90,6 @@ curl -s -o /dev/null -w "未登录 /admin/tasks %{http_code}\n" $B/admin/tasks
    `parents[3]` 才能解析到 `/app/migrations`。center 包已自带 `pyproject.toml`、`src/`
    与 `migrations/`，因此构建上下文就是包根；**不要再把 context 指到包外**。
 2. **center 没有 `/healthz`**：`HEALTHCHECK` 用 `/admin/login` 探活；`08` §八 要求的健康端点尚未实现。
-3. **没有 `init` 命令**：`secret_key` 与 `center.yaml` 需要手工准备（本目录的 `center.yaml` 可直接用）。
+3. **没有 `init` 命令**：`secret_key` 与 `center.yaml` 需要手工准备（按本目录的 `center.yaml` 模板填写）。
 4. **systemd 不做**：center 只以容器方式运行，`--no-service` 场景不适用。
 5. **镜像未打标签规范化**：当前是 `coglink-center:1.0.0` 本地标签，未推仓库、未生成 `.md5`（属 P5-PKG-09）。

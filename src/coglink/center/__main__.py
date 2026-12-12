@@ -43,6 +43,7 @@ from coglink.common.config import (
     resolve_config_path,
 )
 from coglink.common.credentials import (
+    CredentialError,
     PasswordPolicyError,
     fingerprint_secret,
     hash_secret,
@@ -241,8 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     port = args.port or config.server.port
     try:
         app = create_app(config)
-    except SecretKeyError as exc:
-        # 唯一不能走到 uvicorn 的启动错误：没有密钥就不该监听端口。
+    except (CredentialError, SecretKeyError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     uvicorn.run(

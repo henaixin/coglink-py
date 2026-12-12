@@ -6,15 +6,17 @@ import asyncio
 import sqlite3
 import uuid
 from contextlib import closing
+from io import StringIO
 from pathlib import Path
 
+import pytest
 import yaml
 from starlette.testclient import TestClient
 
-from coglink.center.__main__ import render_center_config
+from coglink.center.__main__ import main, render_center_config
 from coglink.center.app import create_app
 from coglink.center.tokens_sync import sync_tokens
-from coglink.common.config import CenterConfig, CenterTokens, load_center_config
+from coglink.common.config import CenterAdmin, CenterConfig, CenterTokens, load_center_config
 from coglink.common.credentials import fingerprint_secret, verify_secret
 from coglink.common.db import Database, SingleWriter, default_migrations_dir
 from coglink.common.enrollment import DEFAULT_MAX_USES
@@ -334,8 +336,8 @@ def test_repeated_restarts_do_not_rewrite_row(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-def test_token_rotation_keeps_used_count(tmp_path: Path) -> None:
-    """R30：换 `tokens.edge_enroll` 只换哈希，已用额度随行保留。"""
+def test_token_rotation_resets_used_count(tmp_path: Path) -> None:
+    """轮换登记令牌后，新令牌从零开始计数。"""
     rotated_token = "edge_enroll-" + "d" * 32
     config = _config(tmp_path, client=None, edge_enroll=EDGE_TOKEN)
     rotated = _config(tmp_path, client=None, edge_enroll=rotated_token)
@@ -356,7 +358,7 @@ def test_token_rotation_keeps_used_count(tmp_path: Path) -> None:
             )
             assert row is not None
             assert row["token_hash"] == fingerprint_secret(rotated_token)
-            assert row["used_count"] == 42
+            assert row["used_count"] == 0
 
         await _with_writers(tmp_path, work)
 
@@ -572,3 +574,107 @@ def test_restart_preserves_admin_name_and_disabled_state(tmp_path: Path) -> None
         await _with_writers(tmp_path, work)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("field", ["edge_enroll", "admin"])
+def test_center_refuses_placeholder_from_file_even_with_env_override(
+    tmp_path: Path, center_config_model: CenterConfig, field: str, monkeypatch, capsys
+) -> None:
+    tokens = {"edge_enroll": EDGE_TOKEN, "admin": "admin-" + "a" * 32}
+    monkeypatch.setenv(f"COGLINK__TOKENS__{field.upper()}", tokens[field])
+    tokens[field] = field + "-" + "0" * 32
+    payload = center_config_model.model_dump(mode="json")
+    payload["tokens"] = tokens
+    path = tmp_path / "center.yaml"
+    path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+
+    assert main(["serve", "--config", str(path)]) != 0
+    stderr = capsys.readouterr().err
+    assert "请替换" in stderr
+    assert "tokens.edge_enroll 与 tokens.admin" in stderr
+    assert not Path(center_config_model.storage.admin_db).exists()
+
+
+def test_configured_admin_token_is_idempotent_and_preserves_old_token(
+    center_config_model: CenterConfig,
+) -> None:
+    first = "admin-" + "a" * 32
+    second = "admin-" + "b" * 32
+    base = center_config_model.model_copy(update={"tokens": CenterTokens(edge_enroll=EDGE_TOKEN)})
+    db = Path(base.storage.admin_db)
+    with TestClient(create_app(base)), closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM admin_token").fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM admin_user").fetchone() == (0,)
+
+    original = None
+    for token in (first, first, second):
+        config = base.model_copy(
+            update={"tokens": CenterTokens(edge_enroll=EDGE_TOKEN, admin=token)}
+        )
+        assert token not in str(config.public_view())
+        with TestClient(create_app(config)) as client, closing(sqlite3.connect(db)) as conn:
+            for accepted in {first, token}:
+                response = client.get(
+                    "/api/v1/admin/clients", headers={"Authorization": f"Bearer {accepted}"}
+                )
+                assert response.status_code == 200, response.text
+            rows = dict(conn.execute("SELECT token_hash, expires_at FROM admin_token"))
+            assert len(rows) == (1 if token == first else 2)
+            expiry = rows[fingerprint_secret(first)]
+            assert expiry
+            if original is None:
+                original = expiry
+            assert expiry == original
+
+
+def test_configured_admin_password_restores_database_and_skips_matching_hash(
+    tmp_path: Path, center_config_model: CenterConfig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    username = "configured-admin"
+    first_password = "initial-test-password"
+    second_password = "updated-test-password"
+    local_password = "out-of-band-test-password"
+    first = center_config_model.model_copy(update={
+        "admin": CenterAdmin.model_validate({"username": username, "password": first_password}),
+    })
+    second = first.model_copy(update={
+        "admin": CenterAdmin.model_validate({"username": username, "password": second_password}),
+    })
+    db = Path(first.storage.admin_db)
+
+    def login(client: TestClient, password: str) -> int:
+        response = client.post("/admin/login", data={"username": username, "password": password})
+        return response.status_code
+
+    with TestClient(create_app(first), base_url="https://coglink.test") as client:
+        assert login(client, first_password) == 200
+
+    with TestClient(create_app(second), base_url="https://coglink.test") as client:
+        assert login(client, first_password) == 401
+        assert login(client, second_password) == 200
+
+    payload = second.model_dump(mode="json")
+    payload["admin"]["password"] = second_password
+    config_path = tmp_path / "center.yaml"
+    config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    monkeypatch.setattr("sys.stdin", StringIO(local_password + "\n"))
+    assert main(["admin", "passwd", "--username", username, "--config", str(config_path)]) == 0
+    with closing(sqlite3.connect(db)) as conn:
+        stored = conn.execute("SELECT password_hash FROM admin_user").fetchone()
+        assert stored is not None and verify_secret(stored[0], local_password)
+
+    with TestClient(create_app(second), base_url="https://coglink.test") as client:
+        assert login(client, local_password) == 401
+        assert login(client, second_password) == 200
+
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        assert conn.execute("SELECT username FROM admin_user WHERE role = 'admin'").fetchall() == [
+            (username,),
+        ]
+        conn.execute(
+            "CREATE TRIGGER admin_password_no_rewrite BEFORE UPDATE OF password_hash ON admin_user"
+            " BEGIN SELECT RAISE(ABORT, 'unexpected password rewrite'); END"
+        )
+    for _ in range(2):
+        with TestClient(create_app(second), base_url="https://coglink.test") as client:
+            assert login(client, second_password) == 200

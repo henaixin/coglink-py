@@ -91,15 +91,12 @@ logging:
   # 日志目录
   dir: "/data/logs"
 
-# 令牌（只有 center 有这一段）
-# 首次安装时 install.sh 写入 edge 登记令牌。客户端默认通过平台签发的激活码登记。
+# 部署前在实例 center.yaml 中替换两个占位符。
 tokens:
-  # 被控端内置注册令牌，格式 edge_enroll-<32 位十六进制>；只写进 edge 构建配置
-  # 安装时用注入值或随机生成值替换占位符。
   edge_enroll: "edge_enroll-00000000000000000000000000000000"
-  # 客户端固定令牌：center 启动时同步成 principal(<tokens.client_id>)。
-  # 固定令牌缺省、为 null 或为空字符串时跳过同步。
-  # client: "client-<32 位十六进制>"
-  # 该令牌对应的控制端身份：必须与 client.yaml 的 client.id / knowledge.node_id 同值。
-  # 不写时沿用固定的 config-client（存量部署的旧行为）。
-  # client_id: "<26 位 ULID>"
+  admin: "admin-00000000000000000000000000000000"
+
+# 管理页初始账号及登录密码。部署前设置至少 8 位的密码。
+admin:
+  username: "admin"
+  password: "coglink"

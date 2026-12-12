@@ -136,6 +136,10 @@ def test_atomic_rewrite_preserves_file_modes(tmp_path: Path) -> None:
 def test_rerun_rotates_and_keeps_comments(tmp_path: Path) -> None:
     center, client, edge = _stage(tmp_path)
     head_before = client.read_text(encoding="utf-8").splitlines()[0]
+    center.write_text(
+        center.read_text(encoding="utf-8").replace("tokens:\n", "tokens:\n  # client_id: custom\n"),
+        encoding="utf-8",
+    )
 
     first = _run(center, client, edge)
     second = _run(center, client, edge)

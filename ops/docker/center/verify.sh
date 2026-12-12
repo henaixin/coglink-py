@@ -36,9 +36,8 @@ chk "bash -n gen-center-info.sh"  "bash -n gen-center-info.sh"
 echo "== install.sh 关键逻辑 =="
 chk "含 compose 探测（docker compose / docker-compose）" "grep -q 'docker compose' install.sh && grep -q 'docker-compose' install.sh"
 chk "含路径规范化（/var/lib/coglink → /data）"          "grep -q 'var/lib/coglink' install.sh"
-chk "凭据生成走 gen-secrets.sh（不在 install.sh 里手拼）" "grep -q 'gen-secrets.sh' install.sh"
-chk "容器在跑则跳过生成"                                 "grep -q 'container_running' install.sh"
-chk "轮换需显式 ROTATE_CREDENTIALS"                      "grep -q 'ROTATE_CREDENTIALS' install.sh"
+chk "检查未替换的凭据"                                "grep -q -- '--check' install.sh"
+nochk "安装器不签发或注入凭据"                         "grep -qE 'create-admin|gen-secrets.sh|ADMIN_TOKEN_FILE' install.sh"
 chk "含端口解析 compose_host_port"                      "grep -q 'compose_host_port' install.sh"
 chk "含 chmod 600"                                     "grep -q 'chmod 600' install.sh"
 chk "超时会 exit 1（非假成功）"                        "grep -qE 'exit 1' install.sh"
@@ -46,8 +45,6 @@ chk "拒绝 compose v1"                                  "grep -q 'version v1' i
 chk "compose 以数组+函数封装（不受 alias 影响）"      "grep -q 'COMPOSE=(' install.sh && grep -q 'dc()' install.sh"
 chk "center-info 走 gen-center-info.sh"               "grep -q 'gen-center-info.sh' install.sh"
 chk "升级时 --verify 保留已有 center-info"            "grep -q -- '--verify' install.sh"
-chk "admin token 走 create-admin-token --json"        "grep -q 'create-admin-token' install.sh && grep -q -- '--json' install.sh"
-chk "SKIP_SECRETS 跳过而非伪造"                       "grep -q 'SKIP_SECRETS' install.sh"
 chk "先校验 SHA256SUMS 再 docker load"                "awk '/sha256sum -c SHA256SUMS/{s=NR} /docker load/{l=NR} END{exit !(s && l && s<l)}' install.sh"
 chk "manifest 校验在 docker load 前"                  "awk '/manifest.json schema/{m=NR} /docker load/{l=NR} END{exit !(m && l && m<l)}' install.sh"
 chk "非 https 跳过 center-info（不阻塞基础安装）"      "grep -q '跳过 center-info.yaml 生成' install.sh"
@@ -63,9 +60,9 @@ if [ "$#" -eq 2 ]; then
   else
     grep -Fq -f "$test_token_file" -- "$install_log"
     if [ "$?" -eq 1 ]; then
-      ok "完整安装日志不含注入的 edge 登记令牌"
+      ok "完整安装日志不含配置的 edge 登记令牌"
     else
-      bad "完整安装日志包含注入令牌或无法读取"
+      bad "完整安装日志包含登记令牌或无法读取"
     fi
   fi
 fi
@@ -77,9 +74,9 @@ nochk "无 /etc/coglink 裸机路径"      "grep -q '/etc/coglink' center.yaml.e
 nochk "无 /var/log/coglink 裸机路径"  "grep -q '/var/log/coglink' center.yaml.example"
 chk   "secret_key_file 指向 /data/secret_key" "grep -q 'secret_key_file:.*\"/data/secret_key\"' center.yaml.example"
 chk   "logging.dir 指向 /data/logs"           "grep -q 'dir:.*\"/data/logs\"' center.yaml.example"
-chk   "tokens 段有 edge_enroll"               "grep -q 'edge_enroll:' center.yaml.example"
-chk   "tokens.client 有注释占位说明"          "grep -q '# client:' center.yaml.example"
-chk   "tokens.client_id 有注释说明"           "grep -q '# client_id:' center.yaml.example"
+chk   "tokens.edge_enroll 是全零占位符"      "grep -qE 'edge_enroll:.*edge_enroll-0{32}' center.yaml.example"
+chk   "tokens.admin 是全零占位符"            "grep -qE 'admin:.*admin-0{32}' center.yaml.example"
+chk   "模板设置默认账号和密码"               "grep -q 'username:.*admin' center.yaml.example && grep -q 'password:.*coglink' center.yaml.example"
 nochk "模板不预设 client token"               "grep -qE '^[[:space:]]+client:' center.yaml.example"
 
 echo "== 校验和 =="
