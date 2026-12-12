@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import stat
 import sys
 import zipfile
@@ -14,6 +15,8 @@ from types import ModuleType
 
 import pytest
 import yaml
+from PyInstaller.archive.readers import CArchiveReader
+from PyInstaller.archive.writers import CArchiveWriter
 from tools import verify_v2_packages as verifier
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -483,6 +486,51 @@ def test_arm_config_bootstrap_without_binaries(
         PLATFORM["linux-arm64"]["state_dir"]
     )
     assert not list(tmp_path.glob("*.zip"))
+
+
+def test_placeholder_export_checks_embedded_token(
+    exporter: ModuleType, center_info: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    info = yaml.safe_load(center_info.read_text(encoding="utf-8"))
+    del info["tokens"]
+    _write_center_info(center_info, info)
+    config = tmp_path / "edge.yaml"
+    placeholder = "edge_enroll-" + "0" * 32
+    args = [
+        "--center-info", str(center_info), "--version", VERSION, "--platform", "linux-x86_64",
+        "--edge-token-placeholder",
+    ]
+    assert exporter.main([*args, "--edge-config-out", str(config)]) == 0
+    rendered = config.read_text(encoding="utf-8")
+    assert yaml.safe_load(rendered)["tokens"]["edge_token"] == placeholder
+
+    binary = tmp_path / "coglink-edge"
+    pkg = tmp_path / "edge.pkg"
+    out = tmp_path / "out"
+    package_args = [*args, "--binary", str(binary), "--out", str(out)]
+
+    config.write_text(rendered.replace(placeholder, EDGE_TOKEN), encoding="utf-8")
+    CArchiveWriter(str(pkg), [("edge.yaml", str(config), True, "x")], "libpython.so")
+    binary.write_bytes(b"\x7fELF" + pkg.read_bytes())
+    assert exporter.main(package_args) == 1
+    error = capsys.readouterr().err
+    assert "--edge-token-placeholder" in error
+    assert EDGE_TOKEN not in error
+    assert not list(out.glob("*.zip"))
+
+    config.write_text(rendered, encoding="utf-8")
+    CArchiveWriter(str(pkg), [("edge.yaml", str(config), True, "x")], "libpython.so")
+    binary.write_bytes(b"\x7fELF" + pkg.read_bytes())
+    assert exporter.main(package_args) == 0
+    [zip_path] = out.glob("*.zip")
+    with zipfile.ZipFile(zip_path) as bundle:
+        manifest = json.loads(bundle.read(f"{zip_path.stem}/manifest.json"))
+        assert manifest["secrets"] == {"embedded": False, "rotation": "edit-yaml"}
+        unpacked = bundle.extract(f"{zip_path.stem}/coglink-edge", tmp_path / "unpacked")
+    archive = CArchiveReader(unpacked)
+    assert re.findall(rb"edge_enroll-[0-9a-f]{32}", archive.extract("edge.yaml")) == [
+        placeholder.encode()
+    ]
 
 
 def test_windows_config_bootstrap_writes_config_before_edge_is_built(

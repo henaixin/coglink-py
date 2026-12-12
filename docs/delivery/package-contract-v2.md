@@ -550,8 +550,8 @@ python tools/export_packages.py \
 | `built_at` | 是 | RFC 3339 |
 | `commit` | 是 | 构建源 commit；无法取得时写 `"unknown"` |
 | `reproducible` | 是 | PyInstaller 产物固定 `false`，不得伪装可复现 |
-| `secrets.embedded` | 是 | client-mcp 登记模板为 `false`；旧版固定身份 client-mcp、admin、edge 为 `true`；center/client-skill 为 `false` |
-| `secrets.rotation` | 是 | client-mcp 登记模板为 `enrollment`；固定身份 client-mcp/admin 为 `edit-yaml`；edge 为 `rebuild`；center/client-skill 为 `none` |
+| `secrets.embedded` | 是 | client-mcp 登记模板、edge 占位符包、center/client-skill 为 `false`；固定身份 client-mcp、admin、内嵌真实令牌的 edge 包为 `true` |
+| `secrets.rotation` | 是 | client-mcp 登记模板为 `enrollment`；固定身份 client-mcp/admin 和 edge 占位符包为 `edit-yaml`；内嵌真实令牌的 edge 包为 `rebuild`；center/client-skill 为 `none` |
 | `files[]` | 是 | 每项含 `path`、`size`、`sha256`、`mode` |
 
 Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[].path`
