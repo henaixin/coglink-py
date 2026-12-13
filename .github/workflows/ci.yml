@@ -76,7 +76,22 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen --all-extras
       - name: Unit and contract tests
-        run: uv run --frozen pytest -q tests/unit tests/contract
+        # 并行执行（pytest-xdist）。GitHub 托管的 ubuntu-latest 是 4 核，用 `-n 4`；
+        # 内存受限的机器（本仓库实测 8 核 / 15 GB 且 swap 已满）不要超过 `-n 4`，
+        # 3 核机器降到 `-n 2`。serial 用例由下一步串行跑。
+        run: uv run --frozen pytest -q -n 4 -m "not serial" tests/unit tests/contract
+      - name: Serial-only tests
+        # `@pytest.mark.serial` 标记的用例独占固定端口/共享全局状态，必须在单进程里跑。
+        # 当前清单与原因见 docs/delivery/测试流程.md「并行执行」；允许没有选中的用例。
+        run: |
+          set -euo pipefail
+          status=0
+          uv run --frozen pytest -q -m serial -p no:cacheprovider tests/unit tests/contract || status=$?
+          if [[ "$status" == 5 ]]; then
+            echo "::notice::没有选中 serial 用例"
+          else
+            exit "$status"
+          fi
 
   test-python-311:
     name: Test on Python 3.11
@@ -96,9 +111,21 @@ jobs:
         run: uv run --frozen ruff check .
       - name: Unit tests
         # This test asserts Python >= 3.12 and still runs in the 3.12 job.
+        # 并行度同 3.12 作业：4 核 `-n 4`，内存受限的机器不要超过它。
         run: >-
-          uv run --frozen pytest -q tests/unit
+          uv run --frozen pytest -q -n 4 -m "not serial" tests/unit
           --deselect=tests/unit/test_bundle_config.py::test_doctor_reports_config_origin
+      - name: Serial-only tests
+        run: |
+          set -euo pipefail
+          status=0
+          uv run --frozen pytest -q -m serial -p no:cacheprovider tests/unit \
+            --deselect=tests/unit/test_bundle_config.py::test_doctor_reports_config_origin || status=$?
+          if [[ "$status" == 5 ]]; then
+            echo "::notice::没有选中 serial 用例"
+          else
+            exit "$status"
+          fi
 
   build-putty:
     name: Build Windows PuTTY
