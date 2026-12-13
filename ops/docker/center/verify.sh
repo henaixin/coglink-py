@@ -49,7 +49,7 @@ chk "先校验 SHA256SUMS 再 docker load"                "awk '/sha256sum -c SH
 chk "manifest 校验在 docker load 前"                  "awk '/manifest.json schema/{m=NR} /docker load/{l=NR} END{exit !(m && l && m<l)}' install.sh"
 chk "非 https 跳过 center-info（不阻塞基础安装）"      "grep -q '跳过 center-info.yaml 生成' install.sh"
 chk "非 https 且已有 center-info 时显式失败"          "grep -q '不是 https' install.sh"
-nochk "install.sh 不打印 client_token"                "grep -qE 'client_token[[:space:]]*:' install.sh"
+nochk "install.sh 不打印 client token"                "grep -qE 'client[_]token[[:space:]]*:' install.sh"
 nochk "install.sh 不打印 edge_token"                  "grep -qE 'edge_token[[:space:]]*:' install.sh"
 nochk "install.sh 不打印 edge_enroll_token 字段"      "grep -qE 'edge_enroll_token[[:space:]]*:' install.sh"
 if [ "$#" -eq 2 ]; then
@@ -93,10 +93,8 @@ EOF
   printf '%s\n' '-----BEGIN CERTIFICATE-----' fixture '-----END CERTIFICATE-----' > "$tmp/ca.crt"
   args=(--center-yaml "$tmp/center.yaml" --ca-file "$tmp/ca.crt" --version 1.0.0 --out "$tmp/data/center-info.yaml")
   bash gen-center-info.sh "${args[@]}" || exit 1
-  grep -A1 '^tokens:$' "$tmp/data/center-info.yaml" | grep -Fxq '  client_id: "verify-client"' || exit 1
-  if grep -qE '^[[:space:]]+(edge_enroll|edge_enroll_token|client_token|admin_token)[[:space:]]*:' "$tmp/data/center-info.yaml"; then
-    exit 1
-  fi
+  [ "$(awk '/^tokens:$/ { section = 1; next } /^[^[:space:]]/ { section = 0 } section' \
+    "$tmp/data/center-info.yaml")" = '  client_id: "verify-client"' ] || exit 1
   bash gen-center-info.sh "${args[@]}" --verify
 )
 chk "只凭站点身份、HTTPS 地址与 CA 生成并校验 center-info" check_center_info

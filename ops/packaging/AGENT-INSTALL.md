@@ -60,27 +60,9 @@ coglink-client doctor --config <配置路径>
 
 最后一行必须是 `结论：ok`。
 
-**要这台机器自己的身份**（别跟别人共用包里那套）：不要在安装机上生成——凭据必须先在
-center 侧落库，凭空造的随机值连不上。正确做法是在 center 部署目录重跑一次生成脚本，
-再把这台机器配成拿到的那份配置：
-
-```bash
-# 在 center 主机上（会改写该目录的 center.yaml / client.yaml / edge.yaml）
-bash gen-secrets.sh --center-yaml ./center.yaml \
-    --client-yaml ./client.yaml --edge-yaml ./edge.yaml --data-dir ./data
-# 然后重启 center（把 tokens.* 同步进库），把新的 client.yaml 拷给这台机器
-```
-
-默认输出只显示 `client_id`、写入路径和状态说明；`client_token` / `edge_token` 隐藏，
-`admin_password` 不打印。生成的值仍写进三份 yaml；给了 `--data-dir` 时另存
-`data/credentials.txt`（0600，含生成值）。
-
-需要在终端查看明文时显式加 `--show-secrets`；需要机器读取时用 `--json`
-（一行 JSON，含 `client_token` / `edge_token`）。两者都是显式选择，默认不会输出；
-不要把带凭据的输出贴进日志或 CI。
-
-重复执行会轮换，**已发出的旧配置立即失效**；`install.sh` 在容器运行中不会自动轮换，
-单独跑脚本时请自己确认这点。
+**要这台机器自己的身份**，请在 center 平台为它签发登记码，再用登记码初始化 client。
+`gen-secrets.sh` 生成用于部署的客户端 ID 与 edge 登记令牌。它的 `--json` 输出包含
+`client_id` 和 `edge_token`。
 
 ## 第 4 步：装 Skill
 

@@ -20,16 +20,29 @@ from tools.build_center_info import build_center_info, package_template  # noqa:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
+    parser.add_argument("--from-env", action="store_true", help="Read CONFIG YAML and CA_CRT PEM")
     parser.add_argument("--ca-sha256", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--center-id", required=True)
     parser.add_argument("--public-url")
     args = parser.parse_args()
 
+    if args.from_env:
+        config_yaml = os.environ.pop("CONFIG", "")
+        ca_pem = os.environ.pop("CA_CRT", "")
+        if not config_yaml.strip() or not ca_pem.strip():
+            raise SystemExit("CONFIG and CA_CRT are required")
     try:
-        info = yaml.safe_load(args.path.read_text(encoding="utf-8"))
-        pem = info["tls"]["ca_pem"].strip() + "\n"
-        if pem.count("-----BEGIN CERTIFICATE-----") != 1:
+        if args.from_env:
+            info = yaml.safe_load(config_yaml)
+        else:
+            info = yaml.safe_load(args.path.read_text(encoding="utf-8"))
+            ca_pem = info["tls"]["ca_pem"]
+        pem = ca_pem.strip() + "\n"
+        if (
+            pem.count("-----BEGIN CERTIFICATE-----") != 1
+            or pem.count("-----END CERTIFICATE-----") != 1
+        ):
             raise ValueError
         fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
     except (KeyError, OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
@@ -41,7 +54,7 @@ def main() -> None:
         public_url = info["server"]["public_url"]
         if info["center_id"].upper() != args.center_id.upper():
             raise ValueError
-        if args.public_url is not None and public_url.rstrip("/") != args.public_url.rstrip("/"):
+        if args.public_url and public_url.rstrip("/") != args.public_url.rstrip("/"):
             raise ValueError
         with tempfile.TemporaryDirectory(dir=args.path.parent) as directory:
             root = Path(directory)
