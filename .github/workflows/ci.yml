@@ -78,17 +78,19 @@ jobs:
       - name: Unit and contract tests
         # 并行执行（pytest-xdist）。GitHub 托管的 ubuntu-latest 是 4 核，用 `-n 4`；
         # 内存受限的机器（本仓库实测 8 核 / 15 GB 且 swap 已满）不要超过 `-n 4`，
-        # 3 核机器降到 `-n 2`。`-m "not serial"` 排除并行不安全的用例，它们由下一步串行跑。
+        # 3 核机器降到 `-n 2`。serial 用例由下一步串行跑。
         run: uv run --frozen pytest -q -n 4 -m "not serial" tests/unit tests/contract
       - name: Serial-only tests
         # `@pytest.mark.serial` 标记的用例独占固定端口/共享全局状态，必须在单进程里跑。
-        # 当前清单与原因见 docs/delivery/测试流程.md「并行执行」；没有标记时这一步直接跳过。
+        # 当前清单与原因见 docs/delivery/测试流程.md「并行执行」；允许没有选中的用例。
         run: |
           set -euo pipefail
-          if uv run --frozen pytest --collect-only -q -m serial tests/unit tests/contract | grep -q '::'; then
-            uv run --frozen pytest -q -m serial -p no:cacheprovider tests/unit tests/contract
+          status=0
+          uv run --frozen pytest -q -m serial -p no:cacheprovider tests/unit tests/contract || status=$?
+          if [[ "$status" == 5 ]]; then
+            echo "::notice::没有选中 serial 用例"
           else
-            echo "::notice::当前没有 @pytest.mark.serial 用例，跳过串行步骤"
+            exit "$status"
           fi
 
   test-python-311:
@@ -113,6 +115,17 @@ jobs:
         run: >-
           uv run --frozen pytest -q -n 4 -m "not serial" tests/unit
           --deselect=tests/unit/test_bundle_config.py::test_doctor_reports_config_origin
+      - name: Serial-only tests
+        run: |
+          set -euo pipefail
+          status=0
+          uv run --frozen pytest -q -m serial -p no:cacheprovider tests/unit \
+            --deselect=tests/unit/test_bundle_config.py::test_doctor_reports_config_origin || status=$?
+          if [[ "$status" == 5 ]]; then
+            echo "::notice::没有选中 serial 用例"
+          else
+            exit "$status"
+          fi
 
   build-putty:
     name: Build Windows PuTTY

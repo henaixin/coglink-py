@@ -30,24 +30,32 @@ def _run_texts(job: dict[str, Any]) -> list[str]:
 
 
 def test_unit_and_contract_job_runs_in_parallel_and_excludes_serial() -> None:
-    """3.12 作业：`-n 4` 并行，并用 `-m "not serial"` 把 serial 用例排除出并行。"""
     runs = _run_texts(_jobs()["test"])
     assert any(
-        "-n 4" in run and '-m "not serial"' in run and "tests/unit tests/contract" in run
+        '-n 4 -m "not serial" tests/unit tests/contract' in run
         for run in runs
     ), runs
 
 
-def test_unit_and_contract_job_has_a_serial_step() -> None:
-    """serial 用例必须在单进程里跑，且带 `-p no:cacheprovider`。"""
-    runs = _run_texts(_jobs()["test"])
-    assert any("-m serial" in run and "-p no:cacheprovider" in run for run in runs), runs
+def test_both_jobs_run_serial_tests() -> None:
+    jobs = _jobs()
+    selector = "-m serial -p no:cacheprovider"
+    serial_312 = next(run for run in _run_texts(jobs["test"]) if selector in run)
+    serial_311 = next(run for run in _run_texts(jobs["test-python-311"]) if selector in run)
+    assert f"{selector} tests/unit tests/contract" in serial_312
+    assert f"{selector} tests/unit" in serial_311
+    python_312_only = "tests/unit/test_bundle_config.py::test_doctor_reports_config_origin"
+    assert f"--deselect={python_312_only}" in serial_311
+    for run in (serial_311, serial_312):
+        assert "--collect-only" not in run
+        assert '"$status" == 5' in run
+        assert 'exit "$status"' in run
 
 
 def test_python_311_job_runs_in_parallel_too() -> None:
     """3.11 作业只跑 unit，但同样要并行，否则两端耗时口径不一致。"""
     runs = _run_texts(_jobs()["test-python-311"])
-    assert any("-n 4" in run and "tests/unit" in run for run in runs), runs
+    assert any('-n 4 -m "not serial" tests/unit' in run for run in runs), runs
 
 
 def test_serial_marker_is_registered() -> None:
