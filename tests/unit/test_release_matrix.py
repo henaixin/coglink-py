@@ -216,12 +216,14 @@ def test_downstream_linux_build_and_publishing(workflow):
             "quay.io/pypa/manylinux_2_28_x86_64",
             "quay.io/pypa/manylinux_2_28_aarch64",
         }
-        assert 'if [[ "$TARGET" == linux-arm64 ]]; then\n  build_flags+=(--no-gui)' in script
-        assert any(
-            step.get("if") == "matrix.target == 'linux-arm64'"
-            and step.get("run") == "uv sync --frozen"
-            for step in linux["steps"]
-        )
+        for job in (jobs["check-release"], linux):
+            edge_script = "\n".join(step.get("run", "") for step in job["steps"])
+            assert "tools/build.py --v2 --only edge --no-gui" in edge_script
+            assert "--extra edge" not in edge_script
+            assert any(
+                step.get("run") == "uv sync --frozen" and "if" not in step
+                for step in job["steps"]
+            )
 
     publish = jobs["publish"]
     assert document["concurrency"]["queue"] == "max"

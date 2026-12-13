@@ -163,6 +163,7 @@ def test_global_manifest_uses_only_md5(
     monkeypatch.setattr(build_module, "DIST", dist)
     monkeypatch.setattr(build_module, "BUILD", tmp_path / "build")
     monkeypatch.setattr(build_module, "PACKS", tmp_path / "packs")
+    monkeypatch.setattr(build_module, "_verify_no_qt", lambda _: None)
 
     assert build_module.main(["--only", "edge", "--assemble-only"]) == 0
     manifest = json.loads((dist / "manifest.json").read_text(encoding="utf-8"))
