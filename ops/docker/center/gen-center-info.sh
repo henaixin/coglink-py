@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 旧版本站点清单维护工具。正式 Center 发布由 Actions 生成站点模板。
 # 生成 v2 站点元数据 data/center-info.yaml（契约 docs/delivery/package-contract-v2.md §4）。
 #
 # 由 `install.sh` 在首次安装成功后调用；也可单独运行：
