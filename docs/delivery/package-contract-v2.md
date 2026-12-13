@@ -181,7 +181,7 @@ CogLink-Client-MCP-<version>-windows-x86_64/
   `mcpServers` 模板、环境变量配置或第二份 `client.yaml`。
 - 不得包含 Skill、`skills/`、安装器、源码或额外的令牌文件；Windows client MCP 包
   同样不得包含 skills。
-- 带 `--enrollment-template` 导出的通用包中，`client.id`、`client.name` 与
+- Client MCP 导出包均为待登记模板。`client.id`、`client.name` 与
   `knowledge.node_id` 固定为 `__enroll__`，`credentials.token_store` 为 `inline`、
   `credentials.token` 为空。不得出现固定 `client_id` 或 `client_token`。
 - 终端运行 `coglink-client init --enrollment-code-file code.txt`，从
