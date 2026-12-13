@@ -20,7 +20,7 @@
 
 以下流程只在需要自行签发新令牌时使用。
 
-1. 用管理员账号登录 `https://8.160.112.188:10083` 管理页。
+1. 用管理员账号登录 `https://center.example.com:10083` 管理页。
 2. 用该页面会话调用 `POST /api/v1/admin/tokens`，请求体可带 `{"name": "workbuddy"}`，响应中取一次性明文 token。
 3. 写入凭据文件（Linux/macOS）：
 
@@ -42,8 +42,8 @@
 
 ## 地址与证书
 
-- `api_base`：`https://8.160.112.188:10083`，端口就是 **10083**，不是 443。
-- 该入口使用自签证书（SAN 含 `8.160.112.188`）。curl 需 `-k` 或用包内 `coglink-center-ca.crt`；严格校验证书的客户端需先导入该 CA。
+- `api_base`：`https://center.example.com:10083`，端口就是 **10083**，不是 443。
+- 该入口使用自签证书（SAN 含 `center.example.com`）。curl 需 `-k` 或用包内 `coglink-center-ca.crt`；严格校验证书的客户端需先导入该 CA。
 
 ## 凭据落点
 

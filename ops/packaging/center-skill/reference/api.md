@@ -1,6 +1,6 @@
 # CogLink Admin API 速查
 
-基址：`http://8.160.112.188:10080`，全部走 `/api/v1/admin/*`。
+基址：`http://center.example.com:10080`，全部走 `/api/v1/admin/*`。
 写操作需要 `X-CSRF-Token`（`login` 返回，助手脚本自动带）。
 
 ## 会话与令牌

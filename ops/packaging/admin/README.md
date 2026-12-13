@@ -2,7 +2,7 @@
 
 把整个目录交给中心端 Agent，说：安装 CogLink 管理 Skill。
 
-- center：`https://8.160.112.188:10083`（自签证书，端口 **10083**）
+- center：`https://center.example.com:10083`（自签证书，端口 **10083**）
 - 安装后先读 `skills/coglink-admin/SKILL.md`，连接配置见 `connect/coglink-admin.json`，凭据说明见 `connect/README.md`
 - 接口快照：`openapi/coglink-admin.openapi.json`（1.3.2，2026-11-22 对真实 center 逐路径探测生成）
 

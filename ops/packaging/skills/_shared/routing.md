@@ -48,7 +48,7 @@
 | `remote` | 连设备看服务 | `ljb_devices` → `ljb_connect` | 通用设备操作，单域远程 |
 | `remote` | 直接连设备不用查库，重启一下服务 | `ljb_connect` | 用户明确跳过查库，保留“直接连接”边界 |
 | `remote` | 串口发一条查询指令 | `ljb_call(action="serial_exec", args={...})` | 串口是一次性远程 action |
-| `remote` | 客户内网 192.168.11.88 看一下进程 | `ljb_devices` → `ljb_connect` | 通用远程诊断 |
+| `remote` | 客户内网 <TARGET_HOST> 看一下进程 | `ljb_devices` → `ljb_connect` | 通用远程诊断 |
 | `crip` | CRIP 加摄像头/建任务/调阈值 | `crip_scan` → `ljb_call(action="crip_call")` | CRIP 平台写操作 |
 | `crip` | 查平台接口 | `crip_scan` | 扫平台路由与接口，单域 CRIP |
 | `crip` | 平台任务不报警，查告警回调 | `ljb_connect` → `crip_scan` → `ljb_call(action="crip_call")` | 平台业务对象与平台接口 |

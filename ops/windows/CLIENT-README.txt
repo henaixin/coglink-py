@@ -30,7 +30,7 @@ FIRST USE
 
 FILES
   bin\coglink-client.exe    binary (no Python needed)
-  client.yaml               config: token + center https://8.160.112.188:10083
+  client.yaml               config: token + center https://center.example.com:10083
   mcp\                      MCP entry fragments
   skills\                   four optional skills for skill-aware agents
   workspace\                working copy (sync_submit reads from here)

@@ -5,7 +5,7 @@
 #
 # Optional:
 #   -CenterUrl https://host:port   -DeviceCode XXXX-XXXX-XXXX
-#   -SshHost 1.2.3.4               -HttpUrl http://1.2.3.4:8123/
+#   -SshHost 192.0.2.10               -HttpUrl http://192.0.2.10:8123/
 #   -KeepTemp                    -SshEdgeZip C:\delivery\CogLink-Edge.zip
 #
 # Output:
@@ -18,12 +18,12 @@
 # ASCII-only on purpose: Windows PowerShell 5.1 reads .ps1 as ANSI without a BOM.
 
 param(
-    [string]$CenterUrl = "https://8.160.112.188:10083",
+    [string]$CenterUrl = "https://center.example.com:10083",
     [string]$DeviceCode = "V46F-6VNP-GJXX",
-    [string]$SshHost = "172.19.11.152",
+    [string]$SshHost = "192.0.2.10",
     [string]$SshUser = "corerain",
     [string]$SshPassword = "corerain",
-    [string]$HttpUrl = "http://172.19.11.152:8123/",
+    [string]$HttpUrl = "http://192.0.2.10:8123/",
     [string]$Version = "1.0.0",
     [switch]$KeepTemp,
     [string]$SshEdgeZip = ""
@@ -1326,7 +1326,7 @@ try {
         return New-CheckOutcome "OK" $evidence @{ exit = $exitCode; stdout = $stdout; warning = $warning; uncommon = $bad } $null
     }
 
-    Invoke-Check 24 "D" "tcp_probe 172.19.11.152:22" {
+    Invoke-Check 24 "D" "tcp_probe 192.0.2.10:22" {
         Assert-Conn
         $result = Invoke-McpTool $script:Mcp "ljb_call" ([ordered]@{
             action = "tcp_probe"
@@ -1348,7 +1348,7 @@ try {
         return New-CheckOutcome "OK" $evidence @{ connected = $connected; latency_ms = $latency } $null
     }
 
-    Invoke-Check 25 "D" "http_request 172.19.11.152:8123" {
+    Invoke-Check 25 "D" "http_request 192.0.2.10:8123" {
         Assert-Conn
         $result = Invoke-McpTool $script:Mcp "ljb_call" ([ordered]@{
             action = "http_request"

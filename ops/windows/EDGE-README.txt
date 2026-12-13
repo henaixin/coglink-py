@@ -32,7 +32,7 @@ FILES
 
 TROUBLESHOOTING
   一直连接中 / stuck connecting
-      Check that https://8.160.112.188:10083/admin/login opens in a browser.
+      Check that https://center.example.com:10083/admin/login opens in a browser.
   缺少注册令牌 / missing enroll token
       The token inside the exe is used up or revoked. Ask admin for a new build.
   device.json 已损坏 / corrupted

@@ -41,7 +41,7 @@
 ```json
 {
   "op": "flow",
-  "base_url": "http://172.19.11.152:8081",
+  "base_url": "http://192.0.2.10:8081",
   "username": "operator",
   "password": "***",
   "target": "edge",

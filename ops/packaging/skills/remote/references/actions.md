@@ -140,7 +140,7 @@ ljb_connect(device_id="dev-01JXXXX", password="483920", purpose="排查 CRIP 报
 **`tcp_probe`**
 
 ```text
-ljb_call(action="tcp_probe", args={"host": "10.0.0.20", "port": 8080, "timeout_ms": 3000})
+ljb_call(action="tcp_probe", args={"host": "<TARGET_HOST>", "port": 8080, "timeout_ms": 3000})
 ```
 
 - `host` 必填（主机名或 IP，不带协议与路径）；`port` 必填 1~65535。
@@ -170,7 +170,7 @@ ljb_call(action="exec", args={"command": "systemctl status crip", "timeout_ms": 
 
 ```text
 ljb_call(action="ssh_exec", args={
-  "host": "192.168.11.88", "username": "root", "command": "docker ps",
+  "host": "<TARGET_HOST>", "username": "root", "command": "docker ps",
   "port": 22, "auth": {"password": "******"}, "timeout_ms": 20000
 })
 ```
@@ -237,7 +237,7 @@ powershell.exe -NoProfile -NonInteractive -Command $ErrorActionPreference='Stop'
 
 ```text
 ljb_call(action="http_request", args={
-  "url": "http://192.168.11.88:8080/health", "method": "GET",
+  "url": "http://<TARGET_HOST>:8080/health", "method": "GET",
   "timeout_ms": 10000, "tls_verify": False
 })
 ```

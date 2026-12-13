@@ -19,7 +19,7 @@ if errorlevel 1 (
 echo.
 echo [2/2] Running. KEEP THIS WINDOW OPEN.
 echo Device code and local password are shown above.
-echo Give both to whoever connects to this device. Center: https://8.160.112.188:10083
+echo Give both to whoever connects to this device. Center: https://center.example.com:10083
 echo.
 bin\coglink-edge.exe run --config edge.yaml
 echo.

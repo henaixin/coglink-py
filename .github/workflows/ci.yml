@@ -20,6 +20,8 @@ jobs:
           fetch-depth: 0
       - name: Reject credential paths
         run: python3 tools/check_repo_secrets.py --root .
+      - name: Reject real endpoints in shipped artifacts
+        run: python3 tools/check_placeholders.py --root .
       - name: Scan introduced commits with Gitleaks 8.30.0
         if: ${{ !cancelled() }}
         env:
