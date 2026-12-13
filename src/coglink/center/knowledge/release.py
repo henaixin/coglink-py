@@ -14,11 +14,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import os
+import shutil
 import sqlite3
-from collections.abc import Awaitable, Callable, Sequence
+import tempfile
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from types import TracebackType
 from typing import Final, cast
 
 from coglink.center.knowledge.manifest import ManifestFile, manifest_md5
@@ -129,16 +135,88 @@ class ReleaseService:
         root = ensure_within_root(self._data_dir, "kb/originals")
         return ensure_within_root(root, f"{document_id('center', path)}/{filename}")
 
-    def save_original(self, path: str, content: bytes) -> None:
-        """保存最近一次上传的原始字节；版本历史由 `kb_blob` 保留。"""
+    @asynccontextmanager
+    async def originals(self, files: Sequence[tuple[str, bytes]]) -> AsyncIterator[None]:
+        """在 SQLite 写者的队列内暂存、安装原文，审计或提交失败时恢复。"""
+        context = self._replace_originals(files)
+
+        async def restore(
+            exc_type: type[BaseException] | None,
+            exc: BaseException | None,
+            traceback: TracebackType | None,
+        ) -> None:
+            await asyncio.to_thread(context.__exit__, exc_type, exc, traceback)
+
+        async with AsyncExitStack() as stack:
+            await asyncio.to_thread(context.__enter__)
+            stack.push_async_exit(restore)
+            yield
+
+    @contextmanager
+    def _replace_originals(self, files: Sequence[tuple[str, bytes]]) -> Iterator[None]:
+        if not files:
+            yield
+            return
+
+        # 每个原文的暂存文件与目标同目录，支持同文件系统上的原子替换。
+        staged: list[tuple[str, Path, Path, Path | None]] = []
+        installed: list[tuple[Path, Path | None]] = []
+        temporary_dirs: list[Path] = []
+        created_dirs: list[Path] = []
+        preserve_backups = False
         try:
-            atomic_write_bytes(self._original_path(path), content, mode=0o600)
+            for path, content in files:
+                target = self._original_path(path)
+                if not target.parent.is_dir():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    created_dirs.append(target.parent)
+                temporary = Path(tempfile.mkdtemp(prefix=".upload-", dir=target.parent))
+                temporary_dirs.append(temporary)
+                new = temporary / "original"
+                atomic_write_bytes(new, content, mode=0o600)
+                backup = temporary / "previous"
+                try:
+                    os.link(target, backup, follow_symlinks=False)
+                except FileNotFoundError:
+                    staged.append((path, target, new, None))
+                else:
+                    staged.append((path, target, new, backup))
+            for staged_path, target, new, previous in staged:
+                path = staged_path
+                os.replace(new, target)
+                installed.append((target, previous))
         except OSError as exc:
+            preserve_backups = True
+            self._restore_originals(installed)
+            preserve_backups = False
             raise CogLinkError(
                 ErrorCode.E_INTERNAL,
                 "保存知识库原文失败",
                 details={"path": path, "reason": "original_write_failed"},
             ) from exc
+        else:
+            try:
+                yield
+            except BaseException:
+                preserve_backups = True
+                self._restore_originals(installed)
+                preserve_backups = False
+                raise
+        finally:
+            if not preserve_backups:
+                for temporary in temporary_dirs:
+                    shutil.rmtree(temporary, ignore_errors=True)
+                for directory in created_dirs:
+                    with suppress(OSError):
+                        directory.rmdir()
+
+    @staticmethod
+    def _restore_originals(installed: Sequence[tuple[Path, Path | None]]) -> None:
+        for target, backup in reversed(installed):
+            if backup is None:
+                target.unlink(missing_ok=True)
+            else:
+                os.replace(backup, target)
 
     # ------------------------------------------------------------------ 写
 

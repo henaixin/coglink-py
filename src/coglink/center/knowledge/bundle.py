@@ -24,7 +24,7 @@ import io
 import json
 import zipfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
@@ -32,6 +32,7 @@ from coglink.center.knowledge.manifest import ManifestFile, manifest_md5
 from coglink.center.knowledge.release import FileChange, ReleaseManifest, ReleaseService
 from coglink.center.knowledge.sync import NodeSyncService
 from coglink.common.errors import CogLinkError
+from coglink.kb.index import INDEX_SCHEMA, IndexTerms, prepare_index_terms
 from coglink.protocol.errors import ErrorCode
 
 __all__ = [
@@ -84,6 +85,7 @@ class VerifiedBundle:
     files: dict[str, bytes]
     bundle_md5: str
     source: Path | None = None
+    index_terms: dict[str, IndexTerms] = field(default_factory=dict)
 
 
 class BundleService:
@@ -149,7 +151,7 @@ class BundleService:
         )
 
     async def _render(self, plan: BundlePlan) -> bytes:
-        manifest_payload = {
+        manifest_payload: dict[str, object] = {
             "version": plan.manifest.version,
             "manifest_md5": plan.manifest.manifest_md5,
             "files": [
@@ -167,16 +169,17 @@ class BundleService:
 
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr(_MANIFEST_NAME, _compact_json(manifest_payload))
+            index: dict[str, object] = {}
             archive.writestr(_CHANGES_NAME, _compact_json(changes_payload))
             for item in plan.changes:
                 if item.action == "delete":
                     continue
                 assert item.md5 is not None
-                archive.writestr(
-                    f"{_FILES_PREFIX}{item.path}",
-                    await self._release.released_original(item.path, item.md5),
-                )
+                original = await self._release.released_original(item.path, item.md5)
+                archive.writestr(f"{_FILES_PREFIX}{item.path}", original)
+                index[item.path] = prepare_index_terms(item.path, original).to_wire()
+            manifest_payload["search_index"] = {"schema": INDEX_SCHEMA, "entries": index}
+            archive.writestr(_MANIFEST_NAME, _compact_json(manifest_payload))
         return buffer.getvalue()
 
     # ------------------------------------------------------------------ 校验
@@ -369,7 +372,8 @@ def _verify_archive(
     if total_size > max_unpacked_bytes:
         raise _too_large("unpacked_size", size=total_size, max_bytes=max_unpacked_bytes)
 
-    manifest = _parse_manifest(_read_json(archive, manifest_info, label="manifest_json"))
+    manifest_json = _read_json(archive, manifest_info, label="manifest_json")
+    manifest = _parse_manifest(manifest_json)
     changes = _parse_changes(
         _read_json(archive, changes_info, label="changes_json"),
         manifest=manifest,
@@ -380,6 +384,8 @@ def _verify_archive(
         raise _hash_error("from_version", expected=expected_from, actual=changes.from_version)
 
     _check_entry_set(file_infos, changes.mode, changes.changes, manifest)
+    assert isinstance(manifest_json, dict)
+    index_terms = _parse_index(manifest_json.get("search_index"), file_infos)
 
     by_path = {item.path: item for item in manifest.files}
     files: dict[str, bytes] = {}
@@ -409,7 +415,29 @@ def _verify_archive(
         files=files,
         bundle_md5=bundle_md5,
         source=source,
+        index_terms=index_terms,
     )
+
+
+def _parse_index(
+    raw: object, files: Mapping[str, zipfile.ZipInfo]
+) -> dict[str, IndexTerms]:
+    if raw is None:
+        return {}  # 兼容旧 Center 的同步包。
+    if not isinstance(raw, dict) or not isinstance(raw.get("schema"), str):
+        raise _hash_error("search_index")
+    if raw["schema"] != INDEX_SCHEMA:
+        return {}  # 旧 Client 从随包原文重建。
+    entries = raw.get("entries")
+    if not isinstance(entries, dict) or entries.keys() != files.keys():
+        raise _hash_error("search_index_entries")
+    terms: dict[str, IndexTerms] = {}
+    for path in files:
+        entry = IndexTerms.from_wire(entries[path])
+        if entry is None:
+            raise _hash_error("search_index_entry", path=path)
+        terms[path] = entry
+    return terms
 
 
 @dataclass(frozen=True, slots=True)

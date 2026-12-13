@@ -19,6 +19,7 @@ import asyncio
 import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeVar, cast
@@ -299,15 +300,17 @@ class SingleWriter:
         work: Callable[[sqlite3.Connection], _T],
         *,
         before_commit: Callable[[_T], Awaitable[None]] | None = None,
+        commit_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     ) -> _T:
         """在单个 `BEGIN IMMEDIATE` 事务里执行 `work`；抛异常即整体回滚。
 
         `before_commit` 用于把审计写在同一事务的提交之前（`specs/R4-P4.md` 注 10）：
         业务语句已经执行、事务尚未提交，此时若审计抛错，整个业务事务回滚。
         钩子可以 `await` 别的库（审计库与业务库不是同一个文件），期间消费者不会处理
-        下一个作业，因此这条连接上的事务边界仍然闭合。
+        下一个作业，因此这条连接上的事务边界仍然闭合。`commit_context` 包住审计与
+        COMMIT，供文件写入在失败时恢复。
         """
-        if before_commit is None:
+        if before_commit is None and commit_context is None:
 
             def run(conn: sqlite3.Connection) -> object:
                 conn.execute("BEGIN IMMEDIATE")
@@ -325,13 +328,12 @@ class SingleWriter:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 result = await asyncio.to_thread(work, conn)
-                await before_commit(result)
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-            try:
-                conn.execute("COMMIT")
+                async with AsyncExitStack() as stack:
+                    if commit_context is not None:
+                        await stack.enter_async_context(commit_context())
+                    if before_commit is not None:
+                        await before_commit(result)
+                    conn.execute("COMMIT")
             except BaseException:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")

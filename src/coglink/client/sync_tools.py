@@ -476,7 +476,7 @@ class SyncTools:
             manifest_md5=applied.manifest_md5,
             pending_report=not reported,
         )
-        await self._rebuild_index()
+        self._refresh_index()
 
         discarded: dict[str, object] | None = None
         if discard_uncommitted and uncommitted.delta.count > 0:
@@ -736,14 +736,14 @@ class SyncTools:
             handle.flush()
             os.fsync(handle.fileno())
 
-    async def _rebuild_index(self) -> None:
+    def _refresh_index(self) -> None:
         tools = KbTools(
             workspace=self.workspace,
             state_dir=self.state_dir,
             ignore_file=self.ignore_file,
             max_file_mb=self.max_file_mb,
         )
-        result = await tools.kb_reindex()
+        result = tools.refresh_index()
         if "error" in result:
             # 镜像已切换成功才走到这里；索引重建失败不回滚镜像，下一次 kb_reindex 会重建。
             return
