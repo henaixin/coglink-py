@@ -476,7 +476,7 @@ class SyncTools:
             manifest_md5=applied.manifest_md5,
             pending_report=not reported,
         )
-        self._refresh_index()
+        await self._rebuild_index()
 
         discarded: dict[str, object] | None = None
         if discard_uncommitted and uncommitted.delta.count > 0:
@@ -736,7 +736,7 @@ class SyncTools:
             handle.flush()
             os.fsync(handle.fileno())
 
-    def _refresh_index(self) -> None:
+    async def _rebuild_index(self) -> None:
         tools = KbTools(
             workspace=self.workspace,
             state_dir=self.state_dir,
