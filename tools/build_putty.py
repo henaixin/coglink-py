@@ -136,6 +136,20 @@ def extract(archive: Path, into: Path) -> Path:
     return roots[0]
 
 
+def disable_global_seed_write(source: Path) -> None:
+    """Keep unattended PuTTY from persisting PUTTY.RND in the Windows profile.
+
+    PuTTY still collects entropy from the Windows cryptographic RNG at startup.
+    """
+    storage = source / "windows" / "storage.c"
+    text = storage.read_text(encoding="utf-8")
+    anchor = "static HANDLE access_random_seed(int action)\n{\n"
+    if text.count(anchor) != 1:
+        raise BuildError("PuTTY 随机种子存储入口已变更，请核对便携写入约束")
+    guard = "    if (action == OPEN_W)\n        return INVALID_HANDLE_VALUE;\n"
+    storage.write_text(text.replace(anchor, anchor + guard), encoding="utf-8")
+
+
 def validate(binary: Path, objdump: str, *, expected_subsystem: str) -> None:
     report = subprocess.run(
         [objdump, "-p", str(binary)], check=True, capture_output=True, text=True
@@ -259,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
                 archive = fetch_source(lock, args.cache, network=not args.no_network)
             with tempfile.TemporaryDirectory(prefix="coglink-putty-src-") as raw:
                 source = extract(archive, Path(raw))
+                disable_global_seed_write(source)
                 print(f"[putty] PuTTY {version} 源码：{source}", flush=True)
                 checksums = build(
                     source,

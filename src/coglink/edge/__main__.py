@@ -117,28 +117,21 @@ def _has_device(state_dir: Path) -> bool:
 
 
 def apply_portable_defaults(
-    config: EdgeConfig, *, state_dir: Path | None = None, external_config: bool = False
+    config: EdgeConfig, *, state_dir: Path | None = None, allow_global_paths: bool = False,
 ) -> EdgeConfig:
     """应用命令行覆盖和冻结产物的目录默认值。"""
     directory = program_dir() if getattr(sys, "frozen", False) else None
     updates: dict[str, object] = {}
-    if (
-        state_dir is None
-        and directory is not None
-        and "COGLINK__AGENT__STATE_DIR" not in os.environ
-    ):
-        portable_state = directory / "state"
-        if (
-            external_config
-            and not _has_device(portable_state)
-            and _has_device(Path(config.agent.state_dir))
-        ):
-            return config
-        state_dir = portable_state
+    if directory is not None and not allow_global_paths:
+        state_dir = state_dir if state_dir is not None else directory / "state"
+        updates["logging"] = config.logging.model_copy(update={"dir": str(directory / "logs")})
+        updates["upgrade"] = config.upgrade.model_copy(update={
+            "releases_dir": str(directory / "releases"),
+            "current_link": str(directory / "current"),
+            "previous_link": str(directory / "previous"),
+        })
     if state_dir is not None:
         updates["agent"] = config.agent.model_copy(update={"state_dir": str(state_dir.absolute())})
-    if directory is not None and "COGLINK__LOGGING__DIR" not in os.environ:
-        updates["logging"] = config.logging.model_copy(update={"dir": str(directory / "logs")})
     return config.model_copy(update=updates) if updates else config
 
 
@@ -163,7 +156,8 @@ def resolve_default_config_path() -> Path:
             if not candidate.is_file():
                 raise ConfigError([("path", "外部配置必须指向普通文件")], source=str(candidate))
         except FileNotFoundError:
-            pass
+            legacy = embedded_config_path()
+            return legacy if legacy.is_file() else candidate
         except OSError as exc:
             raise ConfigError(
                 [("path", f"无法访问外部配置 {candidate}：{exc}")], source=str(candidate)
@@ -720,6 +714,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=CONFIG_HELP,
     )
     run.add_argument("--no-gui", action="store_true", help="即使有显示环境也只跑 CLI（不开窗口）")
+    run.add_argument("--enroll-if-needed", action="store_true", help="首次运行时用配置令牌登记")
 
     enroll = sub.add_parser("enroll", help="用注册令牌申领设备身份（写 device.json，0600）")
     enroll.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
@@ -753,6 +748,9 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--show-center-url", action="store_true", help="在 JSON 中显示中心地址真值")
     for command in (run, enroll, doctor, status):
         command.add_argument(
+            "--allow-global-paths", action="store_true", help="使用配置中的状态、日志和升级目录"
+        )
+        command.add_argument(
             "--state-dir", type=_state_dir_argument, help="使用指定的现有设备状态目录"
         )
 
@@ -768,8 +766,6 @@ def main(argv: list[str] | None = None) -> int:
     # 注意：CA 安装**不能**放在最前面——`--version` 这类纯本地命令不该碰 SSL/
     # 临时文件，Windows 上曾因此 exit=1 且无输出（2026-11-21 实测）。
     args = build_parser().parse_args(argv)
-    install_bundled_ca()  # 随包 CA 并入信任链（自签 center 免手工导入）
-
     if args.command == "licenses":
         return print_licenses("edge", as_json=args.as_json)
 
@@ -798,10 +794,14 @@ def main(argv: list[str] | None = None) -> int:
     config = apply_portable_defaults(
         config,
         state_dir=state_dir,
-        external_config=args.config is not None
-        or bool(os.environ.get(CONFIG_PATH_ENV, "").strip())
-        or config_path != embedded_config_path(),
+        allow_global_paths=args.allow_global_paths,
     )
+    # v2 ships an inline CA, so it needs no merged trust bundle on disk.
+    if config.center.ca_pem is None:
+        ca_dir = None
+        if getattr(sys, "frozen", False) and not args.allow_global_paths:
+            ca_dir = Path(config.agent.state_dir)
+        install_bundled_ca(directory=ca_dir)
 
     if args.command == "enroll":
         return enroll_command(
@@ -813,7 +813,22 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "status":
         return status_command(config, as_json=args.as_json, show_center_url=args.show_center_url)
-    configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
+    # The launcher captures the console in edge.log. Keep the rotating JSON log separate.
+    log_dir = Path(config.logging.dir)
+    if args.enroll_if_needed:
+        log_dir /= "runtime"
+    configure_logging(
+        component="edge",
+        level=config.logging.level,
+        log_dir=str(log_dir),
+    )
+    if args.enroll_if_needed and not _has_device(Path(config.agent.state_dir)):
+        result = enroll_command(config, token=None, center=None, as_json=False, quiet=True)
+        if result:
+            message = "首次登记失败，请检查 edge.yaml 中的注册令牌和中心连接。"
+            logger.error(message)
+            _console_message(f"[edge] {message}")
+            return result
     if args.command == "run" and sys.stdout is None:
         from coglink.edge.gui import has_display
 

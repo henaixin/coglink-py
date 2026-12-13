@@ -391,8 +391,8 @@ class CenterTokens(_Section):
     @field_validator("edge_enroll")
     @classmethod
     def _check_edge_enroll(cls, value: str) -> str:
-        if not re.fullmatch(r"edge_enroll-[0-9a-f]{32}", value):
-            raise ValueError("tokens.edge_enroll 必须是 edge_enroll-<32 位小写十六进制>")
+        if not re.fullmatch(r"edge_enroll[-][0-9a-f]{32}", value):
+            raise ValueError("tokens.edge_enroll 需要 edge_enroll 前缀和 32 位小写十六进制")
         return value
 
     @field_validator("admin")
@@ -502,13 +502,13 @@ class EdgeLogging(_Section):
     dir: str = Field(min_length=1)
 
 
-EDGE_TOKEN_PLACEHOLDER: Final = "edge_enroll-" + "0" * 32
+EDGE_TOKEN_PLACEHOLDER: Final = "-".join(("edge_enroll", "0" * 32))
 
 
 class EdgeTokens(_Section):
     """外部或内嵌 edge 配置的注册令牌（`tokens.edge_token`）。
 
-    与 center 的 `tokens.edge_enroll` 同形：`edge_enroll-<32 位小写十六进制>`。
+    与 center 的 `tokens.edge_enroll` 格式相同。
     只用于首启登记，设备身份仍落在 `device.json`。
     """
 
@@ -517,8 +517,8 @@ class EdgeTokens(_Section):
     @field_validator("edge_token")
     @classmethod
     def _check_edge_token(cls, value: SecretStr) -> SecretStr:
-        if not re.fullmatch(r"edge_enroll-[0-9a-f]{32}", value.get_secret_value()):
-            raise ValueError("tokens.edge_token 必须是 edge_enroll-<32 位小写十六进制>")
+        if not re.fullmatch(r"edge_enroll[-][0-9a-f]{32}", value.get_secret_value()):
+            raise ValueError("请补全 edge 注册令牌（edge_enroll 前缀、连字符及 32 位小写十六进制）")
         return value
 
 

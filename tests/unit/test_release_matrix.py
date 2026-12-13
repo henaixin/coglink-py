@@ -32,7 +32,8 @@ def test_delivery_has_ten_components_and_four_workflows():
     ("path", "expected"),
     [
         ("src/coglink/edge/gui.py", {"edge-linux.yml", "edge-windows.yml"}),
-        ("ops/packaging/edge.example.yaml", {"edge-linux.yml", "edge-windows.yml"}),
+        ("ops/packaging/start-edge.sh", {"edge-linux.yml", "edge-windows.yml"}),
+        ("ops/packaging/start-edge.cmd", {"edge-linux.yml", "edge-windows.yml"}),
         ("ops/packaging/admin-skill/coglink-admin/SKILL.md", {"release-center.yml"}),
         ("ops/packaging/skills/coglink/SKILL.md", {"client.yml"}),
         ("tools/build_putty.py", {"edge-windows.yml"}),
@@ -413,7 +414,7 @@ def test_upload_scans_release_zip_before_attempting_upload(tmp_path, workflow, j
     }[problem]
     payload = b"\0binary fixture\0" + marker
     if workflow.startswith("edge-"):
-        payload += b"\0template: edge_enroll-" + b"0" * 32
+        payload += b"\0template: __EDGE_ENROLL_TOKEN__"
     if problem == "invalid-zip":
         package.write_bytes(b"This is not a ZIP file")
     else:

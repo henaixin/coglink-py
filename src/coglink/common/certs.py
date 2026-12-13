@@ -53,16 +53,16 @@ def _default_bundle() -> str:
         return ""
 
 
-def install_bundled_ca() -> Path | None:
+def install_bundled_ca(*, directory: Path | None = None) -> Path | None:
     """永不抛异常：CA 只是锦上添花，不能因为信任库处理失败就让程序起不来
     （2026-11-21 Windows 构建实测到 `--version` 因此 exit=1）。"""
     try:
-        return _install_bundled_ca()
+        return _install_bundled_ca(directory=directory)
     except Exception:  # noqa: BLE001 — 启动路径上的兜底，任何失败都退回系统默认信任库
         return None
 
 
-def _install_bundled_ca() -> Path | None:
+def _install_bundled_ca(*, directory: Path | None = None) -> Path | None:
     """把随包 CA 并入信任链，返回合并后的 bundle 路径。
 
     幂等：`SSL_CERT_FILE` 已被外部设置时不覆盖（尊重用户显式配置）。
@@ -78,7 +78,9 @@ def _install_bundled_ca() -> Path | None:
     if base:
         parts.append(Path(base).read_bytes())
     parts.append(ca.read_bytes())
-    handle, name = tempfile.mkstemp(prefix="coglink-ca-", suffix=".pem")
+    if directory is not None:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle, name = tempfile.mkstemp(prefix="coglink-ca-", suffix=".pem", dir=directory)
     with os.fdopen(handle, "wb") as stream:
         stream.write(b"\n".join(parts))
     os.environ[_ENV] = name

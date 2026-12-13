@@ -10,14 +10,15 @@ The tool takes prebuilt onefile binaries. The returned package contains exactly:
         ├── coglink-edge[.exe]
         ├── coglink-edge-console.exe (legacy Windows export)
         ├── putty/ (Windows with --putty-dir)
+        ├── edge.yaml
+        ├── start-edge.sh / start-edge.cmd
         ├── manifest.json
         └── SHA256SUMS
 
 With --windows-variant, the GUI ZIP contains only coglink-edge.exe as the main
 executable, and the -console ZIP contains only coglink-edge-console.exe.
 
-The rendered embedded config may be written via `--edge-config-out` for debug /
-inspection. It is never added to the zip.
+Use `--edge-config-out` to also write the deployment template separately.
 """
 
 from __future__ import annotations
@@ -40,11 +41,11 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from coglink.common.config import EDGE_TOKEN_PLACEHOLDER
 from coglink.common.time import utc_now_rfc3339
-from coglink.edge.bundled import EDGE_TOKEN_FILENAME
 
 ROOT: Final = Path(__file__).resolve().parents[1]
+EDGE_TOKEN_PLACEHOLDER: Final = "__EDGE_ENROLL_TOKEN__"
+EDGE_START_SCRIPTS: Final = ("start-edge.sh", "start-edge.cmd")
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
 CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
@@ -59,7 +60,7 @@ _PUTTY_EXECUTABLES: Final = {"putty/plink.exe", "putty/pscp.exe", "putty/puttyge
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
-_EDGE_ENROLL_TOKEN_RE: Final = re.compile(r"edge_enroll-[0-9a-f]{32}")
+_REAL_TOKEN_RE: Final = re.compile(r"(?:edge_enroll|admin)-[0-9a-fA-F]{32}")
 _PEM_CERT_RE: Final = re.compile(
     r"-----BEGIN CERTIFICATE-----\s*(?P<body>.+?)\s*-----END CERTIFICATE-----",
     re.DOTALL,
@@ -72,11 +73,6 @@ _PRIVATE_KEY_MARKERS: Final = (
 
 _LINUX_SETTINGS: Final = {
     "binary": "coglink-edge",
-    "state_dir": "/var/lib/coglink-edge",
-    "releases_dir": "/opt/coglink-edge/releases",
-    "current_link": "/opt/coglink-edge/current",
-    "previous_link": "/opt/coglink-edge/previous",
-    "logs_dir": "/var/log/coglink-edge",
     "serial_allow": ["/dev/ttyUSB*", "/dev/ttyACM*"],
 }
 
@@ -85,11 +81,6 @@ _PLATFORM_SETTINGS: Final = {
     PLATFORM_LINUX_ARM: _LINUX_SETTINGS,
     PLATFORM_WINDOWS: {
         "binary": "coglink-edge.exe",
-        "state_dir": r"C:\ProgramData\CogLink\Edge\state",
-        "releases_dir": r"C:\ProgramData\CogLink\Edge\releases",
-        "current_link": r"C:\ProgramData\CogLink\Edge\current",
-        "previous_link": r"C:\ProgramData\CogLink\Edge\previous",
-        "logs_dir": r"C:\ProgramData\CogLink\Edge\logs",
         "serial_allow": [],
     },
 }
@@ -108,7 +99,6 @@ class CenterInfo:
     edge_ws_url: str
     edge_enroll_url: str
     ca_pem: str
-    edge_enroll_token: str
 
 
 class _BlockDumper(yaml.SafeDumper):
@@ -195,11 +185,8 @@ def _validate_ca_pem(value: str) -> str:
 
 
 def _load_center_info(
-    path: Path, version: str, *, edge_token_placeholder: bool = False,
-    require_token_free: bool = False,
+    path: Path, version: str, *, require_token_free: bool = False,
 ) -> CenterInfo:
-    if require_token_free and not edge_token_placeholder:
-        raise ExportError("--require-token-free 必须与 --edge-token-placeholder 一起使用")
     text = _read_text(path.expanduser(), "center-info.yaml")
     try:
         loaded = yaml.safe_load(text)
@@ -208,10 +195,18 @@ def _load_center_info(
     data = _require_mapping(loaded, "center-info.yaml")
     if require_token_free:
         tokens = data.get("tokens")
-        if not isinstance(tokens, dict) or tokens.keys() != {"client_id"}:
+        templates = {
+            "edge_enroll": EDGE_TOKEN_PLACEHOLDER,
+            "admin_token": "__ADMIN_TOKEN__",
+            "admin_passwd": "coglink",
+        }
+        if (
+            _REAL_TOKEN_RE.search(text)
+            or not isinstance(tokens, dict)
+            or (tokens != templates and tokens.keys() != {"client_id"})
+        ):
             raise ExportError(
-                "CENTER_INFO_PUBLIC_B64 解码后的 center-info.tokens 必须仅包含 client_id；"
-                "请在部署时通过可执行文件旁的 edge.yaml 提供注册令牌"
+                "CENTER_INFO_PUBLIC_B64 必须提供无真令牌的 center-info 模板"
             )
 
     if data.get("schema") != CENTER_INFO_SCHEMA:
@@ -244,16 +239,6 @@ def _load_center_info(
         raise ExportError("center-info.tls.ca_pem 必须是非空字符串")
     ca_pem = _validate_ca_pem(raw_ca_pem)
 
-    edge_enroll_token = EDGE_TOKEN_PLACEHOLDER
-    if not edge_token_placeholder:
-        tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
-        edge_enroll_token = _require_text(
-            tokens.get("edge_enroll_token"), "center-info.tokens.edge_enroll_token"
-        )
-        if _EDGE_ENROLL_TOKEN_RE.fullmatch(edge_enroll_token) is None:
-            raise ExportError(
-                "center-info.tokens.edge_enroll_token 必须是 edge_enroll-<32 位小写十六进制>"
-            )
     return CenterInfo(
         center_id=center_id,
         version=info_version,
@@ -262,7 +247,6 @@ def _load_center_info(
         edge_ws_url=edge_ws_url,
         edge_enroll_url=edge_enroll_url,
         ca_pem=ca_pem,
-        edge_enroll_token=edge_enroll_token,
     )
 
 
@@ -287,7 +271,7 @@ def _render_edge_config(info: CenterInfo, *, edge_name: str, platform: str) -> s
     settings = _PLATFORM_SETTINGS[platform]
     payload: dict[str, object] = {
         "version": 1,
-        "agent": {"name": edge_name, "state_dir": settings["state_dir"]},
+        "agent": {"name": edge_name, "state_dir": "./state"},
         "center": {
             "ws_url": info.edge_ws_url,
             "enroll_url": info.edge_enroll_url,
@@ -297,7 +281,7 @@ def _render_edge_config(info: CenterInfo, *, edge_name: str, platform: str) -> s
             "reconnect_max_ms": 60000,
             "register_timeout_seconds": 60,
         },
-        "tokens": {"edge_token": info.edge_enroll_token},
+        "tokens": {"edge_token": EDGE_TOKEN_PLACEHOLDER},
         "runtime": {
             "fast_lane": 8,
             "slow_lane": 2,
@@ -312,12 +296,12 @@ def _render_edge_config(info: CenterInfo, *, edge_name: str, platform: str) -> s
         },
         "upgrade": {
             "enabled": True,
-            "releases_dir": settings["releases_dir"],
-            "current_link": settings["current_link"],
-            "previous_link": settings["previous_link"],
+            "releases_dir": "./releases",
+            "current_link": "./current",
+            "previous_link": "./previous",
             "self_check_seconds": 60,
         },
-        "logging": {"level": "info", "dir": settings["logs_dir"]},
+        "logging": {"level": "info", "dir": "./logs"},
     }
     return yaml.dump(
         payload,
@@ -390,7 +374,9 @@ def _binary_names(platform: str) -> tuple[str, ...]:
 
 def _package_mode(relative: str, platform: str) -> int:
     """Contract modes independent of host filesystem chmod semantics."""
-    if relative in _binary_names(platform) or (
+    if relative == "edge.yaml":
+        return 0o600
+    if relative in (*_binary_names(platform), *EDGE_START_SCRIPTS) or (
         platform == PLATFORM_WINDOWS and relative in _PUTTY_EXECUTABLES
     ):
         return 0o755
@@ -415,7 +401,7 @@ def _manifest_files(package: Path, platform: str) -> list[dict[str, object]]:
 
 
 def _write_manifest(
-    package: Path, *, info: CenterInfo, version: str, platform: str, edge_token_placeholder: bool
+    package: Path, *, info: CenterInfo, version: str, platform: str
 ) -> None:
     payload = {
         "schema": PACKAGE_SCHEMA,
@@ -428,8 +414,10 @@ def _write_manifest(
         "commit": _commit(),
         "reproducible": False,
         "secrets": {
-            "embedded": not edge_token_placeholder,
-            "rotation": "edit-yaml" if edge_token_placeholder else "rebuild",
+            "embedded": False,
+            "rotation": "edit-yaml",
+            "token_injection": "yaml",
+            "placeholder": EDGE_TOKEN_PLACEHOLDER,
         },
         "files": _manifest_files(package, platform),
     }
@@ -467,25 +455,18 @@ def _assert_no_forbidden_contents(package: Path) -> None:
                 raise ExportError(f"包内不得包含私钥：{relative.as_posix()}")
 
 
-def _require_embedded_placeholder(binary: Path) -> None:
+def _require_no_embedded_config(binary: Path) -> None:
     from PyInstaller.archive.readers import ArchiveReadError, CArchiveReader
 
+    payload = binary.read_bytes()
+    if any(marker in payload for marker in (b"edge_enroll-", EDGE_TOKEN_PLACEHOLDER.encode())):
+        raise ExportError(f"{binary.name} 包含注册令牌标记，请重新编译")
     try:
         archive = CArchiveReader(str(binary))
-        text = archive.extract("edge.yaml").decode("utf-8")
-        config = yaml.safe_load(text)
-    except (ArchiveReadError, KeyError, OSError, ValueError, yaml.YAMLError):
-        raise ExportError(f"无法读取 {binary.name} 的内嵌 edge.yaml") from None
-    tokens = config.get("tokens") if isinstance(config, dict) else None
-    if (
-        not isinstance(tokens, dict)
-        or tokens.get("edge_token") != EDGE_TOKEN_PLACEHOLDER
-        or EDGE_TOKEN_FILENAME in archive.toc
-        or any(token != EDGE_TOKEN_PLACEHOLDER for token in _EDGE_ENROLL_TOKEN_RE.findall(text))
-    ):
-        raise ExportError(
-            f"{binary.name} 必须使用 --edge-token-placeholder 生成的 edge.yaml 重新编译"
-        )
+    except ArchiveReadError:
+        return  # Native executables have no PyInstaller archive.
+    if {"edge.yaml", "edge_token.txt"} & archive.toc.keys():
+        raise ExportError(f"{binary.name} 含内嵌 edge 配置或令牌，请重新编译")
 
 
 def _build_package(
@@ -496,15 +477,14 @@ def _build_package(
     binaries: dict[str, Path],
     putty_files: dict[str, Path],
     version: str,
-    edge_token_placeholder: bool,
+    edge_config: str,
 ) -> None:
     package.mkdir(parents=True)
     for name, source in binaries.items():
         target = package / name
         shutil.copyfile(source, target)
         target.chmod(0o755)
-        if edge_token_placeholder:
-            _require_embedded_placeholder(target)
+        _require_no_embedded_config(target)
 
     if putty_files:
         (package / "putty").mkdir()
@@ -513,14 +493,21 @@ def _build_package(
             shutil.copyfile(source, target)
             target.chmod(_package_mode(relative, platform))
 
-    expected = {*binaries, *putty_files, "manifest.json", "SHA256SUMS"}
+    _write_private(package / "edge.yaml", edge_config)
+    for script in EDGE_START_SCRIPTS:
+        template = ROOT / "ops" / "packaging" / script
+        newline = "\r\n" if script.endswith(".cmd") else "\n"
+        target = package / script
+        target.write_text(template.read_text(encoding="utf-8"), encoding="utf-8", newline=newline)
+        target.chmod(_package_mode(script, platform))
+    expected = {*binaries, *putty_files, *EDGE_START_SCRIPTS}
+    expected.update({"edge.yaml", "manifest.json", "SHA256SUMS"})
     _assert_no_forbidden_contents(package)
     _write_manifest(
         package,
         info=info,
         version=version,
         platform=platform,
-        edge_token_placeholder=edge_token_placeholder,
     )
     _write_checksums(package)
     _assert_exact_tree(package, expected)
@@ -575,7 +562,6 @@ def export_edge(
     out: Path,
     edge_name: str = "edge",
     edge_config_out: Path | None = None,
-    edge_token_placeholder: bool = False,
     require_token_free: bool = False,
     putty_dir: Path | None = None,
     force: bool = False,
@@ -591,7 +577,6 @@ def export_edge(
     info = _load_center_info(
         center_info,
         version if center_version is None else _validate_version(center_version),
-        edge_token_placeholder=edge_token_placeholder,
         require_token_free=require_token_free,
     )
     binary = binary.expanduser()
@@ -634,6 +619,7 @@ def export_edge(
     with tempfile.TemporaryDirectory(prefix=".coglink-edge-", dir=destination_root) as temp:
         staging = Path(temp)
         package = staging / stem
+        edge_config = _render_edge_config(info, edge_name=name, platform=platform)
         _build_package(
             package,
             info=info,
@@ -641,14 +627,11 @@ def export_edge(
             platform=platform,
             binaries=binaries,
             putty_files=putty_files,
-            edge_token_placeholder=edge_token_placeholder,
+            edge_config=edge_config,
         )
         archive = _zip_package(package, staging / final.name, platform)
         if edge_config_out is not None:
-            _write_export_config(
-                edge_config_out,
-                _render_edge_config(info, edge_name=name, platform=platform),
-            )
+            _write_export_config(edge_config_out, edge_config)
         if final.exists() or final.is_symlink():
             _remove_existing(final)
         shutil.move(str(archive), str(final))
@@ -673,18 +656,20 @@ def main(argv: list[str] | None = None) -> int:
         "--edge-config-out",
         type=Path,
         default=None,
-        help="将内嵌配置写入 0600 文件；省略 --binary 和 --out 时只渲染配置",
+        help="另外将部署模板写入 0600 文件；省略 --binary 和 --out 时只渲染配置",
     )
     parser.add_argument("--windows-variant", choices=("gui", "console"))
     parser.add_argument(
         "--edge-token-placeholder",
         action="store_true",
-        help="渲染全零注册令牌；导出 zip 时校验二进制已内嵌占位符",
+        dest=argparse.SUPPRESS,
+        default=argparse.SUPPRESS,
+        help="在包内 edge.yaml 写入注册令牌占位符（默认行为）",
     )
     parser.add_argument(
         "--require-token-free",
         action="store_true",
-        help="要求 center-info.tokens 仅包含 client_id；须与 --edge-token-placeholder 一起使用",
+        help="要求 center-info 不含真令牌",
     )
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出文件")
     args = parser.parse_args(argv)
@@ -705,7 +690,6 @@ def main(argv: list[str] | None = None) -> int:
                 _validate_version(
                     args.version if args.center_version is None else args.center_version
                 ),
-                edge_token_placeholder=args.edge_token_placeholder,
                 require_token_free=args.require_token_free,
             )
             name = args.edge_name.strip()
@@ -728,7 +712,6 @@ def main(argv: list[str] | None = None) -> int:
             out=args.out,
             edge_name=args.edge_name,
             edge_config_out=args.edge_config_out,
-            edge_token_placeholder=args.edge_token_placeholder,
             require_token_free=args.require_token_free,
             putty_dir=args.putty_dir,
             force=args.force,

@@ -39,7 +39,7 @@ def test_headless_cli_bypasses_qt_requirement(monkeypatch, capsys):
     class BuildStarted(Exception):
         pass
 
-    def fake_build_one(target, *, edge_config, console, no_gui, version):
+    def fake_build_one(target, *, edge_config, embed_edge_config, console, no_gui, version):
         assert target == "edge"
         assert no_gui is True
         raise BuildStarted

@@ -14,7 +14,7 @@ import re
 import tempfile
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal, Protocol
 
@@ -683,6 +683,9 @@ async def _openssh_flow(
     diag: ssh_diag.DiagSession | None,
 ) -> ResultMessage:
     """系统 OpenSSH（Linux 恒走这里；Windows 上作为 plink 不可用时的回退）。"""
+    if cache_root is not None and params.known_hosts is None:
+        cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        params = replace(params, known_hosts=f'"{cache_root / "known_hosts"}"')
     options = ssh_resolve.candidates()
     details["candidates"] = [str(candidate.path) for candidate in options]
     # Probe off the WS loop: a missing or unresponsive client must not stall heartbeats.

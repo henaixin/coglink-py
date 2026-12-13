@@ -47,6 +47,13 @@ _MODE_RE: Final = re.compile(r"[0-7]{4}")
 _DRIVE_RE: Final = re.compile(r"^[A-Za-z]:")
 _CENTER_INFO_PATH: Final = "center-info.yaml"
 _EDGE_ENROLL_TOKEN_RE: Final = re.compile(r"edge_enroll-[0-9a-fA-F]{32}")
+_EDGE_PLACEHOLDER: Final = TOKEN_TEMPLATE["edge_enroll"]
+_EDGE_SCRIPTS: Final = {
+    "start-edge.sh": f"edge_token={_EDGE_PLACEHOLDER}".encode(),
+    "start-edge.cmd": f'set "edge_token={_EDGE_PLACEHOLDER}"'.encode(),
+}
+_EDGE_BINARY_MARKERS: Final = (b"edge_enroll-", _EDGE_PLACEHOLDER.encode())
+_EDGE_MARKER_OVERLAP: Final = max(map(len, _EDGE_BINARY_MARKERS)) - 1
 
 _COMPONENT_PLATFORMS: Final = {
     "center": frozenset({"linux-amd64", "linux-arm64"}),
@@ -61,7 +68,7 @@ _SECRETS: Final = {
     "client-mcp": frozenset({(True, "edit-yaml"), (False, "enrollment")}),
     "client-skill": frozenset({(False, "none")}),
     "admin": frozenset({(True, "edit-yaml")}),
-    "edge": frozenset({(True, "rebuild"), (False, "edit-yaml")}),
+    "edge": frozenset({(False, "edit-yaml")}),
 }
 
 _BINARY_PATHS: Final = {
@@ -337,9 +344,11 @@ def _expected_mode(component: str, platform: str, relative: str) -> int:
             return 0o755
         return 0o644
     if component == "edge":
+        if relative == "edge.yaml":
+            return 0o600
         if relative in _EDGE_PUTTY_DATA:
             return 0o644
-        if relative in _EDGE_BINARIES[platform]:
+        if relative in _EDGE_BINARIES[platform] or relative in _EDGE_SCRIPTS:
             return 0o755
         return 0o644
     raise VerifyError(f"未知组件：{component}")
@@ -424,7 +433,7 @@ def _check_component_tree(spec: ComponentSpec, payload: set[str]) -> None:
         elif platform == "windows-x86_64" and "coglink-edge-console.exe" not in payload:
             # Historical Windows ZIPs included both executables.
             binaries = binaries - {"coglink-edge-console.exe"}
-        _assert_exact(payload, binaries)
+        _assert_exact(payload, binaries | _EDGE_SCRIPTS.keys() | {"edge.yaml"})
         return
 
     raise VerifyError(f"未知组件：{component}")
@@ -438,14 +447,24 @@ def _read_entry(bundle: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
         raise VerifyError(f"无法读取 zip 条目：{info.filename}") from exc
 
 
-def _hash_entry(bundle: zipfile.ZipFile, info: zipfile.ZipInfo) -> tuple[str, int]:
+def _hash_entry(
+    bundle: zipfile.ZipFile, info: zipfile.ZipInfo, *, edge_binary: bool = False
+) -> tuple[str, int]:
     digest = hashlib.sha256()
     size = 0
+    tail = b""
     try:
         with bundle.open(info) as handle:
             for chunk in iter(lambda: handle.read(_CHUNK_SIZE), b""):
                 size += len(chunk)
                 digest.update(chunk)
+                if edge_binary:
+                    sample = tail + chunk
+                    if any(marker in sample for marker in _EDGE_BINARY_MARKERS):
+                        raise VerifyError("包内 Edge 二进制包含注册令牌标记")
+                    tail = sample[-_EDGE_MARKER_OVERLAP:]
+    except VerifyError:
+        raise
     except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
         raise VerifyError(f"无法读取 zip 条目：{info.filename}") from exc
     if size != info.file_size:
@@ -662,6 +681,10 @@ def verify_package(
         center_id = _validate_manifest_identity(manifest, spec, release, expected_center_id)
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
         _check_component_tree(spec, payload - {_CENTER_INFO_PATH})
+        if spec.component == "edge":
+            for script, line in _EDGE_SCRIPTS.items():
+                if line not in _read_entry(bundle, files[script]).splitlines():
+                    raise VerifyError(f"{script} 的注册令牌行必须使用占位符")
         if _CENTER_INFO_PATH in files:
             _validate_center_info(_read_entry(bundle, files[_CENTER_INFO_PATH]), spec.version)
 
@@ -678,7 +701,8 @@ def verify_package(
         for relative, info in files.items():
             if relative in {"manifest.json", "SHA256SUMS"}:
                 continue
-            digest, size = _hash_entry(bundle, info)
+            edge_binary = spec.component == "edge" and relative.startswith("coglink-edge")
+            digest, size = _hash_entry(bundle, info, edge_binary=edge_binary)
             hashes[relative] = digest
             sizes[relative] = size
 

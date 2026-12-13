@@ -20,8 +20,7 @@ C 扩展的构建期路径等），因此包内 `manifest.json` 固定写 `repro
     .venv/bin/python tools/build.py --only edge      # 只 build/assemble/verify/package edge
     .venv/bin/python tools/build.py --assemble-only  # 跳过 PyInstaller，用 dist/ 已有二进制
 
-编译**不涉及任何 token**：edge 的内嵌配置就是 `ops/packaging/edge.yaml` 原文，
-yaml 由 center 部署脚本生成后放进去；本脚本不生成、不校验、不改写它。
+v2 edge 构建与站点配置独立。旧版装配沿用 `--edge-config`。
 """
 
 from __future__ import annotations
@@ -225,6 +224,7 @@ def build_one(
     target: str,
     *,
     edge_config: Path | None = None,
+    embed_edge_config: bool = False,
     console: bool = False,
     no_gui: bool = False,
     version: str | None = None,
@@ -232,10 +232,7 @@ def build_one(
     """跑一次 PyInstaller，返回产物路径。构建日志留在 `build/<name>.log`。
 
     Windows edge 默认构建窗口版，额外调用时可用 `console=True` 构建控制台版。
-    `edge` 的配置来自 `--edge-config`（默认 `ops/packaging/edge.yaml`）：
-    用 `--add-data` 内嵌进 onefile，
-    源码目录那份不进入装配包，包内也没有可编辑的 `config/edge.yaml`。
-    token 就在这份 yaml 里，本函数不读也不改它——改 yaml 后重新编译即可。
+    v2 的 edge.yaml 由导出器随包提供。旧版装配仍支持内嵌配置。
     """
     if target not in ENTRYPOINTS:
         raise SystemExit(f"{target} 没有 PyInstaller 入口")
@@ -251,7 +248,7 @@ def build_one(
     log_path = BUILD / f"{name}.log"
 
     embedded_config: Path | None = None
-    if target == "edge":
+    if target == "edge" and embed_edge_config:
         embedded_config = _resolve_edge_config(edge_config or EDGE_CONFIG)
 
     command = [
@@ -438,7 +435,7 @@ def build_parser(kinds: list[str]) -> argparse.ArgumentParser:
         "--edge-config",
         type=Path,
         default=EDGE_CONFIG,
-        help="edge 构建期内嵌配置（默认 ops/packaging/edge.yaml）",
+        help="旧版装配的 edge 配置（v2 由导出器生成包内 edge.yaml）",
     )
     parser.add_argument(
         "--no-gui",
@@ -527,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
             else build_one(
                 kind,
                 edge_config=args.edge_config,
+                embed_edge_config=v2_release is None,
                 console=console,
                 no_gui=args.no_gui and target == "edge",
                 version=version,

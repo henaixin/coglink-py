@@ -73,7 +73,7 @@ def test_build_one_uses_custom_edge_config(
     commands: list[list[str]] = []
     monkeypatch.setattr(build_module.subprocess, "run", _fake_run(commands, dist))
 
-    artifact = build_module.build_one("edge", edge_config=custom)
+    artifact = build_module.build_one("edge", edge_config=custom, embed_edge_config=True)
 
     assert artifact == dist / "coglink-edge"
     assert commands
@@ -125,7 +125,7 @@ def test_build_one_omitted_uses_default_edge_config(
     commands: list[list[str]] = []
     monkeypatch.setattr(build_module.subprocess, "run", _fake_run(commands, dist))
 
-    build_module.build_one("edge")
+    build_module.build_one("edge", embed_edge_config=True)
 
     assert f"{default.resolve()}{os.pathsep}." in _add_data_args(commands[0])
 
@@ -164,7 +164,7 @@ def test_build_windows_edge_variants(
         assert excludes == {*build_module.ONEFILE_EXCLUDES, *build_module.EDGE_QT_EXCLUDES}
         assert excludes.isdisjoint({"distutils", "setuptools"})
         assert command[-1] == str(ROOT / "src/coglink/edge/__main__.py")
-        assert f"{custom.resolve()}{os.pathsep}." in _add_data_args(command)
+        assert not any("center-edge.yaml" in path for path in _add_data_args(command))
 
 
 def test_windows_build_main_packs_both_variants_and_checks_console_version(

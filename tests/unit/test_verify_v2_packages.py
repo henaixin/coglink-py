@@ -99,7 +99,7 @@ SECRETS = {
     "client-mcp": (True, "edit-yaml"),
     "client-skill": (False, "none"),
     "admin": (True, "edit-yaml"),
-    "edge": (True, "rebuild"),
+    "edge": (False, "edit-yaml"),
 }
 
 
@@ -160,9 +160,15 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
             "skills/coglink-admin/scripts/helper.sh": (b"#!/bin/sh\n", 0o755),
         }
     if component == "edge":
+        deployment = {
+            "edge.yaml": (b"tokens:\n  edge_token: __EDGE_ENROLL_TOKEN__\n", 0o600),
+            "start-edge.sh": (b"edge_token=__EDGE_ENROLL_TOKEN__\n", 0o755),
+            "start-edge.cmd": (b'set "edge_token=__EDGE_ENROLL_TOKEN__"\r\n', 0o755),
+        }
         if platform in {"linux-x86_64", "linux-arm64"}:
-            return {"coglink-edge": (b"\x7fELF", 0o755)}
+            return {**deployment, "coglink-edge": (b"\x7fELF", 0o755)}
         files = {
+            **deployment,
             "coglink-edge.exe": (b"MZwindowed", 0o755),
             "coglink-edge-console.exe": (b"MZconsole", 0o755),
             "putty/plink.exe": (b"MZplink", 0o755),
@@ -519,7 +525,7 @@ def test_wrong_top_level_dir_fails(
     assert "顶层目录" in output
 
 
-@pytest.mark.parametrize("extra", ["edge.yaml", "coglink-edge-console.exe"])
+@pytest.mark.parametrize("extra", ["edge.yml", "coglink-edge-console.exe"])
 def test_linux_edge_extra_file_fails(
     verifier: ModuleType,
     tmp_path: Path,
@@ -811,3 +817,22 @@ def test_windows_edge_requires_each_bundled_putty_file(
     code, output, _, _ = _one_component(verifier, tmp_path, capsys, "edge-windows", payload=payload)
     assert code == 1
     assert "文件集不符" in output and missing in output
+
+
+@pytest.mark.parametrize("marker", [b"edge_enroll-", b"__EDGE_ENROLL_TOKEN__"])
+def test_edge_binary_token_marker_crossing_chunks_fails(verifier, tmp_path, capsys, marker):
+    payload = _payload("edge-linux")
+    payload["coglink-edge"] = (b"\0" * (verifier._CHUNK_SIZE - 3) + marker, 0o755)
+    code, output, *_ = _one_component(verifier, tmp_path, capsys, "edge-linux", payload=payload)
+    assert code == 1
+    assert "二进制包含注册令牌标记" in output
+    assert marker.decode() not in output
+
+
+@pytest.mark.parametrize("script", ["start-edge.sh", "start-edge.cmd"])
+def test_edge_launcher_placeholder_required(verifier, tmp_path, capsys, script):
+    payload = _payload("edge-linux")
+    payload[script] = (b"missing placeholder\n", 0o755)
+    code, output, *_ = _one_component(verifier, tmp_path, capsys, "edge-linux", payload=payload)
+    assert code == 1
+    assert f"{script} 的注册令牌行必须使用占位符" in output

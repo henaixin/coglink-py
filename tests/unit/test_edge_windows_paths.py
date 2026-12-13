@@ -190,6 +190,7 @@ def test_portable_defaults_use_program_paths_without_creating_directories(
 
     assert effective.agent.state_dir == str(portable_state)
     assert effective.logging.dir == str(program / "logs")
+    assert effective.upgrade.releases_dir == str(program / "releases")
     assert config.agent.state_dir == str(config_path.resolve().parent / "configured-state")
     assert config.logging.dir == str(config_path.resolve().parent / "configured-logs")
     assert portable_state.exists() == (existing_state != "missing")
@@ -225,7 +226,7 @@ def test_portable_defaults_preserve_legacy_identity_for_explicit_selection(
     identity.write_text("{}", encoding="utf-8")
 
     assert edge.apply_portable_defaults(config).agent.state_dir == str(program / "state")
-    assert edge.apply_portable_defaults(config, external_config=True) is config
+    assert edge.apply_portable_defaults(config, allow_global_paths=True) is config
     assert edge.apply_portable_defaults(config, state_dir=old_state).agent.state_dir == str(
         old_state
     )
@@ -234,9 +235,7 @@ def test_portable_defaults_preserve_legacy_identity_for_explicit_selection(
     portable_state = program / "state"
     portable_state.mkdir()
     (portable_state / "device.json").touch()
-    assert edge.apply_portable_defaults(config, external_config=True).agent.state_dir == str(
-        portable_state
-    )
+    assert edge.apply_portable_defaults(config).agent.state_dir == str(portable_state)
 
 
 @pytest.mark.parametrize(
@@ -259,13 +258,16 @@ def test_portable_defaults_respect_each_environment_override(
         state.mkdir()
         (state / "device.json").touch()
 
-    effective = edge.apply_portable_defaults(config)
+    effective = edge.apply_portable_defaults(config, allow_global_paths=True)
+    portable = edge.apply_portable_defaults(config)
+    assert portable.agent.state_dir == str(program / "state")
+    assert portable.logging.dir == str(program / "logs")
 
     assert effective.agent.state_dir == str(
-        program.parent / "env-state" if state_override else program / "state"
+        program.parent / "env-state" if state_override else program.parent / "configured-state"
     )
     assert effective.logging.dir == str(
-        program.parent / "env-logs" if logs_override else program / "logs"
+        program.parent / "env-logs" if logs_override else program.parent / "configured-logs"
     )
 
 
@@ -287,7 +289,7 @@ def test_edge_entry_points_share_portable_paths(
     def configure_logging(*, log_dir: str, **kwargs: object) -> None:
         log_dirs.append(log_dir)
 
-    monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
+    monkeypatch.setattr(edge, "install_bundled_ca", lambda **kwargs: None)
     monkeypatch.setattr(edge, "configure_logging", configure_logging)
     monkeypatch.setattr(gui, "has_display", lambda: True)
     monkeypatch.setenv("COGLINK_CONFIG", str(config_path))
@@ -357,7 +359,7 @@ def test_packaged_startup_uses_existing_identity(
 
     monkeypatch.setattr("httpx.Client.post", unexpected_enroll)
     monkeypatch.setattr(edge, "serve_once", serve_once)
-    monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
+    monkeypatch.setattr(edge, "install_bundled_ca", lambda **kwargs: None)
     monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
     args = ["--config", str(config_path)]
     if mode == "override":

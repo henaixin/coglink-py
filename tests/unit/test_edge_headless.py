@@ -105,7 +105,7 @@ def test_startup_dispatches_by_stdout(
     console: bool, config: EdgeConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[str] = []
-    monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
+    monkeypatch.setattr(edge, "install_bundled_ca", lambda **kwargs: None)
     monkeypatch.setattr(edge, "load_edge_config", lambda path: config)
     monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
     monkeypatch.setattr(gui, "has_display", lambda: True)
@@ -141,7 +141,7 @@ def test_run_falls_back_before_starting_worker(
         steps.append("serve")
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
+    monkeypatch.setattr(edge, "install_bundled_ca", lambda **kwargs: None)
     monkeypatch.setattr(edge, "load_edge_config", lambda path: config)
     monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
     monkeypatch.setattr(edge, "read_device", read_device)

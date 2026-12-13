@@ -8,7 +8,7 @@ on:
       - 'src/coglink/common/**'
       - 'tools/build.py'
       - 'tools/export_edge_v2.py'
-      - 'ops/packaging/edge.example.yaml'
+      - 'ops/packaging/start-edge.*'
       - 'release.yaml'
       - '.github/workflows/edge-linux.yml'
       - 'tools/release_matrix_map.yaml'
@@ -20,7 +20,7 @@ on:
       - 'src/coglink/common/**'
       - 'tools/build.py'
       - 'tools/export_edge_v2.py'
-      - 'ops/packaging/edge.example.yaml'
+      - 'ops/packaging/start-edge.*'
       - 'release.yaml'
       - '.github/workflows/edge-linux.yml'
       - 'tools/release_matrix_map.yaml'
@@ -84,20 +84,16 @@ jobs:
       - run: uv run --frozen python tools/check_release_matrix.py
       - if: ${{ !matrix.headless }}
         run: uv sync --frozen --extra edge
-      - name: Build edge using the example configuration
+      - name: Build edge without site configuration
         env:
           HEADLESS: ${{ matrix.headless }}
         run: |
           set -euo pipefail
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          cp ops/packaging/edge.example.yaml "$tmp/edge.yaml"
           build_flags=()
           if [[ "$HEADLESS" == true ]]; then
             build_flags+=(--no-gui)
           fi
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge \
-            --edge-config "$tmp/edge.yaml" "${build_flags[@]}"
+          uv run --frozen --no-sync python tools/build.py --v2 --only edge "${build_flags[@]}"
 
   prepare:
     if: github.event_name == 'workflow_dispatch'
@@ -208,15 +204,11 @@ jobs:
           printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
           unset CENTER_INFO_PUBLIC_B64
           mkdir -p packages
-          uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
-            --platform "$TARGET" --edge-config-out "$tmp/edge.yaml"
           build_flags=()
           if [[ "$TARGET" == linux-arm64 ]]; then
             build_flags+=(--no-gui)
           fi
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml" "${build_flags[@]}"
+          uv run --frozen --no-sync python tools/build.py --v2 --only edge "${build_flags[@]}"
           uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-edge
           test "$(dist/coglink-edge --version)" = "$VERSION"
           uv run --frozen --no-sync python tools/export_edge_v2.py \
@@ -256,16 +248,12 @@ jobs:
           from zipfile import BadZipFile, ZipFile
 
           token = re.compile(rb"edge_enroll-[0-9a-f]{32}|admin-[0-9a-f]{32}|client_token")
-          # Exclude the all-zero Edge enrollment template value.
-          scan_pattern = re.compile(
-              rb"edge_enroll-(?!0{32}(?![0-9a-f]))[0-9a-f]{32}|admin-[0-9a-f]{32}|client_token"
-          )
           try:
               with ZipFile(sys.argv[1]) as archive:
                   matches = [
                       member.filename
                       for member in archive.infolist()
-                      if not member.is_dir() and scan_pattern.search(archive.read(member))
+                      if not member.is_dir() and token.search(archive.read(member))
                   ]
           except (BadZipFile, OSError, RuntimeError, ValueError):
               sys.exit("Could not scan release ZIP for tokens")

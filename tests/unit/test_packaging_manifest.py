@@ -246,7 +246,7 @@ def test_edge_token_injection_only_lives_in_binary(
 
     with monkeypatch.context() as scoped:
         scoped.setattr(build_module.subprocess, "run", fake_pyinstaller)
-        artifact = build_module.build_one("edge")
+        artifact = build_module.build_one("edge", embed_edge_config=True)
 
     staged = seen["path"]
     assert isinstance(staged, Path)

@@ -8,7 +8,7 @@ on:
       - 'src/coglink/common/**'
       - 'tools/build.py'
       - 'tools/export_edge_v2.py'
-      - 'ops/packaging/edge.example.yaml'
+      - 'ops/packaging/start-edge.*'
       - 'tools/build_putty.py'
       - 'tools/putty.lock.json'
       - 'release.yaml'
@@ -22,7 +22,7 @@ on:
       - 'src/coglink/common/**'
       - 'tools/build.py'
       - 'tools/export_edge_v2.py'
-      - 'ops/packaging/edge.example.yaml'
+      - 'ops/packaging/start-edge.*'
       - 'tools/build_putty.py'
       - 'tools/putty.lock.json'
       - 'release.yaml'
@@ -78,14 +78,66 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv run --frozen python tools/check_release_matrix.py
-      - name: Build both Windows binaries using the example configuration
+      - name: Build both Windows binaries without site configuration
         shell: bash
         run: |
           set -euo pipefail
-          tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
-          trap 'rm -rf "$tmp"' EXIT
-          cp ops/packaging/edge.example.yaml "$tmp/edge.yaml"
-          uv run --frozen --extra edge python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml"
+          uv run --frozen --extra edge python tools/build.py --v2 --only edge
+      - name: Check Windows launcher under cmd.exe
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'CogLink edge launcher smoke'
+          New-Item -ItemType Directory -Path $package | Out-Null
+          Copy-Item dist/coglink-edge.exe $package
+          Get-Content ops/packaging/start-edge.cmd |
+            Set-Content (Join-Path $package 'start-edge.cmd') -Encoding utf8NoBOM
+          $config = Join-Path $package 'edge.yaml'
+          $exe = Join-Path $package 'coglink-edge.exe'
+          $template = @'
+          version: 1
+          agent: {name: ci-edge, state_dir: ./state}
+          center:
+            ws_url: ws://127.0.0.1:1/ws/v1/edge
+            enroll_url: http://127.0.0.1:1/api/v1/edge/enroll
+            tls_verify: false
+          logging: {level: info, dir: ./logs}
+          tokens:
+            edge_token: __EDGE_ENROLL_TOKEN__
+          '@
+          try {
+            Set-Content $config $template -Encoding ascii
+            $cmd = Start-Process cmd.exe -ArgumentList '/d /c start-edge.cmd' `
+              -WorkingDirectory $package -NoNewWindow -PassThru
+            if (!$cmd.WaitForExit(3000) -or $cmd.ExitCode -eq 0 -or
+                (Test-Path (Join-Path $package 'logs'))) {
+              throw 'The launcher accepted the deployment placeholder'
+            }
+            $fixture = 'edge_enroll-' + [guid]::NewGuid().ToString('N')
+            Set-Content $config ($template.Replace('__EDGE_ENROLL_TOKEN__', $fixture)) -Encoding ascii
+            $state = Join-Path $package 'state'
+            New-Item -ItemType Directory -Path $state | Out-Null
+            @{device_id='smoke-device'; device_secret=[guid]::NewGuid().ToString('N')} |
+              ConvertTo-Json -Compress | Set-Content (Join-Path $state 'device.json') -Encoding ascii
+
+            $cmd = Start-Process cmd.exe -ArgumentList '/d /c start-edge.cmd' `
+              -WorkingDirectory $package -NoNewWindow -PassThru
+            if (!$cmd.WaitForExit(3000) -or $cmd.ExitCode -ne 0) {
+              throw 'The launcher did not return success within three seconds'
+            }
+            $runtime = Join-Path $state 'runtime.json'
+            for ($attempt = 0; $attempt -lt 60 -and !(Test-Path $runtime); $attempt++) {
+              Start-Sleep -Milliseconds 250
+            }
+            $edgeProcesses = Get-CimInstance Win32_Process -Filter "Name='coglink-edge.exe'" |
+              Where-Object ExecutablePath -eq $exe
+            if (!$edgeProcesses -or !(Test-Path $runtime)) {
+              throw 'Edge did not start or persist runtime state beside the executable'
+            }
+          } finally {
+            Get-CimInstance Win32_Process -Filter "Name='coglink-edge.exe'" |
+              Where-Object ExecutablePath -eq $exe |
+              ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          }
 
   prepare:
     if: github.event_name == 'workflow_dispatch'
@@ -210,11 +262,7 @@ jobs:
           printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
           unset CENTER_INFO_PUBLIC_B64
           mkdir -p packages
-          uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
-            --platform "$TARGET" --edge-config-out "$tmp/edge.yaml"
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml"
+          uv run --frozen --no-sync python tools/build.py --v2 --only edge
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --edge-token-placeholder --require-token-free \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
@@ -241,16 +289,12 @@ jobs:
           from zipfile import BadZipFile, ZipFile
 
           token = re.compile(rb"edge_enroll-[0-9a-f]{32}|admin-[0-9a-f]{32}|client_token")
-          # Exclude the all-zero Edge enrollment template value.
-          scan_pattern = re.compile(
-              rb"edge_enroll-(?!0{32}(?![0-9a-f]))[0-9a-f]{32}|admin-[0-9a-f]{32}|client_token"
-          )
           try:
               with ZipFile(sys.argv[1]) as archive:
                   matches = [
                       member.filename
                       for member in archive.infolist()
-                      if not member.is_dir() and scan_pattern.search(archive.read(member))
+                      if not member.is_dir() and token.search(archive.read(member))
                   ]
           except (BadZipFile, OSError, RuntimeError, ValueError):
               sys.exit("Could not scan release ZIP for tokens")

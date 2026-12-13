@@ -6,10 +6,14 @@ import hashlib
 import importlib.util
 import json
 import os
-import re
+import shutil
+import signal
 import stat
+import subprocess
 import sys
+import time
 import zipfile
+from contextlib import suppress
 from pathlib import Path
 from types import ModuleType
 
@@ -26,6 +30,9 @@ CLIENT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 CLIENT_TOKEN = "client-" + "a" * 32
 EDGE_TOKEN = "edge_enroll-" + "b" * 32
 ADMIN_TOKEN = "admin-" + "c" * 32
+PLACEHOLDER = "__EDGE_ENROLL_TOKEN__"
+START_SCRIPTS = {"start-edge.sh", "start-edge.cmd"}
+DEPLOYMENT_FILES = START_SCRIPTS | {"edge.yaml"}
 WINDOWS_CONSOLE = "coglink-edge-console.exe"
 PUBLIC_URL = "https://center.example:10083"
 EDGE_WS_URL = "wss://center.example:10083/ws/v1/edge"
@@ -55,21 +62,11 @@ adS+YV5AjwoQMwwaOWF2fievIhFADC7bhRFRJr/BU2jQxQr5dR17AYrHMEvk8x2k
 PLATFORM = {
     "linux-x86_64": {
         "binary": "coglink-edge",
-        "state_dir": "/var/lib/coglink-edge",
-        "releases_dir": "/opt/coglink-edge/releases",
-        "current_link": "/opt/coglink-edge/current",
-        "previous_link": "/opt/coglink-edge/previous",
-        "logs_dir": "/var/log/coglink-edge",
         "serial_allow": ["/dev/ttyUSB*", "/dev/ttyACM*"],
         "magic": b"\x7fELF" + b"\x00" * 64,
     },
     "windows-x86_64": {
         "binary": "coglink-edge.exe",
-        "state_dir": r"C:\ProgramData\CogLink\Edge\state",
-        "releases_dir": r"C:\ProgramData\CogLink\Edge\releases",
-        "current_link": r"C:\ProgramData\CogLink\Edge\current",
-        "previous_link": r"C:\ProgramData\CogLink\Edge\previous",
-        "logs_dir": r"C:\ProgramData\CogLink\Edge\logs",
         "serial_allow": [],
         "magic": b"MZ" + b"\x00" * 66,
     },
@@ -178,7 +175,7 @@ def _zip_read(archive: Path, name: str) -> bytes:
 
 
 def _expected_zip_entries(stem: str, platform: str) -> set[str]:
-    names = _expected_binaries(platform) | {"manifest.json", "SHA256SUMS"}
+    names = _expected_binaries(platform) | DEPLOYMENT_FILES | {"manifest.json", "SHA256SUMS"}
     return {f"{stem}/{name}" for name in names}
 
 
@@ -279,9 +276,13 @@ def test_manifest_fields_and_checksums(
     assert isinstance(manifest["built_at"], str) and manifest["built_at"]
     assert manifest["commit"]
     assert manifest["reproducible"] is False
-    assert manifest["secrets"] == {"embedded": True, "rotation": "rebuild"}
+    assert manifest["secrets"] == {
+        "embedded": False, "rotation": "edit-yaml",
+        "token_injection": "yaml", "placeholder": PLACEHOLDER,
+    }
 
-    payload = dict.fromkeys(_expected_binaries(platform), "0755")
+    payload = dict.fromkeys(_expected_binaries(platform) | START_SCRIPTS, "0755")
+    payload["edge.yaml"] = "0600"
     listed = {entry["path"]: entry for entry in manifest["files"]}
     assert set(listed) == set(payload)
     for name, mode in payload.items():
@@ -317,7 +318,6 @@ def test_no_forbidden_files(
     relative_names = {name.removeprefix(prefix) for name in _zip_entries(archive)}
 
     forbidden_names = {
-        "edge.yaml",
         "edge.yml",
         "center-info.yaml",
         "client.yaml",
@@ -331,14 +331,14 @@ def test_no_forbidden_files(
     assert not (relative_names & forbidden_names)
     assert not any(set(Path(name).parts[:-1]) & forbidden_dirs for name in relative_names)
     forbidden_suffixes = (".yaml", ".yml", ".crt", ".pem", ".toml")
-    assert not any(name.endswith(forbidden_suffixes) for name in relative_names)
+    assert not any(name.endswith(forbidden_suffixes) for name in relative_names - {"edge.yaml"})
     binaries = _expected_binaries(platform)
-    assert relative_names == binaries | {"manifest.json", "SHA256SUMS"}
+    assert relative_names == binaries | DEPLOYMENT_FILES | {"manifest.json", "SHA256SUMS"}
 
     executable_entries = {
         name for name, mode in _zip_modes(archive).items() if mode & 0o111
     }
-    assert executable_entries == {f"{prefix}{name}" for name in binaries}
+    assert executable_entries == {f"{prefix}{name}" for name in binaries | START_SCRIPTS}
 
 
 @pytest.mark.parametrize("platform", PLATFORM)
@@ -368,7 +368,7 @@ def test_edge_config_out_renders_platform_paths(
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     assert config == {
         "version": 1,
-        "agent": {"name": "edge-lab", "state_dir": settings["state_dir"]},
+        "agent": {"name": "edge-lab", "state_dir": "./state"},
         "center": {
             "ws_url": EDGE_WS_URL,
             "enroll_url": EDGE_ENROLL_URL,
@@ -378,7 +378,7 @@ def test_edge_config_out_renders_platform_paths(
             "reconnect_max_ms": 60000,
             "register_timeout_seconds": 60,
         },
-        "tokens": {"edge_token": EDGE_TOKEN},
+        "tokens": {"edge_token": PLACEHOLDER},
         "runtime": {
             "fast_lane": 8,
             "slow_lane": 2,
@@ -393,15 +393,15 @@ def test_edge_config_out_renders_platform_paths(
         },
         "upgrade": {
             "enabled": True,
-            "releases_dir": settings["releases_dir"],
-            "current_link": settings["current_link"],
-            "previous_link": settings["previous_link"],
+            "releases_dir": "./releases",
+            "current_link": "./current",
+            "previous_link": "./previous",
             "self_check_seconds": 60,
         },
-        "logging": {"level": "info", "dir": settings["logs_dir"]},
+        "logging": {"level": "info", "dir": "./logs"},
     }
     assert config_path.name not in _zip_entries(archive)
-    assert f"{archive.stem}/edge.yaml" not in _zip_entries(archive)
+    assert _zip_read(archive, f"{archive.stem}/edge.yaml") == config_path.read_bytes()
 
 
 def test_config_out_is_not_written_on_invalid_binary(
@@ -482,9 +482,7 @@ def test_arm_config_bootstrap_without_binaries(
         "--center-info", str(center_info), "--version", VERSION, "--platform", "linux-arm64",
         "--edge-config-out", str(config),
     ]) == 0
-    assert yaml.safe_load(config.read_text(encoding="utf-8"))["agent"]["state_dir"] == (
-        PLATFORM["linux-arm64"]["state_dir"]
-    )
+    assert yaml.safe_load(config.read_text(encoding="utf-8"))["agent"]["state_dir"] == "./state"
     assert not list(tmp_path.glob("*.zip"))
 
 
@@ -494,15 +492,16 @@ def test_arm_config_bootstrap_without_binaries(
     ("windows-x86_64", "gui", "coglink-edge.exe"),
     ("windows-x86_64", "console", WINDOWS_CONSOLE),
 ])
-def test_placeholder_export_checks_embedded_token(
+def test_placeholder_export_rejects_embedded_config(
     exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     putty_payload: Path, platform: str, variant: str | None, binary_name: str,
 ) -> None:
     info = _center_info_payload()
-    info["tokens"] = {"client_id": CLIENT_ID}
+    info["tokens"] = {
+        "edge_enroll": PLACEHOLDER, "admin_token": "__ADMIN_TOKEN__", "admin_passwd": "coglink",
+    }
     center_info = _write_center_info(tmp_path / "center-info.yaml", info)
     config = tmp_path / "edge.yaml"
-    placeholder = "edge_enroll-" + "0" * 32
     args = [
         "--center-info", str(center_info), "--version", VERSION, "--platform", platform,
         "--edge-token-placeholder", "--require-token-free",
@@ -510,7 +509,7 @@ def test_placeholder_export_checks_embedded_token(
     assert exporter.main([*args, "--edge-config-out", str(config)]) == 0
     rendered = config.read_text(encoding="utf-8")
     parsed = yaml.safe_load(rendered)
-    assert parsed["tokens"] == {"edge_token": placeholder}
+    assert parsed["tokens"] == {"edge_token": PLACEHOLDER}
     assert parsed["center"]["ws_url"] == EDGE_WS_URL
     assert parsed["center"]["enroll_url"] == EDGE_ENROLL_URL
     assert parsed["center"]["ca_pem"] == CA_PEM
@@ -522,31 +521,25 @@ def test_placeholder_export_checks_embedded_token(
     if variant is not None:
         package_args += ["--windows-variant", variant, "--putty-dir", str(putty_payload)]
 
-    config.write_text(rendered.replace(placeholder, EDGE_TOKEN), encoding="utf-8")
+    config.write_text(rendered.replace(PLACEHOLDER, EDGE_TOKEN), encoding="utf-8")
     CArchiveWriter(str(pkg), [("edge.yaml", str(config), True, "x")], "libpython.so")
     binary.write_bytes(PLATFORM[platform]["magic"] + pkg.read_bytes())
     assert exporter.main(package_args) == 1
     error = capsys.readouterr().err
-    assert "--edge-token-placeholder" in error
+    assert "含内嵌 edge 配置" in error
     assert EDGE_TOKEN not in error
     assert not list(out.glob("*.zip"))
 
-    config.write_text(rendered, encoding="utf-8")
-    CArchiveWriter(str(pkg), [("edge.yaml", str(config), True, "x")], "libpython.so")
+    CArchiveWriter(str(pkg), [], "libpython.so")
     binary.write_bytes(PLATFORM[platform]["magic"] + pkg.read_bytes())
     assert exporter.main(package_args) == 0
     [zip_path] = out.glob("*.zip")
     with zipfile.ZipFile(zip_path) as bundle:
-        manifest = json.loads(bundle.read(f"{zip_path.stem}/manifest.json"))
-        assert manifest["secrets"] == {"embedded": False, "rotation": "edit-yaml"}
-        assert manifest["center_id"] == CENTER_ID
-        for name in bundle.namelist():
-            assert Path(name).name not in {"center-info.yaml", "edge.yaml", "edge_token.txt"}
+        assert yaml.safe_load(bundle.read(f"{zip_path.stem}/edge.yaml"))["tokens"] == {
+            "edge_token": PLACEHOLDER,
+        }
         unpacked = bundle.extract(f"{zip_path.stem}/{binary_name}", tmp_path / "unpacked")
-    archive = CArchiveReader(unpacked)
-    assert re.findall(rb"edge_enroll-[0-9a-f]{32}", archive.extract("edge.yaml")) == [
-        placeholder.encode()
-    ]
+    assert "edge.yaml" not in CArchiveReader(unpacked).toc
 
 
 @pytest.mark.parametrize(("token_key", "token_value"), [
@@ -572,18 +565,6 @@ def test_token_free_export_rejects_credential_fields(
     assert not config.exists()
 
 
-def test_token_free_export_requires_placeholder_flag(
-    exporter: ModuleType, center_info: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
-) -> None:
-    config = tmp_path / "edge.yaml"
-    assert exporter.main([
-        "--center-info", str(center_info), "--version", VERSION, "--platform", "linux-x86_64",
-        "--require-token-free", "--edge-config-out", str(config),
-    ]) == 1
-    assert "--edge-token-placeholder" in capsys.readouterr().err
-    assert not config.exists()
-
-
 def test_windows_config_bootstrap_writes_config_before_edge_is_built(
     exporter: ModuleType, center_info: Path, tmp_path: Path
 ) -> None:
@@ -598,9 +579,7 @@ def test_windows_config_bootstrap_writes_config_before_edge_is_built(
     ])
 
     assert code == 0
-    assert yaml.safe_load(config.read_text(encoding="utf-8"))["agent"]["state_dir"] == (
-        PLATFORM["windows-x86_64"]["state_dir"]
-    )
+    assert yaml.safe_load(config.read_text(encoding="utf-8"))["agent"]["state_dir"] == "./state"
     assert not list(out.glob("*.zip"))
 
 
@@ -630,8 +609,6 @@ def test_version_mismatch_fails(
         "edge_enroll_url",
         "tls_verify",
         "ca_pem",
-        "edge_token",
-        "edge_token_format",
     ],
 )
 def test_bad_center_info_fails(
@@ -656,10 +633,6 @@ def test_bad_center_info_fails(
         payload["tls"]["verify"] = False
     elif mutate == "ca_pem":
         payload["tls"]["ca_pem"] = "not a certificate"
-    elif mutate == "edge_token":
-        payload["tokens"].pop("edge_enroll_token")
-    elif mutate == "edge_token_format":
-        payload["tokens"]["edge_enroll_token"] = "edge_enroll-not-hex"
 
     info = _write_center_info(tmp_path / f"bad-{mutate}.yaml", payload)
     binary = _binary(tmp_path, "linux-x86_64")
@@ -806,7 +779,7 @@ def test_split_windows_export_passes_verifier(
         "--windows-variant", variant,
     ]) == 0
     [archive] = out.glob("*.zip")
-    assert {entry.split("/", 1)[1] for entry in _zip_entries(archive)} == {
+    assert {entry.split("/", 1)[1] for entry in _zip_entries(archive)} == DEPLOYMENT_FILES | {
         name, "manifest.json", "SHA256SUMS", *(f"putty/{p.name}" for p in putty_payload.iterdir())
     }
     release = verify_v2_packages.load_release(verify_v2_packages.DEFAULT_RELEASE)
@@ -845,3 +818,39 @@ def test_windows_development_export_without_putty_keeps_previous_tree(
     archive = _export(exporter, center_info, tmp_path / "out", platform=platform,
                       binary=_binary(tmp_path, platform))
     _assert_zip_shape(archive, _expected_zip_entries(archive.stem, platform))
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("bash") is None, reason="requires POSIX Bash")
+def test_linux_launcher_rejects_placeholder_then_detaches(tmp_path: Path) -> None:
+    package = tmp_path / "edge package"
+    package.mkdir()
+    launcher = shutil.copy(ROOT / "ops" / "packaging" / "start-edge.sh", package)
+    binary = package / "coglink-edge"
+    binary.write_text('#!/bin/sh\necho "$$" > child.pid\nexec sleep 30\n', encoding="ascii")
+    binary.chmod(0o755)
+    config = package / "edge.yaml"
+    config.write_text(f"tokens:\n  edge_token: {PLACEHOLDER}\n", encoding="ascii")
+    command = ["bash", launcher]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, timeout=3)
+    assert result.returncode != 0
+    assert "请补全 edge 注册令牌".encode() in result.stderr
+    assert not (package / "logs").exists()
+    assert not (package / "child.pid").exists()
+
+    config.write_text(f"tokens:\n  edge_token: {EDGE_TOKEN}\n", encoding="ascii")
+    pid_file = package / "child.pid"
+    try:
+        result = subprocess.run(command, cwd=tmp_path, capture_output=True, timeout=3)
+        assert result.returncode == 0, result.stderr
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if pid_file.exists() and pid_file.stat().st_size:
+                break
+            time.sleep(0.02)
+        child = int(pid_file.read_text())
+        os.kill(child, 0)
+        assert (package / "logs" / "edge.log").is_file()
+    finally:
+        if pid_file.exists():
+            with suppress(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), signal.SIGTERM)

@@ -50,7 +50,7 @@ def frozen_edge(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(embedded.parent), raising=False)
     monkeypatch.delenv("COGLINK_CONFIG", raising=False)
-    monkeypatch.setattr(entry, "install_bundled_ca", lambda: None)
+    monkeypatch.setattr(entry, "install_bundled_ca", lambda **kwargs: None)
     return executable, embedded
 
 
@@ -126,7 +126,29 @@ def test_embedded_placeholder_requires_deployment_config(frozen_edge, capsys) ->
 
 
 def test_missing_both_configs_fails(frozen_edge, capsys) -> None:
-    _, embedded = frozen_edge
+    executable, embedded = frozen_edge
     embedded.unlink()
     assert entry.main(["run"]) == 2
-    assert str(embedded) in capsys.readouterr().err
+    assert str(executable.with_name("edge.yaml")) in capsys.readouterr().err
+
+
+def test_launcher_run_enrolls_only_without_identity(frozen_edge, monkeypatch) -> None:
+    executable, _ = frozen_edge
+    _write(executable.with_name("edge.yaml"))
+    device = executable.parent / "state" / "device.json"
+    attempts = []
+
+    def enroll(config, **kwargs):
+        attempts.append(config.tokens.edge_token.get_secret_value())
+        _write(device, '{"device_id":"test-device","device_secret":"test-secret"}')
+        return 0
+
+    async def run(config):
+        assert entry.agent_credentials(config) == ("test-device", "test-secret")
+
+    monkeypatch.setattr(entry, "enroll_command", enroll)
+    monkeypatch.setattr(entry, "run_forever", run)
+    monkeypatch.setattr(entry, "configure_logging", lambda **kwargs: None)
+    for _ in range(2):
+        assert entry.main(["run", "--no-gui", "--enroll-if-needed"]) == 0
+    assert attempts == [TOKEN]
