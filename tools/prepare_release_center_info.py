@@ -1,0 +1,68 @@
+"""Build a release template using only a pinned CA and site identity from CI input."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import ssl
+import sys
+import tempfile
+from pathlib import Path
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.build_center_info import build_center_info, package_template  # noqa: E402
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--ca-sha256", required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--center-id", required=True)
+    parser.add_argument("--public-url")
+    args = parser.parse_args()
+
+    try:
+        info = yaml.safe_load(args.path.read_text(encoding="utf-8"))
+        pem = info["tls"]["ca_pem"].strip() + "\n"
+        if pem.count("-----BEGIN CERTIFICATE-----") != 1:
+            raise ValueError
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+    except (KeyError, OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
+        raise SystemExit("Could not read a single PEM CA from site metadata") from None
+    print("Site CA SHA-256: " + bytes.fromhex(fingerprint).hex(":").upper(), flush=True)
+    if fingerprint != args.ca_sha256.replace(":", "").lower():
+        raise SystemExit("Site CA fingerprint does not match the dispatch")
+    try:
+        public_url = info["server"]["public_url"]
+        if info["center_id"].upper() != args.center_id.upper():
+            raise ValueError
+        if args.public_url is not None and public_url.rstrip("/") != args.public_url.rstrip("/"):
+            raise ValueError
+        with tempfile.TemporaryDirectory(dir=args.path.parent) as directory:
+            root = Path(directory)
+            config = root / "center.yaml"
+            config.write_text("{}\n", encoding="utf-8")
+            ca = root / "ca.crt"
+            ca.write_text(pem, encoding="utf-8")
+            template = build_center_info(
+                center_yaml=config,
+                public_url=public_url,
+                ca_file=ca,
+                out=root / args.path.name,
+                version=args.version,
+                center_id=args.center_id.upper(),
+            )
+            package_template(yaml.safe_load(template.read_text(encoding="utf-8")))
+            os.replace(template, args.path)
+    except Exception:
+        raise SystemExit("Site metadata does not match the dispatch") from None
+    print("Site template placeholders, version, center ID and public URL validated")
+
+
+if __name__ == "__main__":
+    main()

@@ -17,6 +17,7 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
+      - 'tools/prepare_release_center_info.py'
   pull_request:
     paths:
       - 'src/coglink/center/**'
@@ -32,6 +33,7 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
+      - 'tools/prepare_release_center_info.py'
   workflow_dispatch:
     inputs:
       validate_template_only:
@@ -139,35 +141,15 @@ jobs:
           CENTER_ID: ${{ inputs.center_id }}
           PUBLIC_URL: ${{ inputs.public_url }}
         run: |
-          uv run --frozen python - <<'PY'
-          import base64
-          import hashlib
-          import os
-          import ssl
-          import yaml
-          from tools.build_center_info import package_template
-
-          try:
-              info = yaml.safe_load(base64.b64decode(os.environ["CENTER_INFO_PUBLIC_B64"], validate=True))
-              cert = info["tls"]["ca_pem"]
-              fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
-          except Exception:
-              raise SystemExit("Could not read a PEM CA from the site template") from None
-          print("Site CA SHA-256: " + bytes.fromhex(fingerprint).hex(":").upper())
-          if fingerprint != os.environ["CA_SHA256"].replace(":", "").lower():
-              raise SystemExit("Site CA fingerprint does not match the dispatch")
-          try:
-              package_template(info)
-          except Exception:
-              raise SystemExit("Site metadata is missing or does not use the placeholder template") from None
-          if info["version"] != os.environ["VERSION"]:
-              raise SystemExit("Site template version does not match the dispatch")
-          if info["center_id"] != os.environ["CENTER_ID"]:
-              raise SystemExit("Site template center ID does not match the dispatch")
-          if info["server"]["public_url"] != os.environ["PUBLIC_URL"]:
-              raise SystemExit("Site template public URL does not match the dispatch")
-          print("Site template placeholders, version, center ID and public URL match")
-          PY
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          unset CENTER_INFO_PUBLIC_B64
+          uv run --frozen python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
+            --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID" \
+            --public-url "$PUBLIC_URL"
 
   release-center:
     if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch != 'admin'
@@ -239,6 +221,8 @@ jobs:
         env:
           CA_SHA256: ${{ inputs.ca_sha256 }}
           CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
+          CENTER_ID: ${{ inputs.center_id }}
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
           PUBLIC_URL: ${{ inputs.public_url }}
@@ -257,6 +241,9 @@ jobs:
             tmp=$(mktemp -d)
             trap 'rm -rf "$tmp"' EXIT
             printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+            uv run --frozen python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
+              --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID" \
+              --public-url "$PUBLIC_URL"
             args+=(--center-info "$tmp/center-info.yaml")
             umask 022
           fi
@@ -493,6 +480,10 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
           printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          if [[ -n "${CA_SHA256:-}" ]]; then
+            uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
+              --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID"
+          fi
           admin_args=()
           if [[ -z "$CA_SHA256" ]]; then
             [[ -n "$ADMIN_TOKEN" ]] || { echo 'ADMIN_TOKEN missing' >&2; exit 1; }

@@ -16,6 +16,7 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
+      - 'tools/prepare_release_center_info.py'
   pull_request:
     paths:
       - 'src/coglink/edge/**'
@@ -30,6 +31,7 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
+      - 'tools/prepare_release_center_info.py'
   workflow_dispatch:
     inputs:
       version:
@@ -204,6 +206,8 @@ jobs:
       - name: Build and export edge
         env:
           CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
+          CENTER_ID: ${{ inputs.center_id }}
         run: |
           set -euo pipefail
           umask 077
@@ -211,6 +215,10 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
           printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          if [[ -n "${CA_SHA256:-}" ]]; then
+            uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
+              --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID"
+          fi
           unset CENTER_INFO_PUBLIC_B64
           mkdir -p packages
           uv run --frozen --no-sync python tools/build.py --v2 --only edge
