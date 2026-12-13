@@ -61,7 +61,7 @@ def invalid_params_error(request_id: str, detail: str) -> ErrorObject:
         retryable=False,
         source=ErrorSource.EDGE_AGENT,
         request_id=request_id,
-        hint='形如 {"host": "10.0.0.20", "port": 443, "timeout_ms": 3000}',
+        hint='形如 {"host": "192.0.2.10", "port": 443, "timeout_ms": 3000}',
     )
 
 

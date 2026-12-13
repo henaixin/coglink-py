@@ -4,7 +4,7 @@
 用法::
 
     python tools/platform_path_scan.py \
-        --base http://172.19.11.152:8081 \
+        --base http://192.0.2.10:8081 \
         --user admin --password 'User1@crip' \
         --out docs/probe/platform-paths
 
@@ -408,7 +408,7 @@ def flatten_tmpl(node: dict, depth: int = 0, parent: str = "") -> list[dict]:
 # ---------------------------------------------------------------- main
 def main() -> int:
     ap = argparse.ArgumentParser(description="平台登录 + 全站路径抓取")
-    ap.add_argument("--base", default="http://172.19.11.152:8081")
+    ap.add_argument("--base", required=True, help="平台根 URL（含协议和端口）")
     ap.add_argument("--user", default="admin")
     ap.add_argument("--password", default="User1@crip")
     ap.add_argument("--ua", default="Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

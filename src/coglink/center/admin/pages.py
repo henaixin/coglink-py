@@ -539,7 +539,7 @@ class AdminPageClient:
     ) -> httpx.Response:
         transport = httpx.ASGITransport(app=self._app)
         async with httpx.AsyncClient(
-            transport=transport, base_url="http://center.internal"
+            transport=transport, base_url="http://center.example.com"
         ) as client:
             return await client.request(
                 method,

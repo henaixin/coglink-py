@@ -171,7 +171,7 @@ def invalid_params_error(request_id: str, detail: str) -> ErrorObject:
         retryable=False,
         source=ErrorSource.EDGE_AGENT,
         request_id=request_id,
-        hint='形如 {"url": "http://10.0.0.20:8080/health", "method": "GET"}',
+        hint='形如 {"url": "http://192.0.2.10:8080/health", "method": "GET"}',
     )
 
 

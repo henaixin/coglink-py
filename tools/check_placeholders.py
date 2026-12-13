@@ -8,9 +8,9 @@ Placeholder convention (CORE-80):
   ``*.example.test``), a documentation/loopback address, a template
   (``<HOST>``, ``${VAR}``, ``%s``), or a known third-party host.
 
-Only tracked files under ``ops/`` are scanned: that tree is what ships as the
-release artifact. Historical records under ``docs/`` and ``specs/`` are out of
-scope (see CORE-80).
+Scan tracked release artifacts under ``ops/`` and Python examples under
+``src/`` and ``tools/``. Historical records and test fixtures are outside the
+scan (see CORE-80).
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ import re
 import subprocess
 from pathlib import Path, PurePosixPath
 
-SCAN_PREFIX = PurePosixPath("ops")
 TEXT_SUFFIXES = frozenset(
     {
         ".md",
@@ -37,6 +36,7 @@ TEXT_SUFFIXES = frozenset(
         ".ini",
         ".xml",
         ".http",
+        ".py",
     }
 )
 DOCUMENTATION_NETWORKS = (
@@ -51,8 +51,10 @@ ALLOWED_HOSTS = frozenset(
         "example.com",
         "example.test",
         "host",
+        "host[:port]",
         # Third-party install/download endpoints referenced by the packaging docs.
         "astral.sh",
+        "docs.astral.sh",
         "docker.m.daocloud.io",
         "docker.1ms.run",
         "github.com",
@@ -60,15 +62,23 @@ ALLOWED_HOSTS = frozenset(
         "objects.githubusercontent.com",
         "raw.githubusercontent.com",
         "files.pythonhosted.org",
+        # Vendor endpoints and the workspace placeholder used by verify_vision_grant.
+        "dashscope.aliyuncs.com",
+        "dashscope-intl.aliyuncs.com",
+        "ws-xxx.cn-beijing.maas.aliyuncs.com",
     }
 )
-IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
-URL_HOST = re.compile(r"https?://([^/\"'`\s>)|]+)")
+# Chrome user agents contain a four-part version that can look like an address.
+IPV4 = re.compile(r"(?<!Chrome/)(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+URL_HOST = re.compile(r"https?://([^/\"'`\s>)|），：。]+)")
 TEMPLATE_CHARS = frozenset("<>{}%$*?")
 
 
 def _allowed_ip(value: str) -> bool:
-    address = ipaddress.IPv4Address(value)
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError:
+        return False
     if address in ALLOWED_LOOPBACK or address.is_unspecified:
         return True
     return any(address in network for network in DOCUMENTATION_NETWORKS)
@@ -77,15 +87,14 @@ def _allowed_ip(value: str) -> bool:
 def _allowed_host(host: str) -> bool:
     if any(char in host for char in TEMPLATE_CHARS):
         return True
+    if host in ALLOWED_HOSTS:
+        return True
     name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
     if name in ALLOWED_HOSTS or name.endswith(".example.com") or name.endswith(
         ".example.test"
     ):
         return True
-    try:
-        return _allowed_ip(name)
-    except ValueError:
-        return False
+    return _allowed_ip(name)
 
 
 def _tracked_files(root: Path) -> list[PurePosixPath]:
@@ -98,11 +107,11 @@ def _tracked_files(root: Path) -> list[PurePosixPath]:
         if not name:
             continue
         path = PurePosixPath(name)
-        if path.suffix.lower() not in TEXT_SUFFIXES:
-            continue
-        if path.parts[0] != SCAN_PREFIX.name:
-            continue
-        files.append(path)
+        directory, suffix = path.parts[0], path.suffix.lower()
+        if (directory == "ops" and suffix in TEXT_SUFFIXES) or (
+            directory in {"src", "tools"} and suffix == ".py"
+        ):
+            files.append(path)
     return files
 
 
