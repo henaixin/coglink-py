@@ -1,6 +1,6 @@
 # Per-center v2 出包 CI/CD
 
-`client.yml`、`edge-linux.yml`、`edge-windows.yml` 与 `release-center.yml` 的 admin 模式发布生产环境的下游包到私有 GitHub Release。
+`client.yml`、`edge-linux.yml`、`edge-windows.yml` 与 `release-center.yml` 的 admin 模式分别发布生产环境的下游包。各入口的仓库可见性要求见第 6 节。
 `client-mcp` 使用一次性登记码初始化，通用包仅绑定目标 center 的地址和 CA。
 
 ## 1. 输入
@@ -11,7 +11,7 @@
 | `center_version` | 是 | string | 已部署的 center 版本 |
 | `center_id` | 是 | string | 目标站点的 26 字符 ULID |
 | `environment` | 是 | string | 存放站点 secrets 的 GitHub Environment，Edge 默认 `site-b`，Client 和 Admin 默认 `center-delivery` |
-| `ca_sha256` | 否 | string | Edge 可传入现场 CA 的 SHA-256 指纹，构建和发布时都会核对 |
+| `ca_sha256` | Admin 必填，Client 和 Edge 可选 | string | 现场 CA 的 SHA-256 指纹。用于固定 Admin 站点模板；Client 或 Edge 传入后在构建和发布时核对 |
 | `release_tag` | 否 | string | `client-v<version>`、`edge-linux-v<version>`、`edge-windows-v<version>` 或 `center-v<version>-admin-<center_id>` |
 
 ## 2. GitHub Environment 配置
@@ -62,8 +62,11 @@ gh workflow run edge-linux.yml --ref master -f version="$EDGE_VERSION" \
 gh workflow run edge-windows.yml --ref master -f version="$EDGE_VERSION" \
   -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=site-b
 gh workflow run release-center.yml --ref master -f arch=admin -f version="$CLIENT_VERSION" \
-  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery \
+  -f ca_sha256="$CA_SHA256"
 ```
+
+派发 Admin 前，将 `CA_SHA256` 设为目标 Center 公开 CA 的 SHA-256 指纹。
 
 用 `gh run list --workflow <工作流文件名>` 查询运行。
 同一 tag 的工作流全程排队执行。构建作业直接将 ZIP 上传到此次运行的 Release 草稿。
@@ -74,7 +77,7 @@ gh workflow run release-center.yml --ref master -f arch=admin -f version="$CLIEN
 - `client.yml` 构建 Linux x86_64 和 Windows x86_64 client MCP，并导出 `client-skill`。
 - `edge-linux.yml` 分别构建 Linux x86_64 和 Linux ARM64。ARM64 为无 Qt 版本。
 - `edge-windows.yml` 在同一 Windows job 构建 GUI 和 console 版，分别装入两个 ZIP，每个可执行文件内置 PuTTY 和原始许可证。
-- `release-center.yml` 的 `arch=admin` 导出目标站点的 admin 包，发布到独立的 `center-v<version>-admin-<center_id>`。
+- `release-center.yml` 的 `arch=admin` 导出带令牌占位符的目标站点模板，发布到独立的 `center-v<version>-admin-<center_id>`。
 - Linux 二进制在 manylinux_2_28 容器构建，通过 glibc ABI 门禁并执行 `--version`。Windows 原生构建。
 - 发布前按本次组件从 `release.yaml` 选取交付条目，使用 `tools/verify_v2_packages.py` 校验全部 ZIP 和目标 `center_id`。
 
@@ -151,7 +154,8 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 - 轮换后旧 tag 下的包整体失效。建议发布新的 `release_tag`，并删除或明确标记旧
   Release；不要同时分发新旧两套 per-center 包。
 - `center_id` 变化等同新 center，必须使用新 center 的 center-info 和 tag。
-- Release 继承仓库可见性。仓库必须保持 private，下载权限按仓库成员控制。
+- Release 继承仓库可见性。`client.yml` 和 `release-center.yml` 的 Admin 模板发布支持 public 或 private。`edge-linux.yml` 和 `edge-windows.yml` 要求 private，创建草稿、上传 ZIP 和正式发布时均会检查。私有 Release 的下载权限由仓库访问权限控制。
+- CORE-82 已移除旧版 `export-center-bundles.yml` 的 private 门禁。公开 Release 的资产可匿名下载，包内 Edge 登记令牌可从 Base64 还原。旧入口的 `linux` 和 `all` 还会导出带管理令牌的 Admin ZIP。详见 [CI/CD 交付手册第 5 节](CI-CD-交付手册.md#5-阶段-c按站点导出下游包)。
 - 发布前先确认 tag 对应关系。失败时可在原运行中重跑失败作业，覆盖仅限该运行的草稿资产。
   重新派发请使用新 tag。已发布的 tag 拒绝再次上传。
 
@@ -164,7 +168,7 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 | `release_tag is not a valid git tag` | 检查显式提供的 `release_tag` 是否为合法 Git tag。 |
 | Windows 找不到 PySide6 | 检查 `uv sync --frozen --extra edge` 是否成功；工作流会按需安装到 `.venv/Scripts/python.exe`。 |
 | `publish` 被跳过 | 该工作流至少一个构建 job 失败；查看对应 job 日志。 |
-| `private repository required` | 该工作流只允许在 private 仓库运行。 |
+| `Could not confirm the repository is private` | 独立 Edge 工作流未能确认仓库可见性为 private。检查仓库设置和该次运行访问 GitHub API 的权限。 |
 | 终端 `init` 返回 401 | code 已使用、过期或复制到了第二台终端；重新签发一个 code。 |
 | 终端 `init` 返回 400 | client 包与 center 版本不匹配，或包/登记接口不来自同一 center。 |
 | `init` 提示已有非占位身份 | 目标 `client.yaml` 已绑定其他终端；确认重置时才加 `--force`。 |
