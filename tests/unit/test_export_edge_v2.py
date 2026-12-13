@@ -543,6 +543,13 @@ def test_export_ships_config_and_scripts_but_keeps_binary_token_free(
         assert bundle.read(f"{prefix}{binary_name}") == binary.read_bytes()
         started = bundle.read(f"{prefix}start-edge.sh").decode("utf-8")
         assert "run --config" in started
+        # 守卫必须认包内真实占位符，否则「未替换就拒绝启动」形同虚设。
+        assert placeholder in started, "启动脚本没有渲染真实占位符"
+        assert "__EDGE_ENROLL_TOKEN__" not in started
+        started_cmd = bundle.read(f"{prefix}start-edge.cmd").decode("utf-8")
+        assert placeholder in started_cmd
+        assert "__EDGE_ENROLL_TOKEN__" not in started_cmd
+        assert "\r\n" in started_cmd, "Windows 启动脚本必须 CRLF"
     assert EDGE_TOKEN not in capsys.readouterr().out
 
 

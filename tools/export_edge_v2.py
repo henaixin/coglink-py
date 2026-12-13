@@ -339,7 +339,7 @@ def _render_edge_config(info: CenterInfo, *, edge_name: str, platform: str) -> s
 
 def _render_start_script_sh() -> str:
     """Linux 启动器：校验令牌 → 后台拉起 edge → 自己立即退出（ASCII only）。"""
-    return """#!/usr/bin/env bash
+    template = """#!/usr/bin/env bash
 # CogLink Edge launcher: verify tokens.edge_token, start edge in the background,
 # then exit immediately. ASCII only.
 set -u
@@ -354,7 +354,7 @@ fi
 TOKEN=$(sed -n 's/^[[:space:]]*edge_token[[:space:]]*:[[:space:]]*//p' \
   "$CONFIG" | head -n 1 | cut -d'#' -f1)
 TOKEN=$(printf '%s' "$TOKEN" | tr -d '"' | tr -d "'" | tr -d '[:space:]')
-if [ -z "$TOKEN" ] || [ "$TOKEN" = "__EDGE_ENROLL_TOKEN__" ]; then
+if [ -z "$TOKEN" ] || [ "$TOKEN" = "__EDGE_TOKEN_PLACEHOLDER__" ]; then
   echo "xx edge_token is still the placeholder: use tokens.edge_enroll" >&2
   exit 1
 fi
@@ -371,11 +371,13 @@ echo $! > state/edge.pid
 echo "edge started in background (pid $(cat state/edge.pid)); log: logs/edge.log"
 exit 0
 """
+    # 占位符由常量渲染，避免脚本与 `edge.yaml` 各写一份字面量而失配。
+    return template.replace("__EDGE_TOKEN_PLACEHOLDER__", EDGE_TOKEN_PLACEHOLDER)
 
 
 def _render_start_script_cmd() -> str:
     """Windows 启动器：校验令牌 → 后台拉起 edge → 自己立即退出（CRLF 落盘）。"""
-    return """@echo off
+    template = """@echo off
 setlocal
 cd /d "%~dp0"
 title CogLink Edge
@@ -391,7 +393,7 @@ if not defined TOKEN (
   echo xx tokens.edge_token is missing in edge.yaml
   exit /b 1
 )
-if "%%TOKEN%%"=="__EDGE_ENROLL_TOKEN__" (
+if "%%TOKEN%%"=="__EDGE_TOKEN_PLACEHOLDER__" (
   echo xx edge_token is still the placeholder: use tokens.edge_enroll
   exit /b 1
 )
@@ -401,6 +403,7 @@ start "" /min cmd /c "coglink-edge.exe run --config edge.yaml >> logs\\edge.log 
 echo edge started in background; log: logs\\edge.log
 exit /b 0
 """
+    return template.replace("__EDGE_TOKEN_PLACEHOLDER__", EDGE_TOKEN_PLACEHOLDER)
 
 
 def _write_private(path: Path, text: str) -> None:

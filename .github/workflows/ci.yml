@@ -189,28 +189,11 @@ jobs:
       - name: Sync headless edge dependencies
         if: matrix.platform == 'linux-arm64'
         run: uv sync --frozen
-      - name: Render test configuration and build edge
+      # 2.1.0（CORE-59）：edge 二进制零内嵌，直接构建即可；包内 `edge.yaml` 由
+      # `tools/export_edge_v2.py` 渲染，因此这里不再生成任何 center-info 夹具。
+      - name: Build edge
         run: |
           set -euo pipefail
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          umask 077
-
-          # All values are fixtures for a reserved domain; no deployment secrets are used.
-          printf 'version: 1\n' > "$tmp/center.yaml"
-          center_version=$(uv run --frozen --no-sync python -c 'from tools.verify_v2_packages import DEFAULT_RELEASE, load_release; print(load_release(DEFAULT_RELEASE).version)')
-          edge_version=$(uv run --frozen --no-sync python -c 'from tools.verify_v2_packages import DEFAULT_RELEASE, load_release; print(load_release(DEFAULT_RELEASE).group_version("edge"))')
-          uv run --frozen --no-sync python tools/build_center_info.py \
-            --center-yaml "$tmp/center.yaml" \
-            --public-url https://center.example.com \
-            --ca-file ops/packaging/certs/coglink-center-ca.crt \
-            --version "$center_version" \
-            --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
-            --out "$tmp/center-info-template.yaml"
-          # The legacy edge exporter still consumes a client_id-only test fixture.
-          sed '/^tokens:$/,$d' "$tmp/center-info-template.yaml" > "$tmp/center-info.yaml"
-          printf 'tokens:\n  client_id: ci-linux-client\n' >> "$tmp/center-info.yaml"
-
           build_flags=()
           if [[ "$COGLINK_TARGET_PLATFORM" == linux-arm64 ]]; then
             build_flags+=(--no-gui)

@@ -537,6 +537,59 @@ def test_wrong_top_level_dir_fails(
     assert "顶层目录" in output
 
 
+def test_verifier_placeholder_matches_runtime_constant() -> None:
+    """校验器与运行期必须用同一个占位符；两边各写一份字面量必然漂移。"""
+    from tools import verify_v2_packages as verifier_module
+
+    from coglink.common.config import EDGE_TOKEN_PLACEHOLDER
+
+    assert verifier_module._EDGE_TOKEN_PLACEHOLDER == EDGE_TOKEN_PLACEHOLDER
+
+
+def test_legacy_edge_package_without_config_files_passes(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """2.1.0 之前的历史 edge 包只有二进制，仍应按旧文件集放行（可复验）。"""
+    payload = _payload("edge-linux")
+    for name in ("edge.yaml", "start-edge.sh", "start-edge.cmd"):
+        payload.pop(name)
+
+    code, output, _release, _packages = _one_component(
+        verifier,
+        tmp_path,
+        capsys,
+        "edge-linux",
+        payload=payload,
+    )
+
+    assert code == 0, output
+
+
+@pytest.mark.parametrize("missing", ["edge.yaml", "start-edge.sh", "start-edge.cmd"])
+def test_partial_edge_config_files_fail(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    missing: str,
+) -> None:
+    """三件套要么全有要么全无；半套说明打包器漏写，必须拦住。"""
+    payload = _payload("edge-linux")
+    payload.pop(missing)
+
+    code, output, _release, _packages = _one_component(
+        verifier,
+        tmp_path,
+        capsys,
+        "edge-linux",
+        payload=payload,
+    )
+
+    assert code == 1
+    assert "不完整" in output
+
+
 @pytest.mark.parametrize("extra", ["extra.txt", "coglink-edge-console.exe"])
 def test_linux_edge_extra_file_fails(
     verifier: ModuleType,

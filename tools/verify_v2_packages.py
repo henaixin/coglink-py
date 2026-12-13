@@ -75,6 +75,7 @@ _EDGE_CONFIG_FILES: Final = {"edge.yaml", "start-edge.sh", "start-edge.cmd"}
 #: 包内 `edge.yaml` 的令牌必须是占位符，真令牌只存在于 center 侧。
 _EDGE_TOKEN_PLACEHOLDER: Final = "edge_enroll-" + "0" * 32
 
+
 #: Windows edge 包内置的 PuTTY 组件（`specs/R28-windows-plink.md`）：三个可执行文件
 #: 加一份 PuTTY 许可证。读取/校验规则与数据文件一致。
 _EDGE_PUTTY_DATA: Final = {"putty/LICENSE.txt"}
@@ -471,7 +472,14 @@ def _check_component_tree(spec: ComponentSpec, payload: set[str]) -> None:
         elif platform == "windows-x86_64" and "coglink-edge-console.exe" not in payload:
             # Historical Windows ZIPs included both executables.
             binaries = binaries - {"coglink-edge-console.exe"}
-        _assert_exact(payload, binaries | _EDGE_CONFIG_FILES)
+        # 三件套要么全有（2.1.0 起的包），要么全无（历史纯二进制包）；
+        # 半套说明打包器漏写，必须判失败。
+        config_files = _EDGE_CONFIG_FILES & payload
+        if config_files and config_files != _EDGE_CONFIG_FILES:
+            raise VerifyError(
+                f"edge 包配置三件套不完整：缺 {sorted(_EDGE_CONFIG_FILES - config_files)}"
+            )
+        _assert_exact(payload, binaries | config_files)
         return
 
     raise VerifyError(f"未知组件：{component}")
@@ -709,7 +717,7 @@ def verify_package(
         center_id = _validate_manifest_identity(manifest, spec, release, expected_center_id)
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
         _check_component_tree(spec, payload - {_CENTER_INFO_PATH})
-        if spec.component == "edge":
+        if spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES:
             _check_edge_payload(bundle, files)
         if _CENTER_INFO_PATH in files:
             _validate_center_info(_read_entry(bundle, files[_CENTER_INFO_PATH]), spec.version)
