@@ -101,10 +101,13 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = "-ra --strict-markers"
+# CI and local runs default to -m "not slow". Use -m slow for slow tests only,
+# or -m "slow or not slow" to run the complete suite.
+addopts = '''-ra --strict-markers -m "not slow"'''
 markers = [
     "known_defect: 本轮已知缺陷（不修，按缺陷记档；与 xfail 配合，可通过 -m known_defect 统计）",
     "gui: requires GUI system libraries",
+    "slow: resource-intensive tests selected explicitly with -m slow",
 ]
 
 [tool.coverage.run]
