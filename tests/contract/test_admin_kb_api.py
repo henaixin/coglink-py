@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote
@@ -24,6 +25,7 @@ from starlette.testclient import TestClient
 
 from coglink.center.admin.audit import AdminAudit
 from coglink.common.credentials import verify_secret
+from coglink.kb.workspace import document_id
 
 KB = "/api/v1/admin/kb"
 
@@ -288,6 +290,53 @@ def test_publish_rolls_back_business_when_audit_fails(
     assert [row[0] for row in versions] == ["V1.0"]
     draft_files = query_db(knowledge_db, "SELECT path FROM kb_draft_file ORDER BY path")
     assert draft_files == [("docs/rollback.md",)]
+
+
+@pytest.mark.parametrize("failure", ["disk", "audit"])
+def test_draft_put_rolls_back_original_and_audit(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    knowledge_db: Path,
+    query_db: Callable[..., list[tuple[object, ...]]],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    path = "docs/a.md"
+    original = knowledge_db.parent / "kb" / "originals" / document_id("center", path) / "a.md"
+    added = _put_file(center, admin_headers, path=path, content="original", expected_revision=1)
+    assert added.status_code == 200, added.text
+    before = query_db(knowledge_db, "SELECT * FROM kb_draft_file")
+    record = AdminAudit.record
+    successful_audits = []
+
+    async def check_audit(self: AdminAudit, **kwargs: object) -> None:
+        if kwargs.get("result") == "ok":
+            assert original.read_bytes() == b"update"
+            successful_audits.append(kwargs)
+            raise RuntimeError("injected audit error")
+        await record(self, **kwargs)
+
+    monkeypatch.setattr(AdminAudit, "record", check_audit)
+    if failure == "disk":
+        replace = os.replace
+
+        def fail_replace(source: Path, target: Path) -> None:
+            if target == original:
+                raise OSError("injected install error")
+            replace(source, target)
+
+        monkeypatch.setattr(os, "replace", fail_replace)
+        rejected = _put_file(
+            center, admin_headers, path=path, content="update", expected_revision=2
+        )
+        assert rejected.status_code == 500, rejected.text
+        assert successful_audits == []
+    else:
+        with pytest.raises(RuntimeError, match="injected audit error"):
+            _put_file(center, admin_headers, path=path, content="update", expected_revision=2)
+        assert len(successful_audits) == 1
+    assert original.read_bytes() == b"original"
+    assert query_db(knowledge_db, "SELECT * FROM kb_draft_file") == before
 
 
 # ------------------------------------------ ADMIN-012：查询-审核-草稿-发布闭环

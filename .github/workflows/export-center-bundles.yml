@@ -53,13 +53,6 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Require private repository
-        if: ${{ !github.event.repository.private }}
-        run: |
-          set -euo pipefail
-          echo "::error title=Private repository required::Per-center bundles must be exported from a private repository." >&2
-          exit 1
-
       - name: Check out source
         uses: actions/checkout@v4
 
@@ -286,13 +279,6 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Require private repository
-        if: ${{ !github.event.repository.private }}
-        run: |
-          set -euo pipefail
-          echo "::error title=Private repository required::Per-center bundles must be exported from a private repository." >&2
-          exit 1
-
       - name: Check out source
         uses: actions/checkout@v4
 
@@ -510,13 +496,6 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Require private repository
-        if: ${{ !github.event.repository.private }}
-        run: |
-          set -euo pipefail
-          echo "::error title=Private repository required::Per-center bundles must be exported from a private repository." >&2
-          exit 1
-
       - name: Check out source
         uses: actions/checkout@v4
 

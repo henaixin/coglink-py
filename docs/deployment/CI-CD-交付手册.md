@@ -20,7 +20,7 @@ A、B、C 三个阶段。阶段边界不能交换：
 |---|---|---|---|---|
 | A | 构建 center 基础包 | `release-center.yml` | `CogLink-Center-<version>-linux-<arch>.zip`、`SHA256SUMS`、`BUILD-REPORT.md` | 包内不含 token、admin 密码或 CA 私钥 |
 | B | 部署 center | 包内 `install.sh` | 运行中的 center、`data/center-info.yaml` | 从构建期模板安装站点元数据；`center-info.yaml` 权限 `0600` |
-| C | 按 center 导出下游包 | `client.yml`、`edge-linux.yml`、`edge-windows.yml`、`release-center.yml`（`arch=admin`） | 通用 client MCP、client skill、admin、edge 的私有 Release | 只使用目标 center 的 `center-info.yaml`，不得跨 center 复用 |
+| C | 按 center 导出下游包 | `client.yml`、`edge-linux.yml`、`edge-windows.yml`、`release-center.yml`（`arch=admin`） | 通用 client MCP、client skill、admin、edge 的 GitHub Release | 只使用目标 center 的 `center-info.yaml`，不得跨 center 复用 |
 
 **center 与下游组件独立验收。** 发布 center 时，同一站点的 center Release 必须
 齐备 `release.yaml` 定义的 `center-amd64` 与 `center-arm64` 两套 v2 资产，并按 §4.1
@@ -129,7 +129,7 @@ gh run watch <run-id>
 
 ### 4.1 下载与校验
 
-私有仓库先认证：
+私有仓库先认证（public 仓库可跳过）：
 
 ```bash
 gh auth login
@@ -209,8 +209,10 @@ test "$(stat -c '%a' data/center-info.yaml)" = 600
 3. 用实际的 `center_version`、`center_id` 和各组件版本验收 Client、Edge 和独立 Admin 的构建。确认 Edge ZIP 只含一个可执行文件，二进制扫描无登记令牌前缀。直接运行 `coglink-edge enroll` 验证首次登记，并检查 Admin 包的 `admin.yaml`。
 4. `export-center-bundles.yml` 仍为已弃用的手动入口，只适用于 Center、Client、Edge 使用同一发布版本的组合导出。继续使用该入口的站点配置公开元数据、`EDGE_ENROLL` 和独立 Admin Secret，Windows-only 派发无 Admin 导出。待全部在用入口和回滚范围确认后，再移除旧的共享 Secret。
 
-正式工作流发布到私有仓库 Release，提供 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`。
+正式工作流发布到仓库 Release（public 仓库亦可），提供 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`。
 派发参数参见 [Per-center v2 出包手册](CI-CD-per-center.md)，凭据输入以本节为准。
+
+> **风险声明（已接受）**：Edge 产物的 `edge.yaml` 以 base64 内嵌，令牌可被 `base64 -d` 解出。本项目接受该风险：发布产物视为**非机密**，仓库可为 public。若某站点的令牌需要保密，应改用外部 `edge.yaml` 部署方式（`CORE-60` 语义）。
 
 ## 6. 下载与校验
 
@@ -256,7 +258,8 @@ gh release download "$tag" \
 - `SHA256SUMS` 覆盖该 Release 全部的 zip 与 `BUILD-REPORT.md`；必须下载清单中的全部
   文件后再执行 `sha256sum -c`。
 - 私有仓库的 Release asset 需要认证；未登录 `gh` 或缺少 `repo` 读权限时，下载会
-  失败或表现为 404。
+  失败或表现为 404。public 仓库可匿名下载，但仍应通过受控渠道传递（见 5 节风险声明：
+  发布产物按非机密对待，Edge 内嵌令牌可被逆向解出）。
 - 解压后还必须校验包内清单：
 
 ```bash
@@ -299,9 +302,9 @@ coglink-client doctor --config config/client.yaml
 | 规则 | 要求 |
 |---|---|
 | 证书边界 | 构建输入只允许公开证书 PEM；CA/Nginx 私钥只留在 Nginx 主机 |
-| 凭据边界 | Client 与 Edge 构建只读取站点元数据；Admin 导出单独读取 Admin 令牌；管理员密码只在部署时设置 |
-| Secret 边界 | `CENTER_INFO_PUBLIC_B64` 和 `ADMIN_TOKEN` 仅写入对应的 GitHub Environment |
-| 产物边界 | 通用 client MCP 含 center 地址/CA 但不含固定 client token；Edge 在可执行文件中以 Base64 携带配置及登记令牌，Admin 含独立管理令牌。整个 Release 只发布到 private GitHub Release |
+| 凭据边界 | Client 构建读取站点元数据，Edge 构建另读 `EDGE_ENROLL`；Admin 导出单独读取 Admin 令牌；管理员密码只在部署时设置 |
+| Secret 边界 | `CENTER_INFO_PUBLIC_B64`、`EDGE_ENROLL` 和 `ADMIN_TOKEN` 仅写入对应的 GitHub Environment |
+| 产物边界 | 通用 client MCP 含 center 地址/CA 但不含固定 client token；Edge 在可执行文件中以 Base64 携带配置及登记令牌，Admin 含独立管理令牌。Release 可发布到 public 或 private 仓库，发布产物按非机密对待 |
 | 站点边界 | 不共享 center、`center_id`、token、CA、Release 或 per-center 包 |
 | 轮换边界 | Edge 令牌轮换后更新 `EDGE_ENROLL` 并重新构建；Admin 轮换更新 `ADMIN_TOKEN` 并重新导出；CA、URL 或版本变化刷新元数据；终端重置使用新 code |
 | admin TTL | admin token 默认 90 天；记录签发/过期时间，在到期前重新签发并重新导出 |
@@ -320,8 +323,8 @@ coglink-client doctor --config config/client.yaml
 | CA 不一致 / TLS 校验失败 | 使用了错误的 CA、Nginx 证书轮换，或 center-info 未刷新 | 用该站点公开证书重建 center 包并更新 center-info，再重新导出全部下游包；不要长期关闭 TLS 校验 |
 | `server.public_url 与构建期 center-info 不一致` | 实例配置与站点包的 HTTPS 地址不同 | 核对实例地址。站点地址变更时，先更新 Actions 的站点配置并重新构建 |
 | Windows 构建失败或找不到 PySide6 | `uv sync` 失败、Windows runner 环境异常 | 查看 `build-client-windows` 或 `build-edge-windows` job，按需重跑对应工作流 |
-| `private repository required` | 仓库被设为 public | 恢复 private；public 仓库不得导出含凭据的 per-center 包 |
-| Release 404 / 下载失败 | private 仓库未认证、tag 拼写错误或 Release 未创建 | 执行 `gh auth login`，检查 `gh release list` 与 release tag |
+| `CA_SHA256 is required to pin the release template` | 派发时未提供 `ca_sha256` | 从站点公开 CA 证书计算 SHA-256 后重试；该输入与仓库可见性无关 |
+| Release 404 / 下载失败 | private 仓库未认证，或 tag 拼写错误、Release 未创建 | 执行 `gh auth login`（public 仓库可跳过），检查 `gh release list` 与 release tag |
 | `sha256sum -c` 缺文件 | 只下载了部分架构或部分 assets | 重新下载该 Release 全部 zip、`SHA256SUMS` 与 `BUILD-REPORT.md` 后再校验 |
 | 终端 `init` 返回 401 | 登记码已使用、过期，或被复制到第二台终端 | 为每台终端单独签发 code；必要时加 `--force` 重置该终端身份 |
 | 终端 `init` 返回 400 | client 包与 center 版本不匹配 | 下载该 center 对应版本的通用 client MCP 包后重试 |
@@ -355,7 +358,7 @@ coglink-client doctor --config config/client.yaml
 - [ ] `environment` 与站点匹配
 - [ ] admin token 未过期，剩余有效期满足交付窗口
 - [ ] 已记录本次使用的同站点已验收 center 版本
-- [ ] client 或 edge Release 为 private，且本次发布组件在 `release.yaml` 中定义的平台和资产均齐备
+- [ ] 本次发布组件在 `release.yaml` 中定义的平台和资产均齐备（Release 可为 public 或 private）
 - [ ] client MCP 包内身份为 `__enroll__`、token 为空，manifest 为
   `secrets.embedded=false` / `secrets.rotation=enrollment`
 - [ ] 下载后 `sha256sum -c SHA256SUMS` 与包内 `SHA256SUMS` 均通过

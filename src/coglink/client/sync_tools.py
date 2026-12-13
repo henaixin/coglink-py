@@ -30,6 +30,7 @@ from typing import Final, cast
 
 import httpx
 
+from coglink.center.knowledge.bundle import bundle_download_limit
 from coglink.client.kb_tools import KbTools
 from coglink.client.tool_results import tool_error
 from coglink.common.certs import https_verify_for
@@ -57,6 +58,7 @@ from coglink.protocol.routes import (
     KB_CURRENT_PATH,
     KB_NODE_APPLIED_PATH,
     KB_NODE_STATUS_PATH,
+    KB_SEARCH_INDEX_HEADER,
     KB_SUBMISSION_DETAIL_PATH,
     KB_SUBMISSIONS_PATH,
 )
@@ -159,6 +161,7 @@ class SyncTools:
         self.download_timeout_s = download_timeout_s
         self.tls_verify = tls_verify
         self.ca_pem = ca_pem
+        self._bundle_download_limit = bundle_download_limit(max_bundle_mb * 1024 * 1024)
         self._mirror = MirrorStore(state_dir, max_bundle_mb=max_bundle_mb, max_file_mb=max_file_mb)
         self._http = http_client
         self._owns_http = http_client is None
@@ -422,7 +425,7 @@ class SyncTools:
 
         from_version = None if mode == "full" else local_version
         params = {"from": from_version} if from_version is not None else None
-        headers = {CLIENT_NODE_HEADER: self.node_id}
+        headers = {CLIENT_NODE_HEADER: self.node_id, KB_SEARCH_INDEX_HEADER: "1"}
         if self.client_token:
             headers["Authorization"] = f"Bearer {self.client_token}"
         bundle_url = f"{self._api_base}{KB_BUNDLE_PATH.format(version=target_version)}"
@@ -443,8 +446,19 @@ class SyncTools:
                 digest = hashlib.md5()
                 fd, temporary = tempfile.mkstemp(prefix="coglink-bundle-", suffix=".zip")
                 temp_path = Path(temporary)
+                received = 0
                 with os.fdopen(fd, "wb") as handle:
                     async for chunk in response.aiter_bytes(_DOWNLOAD_CHUNK_SIZE):
+                        received += len(chunk)
+                        if received > self._bundle_download_limit:
+                            return tool_error(
+                                ErrorCode.E_PAYLOAD_TOO_LARGE,
+                                "知识库下载包超过大小上限",
+                                details={
+                                    "reason": "bundle_size",
+                                    "max_bytes": self._bundle_download_limit,
+                                },
+                            )
                         handle.write(chunk)
                         digest.update(chunk)
                     handle.flush()
@@ -743,7 +757,7 @@ class SyncTools:
             ignore_file=self.ignore_file,
             max_file_mb=self.max_file_mb,
         )
-        result = await tools.kb_reindex()
+        result = tools.refresh_index()
         if "error" in result:
             # 镜像已切换成功才走到这里；索引重建失败不回滚镜像，下一次 kb_reindex 会重建。
             return

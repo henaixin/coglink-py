@@ -12,25 +12,30 @@ import json
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import chain
 from typing import Final
 
 from coglink.common.db import Database
 from coglink.common.errors import CogLinkError
 from coglink.common.time import utc_now_rfc3339
-from coglink.kb.frontmatter import parse_metadata, stem_of
+from coglink.kb.frontmatter import parse_metadata, stem_of, wiki_links
 from coglink.kb.paths import is_markdown, validate_kb_path
 from coglink.kb.tokenizer import build_match_query, tokenize_for_index
+from coglink.kb.workspace import document_id
 from coglink.protocol.errors import ErrorCode
 
 __all__ = [
     "INDEX_SCHEMA",
     "IndexDocument",
     "IndexStatus",
+    "IndexTerms",
+    "IndexedDocument",
     "KnowledgeIndex",
     "RebuildResult",
     "RebuildWarning",
     "SearchHit",
     "SearchResult",
+    "prepare_index_terms",
 ]
 
 _ORIGINS: Final = frozenset({"local", "center"})
@@ -50,6 +55,70 @@ class IndexDocument:
     path: str
     content: bytes
     mtime: str
+
+
+@dataclass(frozen=True, slots=True)
+class IndexTerms:
+    """可直接导入 FTS 的发布索引条目。"""
+
+    title: str
+    tags: tuple[str, ...]
+    tokens: str
+    warnings: tuple[str, ...]
+    links: int
+
+    def to_wire(self) -> dict[str, object]:
+        return {
+            "title": self.title,
+            "tags": list(self.tags),
+            "tokens": self.tokens,
+            "warnings": list(self.warnings),
+            "links": self.links,
+        }
+
+    @classmethod
+    def from_wire(cls, value: object) -> IndexTerms | None:
+        if not isinstance(value, dict):
+            return None
+        title, tokens, links = value.get("title"), value.get("tokens"), value.get("links")
+        tags, warnings = value.get("tags"), value.get("warnings")
+        if (
+            not isinstance(title, str)
+            or not isinstance(tokens, str)
+            or type(links) is not int
+            or links < 0
+            or not isinstance(tags, list)
+            or not all(isinstance(tag, str) for tag in tags)
+            or not isinstance(warnings, list)
+            or not all(isinstance(warning, str) for warning in warnings)
+        ):
+            return None
+        return cls(title, tuple(tags), tokens, tuple(warnings), links)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexedDocument:
+    origin: str
+    path: str
+    md5: str
+    size: int
+    mtime: str
+    terms: IndexTerms
+
+
+def prepare_index_terms(path: str, content: bytes) -> IndexTerms:
+    title = stem_of(path)
+    tags: tuple[str, ...] = ()
+    body = ""
+    warnings: tuple[str, ...] = ()
+    links = 0
+    if is_markdown(path):
+        text = content.decode("utf-8", errors="replace")
+        meta = parse_metadata(text, fallback_title=title)
+        title, tags, body, warnings = meta.title, meta.tags, meta.body, meta.warnings
+        links = len(wiki_links(text))
+    tokens = tokenize_for_index(" ".join((path, title, " ".join(tags), body)))
+    return IndexTerms(title, tags, " ".join(tokens), warnings, links)
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,8 +229,17 @@ class KnowledgeIndex:
 
     def rebuild(self, documents: Iterable[IndexDocument]) -> RebuildResult:
         """全量重建索引；只消费传入的本地正文，任何失败整体回滚。"""
+        return self._replace(self._prepare(item) for item in documents)
+
+    def install(
+        self, documents: Iterable[IndexDocument], indexed: Iterable[IndexedDocument]
+    ) -> RebuildResult:
+        """导入 Center 已生成的索引条目，并合并工作区索引。"""
+        return self._replace(chain((self._prepare(item) for item in documents), indexed))
+
+    def _replace(self, documents: Iterable[IndexedDocument]) -> RebuildResult:
         self._database.migrate()
-        prepared = [self._prepare(item) for item in documents]
+        prepared = list(documents)
         conn = self._database.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -180,7 +258,9 @@ class KnowledgeIndex:
 
         local = sum(1 for item in prepared if item.origin == "local")
         warnings = tuple(
-            RebuildWarning(path=item.path, code=code) for item in prepared for code in item.warnings
+            RebuildWarning(path=item.path, code=code)
+            for item in prepared
+            for code in item.terms.warnings
         )
         return RebuildResult(
             documents=len(prepared),
@@ -220,7 +300,7 @@ class KnowledgeIndex:
             truncated=len(ordered) > limit,
         )
 
-    def _prepare(self, document: IndexDocument) -> _Prepared:
+    def _prepare(self, document: IndexDocument) -> IndexedDocument:
         if document.origin not in _ORIGINS:
             raise CogLinkError(
                 ErrorCode.E_INVALID_PARAMS,
@@ -228,32 +308,13 @@ class KnowledgeIndex:
                 details={"origin": document.origin},
             )
         validate_kb_path(document.path)
-        md5 = hashlib.md5(document.content).hexdigest()
-        size = len(document.content)
-        title = stem_of(document.path)
-        tags: tuple[str, ...] = ()
-        body = ""
-        warnings: tuple[str, ...] = ()
-        if is_markdown(document.path):
-            text = document.content.decode("utf-8", errors="replace")
-            meta = parse_metadata(text, fallback_title=title)
-            title = meta.title
-            tags = meta.tags
-            body = meta.body
-            warnings = meta.warnings
-        tokens = tokenize_for_index(" ".join((document.path, title, " ".join(tags), body)))
-        doc_id = hashlib.md5(f"{document.origin}\x00{document.path}".encode()).hexdigest()
-        return _Prepared(
-            doc_id=doc_id,
+        return IndexedDocument(
             origin=document.origin,
             path=document.path,
-            title=title,
-            tags=tags,
-            md5=md5,
-            size=size,
+            md5=hashlib.md5(document.content).hexdigest(),
+            size=len(document.content),
             mtime=document.mtime,
-            body_tokens=" ".join(tokens),
-            warnings=warnings,
+            terms=prepare_index_terms(document.path, document.content),
         )
 
     def _reset_tables(self, conn: sqlite3.Connection) -> None:
@@ -263,30 +324,17 @@ class KnowledgeIndex:
         conn.execute("DELETE FROM kb_doc")
 
 
-@dataclass(frozen=True, slots=True)
-class _Prepared:
-    doc_id: str
-    origin: str
-    path: str
-    title: str
-    tags: tuple[str, ...]
-    md5: str
-    size: int
-    mtime: str
-    body_tokens: str
-    warnings: tuple[str, ...]
-
-
-def _insert(conn: sqlite3.Connection, item: _Prepared) -> None:
+def _insert(conn: sqlite3.Connection, item: IndexedDocument) -> None:
+    doc_id = document_id(item.origin, item.path)
     conn.execute(
         "INSERT INTO kb_doc(doc_id, origin, path, title, tags_json, md5, size, mtime)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (
-            item.doc_id,
+            doc_id,
             item.origin,
             item.path,
-            item.title,
-            json.dumps(list(item.tags), ensure_ascii=False),
+            item.terms.title,
+            json.dumps(list(item.terms.tags), ensure_ascii=False),
             item.md5,
             item.size,
             item.mtime,
@@ -294,7 +342,7 @@ def _insert(conn: sqlite3.Connection, item: _Prepared) -> None:
     )
     conn.execute(
         "INSERT INTO kb_fts(doc_id, path, title, body_tokens) VALUES (?, ?, ?, ?)",
-        (item.doc_id, item.path, item.title, item.body_tokens),
+        (doc_id, item.path, item.terms.title, item.terms.tokens),
     )
 
 
