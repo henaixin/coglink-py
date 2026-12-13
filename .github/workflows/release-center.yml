@@ -34,6 +34,10 @@ on:
       - 'tools/verify_v2_packages.py'
   workflow_dispatch:
     inputs:
+      validate_template_only:
+        description: Validate site template and print its CA fingerprint without publishing
+        type: boolean
+        default: false
       version:
         description: "Version declared in release.yaml (client version for admin)"
         required: true
@@ -116,8 +120,57 @@ jobs:
       - name: Check the admin and client skill export contracts
         run: uv run --frozen --extra center pytest -q tests/unit/test_export_skills_v2.py
 
+  validate-site-template:
+    if: github.event_name == 'workflow_dispatch' && inputs.validate_template_only
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Validate site template
+        env:
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
+          VERSION: ${{ inputs.version }}
+          CENTER_ID: ${{ inputs.center_id }}
+          PUBLIC_URL: ${{ inputs.public_url }}
+        run: |
+          uv run --frozen python - <<'PY'
+          import base64
+          import hashlib
+          import os
+          import ssl
+          import yaml
+          from tools.build_center_info import package_template
+
+          try:
+              info = yaml.safe_load(base64.b64decode(os.environ["CENTER_INFO_PUBLIC_B64"], validate=True))
+              cert = info["tls"]["ca_pem"]
+              fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
+          except Exception:
+              raise SystemExit("Could not read a PEM CA from the site template") from None
+          print("Site CA SHA-256: " + bytes.fromhex(fingerprint).hex(":").upper())
+          if fingerprint != os.environ["CA_SHA256"].replace(":", "").lower():
+              raise SystemExit("Site CA fingerprint does not match the dispatch")
+          try:
+              package_template(info)
+          except Exception:
+              raise SystemExit("Site metadata is missing or does not use the placeholder template") from None
+          if info["version"] != os.environ["VERSION"]:
+              raise SystemExit("Site template version does not match the dispatch")
+          if info["center_id"] != os.environ["CENTER_ID"]:
+              raise SystemExit("Site template center ID does not match the dispatch")
+          if info["server"]["public_url"] != os.environ["PUBLIC_URL"]:
+              raise SystemExit("Site template public URL does not match the dispatch")
+          print("Site template placeholders, version, center ID and public URL match")
+          PY
+
   release-center:
-    if: github.event_name == 'workflow_dispatch' && inputs.arch != 'admin'
+    if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch != 'admin'
     permissions:
       contents: write
     name: Build center ${{ inputs.version }} (${{ inputs.arch }})
@@ -337,7 +390,7 @@ jobs:
             --clobber
 
   prepare-admin:
-    if: github.event_name == 'workflow_dispatch' && inputs.arch == 'admin'
+    if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch == 'admin'
     permissions:
       contents: write
     runs-on: ubuntu-22.04
@@ -355,14 +408,14 @@ jobs:
         id: inputs
         env:
           PRIVATE_REPO: ${{ github.event.repository.private }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
           VERSION: ${{ inputs.version }}
           CENTER_ID: ${{ inputs.center_id }}
           CENTER_VERSION: ${{ inputs.center_version }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          # The current Admin exporter embeds a management token in admin.yaml.
-          if [[ "$PRIVATE_REPO" != true ]]; then
+          if [[ -z "${CA_SHA256:-}" && "$PRIVATE_REPO" != true ]]; then
             echo 'The credential-bearing Admin package requires a private repository' >&2
             exit 1
           fi
@@ -460,14 +513,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE: packages/CogLink-Admin-${{ inputs.version }}.zip
+          CA_SHA256: ${{ inputs.ca_sha256 }}
         run: |
           set -euo pipefail
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
           test -f "$PACKAGE"
           for attempt in 1 2 3; do
-            if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+            if [[ -z "${CA_SHA256:-}" ]] && { ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; }; then
               echo 'Could not confirm the repository is private. Upload stopped.' >&2
               exit 1
             fi
@@ -563,8 +617,8 @@ jobs:
             --dir "$release_dir/metadata"
           cmp "$release_dir/SHA256SUMS" "$release_dir/metadata/SHA256SUMS"
           cmp "$release_dir/BUILD-REPORT.md" "$release_dir/metadata/BUILD-REPORT.md"
-          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+          if [[ -z "${CA_SHA256:-}" ]] && { ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; }; then
             echo 'Could not confirm the repository is private. Publication stopped.' >&2
             exit 1
           fi

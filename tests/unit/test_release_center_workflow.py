@@ -60,6 +60,7 @@ def test_release_center_workflow_inputs_and_job() -> None:
         "public_url",
         "ca_cert_b64",
         "ca_sha256",
+        "validate_template_only",
         "release_tag",
         "center_version",
         "center_id",
