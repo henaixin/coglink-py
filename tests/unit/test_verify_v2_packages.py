@@ -23,6 +23,9 @@ OTHER_CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 CENTER_INFO = f"""\
 schema: coglink.center-info/v1
 version: "{VERSION}"
+tls:
+  ca_pem: |
+    fixture CA
 tokens:
   edge_enroll: __EDGE_ENROLL_TOKEN__
   admin_token: __ADMIN_TOKEN__
@@ -142,8 +145,6 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
             "compose.yaml": (b"services: {}\n", 0o644),
             "install.sh": (b"#!/bin/sh\n", 0o755),
             "uninstall.sh": (b"#!/bin/sh\n", 0o755),
-            "gen-secrets.sh": (b"#!/bin/sh\n", 0o755),
-            "gen-center-info.sh": (b"#!/bin/sh\n", 0o755),
             "center.yaml.example": (b"version: 1\n", 0o644),
             "certs/coglink-center-ca.crt": (b"fake-ca\n", 0o644),
         }
@@ -361,7 +362,11 @@ def test_package_accepts_center_info_template(
     verifier: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str
 ) -> None:
     payload = _payload(key)
-    payload["center-info.yaml"] = (CENTER_INFO.encode(), 0o600)
+    path = verifier.CENTER_TEMPLATE_PATH if key == "center-amd64" else verifier._CENTER_INFO_PATH
+    payload[path] = (CENTER_INFO.encode(), 0o600)
+    if key == "center-amd64":
+        pem = yaml.safe_load(CENTER_INFO)["tls"]["ca_pem"]
+        payload["certs/coglink-center-ca.crt"] = (pem.encode(), 0o644)
     code, output, *_ = _one_component(verifier, tmp_path, capsys, key, payload=payload)
     assert code == 0, output
 
@@ -388,7 +393,7 @@ def test_package_rejects_invalid_center_info_without_printing_tokens(
 ) -> None:
     key = "center-amd64"
     payload = _payload(key)
-    payload["center-info.yaml"] = (center_info.encode(), 0o600)
+    payload[verifier.CENTER_TEMPLATE_PATH] = (center_info.encode(), 0o600)
     code, output, *_ = _one_component(verifier, tmp_path, capsys, key, payload=payload)
     assert code == 1
     assert error in output
@@ -789,34 +794,62 @@ def test_symlink_zip_entry_fails(
     assert "符号链接" in output
 
 
-def test_center_missing_gen_secrets_fails(
+@pytest.mark.parametrize("extra", ["gen-secrets.sh", "gen-center-info.sh", "data/"])
+def test_center_extra_entry_fails(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    extra: str,
+) -> None:
+    key = "center-amd64"
+    payload = _payload(key)
+    extra_entries = []
+    if extra.endswith("/"):
+        stem = SPECS[key]["artifact"].replace("<version>", VERSION)[:-4]
+        extra_entries.append((f"{stem}/{extra}", b"", stat.S_IFDIR | 0o755))
+    else:
+        payload[extra] = (b"#!/bin/sh\n", 0o755)
+    code, output, _, _ = _one_component(
+        verifier, tmp_path, capsys, key, payload=payload, extra_entries=extra_entries
+    )
+
+    assert code == 1
+    assert extra in output
+
+
+@pytest.mark.parametrize("missing", ["install.sh", "certs/coglink-center-ca.crt"])
+def test_center_missing_required_file_fails(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    missing: str,
+) -> None:
+    payload = _payload("center-amd64")
+    payload.pop(missing)
+    code, output, _, _ = _one_component(
+        verifier, tmp_path, capsys, "center-amd64", payload=payload
+    )
+
+    assert code == 1
+    assert missing in output
+
+
+def test_center_plaintext_token_in_image_fails_across_read_boundary(
     verifier: ModuleType,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     payload = _payload("center-amd64")
-    payload.pop("gen-secrets.sh")
-    code, output, _release, _packages = _one_component(
+    image = next(path for path in payload if path.startswith("images/"))
+    token = b"client-" + b"a" * 32
+    payload[image] = (b" " * (1024 * 1024 - 8) + token, 0o644)
+    code, output, _, _ = _one_component(
         verifier, tmp_path, capsys, "center-amd64", payload=payload
     )
 
     assert code == 1
-    assert "gen-secrets.sh" in output
-
-
-def test_center_missing_gen_center_info_fails(
-    verifier: ModuleType,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    payload = _payload("center-amd64")
-    payload.pop("gen-center-info.sh")
-    code, output, _release, _packages = _one_component(
-        verifier, tmp_path, capsys, "center-amd64", payload=payload
-    )
-
-    assert code == 1
-    assert "gen-center-info.sh" in output
+    assert "Center 包内含客户端令牌" in output
+    assert token.decode() not in output
 
 
 def test_admin_root_install_script_fails(

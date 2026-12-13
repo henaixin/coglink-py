@@ -72,8 +72,6 @@ def _expected_names(stem: str) -> set[str]:
         "compose.yaml",
         "install.sh",
         "uninstall.sh",
-        "gen-secrets.sh",
-        "gen-center-info.sh",
         "center.yaml.example",
         "certs/coglink-center-ca.crt",
         "manifest.json",
@@ -113,13 +111,29 @@ def test_naming_and_compose_selection(
     )
 
     with zipfile.ZipFile(archive) as bundle:
-        for script in ("gen-secrets.sh", "gen-center-info.sh"):
+        for script in ("install.sh", "uninstall.sh"):
             mode = bundle.getinfo(f"{stem}/{script}").external_attr >> 16
             assert (mode & 0o777) == 0o755
     install = (package / "install.sh").read_text(encoding="utf-8")
     assert "@VERSION@" not in install
-    assert f'CENTER_VERSION="{VERSION}"' in install
-    assert "gen-center-info.sh" in install
+    assert "CENTER_INFO_TEMPLATE=" in install
+    assert "gen-center-info.sh" not in install
+
+
+@pytest.mark.parametrize("change", ["extra", "missing"])
+def test_builder_rejects_package_tree_drift(
+    builder: ModuleType, tmp_path: Path, image_tar: Path, change: str
+) -> None:
+    archive = _build(builder, tmp_path, image_tar)
+    package = _extract(archive, tmp_path / "tree")
+    image_name = next((package / "images").iterdir()).name
+    if change == "extra":
+        (package / "extra.txt").touch()
+    else:
+        (package / "uninstall.sh").unlink()
+
+    with pytest.raises(builder.PackageError, match="包文件集不符合"):
+        builder._assert_exact_tree(package, package.name, image_name)
 
 
 def _key_paths(mapping: dict, prefix: str = "") -> set[str]:
@@ -200,7 +214,7 @@ def test_manifest_fields_and_file_hashes(
         assert entry["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
         assert entry["mode"] in {"0644", "0755"}
 
-    assert listed["gen-secrets.sh"]["mode"] == "0755"
+    assert listed["install.sh"]["mode"] == "0755"
 
 
 def test_sha256sums_cover_every_file_except_itself(
@@ -226,7 +240,7 @@ def test_sha256sums_cover_every_file_except_itself(
     }
     assert set(listed) == expected
     assert "manifest.json" in listed
-    assert "gen-secrets.sh" in listed
+    assert "uninstall.sh" in listed
     assert "images" in {Path(path).parts[0] for path in listed}
 
 

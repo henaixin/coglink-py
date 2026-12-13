@@ -39,6 +39,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.build_center_info import TOKEN_TEMPLATE  # noqa: E402
+from tools.build_center_package import (  # noqa: E402
+    CENTER_CA_PATH,
+    CENTER_TEMPLATE_PATH,
+    CLIENT_TOKEN_BYTES,
+    EXPECTED_PAYLOAD,
+    SCRIPT_FILES,
+)
 from tools.version_bump import GROUPS, SEMVER  # noqa: E402
 
 _CHUNK_SIZE: Final = 1024 * 1024
@@ -96,18 +103,6 @@ _EDGE_BINARIES: Final = {
         *_EDGE_PUTTY_DATA,
     },
 }
-
-_CENTER_REQUIRED: Final = frozenset(
-    {
-        "compose.yaml",
-        "install.sh",
-        "uninstall.sh",
-        "gen-secrets.sh",
-        "gen-center-info.sh",
-        "center.yaml.example",
-        "certs/coglink-center-ca.crt",
-    }
-)
 
 _FORBIDDEN_SKILL_NAMES: Final = frozenset(
     {
@@ -322,15 +317,10 @@ def _zip_mode(info: zipfile.ZipInfo) -> int:
 def _expected_mode(component: str, platform: str, relative: str) -> int:
     if relative in {"manifest.json", "SHA256SUMS"}:
         return 0o644
-    if relative == _CENTER_INFO_PATH:
+    if relative in {_CENTER_INFO_PATH, CENTER_TEMPLATE_PATH}:
         return 0o600
     if component == "center":
-        if relative in {
-            "install.sh",
-            "uninstall.sh",
-            "gen-secrets.sh",
-            "gen-center-info.sh",
-        }:
+        if relative in SCRIPT_FILES:
             return 0o755
         return 0o644
     if component == "client-mcp":
@@ -422,7 +412,7 @@ def _check_component_tree(spec: ComponentSpec, payload: set[str]) -> None:
         image = images[0]
         if image.count("/") != 1 or not image.endswith(".tar") or image == "images/.tar":
             raise VerifyError(f"center 镜像路径不合法：{image}")
-        _assert_exact(payload, set(_CENTER_REQUIRED) | {image})
+        _assert_exact(payload, set(EXPECTED_PAYLOAD) | {image})
         for relative in payload:
             name = relative.rsplit("/", 1)[-1]
             if name in {"Dockerfile", "pyproject.toml", "uv.lock"}:
@@ -496,14 +486,24 @@ def _read_entry(bundle: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
         raise VerifyError(f"无法读取 zip 条目：{info.filename}") from exc
 
 
-def _hash_entry(bundle: zipfile.ZipFile, info: zipfile.ZipInfo) -> tuple[str, int]:
+def _hash_entry(
+    bundle: zipfile.ZipFile, info: zipfile.ZipInfo, *, reject_client_token: bool = False
+) -> tuple[str, int]:
     digest = hashlib.sha256()
     size = 0
+    tail = b""
     try:
         with bundle.open(info) as handle:
             for chunk in iter(lambda: handle.read(_CHUNK_SIZE), b""):
                 size += len(chunk)
                 digest.update(chunk)
+                if reject_client_token:
+                    data = tail + chunk
+                    if CLIENT_TOKEN_BYTES.search(data):
+                        raise VerifyError(f"Center 包内含客户端令牌：{info.filename}")
+                    tail = data[-38:]
+    except VerifyError:
+        raise
     except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
         raise VerifyError(f"无法读取 zip 条目：{info.filename}") from exc
     if size != info.file_size:
@@ -739,6 +739,9 @@ def verify_package(
         if {name.split("/", 1)[0] for name in names} != {stem}:
             raise VerifyError(f"顶层目录必须唯一为 {stem}/")
 
+        is_center = spec.component == "center"
+        template_path = CENTER_TEMPLATE_PATH if is_center else _CENTER_INFO_PATH
+        center_dirs = {prefix, prefix + "certs/", prefix + "images/"}
         files: dict[str, zipfile.ZipInfo] = {}
         for info in infos:
             if info.flag_bits & 0x1:
@@ -747,6 +750,8 @@ def verify_package(
             if stat.S_ISLNK(mode):
                 raise VerifyError(f"zip 不得包含符号链接：{info.filename}")
             if info.is_dir():
+                if is_center and info.filename not in center_dirs:
+                    raise VerifyError(f"Center 包内多余目录：{info.filename}")
                 continue
             relative = info.filename[len(prefix) :]
             _validate_relative(relative)
@@ -757,16 +762,24 @@ def verify_package(
         if "SHA256SUMS" not in files:
             raise VerifyError("缺少 SHA256SUMS")
 
-        manifest = _parse_manifest(_read_entry(bundle, files["manifest.json"]))
+        manifest_bytes = _read_entry(bundle, files["manifest.json"])
+        if is_center and CLIENT_TOKEN_BYTES.search(manifest_bytes):
+            raise VerifyError("Center 包内含客户端令牌：manifest.json")
+        manifest = _parse_manifest(manifest_bytes)
         center_id = _validate_manifest_identity(manifest, spec, release, expected_center_id)
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
-        _check_component_tree(spec, payload - {_CENTER_INFO_PATH})
+        _check_component_tree(spec, payload - {template_path})
         if spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES:
             _check_edge_payload(bundle, files)
-        if _CENTER_INFO_PATH in files:
+        if template_path in files:
             info = _validate_center_info(
-                _read_entry(bundle, files[_CENTER_INFO_PATH]), spec.version
+                _read_entry(bundle, files[template_path]), spec.version
             )
+            if is_center:
+                tls = _require_mapping(info.get("tls"), "center-info.tls")
+                pem = _require_text(tls.get("ca_pem"), "center-info.tls.ca_pem")
+                if _read_entry(bundle, files[CENTER_CA_PATH]).strip() != pem.encode().strip():
+                    raise VerifyError("Center 包内 CA 与 center-info 不一致")
             if ca_sha256 is not None:
                 target_id = center_id or expected_center_id
                 info_id = _require_text(info.get("center_id"), "center-info.center_id")
@@ -783,13 +796,12 @@ def verify_package(
 
         hashes: dict[str, str] = {}
         sizes: dict[str, int] = {}
-        manifest_bytes = _read_entry(bundle, files["manifest.json"])
         hashes["manifest.json"] = hashlib.sha256(manifest_bytes).hexdigest()
         sizes["manifest.json"] = len(manifest_bytes)
         for relative, info in files.items():
             if relative in {"manifest.json", "SHA256SUMS"}:
                 continue
-            digest, size = _hash_entry(bundle, info)
+            digest, size = _hash_entry(bundle, info, reject_client_token=is_center)
             hashes[relative] = digest
             sizes[relative] = size
 
