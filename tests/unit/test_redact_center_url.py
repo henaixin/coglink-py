@@ -7,6 +7,8 @@ from coglink.common.redact import mask_center_url, mask_center_url_in_text
 CENTER_URL_CASES = [
     ("", ""),
     (" \t", ""),
+    ("10.1.2.3:8083", "10.***.***.3:8083"),
+    ("https://10.1.2.3:8083", "https://10.***.***.3:8083"),
     ("172.19.11.152:8081", "172.***.***.152:8081"),
     ("http://172.19.11.152:8081/api", "http://172.***.***.152:8081/api"),
     ("coglink.example.com", "co***.example.com"),
@@ -90,3 +92,17 @@ def test_center_diagnostic_preserves_single_quotes_around_url() -> None:
         )
         == "failed at 'https://ce***.example/a'"
     )
+
+
+def test_center_ip_masks_second_and_third_octets_in_diagnostics() -> None:
+    """CORE-78：诊断文本里的 center IP 与展示口径一致，只留首尾两段。"""
+    text = "无法连接 center：https://10.1.2.3:8083/enroll 失败"
+    assert mask_center_url_in_text(text, "https://10.1.2.3:8083") == (
+        "无法连接 center：https://10.***.***.3:8083/enroll 失败"
+    )
+
+
+def test_center_ipv6_masking_keeps_literal_shape() -> None:
+    """CORE-78：IPv6 掩码后仍是合括号的合法字面量，不压缩、不丢段。"""
+    assert mask_center_url("https://[2001:db8::1]:8083") == "https://[2001:***]:8083"
+    assert mask_center_url("[::1]:8083") == "[::***]:8083"
