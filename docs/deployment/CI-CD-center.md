@@ -54,20 +54,20 @@ zip 内另有 center 包自己的 `manifest.json` 和 `SHA256SUMS`，并保持
 ```text
 CogLink-Center-<version>-linux-<arch>/
 ├── center.yaml.example
-├── certs/
-│   ├── coglink-center-ca.crt
-│   └── center-info.yaml (站点正式包)
 ├── compose.yaml
+├── data/ (空目录)
 ├── images/
-│   └── coglink-center-<version>-linux-<arch>.tar
+│   ├── coglink-center-<version>-linux-<arch>.tar
+│   └── certs/
+│       ├── coglink-center-ca.crt
+│       └── center-info.yaml (站点正式包)
 ├── install.sh
 ├── manifest.json
 ├── SHA256SUMS
 └── uninstall.sh
 ```
 
-解压后执行 `install.sh` 会创建 `data/`，顶层共 9 项。运行态配置位于 `data/center.yaml`，
-宿主机端口覆盖文件也写入 `data/`。
+解压和安装后的顶层均为上述 8 项。ZIP 含空的 `data/`，安装后实例配置和端口覆盖文件写入该目录。
 
 工作流发布前会调用 `tools/verify_v2_packages.py`，校验 zip 内的 manifest schema、
 文件白名单、权限、manifest 哈希与 `SHA256SUMS`。

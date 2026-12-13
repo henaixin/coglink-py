@@ -23,7 +23,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tools.build_center_info import TOKEN_TEMPLATE, build_center_info
+from tools.build_center_info import TEMPLATE_FILENAME, TOKEN_TEMPLATE, build_center_info
+from tools.build_center_package import build_center_package
 from tools.export_skills_v2 import _load_center_info
 from tools.verify_v2_packages import load_release
 
@@ -165,7 +166,7 @@ def _fake_install_package(
     arch = "arm64" if machine in {"aarch64", "arm64"} else "amd64"
     shutil.copy2(INSTALL.with_name(f"compose-{arch}.yaml"), pkg / "compose.yaml")
     (images / f"coglink-center-{arch}.tar").write_bytes(b"fake-image")
-    certs = pkg / "certs"
+    certs = images / "certs"
     certs.mkdir()
     (certs / "coglink-center-ca.crt").write_text(CA_PEM, encoding="utf-8")
     if public_url is not None:
@@ -774,19 +775,33 @@ def test_install_rejects_invalid_host_port(tmp_path: Path, port: str) -> None:
 
 
 def test_fresh_https_install_copies_build_time_center_info(tmp_path: Path) -> None:
-    pkg, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
+    fixture, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
+    arch = "arm64" if platform.machine().lower() in {"aarch64", "arm64"} else "amd64"
+    archive = build_center_package(
+        arch=arch, version=VERSION, out=tmp_path,
+        image_tar=fixture / "images" / f"coglink-center-{arch}.tar",
+        center_info=fixture / "images" / "certs" / TEMPLATE_FILENAME,
+    )
+    with zipfile.ZipFile(archive) as bundle:
+        bundle.extractall(tmp_path)
+    pkg = tmp_path / archive.stem
+    expected = {
+        "center.yaml.example", "compose.yaml", "data", "images",
+        "install.sh", "manifest.json", "SHA256SUMS", "uninstall.sh",
+    }
+    assert {entry.name for entry in pkg.iterdir()} == expected
+    assert not list((pkg / "data").iterdir())
+    shutil.copyfile(fixture / "data" / "center.yaml", pkg / "data" / "center.yaml")
 
-    result = _run_install(pkg, bin_dir)
+    result = _run_install(pkg, bin_dir, host_port="18080")
 
     assert result.returncode == 0, result.stderr + result.stdout
     assert "已安装构建期 center-info" in result.stdout
 
     info = pkg / "data" / "center-info.yaml"
-    assert info.read_bytes() == (pkg / "certs" / info.name).read_bytes()
-    assert {entry.name for entry in pkg.iterdir()} == {
-        "center.yaml.example", "certs", "compose.yaml", "data", "images",
-        "install.sh", "manifest.json", "SHA256SUMS", "uninstall.sh",
-    }
+    assert info.read_bytes() == (pkg / "images" / "certs" / info.name).read_bytes()
+    assert {entry.name for entry in pkg.iterdir()} == expected
+    assert (pkg / "data" / ".compose.runtime.yaml").is_file()
     center_yaml = yaml.safe_load((pkg / "data" / "center.yaml").read_text(encoding="utf-8"))
     data = yaml.safe_load(info.read_text(encoding="utf-8"))
     assert "client" not in center_yaml["tokens"]
@@ -810,7 +825,7 @@ def test_install_configured_admin_token(tmp_path: Path, prebuilt: bool) -> None:
     info = pkg / "data" / "center-info.yaml"
     if prebuilt:
         version = load_release(ROOT / "release.yaml").group_version("client")
-        ca = pkg / "certs" / "coglink-center-ca.crt"
+        ca = pkg / "images" / "certs" / "coglink-center-ca.crt"
         args = (
             "--center-yaml", config, "--ca-file", ca,
             "--center-id", CENTER_ID, "--version", version, "--out", info,
@@ -1079,26 +1094,40 @@ def test_install_ignores_legacy_credential_environment(
     assert "exec" not in (bin_dir / "docker.log").read_text()
 
 
-def test_unbound_package_preserves_existing_metadata(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.parametrize("change", ["none", "url", "http", "ca", "version", "token", "derived"])
+def test_unbound_package_checks_existing_metadata(tmp_path: Path, change: str) -> None:
     pkg, bin_dir = _fake_install_package(tmp_path)
     info = pkg / "data" / "center-info.yaml"
-    info.parent.mkdir(exist_ok=True)
-    stale = (
-        'schema: "coglink.center-info/v1"\n'
-        f'center_id: "{CENTER_ID}"\n'
-        'server:\n'
-        '  public_url: "https://old.example"\n'
-    )
-    info.write_text(stale, encoding="utf-8")
-    info.chmod(0o600)
-
-    result = _run_install(pkg, bin_dir)
-
+    config = pkg / "data" / "center.yaml"
+    ca = pkg / "images" / "certs" / "coglink-center-ca.crt"
+    config.write_text(config.read_text().replace("http://127.0.0.1:8080", PUBLIC_URL))
+    result = _run("--center-yaml", config, "--ca-file", ca,
+                  "--center-id", CENTER_ID, "--version", VERSION, "--out", info)
     assert result.returncode == 0, result.stderr
-    assert "已保留现有 center-info" in result.stdout
-    assert info.read_text(encoding="utf-8") == stale
+    if change == "http":
+        config.write_text(config.read_text().replace(PUBLIC_URL, "http://127.0.0.1:8080"))
+    text = info.read_text()
+    replacements = {
+        "url": (PUBLIC_URL, "https://old.example"),
+        "version": (VERSION, "1.0.0"),
+        "ca": (CA_PEM.splitlines()[1], OTHER_CA_PEM.splitlines()[1]),
+        "token": ('  client_id: "config-client"', f'  client_id: "{CLIENT_TOKEN}"'),
+        "derived": ("/ws/v1/client", "/ws/v1/wrong"),
+    }
+    if change in replacements:
+        text = text.replace(*replacements[change])
+        info.write_text(text)
+    result = _run_install(pkg, bin_dir)
+    assert info.read_text() == text
+    if change == "none":
+        assert result.returncode == 0, result.stderr
+        assert "已校验并保留现有 center-info" in result.stdout
+    else:
+        assert result.returncode == 1
+        assert "备份并移走旧清单" in result.stderr
+        assert "站点元数据:" not in result.stdout
+        assert "load " not in (bin_dir / "docker.log").read_text()
+        assert CLIENT_TOKEN not in result.stdout + result.stderr
 
 
 def test_installer_imports_legacy_config_into_data(tmp_path: Path) -> None:

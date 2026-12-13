@@ -41,7 +41,7 @@ HOST_PORT_STATE="$DATA_DIR/.install-state"
 SECRET_KEY="$DATA_DIR/secret_key"
 
 CENTER_INFO="$DATA_DIR/center-info.yaml"
-CENTER_INFO_TEMPLATE="$HERE/certs/center-info.yaml"
+CENTER_INFO_TEMPLATE="$HERE/images/certs/center-info.yaml"
 
 log()  { printf '%s\n' "$*"; }
 step() { printf '\n== [%s] %s\n' "$1" "$2"; }
@@ -69,10 +69,51 @@ yaml_value() {  # $1=文件 $2=段 $3=键
 #: 部署包自带的 center CA 证书；CENTER_CA_FILE 可显式覆盖。
 center_ca_file() {
   local c
-  for c in "${CENTER_CA_FILE:-}" "$HERE/certs/coglink-center-ca.crt"; do
+  for c in "${CENTER_CA_FILE:-}" "$HERE/images/certs/coglink-center-ca.crt"; do
     [ -n "$c" ] && [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
   done
   return 1
+}
+
+# 兼容旧生成器的 YAML 块和构建器输出的多行字符串，比较 PEM 正文。
+pem_content() {
+  sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$1" \
+    | sed -e 's/.*-----BEGIN CERTIFICATE-----/-----BEGIN CERTIFICATE-----/' \
+          -e 's/-----END CERTIFICATE-----.*/-----END CERTIFICATE-----/' \
+          -e 's/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d'
+}
+
+check_existing_center_info() {
+  local actual_url authority version ca pem info_id client_id
+  actual_url="$(yaml_value "$CONFIG" server public_url)"
+  version="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$HERE/manifest.json")"
+  ca="$(center_ca_file)" || return 1
+  pem="$(pem_content "$ca")"
+  info_id="$(sed -n -E 's/^center_id:[[:space:]]*"?([0-7][0-9A-HJKMNP-TV-Z]{25})"?$/\1/p' "$CENTER_INFO")"
+  [[ "$info_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || return 1
+  grep -qxE 'schema:[[:space:]]*"?coglink\.center-info/v1"?' "$CENTER_INFO" || return 1
+  grep -qxE 'api_version:[[:space:]]*"?v1"?' "$CENTER_INFO" || return 1
+  grep -Fxq -e "version: $version" -e "version: \"$version\"" -e "version: '$version'" \
+    "$CENTER_INFO" || return 1
+  [[ "$actual_url" == https://?* ]] || return 1
+  [ "$actual_url" = "$(yaml_value "$CENTER_INFO" server public_url)" ] || return 1
+  authority="${actual_url#https://}"
+  [ "$(yaml_value "$CENTER_INFO" server client_ws_url)" = "wss://$authority/ws/v1/client" ] \
+    || return 1
+  [ "$(yaml_value "$CENTER_INFO" server edge_ws_url)" = "wss://$authority/ws/v1/edge" ] \
+    || return 1
+  [ "$(yaml_value "$CENTER_INFO" server api_url)" = "$actual_url/api/v1" ] || return 1
+  [ "$(yaml_value "$CENTER_INFO" server edge_enroll_url)" = "$actual_url/api/v1/edge/enroll" ] \
+    || return 1
+  [ "$(yaml_value "$CENTER_INFO" tls verify)" = true ] || return 1
+  [ -n "$pem" ] && [ "$pem" = "$(pem_content "$CENTER_INFO")" ] || return 1
+  client_id="$(yaml_value "$CONFIG" tokens client_id)"
+  case "$(awk '/^tokens:$/ { t=1; next } /^[^[:space:]#]/ { t=0 } t && NF { print }' "$CENTER_INFO")" in
+    "  client_id: \"${client_id:-config-client}\""|"  client_id: ${client_id:-config-client}") ;;
+    $'  edge_enroll: __EDGE_ENROLL_TOKEN__\n  admin_token: __ADMIN_TOKEN__\n  admin_passwd: coglink') ;;
+    *) return 1 ;;
+  esac
 }
 
 check_config() {
@@ -166,7 +207,7 @@ has_checksum "$IMAGE_REL" || die "SHA256SUMS 未覆盖镜像包：$IMAGE_REL"
 has_checksum "manifest.json" || die "SHA256SUMS 未覆盖 manifest.json"
 has_checksum "compose.yaml" || die "SHA256SUMS 未覆盖 compose.yaml"
 has_checksum "center.yaml.example" || die "SHA256SUMS 未覆盖 center.yaml.example"
-has_checksum "certs/coglink-center-ca.crt" || die "SHA256SUMS 未覆盖包内 CA"
+has_checksum "images/certs/coglink-center-ca.crt" || die "SHA256SUMS 未覆盖包内 CA"
 if [ -f "$CENTER_INFO_TEMPLATE" ]; then
   has_checksum "${CENTER_INFO_TEMPLATE#"$HERE"/}" || die "SHA256SUMS 未覆盖构建期 center-info"
 fi
@@ -244,11 +285,14 @@ normalize_config() {
 if [ -f "$CENTER_INFO_TEMPLATE" ]; then
   CENTER_INFO_CA="$(center_ca_file)" || die "找不到 center CA 证书（可用 CENTER_CA_FILE 指定）"
   [ -s "$CENTER_INFO_CA" ] || die "Center CA 证书为空"
-  cmp -s "$CENTER_INFO_CA" "$HERE/certs/coglink-center-ca.crt" \
+  cmp -s "$CENTER_INFO_CA" "$HERE/images/certs/coglink-center-ca.crt" \
     || die "站点 CA 与构建期 center-info 不一致，请使用对应站点的发布包"
   CENTER_INFO_PUBLIC_URL="$(yaml_value "$CENTER_INFO_TEMPLATE" server public_url)"
   [ "$CENTER_INFO_PUBLIC_URL" = "$(yaml_value "$CONFIG" server public_url)" ] \
     || die "server.public_url 与构建期 center-info 不一致，请使用对应站点的发布包"
+elif [ -f "$CENTER_INFO" ]; then
+  check_existing_center_info \
+    || die "现有 center-info 与当前 HTTPS 地址、CA、身份或版本不一致。请安装对应站点的正式包，或备份并移走旧清单后重试。"
 fi
 docker load -i "$IMAGE_TAR" | sed 's/^/   /'
 check_config "$CONFIG" || exit 1
@@ -367,7 +411,7 @@ if [ -f "$CENTER_INFO_TEMPLATE" ]; then
   fi
   log "   已安装构建期 center-info"
 elif [ -f "$CENTER_INFO" ]; then
-  log "   已保留现有 center-info"
+  log "   已校验并保留现有 center-info"
 fi
 if [ -f "$CENTER_INFO" ]; then
   chmod 600 "$CENTER_INFO"

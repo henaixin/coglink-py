@@ -85,25 +85,25 @@
 ```text
 CogLink-Center-<version>-linux-<arch>/
 ├── center.yaml.example
-├── certs/
-│   ├── coglink-center-ca.crt
-│   └── center-info.yaml (站点正式包)
 ├── compose.yaml
+├── data/ (空目录)
 ├── images/
-│   └── coglink-center-<version>-linux-<arch>.tar
+│   ├── coglink-center-<version>-linux-<arch>.tar
+│   └── certs/
+│       ├── coglink-center-ca.crt
+│       └── center-info.yaml (站点正式包)
 ├── install.sh
 ├── manifest.json
 ├── SHA256SUMS
 └── uninstall.sh
 ```
 
-解压后执行 `install.sh` 会创建 `data/`，顶层共 9 项。运行态配置位于 `data/center.yaml`，
-宿主机端口覆盖文件也写入 `data/`。
+解压和安装后的顶层均为上述 8 项。ZIP 含空的 `data/`，安装后实例配置和端口覆盖文件写入该目录。
 
 约束：
 
 - `install.sh` 载入包内镜像并启动 Compose。安装过程不需要拉取镜像。
-- 站点正式包的 `certs/center-info.yaml` 由 Actions 从 `CONFIG` 和 `CA_CRT` 生成。安装器验证文件校验和与实例 HTTPS 地址，成功后将模板复制到 `data/center-info.yaml`。通用包可省略站点模板。
+- 站点正式包的 `images/certs/center-info.yaml` 由 Actions 从 `CONFIG` 和 `CA_CRT` 生成。安装器验证文件校验和与实例 HTTPS 地址，成功后将模板复制到 `data/center-info.yaml`。通用包可省略站点模板。通用包升级会校验已有清单，发现不一致时保留原文件并提示处理。
 - `compose.yaml` 必须使用 `image:`，不得包含 `build:`，也不得引用包外源码。
 - 包内不得出现 `Dockerfile`、`src/`、`migrations/`、`pyproject.toml`、`uv.lock` 或任何构建上下文。
 - `uninstall.sh` 默认只停服务；清理数据必须显式传 `--purge`，且 `data/` 与
@@ -243,7 +243,7 @@ CogLink-Admin-<version>/
 | 分发 | Center ZIP 仅含构建期占位符模板；运行态站点文件留在部署目录 |
 | 身份 | `center_id` 在 center 生命周期内稳定；恢复备份不得改变 |
 
-正式 Center 包在构建时从 `CONFIG` 和 `CA_CRT` 生成 `certs/center-info.yaml`。安装器复制经校验的模板。
+正式 Center 包在构建时从 `CONFIG` 和 `CA_CRT` 生成 `images/certs/center-info.yaml`。安装器复制经校验的模板。
 站点模板只含已批准的元数据和令牌占位符。`server.public_url` 必须为 `https://`。
 维护者应在同一站点的 `CONFIG` 中保留原 `center_id`，以便升级与恢复使用同一身份。
 以下示例描述下游工具仍支持的历史站点清单格式。
@@ -413,7 +413,7 @@ logging:
 
 | 消费方 | CA 形态 |
 |---|---|
-| center 包 | `certs/coglink-center-ca.crt` |
+| center 包 | `images/certs/coglink-center-ca.crt` |
 | client MCP | `client.yaml` 的 `center.ca_pem` + 包内 `certs/coglink-center-ca.crt` |
 | admin | `admin.yaml` 的 `center.ca_pem` |
 | edge | 二进制内嵌配置的 `center.ca_pem`；无外部 CA 文件 |
@@ -579,7 +579,7 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 sha256sum -c SHA256SUMS
 docker compose ps
 docker compose exec -T center python -m coglink.center --version
-curl --fail --cacert certs/coglink-center-ca.crt https://center.example.com/admin/login
+curl --fail --cacert images/certs/coglink-center-ca.crt https://center.example.com/admin/login
 ./bin/coglink-client --version
 ./coglink-edge --version
 ```

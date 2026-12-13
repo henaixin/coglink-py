@@ -7,15 +7,18 @@ The package is one zip per architecture:
 
     CogLink-Center-<version>-linux-<arch>.zip
     └── CogLink-Center-<version>-linux-<arch>/
-        ├── images/coglink-center-<version>-linux-<arch>.tar
-        ├── compose.yaml
-        ├── install.sh
-        ├── uninstall.sh
         ├── center.yaml.example
-        ├── certs/coglink-center-ca.crt
-        ├── certs/center-info.yaml (site releases)
+        ├── compose.yaml
+        ├── data/ (empty)
+        ├── images/
+        │   ├── coglink-center-<version>-linux-<arch>.tar
+        │   └── certs/
+        │       ├── coglink-center-ca.crt
+        │       └── center-info.yaml (site releases)
+        ├── install.sh
         ├── manifest.json
-        └── SHA256SUMS
+        ├── SHA256SUMS
+        └── uninstall.sh
 
 Tests always pass `--image-tar`; Docker is only invoked when the caller explicitly
 allows the build path. The supplied tar must contain an image tag matching the
@@ -103,9 +106,11 @@ PRIVATE_KEY_MARKERS: Final[tuple[str, ...]] = (
     "-----BEGIN RSA PRIVATE KEY-----",
     "-----BEGIN EC PRIVATE KEY-----",
 )
-CENTER_CA_PATH: Final = "certs/coglink-center-ca.crt"
-CENTER_TEMPLATE_PATH: Final = f"certs/{TEMPLATE_FILENAME}"
+CENTER_CA_PATH: Final = "images/certs/coglink-center-ca.crt"
+CENTER_TEMPLATE_PATH: Final = f"images/certs/{TEMPLATE_FILENAME}"
 CLIENT_TOKEN_BYTES: Final = re.compile(rb"client-[0-9a-f]{32}", re.IGNORECASE)
+
+CENTER_DIRECTORIES: Final = frozenset({"data", "images", "images/certs"})
 
 SCRIPT_FILES: Final[tuple[str, ...]] = (
     "install.sh",
@@ -307,6 +312,11 @@ def _assert_exact_tree(
     expected = _expected_tree(stem, image_name)
     if include_template:
         expected.add(f"{stem}/{CENTER_TEMPLATE_PATH}")
+    directories = {
+        path.relative_to(package).as_posix() for path in package.rglob("*") if path.is_dir()
+    }
+    if directories != CENTER_DIRECTORIES:
+        raise PackageError("包目录集不符合 v2 center 契约")
     if actual != expected:
         raise PackageError(
             "包文件集不符合 v2 center 契约："
@@ -366,6 +376,12 @@ def _write_checksums(package: Path) -> None:
 def _zip_package(staging: Path, package: Path, archive: Path) -> Path:
     temporary = archive.with_name(archive.name + ".tmp")
     with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as bundle:
+        # Only the runtime directory needs an explicit entry. The other directories
+        # are implied by their files, and checksums cover files only.
+        data_entry = zipfile.ZipInfo(f"{package.name}/data/")
+        data_entry.create_system = 3
+        data_entry.external_attr = ((stat.S_IFDIR | 0o755) << 16) | 0x10
+        bundle.writestr(data_entry, b"")
         for path in sorted(package.rglob("*")):
             if not path.is_file():
                 continue
@@ -505,9 +521,8 @@ def build_center_package(
         staging = Path(temporary)
         package = staging / stem
         images = package / "images"
-        certs = package / "certs"
-        images.mkdir(parents=True)
-        certs.mkdir(parents=True)
+        (images / "certs").mkdir(parents=True)
+        (package / "data").mkdir()
 
         destination_tar = images / image_name
         if image_source is not None:

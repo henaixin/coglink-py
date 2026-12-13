@@ -45,15 +45,16 @@ compose.yaml
 install.sh
 uninstall.sh
 center.yaml.example
-certs/coglink-center-ca.crt
-certs/center-info.yaml（站点正式包）
+data/
+images/certs/coglink-center-ca.crt
+images/certs/center-info.yaml（站点正式包）
 images/coglink-center-2.1.0-linux-arm64.tar
 manifest.json
 SHA256SUMS
 ```
 
-> `data/center.yaml` 不在包里，由 `install.sh` 从 `center.yaml.example` 生成；
-> `data/` 与 `data/center-info.yaml` 也是安装后生成的。
+> ZIP 含空的 `data/`。`data/center.yaml` 由 `install.sh` 从 `center.yaml.example` 生成。
+> 站点包安装完成后，`data/center-info.yaml` 保存已校验的构建期模板。
 
 **`center.yaml.example` 受 `SHA256SUMS` 校验，不要改它**（改了 `sha256sum -c` 会失败）。
 要改的是实例 `data/center.yaml`。
@@ -118,7 +119,7 @@ COGLINK_CENTER_HOST_PORT=18080 bash install.sh
 3. 判断本机架构、载入镜像、准备配置与 `data/`
 4. 准备会话签名密钥 `data/secret_key`（已存在则复用，**不要删**，删了所有登录会话失效）
 5. 启动容器并等待 `/admin/login` 就绪（默认最多等 90 秒，可用 `WAIT_SECONDS` 调整）
-6. 从 `certs/` 安装构建期站点模板到 `data/center-info.yaml`
+6. 从 `images/certs/` 安装构建期站点模板到 `data/center-info.yaml`
 
 预期最后一行类似：`✓ center 已就绪：http://127.0.0.1:18080/admin/login`。
 

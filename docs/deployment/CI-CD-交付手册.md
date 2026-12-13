@@ -188,7 +188,7 @@ stat -c '%a %n' data/center-info.yaml
 test "$(stat -c '%a' data/center-info.yaml)" = 600
 ```
 
-站点包安装成功后，`install.sh` 将 `certs/center-info.yaml` 复制到 `data/center-info.yaml`。
+站点包安装成功后，`install.sh` 将 `images/certs/center-info.yaml` 复制到 `data/center-info.yaml`。
 该模板含站点身份、HTTPS 地址、公开 CA 与占位符。升级时备份整个 `data/`。旧安装若把实例配置
 保存在包根 `center.yaml`，请复制到新版包的 `data/center.yaml` 并限制为 `0600`。
 站点地址或 CA 变更时，更新 GitHub Environment 中的站点输入后重新构建。

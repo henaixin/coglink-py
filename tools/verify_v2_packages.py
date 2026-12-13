@@ -41,6 +41,7 @@ if str(ROOT) not in sys.path:
 from tools.build_center_info import TOKEN_TEMPLATE  # noqa: E402
 from tools.build_center_package import (  # noqa: E402
     CENTER_CA_PATH,
+    CENTER_DIRECTORIES,
     CENTER_TEMPLATE_PATH,
     CLIENT_TOKEN_BYTES,
     EXPECTED_PAYLOAD,
@@ -406,12 +407,13 @@ def _check_edge_payload(bundle: zipfile.ZipFile, files: dict[str, zipfile.ZipInf
 def _check_component_tree(spec: ComponentSpec, payload: set[str]) -> None:
     component, platform = spec.component, spec.platform
     if component == "center":
-        images = sorted(path for path in payload if path.startswith("images/"))
-        if len(images) != 1:
+        images = [
+            path for path in payload
+            if path.startswith("images/") and path.endswith(".tar") and path.count("/") == 1
+        ]
+        if len(images) != 1 or images[0] == "images/.tar":
             raise VerifyError("center 包必须且只能包含一个 images/*.tar 镜像")
         image = images[0]
-        if image.count("/") != 1 or not image.endswith(".tar") or image == "images/.tar":
-            raise VerifyError(f"center 镜像路径不合法：{image}")
         _assert_exact(payload, set(EXPECTED_PAYLOAD) | {image})
         for relative in payload:
             name = relative.rsplit("/", 1)[-1]
@@ -741,7 +743,8 @@ def verify_package(
 
         is_center = spec.component == "center"
         template_path = CENTER_TEMPLATE_PATH if is_center else _CENTER_INFO_PATH
-        center_dirs = {prefix, prefix + "certs/", prefix + "images/"}
+        center_dirs = {prefix, *(f"{prefix}{path}/" for path in CENTER_DIRECTORIES)}
+        has_data_directory = False
         files: dict[str, zipfile.ZipInfo] = {}
         for info in infos:
             if info.flag_bits & 0x1:
@@ -750,6 +753,10 @@ def verify_package(
             if stat.S_ISLNK(mode):
                 raise VerifyError(f"zip 不得包含符号链接：{info.filename}")
             if info.is_dir():
+                if info.filename == prefix + "data/":
+                    if is_center and info.file_size:
+                        raise VerifyError("Center 包内 data/ 必须为空")
+                    has_data_directory = True
                 if is_center and info.filename not in center_dirs:
                     raise VerifyError(f"Center 包内多余目录：{info.filename}")
                 continue
@@ -757,6 +764,8 @@ def verify_package(
             _validate_relative(relative)
             files[relative] = info
 
+        if is_center and not has_data_directory:
+            raise VerifyError("Center 包缺少空 data/ 目录")
         if "manifest.json" not in files:
             raise VerifyError("缺少 manifest.json")
         if "SHA256SUMS" not in files:
@@ -780,13 +789,14 @@ def verify_package(
                 pem = _require_text(tls.get("ca_pem"), "center-info.tls.ca_pem")
                 if _read_entry(bundle, files[CENTER_CA_PATH]).strip() != pem.encode().strip():
                     raise VerifyError("Center 包内 CA 与 center-info 不一致")
-            if ca_sha256 is not None:
+            if ca_sha256 is not None or (is_center and expected_center_id is not None):
                 target_id = center_id or expected_center_id
                 info_id = _require_text(info.get("center_id"), "center-info.center_id")
                 if target_id is not None and target_id.upper() != info_id.upper():
                     raise VerifyError("center-info.center_id 与目标站点不符")
-                _validate_release_payload(bundle, files, spec, info, ca_sha256)
-        elif ca_sha256 is not None:
+                if ca_sha256 is not None:
+                    _validate_release_payload(bundle, files, spec, info, ca_sha256)
+        elif ca_sha256 is not None or (is_center and expected_center_id is not None):
             raise VerifyError("包内缺少 center-info 占位符模板")
 
         try:
@@ -870,11 +880,15 @@ def main(argv: list[str] | None = None) -> int:
         print("FAIL release: 未找到全部选定的清单条目")
         return 1
     failures = 0
+    requested_center_id = expected_center_id
     for spec in selected:
         artifact = spec.artifact.replace("<version>", spec.version)
         try:
             center_id = verify_package(
-                spec, release, packages_dir, expected_center_id=expected_center_id,
+                spec, release, packages_dir,
+                expected_center_id=(
+                    requested_center_id if spec.component == "center" else expected_center_id
+                ),
                 ca_sha256=ca_sha256,
             )
         except VerifyError as exc:

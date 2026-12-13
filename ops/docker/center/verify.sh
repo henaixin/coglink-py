@@ -43,7 +43,7 @@ chk "compose 以数组+函数封装（不受 alias 影响）"      "grep -q 'COM
 nochk "安装器无现场模板生成器依赖"                   "grep -qE 'CENTER_INFO_GEN|--refresh-version' install.sh"
 chk "安装器使用构建期 center-info"                   "grep -q 'CENTER_INFO_TEMPLATE=' install.sh"
 chk "Compose 挂载 data/center.yaml"                  "grep -qF './data/center.yaml:' compose-amd64.yaml && grep -qF './data/center.yaml:' compose-arm64.yaml"
-chk "包内 CA 路径可用作兜底"                        "grep -qF 'certs/coglink-center-ca.crt' install.sh"
+chk "包内 CA 路径可用作兜底"                        "grep -qF 'images/certs/coglink-center-ca.crt' install.sh"
 chk "先校验 SHA256SUMS 再 docker load"                "awk '/sha256sum -c SHA256SUMS/{s=NR} /docker load/{l=NR} END{exit !(s && l && s<l)}' install.sh"
 chk "manifest 校验在 docker load 前"                  "awk '/manifest.json schema/{m=NR} /docker load/{l=NR} END{exit !(m && l && m<l)}' install.sh"
 nochk "install.sh 不打印 client token"                "grep -qE 'client[_]token[[:space:]]*:' install.sh"

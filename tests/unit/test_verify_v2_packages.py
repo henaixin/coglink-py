@@ -146,7 +146,7 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
             "install.sh": (b"#!/bin/sh\n", 0o755),
             "uninstall.sh": (b"#!/bin/sh\n", 0o755),
             "center.yaml.example": (b"version: 1\n", 0o644),
-            "certs/coglink-center-ca.crt": (b"fake-ca\n", 0o644),
+            "images/certs/coglink-center-ca.crt": (b"fake-ca\n", 0o644),
         }
     if component == "client-mcp":
         binary, magic = {
@@ -284,6 +284,7 @@ def _build_package(
     top_prefix: str | None = None,
     extra_entries: list[tuple[str, bytes, int]] | None = None,
     version: str = VERSION,
+    include_data: bool = True,
 ) -> Path:
     spec = SPECS[key]
     artifact = spec["artifact"].replace("<version>", version)
@@ -317,6 +318,8 @@ def _build_package(
         entries.append((f"{prefix}{relative}", data, actual_modes.get(relative, mode)))
     entries.append((f"{prefix}manifest.json", manifest_bytes, 0o644))
     entries.append((f"{prefix}SHA256SUMS", sums_bytes, 0o644))
+    if spec["component"] == "center" and include_data:
+        entries.append((f"{prefix}data/", b"", stat.S_IFDIR | 0o755))
     entries.extend(extra_entries or [])
 
     archive = packages / artifact
@@ -366,9 +369,30 @@ def test_package_accepts_center_info_template(
     payload[path] = (CENTER_INFO.encode(), 0o600)
     if key == "center-amd64":
         pem = yaml.safe_load(CENTER_INFO)["tls"]["ca_pem"]
-        payload["certs/coglink-center-ca.crt"] = (pem.encode(), 0o644)
+        payload["images/certs/coglink-center-ca.crt"] = (pem.encode(), 0o644)
     code, output, *_ = _one_component(verifier, tmp_path, capsys, key, payload=payload)
     assert code == 0, output
+
+
+@pytest.mark.parametrize("template", [True, False])
+def test_center_expect_id_checks_template_without_ca_flag(
+    verifier: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], template: bool,
+) -> None:
+    key = "center-amd64"
+    payload = _payload(key)
+    if template:
+        center_info = f"center_id: {CENTER_ID}\n{CENTER_INFO}"
+        payload[verifier.CENTER_TEMPLATE_PATH] = (center_info.encode(), 0o600)
+        payload[verifier.CENTER_CA_PATH] = (b"fixture CA\n", 0o644)
+    release = _write_release(tmp_path, [key])
+    packages = tmp_path / "packages"
+    _build_package(packages, key, payload=payload)
+    code, output = _run(verifier, release, packages, capsys, expect_center_id=OTHER_CENTER_ID)
+    assert code == 1
+    assert ("与目标站点不符" if template else "缺少 center-info") in output
+    if template:
+        code, output = _run(verifier, release, packages, capsys, expect_center_id=CENTER_ID)
+        assert code == 0, output
 
 
 @pytest.mark.parametrize(
@@ -794,7 +818,9 @@ def test_symlink_zip_entry_fails(
     assert "符号链接" in output
 
 
-@pytest.mark.parametrize("extra", ["gen-secrets.sh", "gen-center-info.sh", "data/"])
+@pytest.mark.parametrize(
+    "extra", ["gen-secrets.sh", "gen-center-info.sh", "certs/", "data/center.yaml"]
+)
 def test_center_extra_entry_fails(
     verifier: ModuleType,
     tmp_path: Path,
@@ -817,7 +843,17 @@ def test_center_extra_entry_fails(
     assert extra in output
 
 
-@pytest.mark.parametrize("missing", ["install.sh", "certs/coglink-center-ca.crt"])
+def test_center_missing_data_directory_fails(
+    verifier: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, output, _, _ = _one_component(
+        verifier, tmp_path, capsys, "center-amd64", include_data=False
+    )
+    assert code == 1
+    assert "缺少空 data/" in output
+
+
+@pytest.mark.parametrize("missing", ["install.sh", "images/certs/coglink-center-ca.crt"])
 def test_center_missing_required_file_fails(
     verifier: ModuleType,
     tmp_path: Path,
