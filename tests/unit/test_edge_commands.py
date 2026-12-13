@@ -348,7 +348,9 @@ def test_status_center_url_cli_contract(
     assert default["center_url"] == "http://127.***.***.1:1"
     assert default["center_url_masked"] is True
     assert edge_main([*argv, "--show-center-url"]) == 0
-    explicit = load_json(capsys.readouterr().out)
+    output = capsys.readouterr()
+    explicit = load_json(output.out)
+    assert "127.0.0.1" not in output.out + output.err
     keys = {
         "status",
         "version",
@@ -364,9 +366,15 @@ def test_status_center_url_cli_contract(
         keys.add("config_sha256")
     assert set(explicit) == keys
     assert set(default) == keys | {"center_url_masked"}
-    assert explicit["center_url"] == "http://127.0.0.1:1"
+    assert explicit["center_url"] == "http://127.***.***.1:1"
     if registered:
         assert explicit["last_error"] == "failed at http://127.***.***.1:1"
+
+    assert edge_main(["status", "--config", str(config_path), "--show-center-url"]) == 0
+    output = capsys.readouterr()
+    assert "127.0.0.1" not in output.out + output.err
+    if registered:
+        assert "最近错误：failed at http://127.***.***.1:1" in output.out
 
 
 def test_doctor_center_url_cli_contract(
@@ -397,7 +405,13 @@ def test_doctor_center_url_cli_contract(
     explicit = load_json(output.out)
     assert set(explicit) == {"status", "version", "platform", "checks", "next_action"}
     assert explicit["checks"] == default["checks"]
-    assert output.err.strip() == "中心地址：http://127.0.0.1:1"
+    assert "127.0.0.1" not in output.out + output.err
+    assert output.err.strip() == "中心地址：http://127.***.***.1:1"
+
+    assert edge_main(["doctor", "--config", str(config_path), "--show-center-url"]) == 0
+    output = capsys.readouterr()
+    assert "127.0.0.1" not in output.out + output.err
+    assert "中心地址：http://127.***.***.1:1" in output.out
 
 
 def test_enroll_existing_center_url_is_masked(

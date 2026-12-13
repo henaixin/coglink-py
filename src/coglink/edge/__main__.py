@@ -748,9 +748,11 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
     doctor.add_argument(
-        "--show-center-url", action="store_true", help="显示中心地址真值（JSON 模式下写入 stderr）"
+        "--show-center-url", action="store_true", help="JSON 模式下将脱敏中心地址写入 stderr"
     )
-    status.add_argument("--show-center-url", action="store_true", help="在 JSON 中显示中心地址真值")
+    status.add_argument(
+        "--show-center-url", action="store_true", help="使用旧版 JSON 字段，中心地址仍脱敏"
+    )
     for command in (run, enroll, doctor, status):
         command.add_argument(
             "--state-dir", type=_state_dir_argument, help="使用指定的现有设备状态目录"

@@ -502,7 +502,7 @@ def doctor(
     }
     if diag_check is not None:
         payload["ssh_diag"] = diag_check
-    displayed_base = base if show_center_url else mask_center_url(base)
+    displayed_base = mask_center_url(base)
     if not show_center_url:
         payload.update(center_url=displayed_base, center_url_masked=True)
     elif as_json:
@@ -538,9 +538,10 @@ def _config_sha256() -> str:
 
 
 def _status_center_url(url: str, show_center_url: bool) -> dict[str, object]:
+    displayed_url = mask_center_url(url)
     if show_center_url:
-        return {"center_url": url}
-    return {"center_url": mask_center_url(url), "center_url_masked": True}
+        return {"center_url": displayed_url}
+    return {"center_url": displayed_url, "center_url_masked": True}
 
 
 def status(config: EdgeConfig, *, as_json: bool, show_center_url: bool = False) -> int:
