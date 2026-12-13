@@ -41,7 +41,18 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import urlsplit
 
+import yaml
+
 ROOT: Final = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.build_center_info import (  # noqa: E402
+    TEMPLATE_FILENAME,
+    CenterInfoError,
+    package_template,
+)
+
 CENTER_DIR: Final = ROOT / "ops" / "docker" / "center"
 CA_SOURCE: Final = ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
 COMPOSE_BY_ARCH: Final[dict[str, str]] = {
@@ -235,7 +246,7 @@ def _assert_compose(compose: str) -> str:
     return _compose_image(compose)
 
 
-def _find_forbidden(root: Path) -> list[str]:
+def _find_forbidden(root: Path, *, allow_template: bool = False) -> list[str]:
     findings: list[str] = []
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
@@ -245,8 +256,9 @@ def _find_forbidden(root: Path) -> list[str]:
             if name in FORBIDDEN_DIRS:
                 findings.append(relative.as_posix() + "/")
             continue
+        is_template = allow_template and relative == Path(TEMPLATE_FILENAME)
         if (
-            name in FORBIDDEN_NAMES
+            (name in FORBIDDEN_NAMES and not is_template)
             or name == ".env"
             or name.startswith(".env.")
             or parts & FORBIDDEN_DIRS
@@ -265,9 +277,9 @@ def _find_forbidden(root: Path) -> list[str]:
     return sorted(set(findings))
 
 
-def assert_no_forbidden(root: Path) -> None:
+def assert_no_forbidden(root: Path, *, allow_template: bool = False) -> None:
     """Reject source trees, private keys, runtime state and other v2-forbidden files."""
-    findings = _find_forbidden(root)
+    findings = _find_forbidden(root, allow_template=allow_template)
     if findings:
         raise PackageError("包内出现禁止内容：" + ", ".join(findings))
 
@@ -285,11 +297,15 @@ def _expected_tree(stem: str, image_name: str) -> set[str]:
     }
 
 
-def _assert_exact_tree(package: Path, stem: str, image_name: str) -> None:
+def _assert_exact_tree(
+    package: Path, stem: str, image_name: str, *, include_template: bool = False
+) -> None:
     actual = {
         path.relative_to(package.parent).as_posix() for path in package.rglob("*") if path.is_file()
     }
     expected = _expected_tree(stem, image_name)
+    if include_template:
+        expected.add(f"{stem}/{TEMPLATE_FILENAME}")
     if actual != expected:
         raise PackageError(
             "包文件集不符合 v2 center 契约："
@@ -423,6 +439,7 @@ def build_center_package(
     image_tar: Path | None = None,
     skip_build: bool = False,
     ca_file: Path | None = None,
+    center_info: Path | None = None,
     public_url: str | None = None,
     root: Path = ROOT,
 ) -> Path:
@@ -432,6 +449,23 @@ def build_center_package(
     version = _validate_version(version)
     if public_url is not None:
         public_url = _validate_public_url(public_url)
+    template = None
+    template_ca = None
+    if center_info is not None:
+        try:
+            info = yaml.safe_load(center_info.read_text(encoding="utf-8"))
+            if not isinstance(info, dict):
+                raise CenterInfoError("center-info 必须是 YAML 映射")
+            template = package_template(info)
+        except (OSError, UnicodeError, yaml.YAMLError, CenterInfoError) as exc:
+            raise PackageError("无法读取有效的 center-info 占位符模板") from exc
+        if info["version"] != version:
+            raise PackageError("center-info.version 必须与包版本一致")
+        template_url = _validate_public_url(info["server"]["public_url"])
+        if public_url is not None and public_url != template_url:
+            raise PackageError("--public-url 与 center-info 不一致")
+        public_url = template_url
+        template_ca = info["tls"]["ca_pem"]
     platform = PLATFORM_BY_ARCH[arch]
     stem = f"CogLink-Center-{version}-linux-{arch}"
     image_name = f"coglink-center-{version}-linux-{arch}.tar"
@@ -450,8 +484,14 @@ def build_center_package(
         center_dir / "gen-center-info.sh", "gen-center-info.sh"
     )
     example_source = _resolve_source(center_dir / "center.yaml.example", "center.yaml.example")
-    if ca_file is None:
+    if template_ca is None and ca_file is None:
         ca_source = _resolve_source(ca_source, "center CA")
+    elif (
+        template_ca is not None
+        and ca_file is not None
+        and ca_source.read_text(encoding="utf-8").strip() != template_ca.strip()
+    ):
+        raise PackageError("--ca-file 与 center-info.tls.ca_pem 不一致")
 
     if image_tar is not None:
         image_source = _resolve_source(image_tar.expanduser(), "镜像 tar")
@@ -505,7 +545,16 @@ def build_center_package(
                 _render_public_url(example_text, public_url),
                 encoding="utf-8",
             )
-        shutil.copy2(ca_source, certs / "coglink-center-ca.crt")
+        ca_target = certs / "coglink-center-ca.crt"
+        if template is not None:
+            template_target = package / TEMPLATE_FILENAME
+            template_target.write_text(template, encoding="utf-8")
+            template_target.chmod(0o600)
+            assert template_ca is not None
+            ca_target.write_text(template_ca, encoding="utf-8")
+            _validate_pem_certificate(ca_target)
+        else:
+            shutil.copy2(ca_source, ca_target)
 
         for name in SCRIPT_FILES:
             (package / name).chmod(0o755)
@@ -518,12 +567,11 @@ def build_center_package(
 
         compose_text = (package / "compose.yaml").read_text(encoding="utf-8")
         _assert_compose(compose_text)
-        assert_no_forbidden(package)
+        assert_no_forbidden(package, allow_template=template is not None)
 
         _write_manifest(package, version=version, platform=platform, image=f"images/{image_name}")
         _write_checksums(package)
-        _assert_exact_tree(package, stem, image_name)
-        assert_no_forbidden(package)
+        _assert_exact_tree(package, stem, image_name, include_template=template is not None)
         return _zip_package(staging, package, archive)
 
 
@@ -554,8 +602,9 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="输出目录（默认 dist/<版本>）",
     )
+    parser.add_argument("--center-info", type=Path, help="站点 center-info 占位符模板")
     args = parser.parse_args(argv)
-    if args.ca_file is None:
+    if args.ca_file is None and args.center_info is None:
         print("警告：包内 CA 仅供本地体验；部署前须指定站点 CA。", file=sys.stderr)
 
     out = args.out if args.out is not None else ROOT / "dist" / args.version
@@ -567,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
             image_tar=args.image_tar,
             skip_build=args.skip_build,
             ca_file=args.ca_file,
+            center_info=args.center_info,
             public_url=args.public_url,
         )
     except PackageError as exc:

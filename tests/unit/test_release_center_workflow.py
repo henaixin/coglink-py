@@ -59,6 +59,7 @@ def test_release_center_workflow_inputs_and_job() -> None:
         "arch",
         "public_url",
         "ca_cert_b64",
+        "ca_sha256",
         "release_tag",
         "center_version",
         "center_id",
@@ -228,6 +229,9 @@ esac
     )
     fake_gh.chmod(0o755)
 
+    build_dir = tmp_path / "dist" / "1.4.0"
+    build_dir.mkdir(parents=True)
+    (build_dir / arm64_name).write_bytes(payloads[arm64_name])
     uploads = tmp_path / "uploads"
     uploads.mkdir()
     log = tmp_path / "gh.log"
@@ -256,6 +260,7 @@ esac
         text=True,
         capture_output=True,
         check=False,
+        cwd=tmp_path,
         env=env,
     )
     assert result.returncode == 0, result.stderr

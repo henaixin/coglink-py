@@ -36,6 +36,8 @@ TOKEN_TEMPLATE: Final = {
     "admin_passwd": "coglink",
 }
 
+TEMPLATE_FILENAME: Final = DEFAULT_OUT.name
+
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 _PEM_CERT_RE: Final = re.compile(
@@ -148,6 +150,49 @@ def _derived_server(split: SplitResult) -> dict[str, str]:
         "api_url": f"https://{netloc}/api/v1",
         "edge_enroll_url": f"https://{netloc}/api/v1/edge/enroll",
     }
+
+
+def package_template(data: dict[str, Any]) -> str:
+    """Serialize only the deployment template fields approved for distribution."""
+    try:
+        server = _derived_server(_parse_public_url(data["server"]["public_url"]))
+        tls = data["tls"]
+        pem = tls["ca_pem"]
+        version = _validate_version(data["version"])
+        center_id = _center_id(data["center_id"])
+        generated_at = data["generated_at"]
+    except (KeyError, TypeError, AttributeError):
+        raise CenterInfoError("center-info 模板缺少必填字段") from None
+    if (
+        data.get("schema") != SCHEMA
+        or data.get("api_version") != API_VERSION
+        or data.get("tokens") != TOKEN_TEMPLATE
+        or data.get("server") != server
+        or data.get("center_id") is None
+        or not isinstance(generated_at, str)
+        or re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", generated_at) is None
+        or tls.get("verify") is not True
+        or not isinstance(pem, str)
+        or re.fullmatch(
+            r"(?:\s*-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+"
+            r"-----END CERTIFICATE-----\s*)+", pem
+        ) is None
+    ):
+        raise CenterInfoError("center-info 必须使用占位符模板、派生地址及 PEM CA")
+    return yaml.safe_dump(
+        {
+            "schema": SCHEMA,
+            "center_id": center_id,
+            "version": version,
+            "api_version": API_VERSION,
+            "generated_at": generated_at,
+            "server": server,
+            "tls": {"verify": True, "ca_pem": pem},
+            "tokens": TOKEN_TEMPLATE,
+        },
+        allow_unicode=True,
+        sort_keys=False,
+    )
 
 
 def _ensure_parent(path: Path) -> None:

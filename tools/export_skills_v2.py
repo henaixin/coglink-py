@@ -43,6 +43,16 @@ import yaml
 from coglink.common.time import utc_now_rfc3339
 
 ROOT: Final = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.build_center_info import (  # noqa: E402
+    TEMPLATE_FILENAME,
+    TOKEN_TEMPLATE,
+    CenterInfoError,
+    package_template,
+)
+
 DEFAULT_CLIENT_SKILLS_SOURCE: Final = ROOT / "ops" / "packaging" / "skills"
 DEFAULT_ADMIN_SKILL_SOURCE: Final = ROOT / "ops" / "packaging" / "admin-skill"
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
@@ -107,6 +117,7 @@ class CenterInfo:
     center_id: str
     version: str
     api_version: str
+    template: str | None
     public_url: str
     ca_pem: str
     admin_token: str
@@ -184,7 +195,8 @@ def _load_center_info(
         loaded = yaml.safe_load(text)
     except yaml.YAMLError:
         raise ExportError(f"center-info.yaml 解析失败：{path}") from None
-    data = _require_mapping(loaded, "center-info.yaml")
+    data = _require_mapping(loaded, TEMPLATE_FILENAME)
+    template = package_template(data) if data.get("tokens") == TOKEN_TEMPLATE else None
 
     if data.get("schema") != CENTER_INFO_SCHEMA:
         raise ExportError(f"center-info.schema 必须是 {CENTER_INFO_SCHEMA}")
@@ -207,15 +219,18 @@ def _load_center_info(
 
     tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
     if require_token_free or admin_token_file is not None:
-        if tokens.keys() != {"client_id"}:
+        if template is None and tokens.keys() != {"client_id"}:
             raise ExportError(
                 "center-info.tokens 必须只包含 client_id；"
                 "请改用 CENTER_INFO_PUBLIC_B64（client）与 EDGE_ENROLL_B64（edge）"
             )
-        _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
+        if template is None:
+            _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
     admin_token = ""
     token_values: list[str] = []
     if admin_token_file is not None:
+        if template is not None:
+            raise ExportError("占位符模板的 Admin 包不得注入真实令牌")
         lines = _read_text(admin_token_file.expanduser(), "Admin 令牌文件").strip().splitlines()
         if (
             len(lines) != 1
@@ -235,6 +250,7 @@ def _load_center_info(
         center_id=center_id,
         version=info_version,
         api_version=api_version,
+        template=template,
         public_url=public_url,
         ca_pem=ca_pem,
         admin_token=admin_token,
@@ -393,7 +409,7 @@ def _files_under(root: Path) -> list[Path]:
 
 def _package_mode(relative: str) -> int:
     """Return the contract mode by package path, independent of host chmod semantics."""
-    if relative == "admin.yaml":
+    if relative in {"admin.yaml", TEMPLATE_FILENAME}:
         return 0o600
     if relative in {"manifest.json", "SHA256SUMS"}:
         return 0o644
@@ -510,6 +526,10 @@ def _build_client_skill(
             text = _read_skill_text(path)
             if "`client_token`" in text:
                 path.write_text(text.replace("`client_token`", "客户端令牌"), encoding="utf-8")
+    template_paths = set()
+    if info.template is not None and info.version == version:
+        _write_private(package / TEMPLATE_FILENAME, info.template)
+        template_paths.add(TEMPLATE_FILENAME)
     _write_manifest(
         package,
         component="client-skill",
@@ -519,12 +539,12 @@ def _build_client_skill(
         rotation="none",
     )
     _write_checksums(package)
-    expected = {"manifest.json", "SHA256SUMS"}
+    expected = {"manifest.json", "SHA256SUMS", *template_paths}
     expected.update(f"skills/{path.relative_to(source).as_posix()}" for path in source_files)
     _assert_exact_tree(package, expected)
     if require_token_free:
         for path in _files_under(package):
-            if _SECRET_PATTERN.search(path.read_bytes()):
+            if path.name != TEMPLATE_FILENAME and _SECRET_PATTERN.search(path.read_bytes()):
                 raise ExportError(f"包内不得包含令牌或私钥：{path.relative_to(package)}")
 
 
@@ -563,11 +583,16 @@ def _build_admin(
         allow_certificate=False,
         forbid_env_and_urls=True,
     )
+    template_paths = set()
+    if info.template is not None and info.version == version:
+        _write_private(package / TEMPLATE_FILENAME, info.template)
+        template_paths.add(TEMPLATE_FILENAME)
     _write_manifest(
-        package, component="admin", info=info, version=version, embedded=True, rotation="edit-yaml"
+        package, component="admin", info=info, version=version,
+        embedded=info.template is None, rotation="edit-yaml",
     )
     _write_checksums(package)
-    expected = {"admin.yaml", "manifest.json", "SHA256SUMS"}
+    expected = {"admin.yaml", "manifest.json", "SHA256SUMS", *template_paths}
     expected.update(
         f"skills/coglink-admin/{path.relative_to(source).as_posix()}" for path in source_files
     )
@@ -736,7 +761,7 @@ def main(argv: list[str] | None = None) -> int:
             require_token_free=args.require_token_free,
             admin_token_file=args.admin_token_file,
         )
-    except ExportError as exc:
+    except (ExportError, CenterInfoError) as exc:
         print(f"xx {exc}", file=sys.stderr)
         return 1
     for step, archive in archives.items():

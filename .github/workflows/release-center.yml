@@ -64,10 +64,14 @@ on:
         required: false
         type: string
       environment:
-        description: Environment containing CENTER_INFO_PUBLIC_B64 and ADMIN_TOKEN (admin only)
+        description: Environment containing the site center-info template
         required: false
         type: string
         default: center-delivery
+      ca_sha256:
+        description: Expected SHA256 fingerprint for a site-bound center-info template
+        required: false
+        type: string
       release_tag:
         description: "Optional center-v<version>-<suffix> or center-v<version>-admin-<center_id>-<suffix>"
         required: false
@@ -117,6 +121,7 @@ jobs:
     permissions:
       contents: write
     name: Build center ${{ inputs.version }} (${{ inputs.arch }})
+    environment: ${{ inputs.ca_sha256 != '' && inputs.environment || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -179,6 +184,8 @@ jobs:
 
       - name: Build center package
         env:
+          CA_SHA256: ${{ inputs.ca_sha256 }}
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
           PUBLIC_URL: ${{ inputs.public_url }}
@@ -191,6 +198,16 @@ jobs:
             --public-url "$PUBLIC_URL"
             --out "dist/$VERSION"
           )
+          if [[ -n "${CA_SHA256:-}" ]]; then
+            [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
+            umask 077
+            tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' EXIT
+            printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+            args+=(--center-info "$tmp/center-info.yaml")
+            umask 022
+          fi
+          unset CENTER_INFO_PUBLIC_B64
           if [[ -n "${CA_FILE:-}" ]]; then
             args+=(--ca-file "$CA_FILE")
           fi
@@ -198,13 +215,20 @@ jobs:
 
       - name: Verify center package
         env:
+          CENTER_ID: ${{ inputs.center_id }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
         run: |
           set -euo pipefail
           zip="dist/$VERSION/CogLink-Center-${VERSION}-linux-${ARCH}.zip"
           test -f "$zip"
-          uv run --frozen python tools/verify_v2_packages.py \
+          verify_args=()
+          if [[ -n "${CA_SHA256:-}" ]]; then
+            test -n "$CENTER_ID"
+            verify_args+=(--expect-ca-sha256 "$CA_SHA256" --expect-center-id "$CENTER_ID")
+          fi
+          uv run --frozen python tools/verify_v2_packages.py "${verify_args[@]}" \
             --component center --entry "center-$ARCH" --packages "dist/$VERSION"
 
       - name: Publish GitHub Release
@@ -257,6 +281,8 @@ jobs:
             echo "::error title=Missing uploaded package::$current_zip was not found on $RELEASE_TAG_VALUE." >&2
             exit 1
           fi
+
+          cmp "dist/$VERSION/$current_zip" "$release_dir/$current_zip"
 
           platforms=()
           for name in "${zips[@]}"; do
@@ -403,7 +429,9 @@ jobs:
       - name: Export admin
         env:
           CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
-          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          ADMIN_TOKEN: ${{ inputs.ca_sha256 == '' && secrets.ADMIN_TOKEN || '' }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
+          CENTER_ID: ${{ inputs.center_id }}
         run: |
           set +x
           set -euo pipefail
@@ -412,13 +440,21 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
           printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
-          [[ -n "$ADMIN_TOKEN" ]] || { echo 'ADMIN_TOKEN missing' >&2; exit 1; }
-          printf '%s\n' "$ADMIN_TOKEN" > "$tmp/admin.token"
+          admin_args=()
+          if [[ -z "$CA_SHA256" ]]; then
+            [[ -n "$ADMIN_TOKEN" ]] || { echo 'ADMIN_TOKEN missing' >&2; exit 1; }
+            printf '%s\n' "$ADMIN_TOKEN" > "$tmp/admin.token"
+            admin_args+=(--admin-token-file "$tmp/admin.token")
+          fi
           unset CENTER_INFO_PUBLIC_B64 ADMIN_TOKEN
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
-            --center-info "$tmp/center-info.yaml" --admin-token-file "$tmp/admin.token" \
+            --center-info "$tmp/center-info.yaml" "${admin_args[@]}" \
             --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
+          if [[ -n "${CA_SHA256:-}" ]]; then
+            uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
+              --packages packages --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
+          fi
       - name: Upload admin ZIP to draft release
         id: admin
         env:
@@ -436,6 +472,11 @@ jobs:
               exit 1
             fi
             if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
+              digest=$(sha256sum -- "$PACKAGE" | cut -d' ' -f1)
+              name=$(basename -- "$PACKAGE")
+              uploaded=$(gh release view "$RELEASE_TAG" --json assets \
+                --jq ".assets[] | select(.name == \"$name\") | .digest")
+              [[ "$uploaded" == "sha256:$digest" ]]
               exit 0
             fi
             if (( attempt < 3 )); then
@@ -466,6 +507,7 @@ jobs:
       - run: uv sync --frozen
       - name: Verify draft release assets and publish
         env:
+          CA_SHA256: ${{ inputs.ca_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -482,7 +524,11 @@ jobs:
             echo 'Expected exactly 1 admin ZIP asset' >&2
             exit 1
           fi
-          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+          verify_args=()
+          if [[ -n "${CA_SHA256:-}" ]]; then
+            verify_args+=(--expect-ca-sha256 "$CA_SHA256")
+          fi
+          uv run --frozen --no-sync python tools/verify_v2_packages.py "${verify_args[@]}" \
             --entry admin \
             --packages "$release_dir" --expect-center-id "$CENTER_ID"
 

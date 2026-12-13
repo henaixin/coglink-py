@@ -49,6 +49,10 @@ on:
         required: true
         type: string
         default: center-delivery
+      ca_sha256:
+        description: Expected SHA256 fingerprint for a site-bound center-info template
+        required: false
+        type: string
       release_tag:
         description: Optional edge-windows-v<version>-<suffix> tag
         required: false
@@ -258,6 +262,11 @@ jobs:
           PYTHON
           for attempt in 1 2 3; do
             if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
+              digest=$(sha256sum -- "$PACKAGE" | cut -d' ' -f1)
+              name=$(basename -- "$PACKAGE")
+              uploaded=$(gh release view "$RELEASE_TAG" --json assets \
+                --jq ".assets[] | select(.name == \"$name\") | .digest")
+              [[ "$uploaded" == "sha256:$digest" ]]
               exit 0
             fi
             if (( attempt < 3 )); then
@@ -293,6 +302,7 @@ jobs:
       - run: uv sync --frozen
       - name: Verify draft release assets and publish
         env:
+          CA_SHA256: ${{ inputs.ca_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -309,7 +319,11 @@ jobs:
             echo 'Expected exactly 2 edge ZIP assets' >&2
             exit 1
           fi
-          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+          verify_args=()
+          if [[ -n "${CA_SHA256:-}" ]]; then
+            verify_args+=(--expect-ca-sha256 "$CA_SHA256")
+          fi
+          uv run --frozen --no-sync python tools/verify_v2_packages.py "${verify_args[@]}" \
             --entry edge-windows --entry edge-windows-console \
             --packages "$release_dir" --expect-center-id "$CENTER_ID"
 

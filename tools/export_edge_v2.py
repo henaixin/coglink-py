@@ -45,6 +45,16 @@ from coglink.common.time import utc_now_rfc3339
 from coglink.edge.bundled import EDGE_TOKEN_FILENAME
 
 ROOT: Final = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.build_center_info import (  # noqa: E402
+    TEMPLATE_FILENAME,
+    TOKEN_TEMPLATE,
+    CenterInfoError,
+    package_template,
+)
+
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
 CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
@@ -111,6 +121,7 @@ class CenterInfo:
     center_id: str
     version: str
     api_version: str
+    template: str | None
     public_url: str
     edge_ws_url: str
     edge_enroll_url: str
@@ -212,12 +223,14 @@ def _load_center_info(
         loaded = yaml.safe_load(text)
     except yaml.YAMLError:
         raise ExportError(f"center-info.yaml 解析失败：{path}") from None
-    data = _require_mapping(loaded, "center-info.yaml")
+    data = _require_mapping(loaded, TEMPLATE_FILENAME)
+    template = package_template(data) if data.get("tokens") == TOKEN_TEMPLATE else None
     if require_token_free:
         tokens = data.get("tokens")
-        if not isinstance(tokens, dict) or tokens.keys() != {"client_id"}:
+        if template is None and (not isinstance(tokens, dict) or tokens.keys() != {"client_id"}):
             raise ExportError(
-                "CENTER_INFO_PUBLIC_B64 解码后的 center-info.tokens 必须仅包含 client_id；"
+                "CENTER_INFO_PUBLIC_B64 解码后的 center-info.tokens 必须使用占位符模板"
+                "或仅包含旧版 client_id；"
                 "请在部署时通过可执行文件旁的 edge.yaml 提供注册令牌"
             )
 
@@ -267,6 +280,7 @@ def _load_center_info(
         center_id=center_id,
         version=info_version,
         api_version=api_version,
+        template=template,
         public_url=public_url,
         edge_ws_url=edge_ws_url,
         edge_enroll_url=edge_enroll_url,
@@ -468,6 +482,8 @@ def _binary_names(platform: str) -> tuple[str, ...]:
 
 def _package_mode(relative: str, platform: str) -> int:
     """Contract modes independent of host filesystem chmod semantics."""
+    if relative == TEMPLATE_FILENAME:
+        return 0o600
     if relative in _binary_names(platform) or (
         platform == PLATFORM_WINDOWS and relative in _PUTTY_EXECUTABLES
     ):
@@ -553,12 +569,8 @@ def _require_token_free_binary(binary: Path) -> None:
     from PyInstaller.archive.readers import ArchiveReadError, CArchiveReader
 
     payload = binary.read_bytes()
-    match = _EDGE_ENROLL_TOKEN_RE.search(payload.decode("latin-1"))
-    if match is not None:
-        raise ExportError(
-            f"{binary.name} 的字节流里含真实注册令牌（{match.group(0)[:16]}…）："
-            "edge 二进制不得携带令牌"
-        )
+    if b"edge_enroll-" in payload:
+        raise ExportError(f"{binary.name} 含真实注册令牌或令牌标记：edge 二进制不得携带令牌")
     if EDGE_TOKEN_FILENAME.encode() in payload:
         raise ExportError(f"{binary.name} 内嵌了 {EDGE_TOKEN_FILENAME}：edge 二进制不得携带令牌")
     try:
@@ -629,6 +641,9 @@ def _build_package(
         "manifest.json",
         "SHA256SUMS",
     }
+    if info.template is not None and info.version == version:
+        _write_text(package / TEMPLATE_FILENAME, info.template, 0o600)
+        expected.add(TEMPLATE_FILENAME)
     _assert_no_forbidden_contents(package)
     _write_manifest(package, info=info, version=version, platform=platform)
     _write_checksums(package)
@@ -793,7 +808,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-token-free",
         action="store_true",
-        help="要求 center-info.tokens 仅包含 client_id；须与 --edge-token-placeholder 一起使用",
+        help="要求 center-info.tokens 使用占位符模板或仅包含旧版 client_id；"
+        "须与 --edge-token-placeholder 一起使用",
     )
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出文件")
     args = parser.parse_args(argv)
@@ -843,7 +859,7 @@ def main(argv: list[str] | None = None) -> int:
             force=args.force,
             windows_variant=args.windows_variant,
         )
-    except ExportError as exc:
+    except (ExportError, CenterInfoError) as exc:
         print(f"xx {exc}", file=sys.stderr)
         return 1
     print(f"edge: {archive}")
