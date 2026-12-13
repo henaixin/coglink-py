@@ -76,7 +76,8 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen --all-extras
       - name: Unit and contract tests
-        run: uv run --frozen pytest -q tests/unit tests/contract
+        # Cap xdist at four workers because each worker loads its own test dependencies.
+        run: uv run --frozen pytest -q -n 4 tests/unit tests/contract
 
   test-python-311:
     name: Test on Python 3.11
@@ -97,7 +98,7 @@ jobs:
       - name: Unit tests
         # This test asserts Python >= 3.12 and still runs in the 3.12 job.
         run: >-
-          uv run --frozen pytest -q tests/unit
+          uv run --frozen pytest -q -n 4 tests/unit
           --deselect=tests/unit/test_bundle_config.py::test_doctor_reports_config_origin
 
   build-putty:

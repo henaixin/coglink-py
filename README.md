@@ -42,6 +42,15 @@ uv run mypy src
 uv run pytest -q
 ```
 
+并行运行与 CI 相同的单元测试和契约测试（Linux 无桌面环境可设置 `QT_QPA_PLATFORM=offscreen`）：
+
+```bash
+uv sync --frozen --all-extras
+uv run --frozen pytest -q -n 4 tests/unit tests/contract
+```
+
+每个 worker 独立加载测试依赖。3 核或内存紧张的机器可用 `-n 2`，省略 `-n` 即可串行运行同一套测试。
+
 跑全量测试时建议给 pytest 一个工作区内的临时目录，避免沙箱 `/tmp` 太小：
 
 ```bash
