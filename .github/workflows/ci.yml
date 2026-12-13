@@ -210,12 +210,6 @@ jobs:
           # The legacy edge exporter still consumes a client_id-only test fixture.
           sed '/^tokens:$/,$d' "$tmp/center-info-template.yaml" > "$tmp/center-info.yaml"
           printf 'tokens:\n  client_id: ci-linux-client\n' >> "$tmp/center-info.yaml"
-          uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" \
-            --version "$edge_version" --center-version "$center_version" \
-            --platform "$COGLINK_TARGET_PLATFORM" \
-            --edge-config-out "$tmp/edge.yaml"
 
           build_flags=()
           if [[ "$COGLINK_TARGET_PLATFORM" == linux-arm64 ]]; then
@@ -223,7 +217,7 @@ jobs:
             echo 'Building ARM64 edge with --no-gui'
           fi
           uv run --frozen --no-sync python tools/build.py \
-            --v2 --only edge --edge-config "$tmp/edge.yaml" "${build_flags[@]}"
+            --v2 --only edge "${build_flags[@]}"
       - name: Check GLIBC ABI, Qt payload and edge startup
         run: |
           set -euo pipefail
@@ -389,17 +383,7 @@ jobs:
 
           uv run --frozen --all-extras python tools/build.py --v2 --only client
 
-          mkdir -p "$tmp/edge-config-only"
-          uv run --frozen --all-extras python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" \
-            --version "$edge_version" --center-version "$center_version" \
-            --platform windows-x86_64 \
-            --binary dist/coglink-client.exe \
-            --edge-config-out "$tmp/edge.yaml" \
-            --out "$tmp/edge-config-only"
-
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml"
+          uv run --frozen --no-sync python tools/build.py --v2 --only edge
 
           mkdir -p "$tmp/packages"
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \

@@ -212,7 +212,7 @@ Edge 或 Admin 令牌轮换后仍可通过清单校验。若地址、CA 或 `cli
 |---|---|---|
 | Center 安装 ZIP | `release-center.yml` 调用 `tools/build_center_package.py`，打包 `ops/docker/center/center.yaml.example` | 现场 `center.yaml` |
 | Client MCP（Linux/Windows）和 client-skill | `client.yml` 解码 `CENTER_INFO_PUBLIC_B64` 到临时 `center-info.yaml`，交给各导出器 | MCP 首次激活时兑换终端令牌，skill 无凭据 |
-| Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 解码同一元数据，导出器渲染临时 `edge.yaml` 供 `tools/build.py` 内嵌 | 首次登记前在可执行文件旁配置完整的独立 `edge.yaml`，其中 `tokens.edge_token` 与站点 `center.yaml` 的 `tokens.edge_enroll` 一致 |
+| Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 解码同一元数据；**2.1.0 起二进制零内嵌**，导出器直接把带占位符的 `edge.yaml` 与 `start-edge.sh`/`start-edge.cmd` 写进 zip | 部署方把包内 `edge.yaml` 放到可执行文件旁并替换 `tokens.edge_token`（值取站点 `center.yaml` 的 `tokens.edge_enroll`） |
 | Admin ZIP | `release-center.yml` 的 `arch=admin` 解码站点元数据，并将 `ADMIN_TOKEN` 写入临时的单行令牌文件，向导出器传入 `--admin-token-file` | 对应站点有效的 Admin 令牌，写入私有 Admin ZIP 内的 `admin.yaml` |
 
 按站点执行切换：

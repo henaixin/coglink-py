@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
-import os
 import re
 import stat
 import subprocess
@@ -213,13 +212,12 @@ def test_installer_error_codes_are_subset_of_install_json(
     assert found <= registered, sorted(found - registered)
 
 
-def test_edge_token_injection_only_lives_in_binary(
+def test_edge_token_never_embedded_in_binary(
     build_module: ModuleType,
-    fake_binary: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R14 E-1/E-2：令牌随 `edge.yaml` 内嵌进二进制，交付文本面零命中。"""
+    """2.1.0（CORE-59）：edge 二进制零内嵌，令牌只存在于包内 `edge.yaml`。"""
     token = "edge_enroll-" + "0123456789abcdef" * 2
     config = tmp_path / "edge.yaml"
     config.write_text("version: 1\ntokens:\n  edge_token: " + token + "\n", encoding="utf-8")
@@ -229,18 +227,12 @@ def test_edge_token_injection_only_lives_in_binary(
     monkeypatch.setattr(build_module, "BUILD", build)
     monkeypatch.setattr(build_module, "EDGE_CONFIG", config)
 
-    seen: dict[str, object] = {}
+    commands: list[list[str]] = []
 
     def fake_pyinstaller(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        for index, item in enumerate(command):
-            if item != "--add-data":
-                continue
-            source = Path(command[index + 1].split(os.pathsep, 1)[0])
-            if source.name == "edge.yaml":
-                seen["path"] = source
-                seen["content"] = source.read_text(encoding="utf-8")
+        commands.append(list(command))
         artifact = dist / "coglink-edge"
-        artifact.write_bytes(b"\x7fELF\x00" + token.encode("utf-8"))
+        artifact.write_bytes(b"\x7fELF\x00token-free-binary")
         artifact.chmod(0o755)
         return subprocess.CompletedProcess(command, 0, "", "")
 
@@ -248,11 +240,14 @@ def test_edge_token_injection_only_lives_in_binary(
         scoped.setattr(build_module.subprocess, "run", fake_pyinstaller)
         artifact = build_module.build_one("edge")
 
-    staged = seen["path"]
-    assert isinstance(staged, Path)
-    assert token in str(seen["content"])
-    assert staged == config
-    assert token.encode() in artifact.read_bytes(), "令牌应随配置打进二进制"
+    assert commands
+    embedded = [
+        item
+        for index, item in enumerate(commands[0])
+        if item == "--add-data" and "edge.yaml" in commands[0][index + 1]
+    ]
+    assert not embedded, "edge 二进制不得内嵌 edge.yaml"
+    assert token.encode() not in artifact.read_bytes()
 
     package = build_module.assemble_package("edge", artifact, dist=dist)
     assert not (package / "config" / "edge.yaml").exists()

@@ -153,19 +153,6 @@ def _openssl_dlls() -> list[Path]:
     return sorted(set(found))
 
 
-def _resolve_edge_config(path: Path) -> Path:
-    """校验 `--edge-config`：必须存在且可读，返回绝对路径。"""
-    candidate = path.expanduser().resolve()
-    if not candidate.is_file():
-        raise SystemExit(f"edge 配置不存在：{candidate}")
-    try:
-        with candidate.open("rb") as handle:
-            handle.read(1)
-    except OSError as exc:
-        raise SystemExit(f"edge 配置不可读：{candidate}（{exc.strerror or exc}）") from None
-    return candidate
-
-
 def _build_environment(staging: Path, version: str | None) -> dict[str, str] | None:
     if version is None or version == distribution_version("coglink"):
         return None
@@ -250,9 +237,14 @@ def build_one(
     BUILD.mkdir(parents=True, exist_ok=True)
     log_path = BUILD / f"{name}.log"
 
-    embedded_config: Path | None = None
-    if target == "edge":
-        embedded_config = _resolve_edge_config(edge_config or EDGE_CONFIG)
+    # 2.1.0（CORE-59）：edge 二进制**不内嵌**任何配置，包内 `edge.yaml` 由
+    # `tools/export_edge_v2.py` 渲染。`--edge-config` 仅为兼容旧调用保留，传了也不生效。
+    if target == "edge" and edge_config is not None and edge_config != EDGE_CONFIG:
+        print(
+            f"[build] --edge-config {edge_config} 已废弃："
+            "edge 二进制不内嵌配置，请改包内 edge.yaml",
+            flush=True,
+        )
 
     command = [
         sys.executable,
@@ -308,9 +300,6 @@ def build_one(
         for dll in _openssl_dlls():
             command.extend(["--add-binary", f"{dll}{os.pathsep}."])
 
-    if embedded_config is not None:
-        # 目标名固定为 `edge.yaml`：运行期在 `sys._MEIPASS/edge.yaml` 读取。
-        command.extend(["--add-data", f"{embedded_config}{os.pathsep}."])
     with tempfile.TemporaryDirectory(prefix="coglink-version-") as temporary:
         environment = _build_environment(Path(temporary), version)
         command.extend(["--log-level", "WARN", str(entry)])
