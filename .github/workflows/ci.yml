@@ -300,6 +300,8 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -377,6 +379,42 @@ jobs:
           for archive in sorted(Path("dist").glob("CogLink-Edge-*-windows-x86_64*.zip")):
               print(f"{archive.name}: {archive.stat().st_size} bytes")
           PY
+
+          baseline_commit=555542b61232968cfee13ba520db336ef9194d7e
+          baseline="$tmp/core77-baseline"
+          mkdir -p "$baseline"
+          git archive "$baseline_commit" | tar -xf - -C "$baseline"
+          baseline_info=$(cygpath -aw "$tmp/center-info.yaml")
+          baseline_putty=$(cygpath -aw build/putty/win64)
+          (
+            cd "$baseline"
+            uv sync --frozen --extra client --extra edge
+            EDGE_ENROLL=edge_enroll-11111111111111111111111111111111 \
+              uv run --frozen --no-sync python - \
+              "$baseline_info" "$center_version" "$baseline_putty" "$edge_version" <<'PY'
+          import sys
+          from pathlib import Path
+
+          from tools.build import build_one
+
+          info, center_version, putty, version = sys.argv[1:]
+          build_one("edge", edge_center_info=Path(info), edge_center_version=center_version,
+                    putty_dir=Path(putty), version=version)
+          PY
+          )
+
+          list_pyside() {
+            uv run --frozen --no-sync pyi-archive_viewer --list --brief "$1" |
+              awk '{ name=tolower($0); sub(/^[[:space:]]+/, "", name); gsub(/\\/, "/", name); if (name ~ /^pyside6\//) print name }' |
+              sort
+          }
+          list_pyside "$baseline/dist/coglink-edge.exe" > "$tmp/baseline-pyside.txt"
+          list_pyside dist/coglink-edge.exe > "$tmp/current-pyside.txt"
+          echo "CORE-77 baseline $baseline_commit PySide6 entries: $(wc -l < "$tmp/baseline-pyside.txt")"
+          echo "CORE-77 current $(git rev-parse HEAD) PySide6 entries: $(wc -l < "$tmp/current-pyside.txt")"
+          test "$(wc -l < "$tmp/baseline-pyside.txt")" -eq 145
+          diff -u "$tmp/baseline-pyside.txt" "$tmp/current-pyside.txt"
+          echo 'CORE-77 normalized PySide6 member lists are identical'
 
           mkdir -p "$tmp/packages"
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
