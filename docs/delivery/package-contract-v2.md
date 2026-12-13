@@ -285,7 +285,7 @@ tokens:
 | `server.*` | 是 | 均为绝对 URL；client/edge 的 WS 与 enroll 路径必须与 center 一致 |
 | `tls.ca_pem` | 是 | 完整 PEM；必须与 center 实际服务的证书链和包内 CA 一致 |
 | `tokens.client_id` | 否 | 旧版兼容字段；v2 已不再由它推导 `client.yaml.client.id` 或 `knowledge.node_id` |
-| `tokens` | 否 | client 与 client-skill 导出可整块省略；Admin 与 Edge 导出仍需要各自的令牌条目或占位符模板 |
+| `tokens` | 按导出类型 | client 与 client-skill 可整块省略；Admin 与 Edge 的输入要求见 §6.2 |
 
 `CENTER_INFO_PUBLIC_B64` 保存元数据的 Base64 形式。Admin 独立工作流用 `ADMIN_TOKEN` 生成
 受限的令牌文件，详细切换顺序见 [CI/CD 交付手册](../deployment/CI-CD-交付手册.md#5-阶段-c按站点导出下游包)。
