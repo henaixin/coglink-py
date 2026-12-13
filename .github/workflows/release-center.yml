@@ -221,7 +221,6 @@ jobs:
         env:
           CA_SHA256: ${{ inputs.ca_sha256 }}
           CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
-          CA_SHA256: ${{ inputs.ca_sha256 }}
           CENTER_ID: ${{ inputs.center_id }}
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
