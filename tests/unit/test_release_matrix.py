@@ -252,7 +252,7 @@ def test_downstream_linux_build_and_publishing(workflow):
                     "ADMIN_TOKEN": "${{ secrets.ADMIN_TOKEN }}",
                 }
                 assert '--admin-token-file "$tmp/admin.token"' in command
-                assert "unset CENTER_INFO_PUBLIC_B64 ADMIN_TOKEN" in command
+                assert 'unset CENTER_INFO_PUBLIC_B64 ADMIN_TOKEN' in command
                 assert "umask 077" in command
                 assert "trap 'rm -rf \"$tmp\"' EXIT" in command
                 assert "set -x" not in command
