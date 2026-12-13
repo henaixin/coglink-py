@@ -165,6 +165,16 @@ class ReleaseService:
         if not files:
             yield
             return
+        # 持有 BEGIN IMMEDIATE 写锁。必须先清除遗留的回滚日志，否则重启时
+        # 旧日志可能覆盖或删除这次写入的同路径原文。
+        try:
+            await asyncio.to_thread(self._recover_originals, conn)
+        except OSError as exc:
+            raise CogLinkError(
+                ErrorCode.E_INTERNAL,
+                "知识库原文恢复失败，请稍后重试上传",
+                details={"reason": "original_recovery_failed"},
+            ) from exc
         staging = await asyncio.to_thread(self._stage_originals, files)
         journal = staging.with_name(staging.name.replace("staging-", "pending-", 1))
         try:

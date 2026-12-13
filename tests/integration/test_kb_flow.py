@@ -1069,6 +1069,68 @@ async def test_submission_restores_originals_when_second_replace_fails(
     assert page.submissions == ()
 
 
+@pytest.mark.parametrize("failure", ["restore", "discard"])
+async def test_same_path_retry_after_failed_rollback_survives_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    runtime = CenterRuntime(_sync_center_config(tmp_path))
+    release = ReleaseService(runtime.knowledge_writer)
+    draft = DraftService(runtime.knowledge_writer, release)
+    submissions = SubmissionService(runtime.knowledge_writer, release, draft)
+    await runtime.start()
+    try:
+        await _seed_bootstrap(release, draft)
+        originals = tmp_path / "kb" / "originals"
+        journals = tmp_path / "kb" / ".original-transactions"
+        existing = originals / document_id("center", "docs/a.md") / "a.md"
+        added = originals / document_id("center", "docs/new.png") / "new.png"
+        previous = existing.read_bytes()
+        install = release._install_originals
+
+        def fail_after_install(journal: Path, files: Sequence[tuple[str, bytes]]) -> None:
+            install(journal, files)
+            raise OSError("injected install failure")
+
+        def fail_rollback(_journal: Path) -> None:
+            raise OSError(f"injected {failure} failure")
+
+        async def upload(document: bytes, attachment: bytes) -> None:
+            await submissions.create(
+                node_id="test-node", base_version="V1.0", summary="upload",
+                changes=[SubmissionChange("docs/a.md", "modify", document),
+                         SubmissionChange("docs/new.png", "add", attachment)],
+            )
+
+        method = "_restore_originals" if failure == "restore" else "_discard_journal"
+        with monkeypatch.context() as rollback:
+            rollback.setattr(release, method, fail_rollback)
+            with monkeypatch.context() as first_attempt:
+                first_attempt.setattr(release, "_install_originals", fail_after_install)
+                with pytest.raises(OSError, match=f"injected {failure} failure"):
+                    await upload(b"aborted", b"aborted attachment")
+            assert len(list(journals.glob("pending-*"))) == 1
+            with pytest.raises(CogLinkError) as exc:
+                await upload(b"blocked", b"blocked attachment")
+            assert exc.value.details["reason"] == "original_recovery_failed"
+            expected = b"aborted" if failure == "restore" else previous
+            assert existing.read_bytes() == expected
+            assert added.exists() == (failure == "restore")
+            assert (await submissions.list_submissions(node_id="test-node")).submissions == ()
+
+        await upload(b"committed", b"committed attachment")
+        assert list(journals.iterdir()) == []
+    finally:
+        await runtime.close()
+
+    await runtime.start()
+    try:
+        assert existing.read_bytes() == b"committed"
+        assert added.read_bytes() == b"committed attachment"
+        assert len((await submissions.list_submissions(node_id="test-node")).submissions) == 1
+    finally:
+        await runtime.close()
+
+
 @pytest.mark.parametrize("committed", [False, True])
 async def test_center_restart_recovers_original_upload(tmp_path: Path, committed: bool) -> None:
     config = _sync_center_config(tmp_path)
