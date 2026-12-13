@@ -215,7 +215,7 @@ test "$(stat -c '%a' data/center-info.yaml)" = 600
 |---|---|
 | `client.yml`、`release-center.yml` 的 Center 与 Admin 模板发布 | public 或 private。独立 Admin 模板必须传入 `ca_sha256`。 |
 | `edge-linux.yml`、`edge-windows.yml` | public 或 private。 |
-| 已弃用的 `export-center-bundles.yml` | CORE-82 已移除此入口的 private 门禁。公开 Release 资产可匿名下载，组合导出的 Edge ZIP 含登记令牌，`linux` 和 `all` 还会导出带管理令牌的 Admin ZIP。 |
+| 已弃用的 `export-center-bundles.yml` | CORE-82 已移除此入口的 private 门禁。公开 Release 资产可匿名下载，组合导出的 Edge ZIP 含登记令牌；CORE-82 的门禁使公开派发不再构建 Admin ZIP，只有私有仓库的 `linux` 和 `all` 会导出带管理令牌的 Admin ZIP。 |
 
 派发参数参见 [Per-center v2 出包手册](CI-CD-per-center.md)，凭据输入以本节为准。
 
@@ -264,6 +264,7 @@ gh release download "$tag" \
 
 - `SHA256SUMS` 覆盖该 Release 全部的 zip 与 `BUILD-REPORT.md`；必须下载清单中的全部
   文件后再执行 `sha256sum -c`。
+- 公开 Release 可匿名下载，下载者可从 Edge 单文件中提取内嵌登记令牌（见第 5 节风险声明）。
 - 私有仓库的 Release asset 需要认证；未登录 `gh` 或缺少 `repo` 读权限时，下载会
   失败或表现为 404。public 仓库的 Release asset 可匿名下载，凭据边界见第 5 节。
 - 解压后还必须校验包内清单：
