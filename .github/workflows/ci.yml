@@ -326,7 +326,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          tmp="${RUNNER_TEMP//\\//}/coglink-v2-win"
+          tmp="${RUNNER_TEMP//\\//}/coglink v2 win"
           if [ -e "$tmp" ]; then
             rm -rf "$tmp"
           fi
@@ -367,9 +367,10 @@ jobs:
           uv run --frozen --all-extras python tools/build.py --v2 --only client
 
           EDGE_ENROLL=edge_enroll-11111111111111111111111111111111 \
-            uv run --frozen --no-sync python tools/build.py --v2 --only edge \
-              --edge-center-info "$tmp/center-info.yaml" --edge-center-version "$center_version" \
-              --edge-name ci-windows-edge --putty-dir build/putty/win64
+            powershell.exe -NoProfile -ExecutionPolicy Bypass \
+              -File "$(cygpath -w ops/windows/build-windows.ps1)" -EdgeOnly \
+              -EdgeCenterInfo "$(cygpath -w "$tmp/center-info.yaml")" \
+              -EdgeCenterVersion "$center_version" -PuttyDir "$(cygpath -w build/putty/win64)"
 
           mkdir -p "$tmp/packages"
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
@@ -387,19 +388,8 @@ jobs:
             --center-info "$tmp/center-info.yaml" --admin-token-file "$tmp/admin.token" \
             --version "$client_version" --center-version "$center_version" \
             --out "$tmp/packages" --step admin
-          uv run --frozen --all-extras python tools/export_edge_v2.py \
-            --version "$edge_version" \
-            --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
-            --platform windows-x86_64 --windows-variant gui \
-            --binary dist/coglink-edge.exe \
-            --out "$tmp/packages"
-
-          uv run --frozen --all-extras python tools/export_edge_v2.py \
-            --version "$edge_version" \
-            --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
-            --platform windows-x86_64 --windows-variant console \
-            --binary dist/coglink-edge-console.exe \
-            --out "$tmp/packages"
+          cp "dist/CogLink-Edge-${edge_version}-windows-x86_64.zip" \
+            "dist/CogLink-Edge-${edge_version}-windows-x86_64-console.zip" "$tmp/packages/"
 
           uv run --frozen --all-extras python tools/verify_v2_packages.py --edge-single-file \
             --entry client-mcp-windows --entry client-skill --entry admin \

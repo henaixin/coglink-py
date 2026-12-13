@@ -286,6 +286,20 @@ def test_edge_release_prepares_site_metadata_from_environment(platform):
     assert "--edge-single-file" in document["jobs"]["publish"]["steps"][-1]["run"]
 
 
+def test_windows_packaging_ci_verifies_the_powershell_entry_point():
+    document = load_yaml(ROOT / ".github/workflows/ci.yml")
+    job = document["jobs"]["packaging-windows"]
+    step = next(
+        step for step in job["steps"] if step.get("name") == "Real Windows v2 build validation"
+    )
+    script = step["run"]
+    assert 'ops/windows/build-windows.ps1)" -EdgeOnly' in script
+    assert '-EdgeCenterVersion "$center_version" -PuttyDir' in script
+    assert script.index("-EdgeCenterInfo") < script.index("--edge-single-file")
+    for suffix in ("", "-console"):
+        assert f'dist/CogLink-Edge-${{edge_version}}-windows-x86_64{suffix}.zip' in script
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
 @pytest.mark.parametrize(
     ("workflow", "problem"),

@@ -413,28 +413,45 @@ Actions Environment，再重新构建和导出 Edge。
 Client 使用 `tools/export_client_mcp_v2.py --enrollment-template --require-token-free`，
 client-skill 使用 `tools/export_skills_v2.py --step client-skill --require-token-free`。
 Admin 使用同一技能导出器的 `--step admin --admin-token-file <path>`。
-Edge 使用 `tools/export_edge_v2.py --edge-token-placeholder --require-token-free` 先渲染临时配置，
-然后由 `tools/build.py --v2 --only edge --edge-config <path>` 构建并用相同导出模式打包。
-这些导出器均通过 `--center-info <path>` 获取站点元数据，`--center-version` 为已部署版本。
+Client 与 Admin 导出器通过 `--center-info <path>` 获取站点元数据，`--center-version` 为已部署版本。
+
+Edge 正式工作流默认读取 GitHub Environment `site-b` 的 `CONFIG`、`CA_CRT` 和 `EDGE_ENROLL`。
+前两项生成临时站点元数据。`tools/build.py` 用该元数据和进程环境中的 `EDGE_ENROLL` 构建 onefile，
+`tools/export_edge_v2.py` 校验并打包已编译的文件。下面是 Linux x86_64 的对应命令。
+`CENTER_INFO` 指向站点模板，`CENTER_VERSION` 是已部署 Center 版本，`EDGE_VERSION` 取自
+`release.yaml`，`CENTER_ID` 是目标站点 ID。运行前在构建进程环境中设置 `EDGE_ENROLL`。
+
+```bash
+uv run --frozen --extra edge python tools/build.py --v2 --only edge \
+  --edge-center-info "$CENTER_INFO" --edge-center-version "$CENTER_VERSION"
+uv run --frozen --no-sync python tools/export_edge_v2.py --platform linux-x86_64 \
+  --version "$EDGE_VERSION" --center-id "$CENTER_ID" --binary dist/coglink-edge --out packages
+uv run --frozen --no-sync python tools/verify_v2_packages.py --edge-single-file \
+  --entry edge-linux --packages packages --expect-center-id "$CENTER_ID"
+```
+
+Linux ARM64 构建时将 `--extra edge` 替换为构建参数 `--no-gui`（放在 `--only edge` 之后），
+导出平台和校验条目分别使用 `linux-arm64` 和 `edge-linux-arm64`。
+Windows 使用 [Windows 构建入口](../../ops/windows/BUILD-WINDOWS.md)，添加 `-EdgeOnly` 可只构建 Edge GUI 和 console 两个 ZIP。
 
 导出步骤：
 
 | # | 动作 | 结果 |
 |---|---|---|
 | 1 | 校验 center-info schema、版本、URL、`center_id`；Admin 单独校验令牌文件 | 不合格直接失败 |
-| 2 | 渲染 `client.yaml`、`admin.yaml`、edge 内嵌配置 | 使用站点地址和 CA；Admin 渲染时注入独立令牌，Edge 渲染占位符 |
+| 2 | 渲染 `client.yaml`、`admin.yaml`、edge 内嵌配置 | 使用站点地址和 CA；Admin 使用独立管理令牌，Edge 构建使用 `EDGE_ENROLL` |
 | 3 | 复制 client Skill 源文件 | `client-skill` 包，无秘密 |
 | 4 | 用 client MCP 二进制模板 + 渲染后的 `client.yaml` 装配；按目标平台选择 `coglink-client` 或 `coglink-client.exe` | `client-mcp` 包 |
 | 5 | 用 admin Skill 模板 + 渲染后的 `admin.yaml` 装配 | `admin` 包 |
 | 6 | 用渲染后的 edge 配置重新构建 onefile；Linux 在 Linux 主机、Windows 在 Windows 主机分别构建 | `edge` 包，单可执行文件 |
-| 7 | 写 `manifest.json`、`SHA256SUMS`，按平台/组件命名 | 可交付 |
+| 7 | 按平台/组件命名。Edge 的校验和放在 Release 层，其余组件写包内 `manifest.json` 与 `SHA256SUMS` | 可交付 |
 
 硬性规则：
 
 - 导出器不得改写预编译 edge 二进制内的字符串来“注入”令牌；必须重新构建。
 - 导出器不得把 `center-info.yaml`、`client.yaml`、`admin.yaml` 或 edge 配置放进
   `client-skill` 包或任何公共模板。
-- 同一 `center_id` 下导出包的 `manifest.center_id` 必须相同；不同 center 的包不得混用。
+- 同一站点的包必须绑定相同的 `center_id`。Edge 校验二进制内嵌的站点 ID，其余绑定站点的包校验 `manifest.center_id`。
 - 每次导出都从 center-info 重新渲染，不复用上一次导出的 `client.yaml`/`admin.yaml`。
 - PyInstaller 不跨平台：Windows client MCP 与 edge 必须在 Windows runner/主机构建，
   不得用 Linux 交叉编译或伪造 `.exe`。
@@ -453,8 +470,8 @@ Edge 使用 `tools/export_edge_v2.py --edge-token-placeholder --require-token-fr
 
 ### 7.2 manifest.json
 
-`manifest.json` 是包内机器可读清单；`files` 覆盖除 `manifest.json` 与
-`SHA256SUMS` 以外的所有文件。
+本节适用于含 manifest 的组件及历史包。CORE-76 Edge 单文件包的版本、平台和站点 ID 由校验器读取
+可执行文件内嵌数据。`manifest.json` 的 `files` 覆盖除 manifest 与 `SHA256SUMS` 以外的所有文件。
 
 ```json
 {
@@ -503,7 +520,7 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 
 ### 7.3 SHA256SUMS
 
-- 每个包根必须有 `SHA256SUMS`。
+- CORE-76 Edge 在 Release 层发布 `SHA256SUMS`。其余组件在包根提供 `SHA256SUMS`。
 - 格式固定为 `<64 位小写 sha256>  <包内相对路径>`，两空格分隔。
 - 覆盖除 `SHA256SUMS` 自身以外的全部文件，包含 `manifest.json`。
 - 安装/解压后先执行 `sha256sum -c SHA256SUMS`，任一不符即停止。
