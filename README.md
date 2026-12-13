@@ -40,7 +40,14 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy src
 uv run pytest -q
+# 并行跑单元 + 契约（pytest-xdist）：
+uv run --frozen pytest -q -n 4 -m "not serial" tests/unit tests/contract
 ```
+
+并行度按内存给，不是按核数：本仓库实测 8 核 / 15 GB 且 swap 已满，`-n 4` 是上限；
+3 核机器用 `-n 2`。并行不安全的用例用 `@pytest.mark.serial` 标记，不会被上面的
+`-m "not serial"` 选中，CI 另起一步串行执行（清单与原因见
+[docs/delivery/测试流程.md](docs/delivery/测试流程.md) 的「五之八」）。
 
 跑全量测试时建议给 pytest 一个工作区内的临时目录，避免沙箱 `/tmp` 太小：
 

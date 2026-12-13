@@ -56,6 +56,7 @@ dev = [
     "ruff>=0.5",
     "mypy>=1.10",
     "pyinstaller>=6.22.3",
+    "pytest-xdist>=3.9.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -105,6 +106,10 @@ addopts = "-ra --strict-markers"
 markers = [
     "known_defect: 本轮已知缺陷（不修，按缺陷记档；与 xfail 配合，可通过 -m known_defect 统计）",
     "gui: requires GUI system libraries",
+    # 并行不安全的用例：独占固定端口/共享全局状态/写同一份临时资源，必须单进程串行跑。
+    # CI 并行步骤用 `-m "not serial"` 排除它们，另起一步 `-m serial` 串行执行。
+    # 能靠 tmp_path / 随机端口隔离的用例不要打这个标记。
+    "serial: 不能并行执行的用例（CI 单列一步串行跑；见 docs/delivery/测试流程.md）",
 ]
 
 [tool.coverage.run]
