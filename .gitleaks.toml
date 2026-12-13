@@ -1,2 +1,9 @@
 [extend]
 useDefault = true
+
+# `EDGE_TOKEN_PLACEHOLDER` 是包内 `edge.yaml` 的默认值：`edge_` 加站点前缀，再加
+# 32 个 0。它不是凭据——文档与包内配置都必须写出它，部署方才知道要替换什么。
+# 真令牌是 `edge_enroll-` 加 32 位小写十六进制，含字母，不会落进这个只认数字的模式。
+[allowlist]
+description = "edge 注册令牌占位符（32 个 0）"
+regexes = ['''edge_[a-z]{6,12}-[0-9]{32}''']

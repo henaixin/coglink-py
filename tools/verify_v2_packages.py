@@ -69,6 +69,13 @@ _BINARY_PATHS: Final = {
     ("client-mcp", "windows-x86_64"): "bin/coglink-client.exe",
 }
 
+#: 2.1.0（CORE-59）：edge 包**必须**自带含占位符的配置与两个平台的启动脚本。
+_EDGE_CONFIG_FILES: Final = {"edge.yaml", "start-edge.sh", "start-edge.cmd"}
+
+#: 包内 `edge.yaml` 的令牌必须是占位符，真令牌只存在于 center 侧。
+_EDGE_TOKEN_PLACEHOLDER: Final = "edge_enroll-" + "0" * 32
+
+
 #: Windows edge 包内置的 PuTTY 组件（`specs/R28-windows-plink.md`）：三个可执行文件
 #: 加一份 PuTTY 许可证。读取/校验规则与数据文件一致。
 _EDGE_PUTTY_DATA: Final = {"putty/LICENSE.txt"}
@@ -339,6 +346,8 @@ def _expected_mode(component: str, platform: str, relative: str) -> int:
     if component == "edge":
         if relative in _EDGE_PUTTY_DATA:
             return 0o644
+        if relative == "start-edge.sh" and platform != "windows-x86_64":
+            return 0o755
         if relative in _EDGE_BINARIES[platform]:
             return 0o755
         return 0o644
@@ -360,6 +369,45 @@ def _check_skill_file(relative: str, *, component: str) -> None:
         raise VerifyError(f"Skill 内含安装/启动脚本：{relative}")
     if name.lower().endswith(_FORBIDDEN_SKILL_SUFFIXES):
         raise VerifyError(f"Skill 内含二进制/密钥文件：{relative}")
+
+
+def _check_edge_payload(bundle: zipfile.ZipFile, files: dict[str, zipfile.ZipInfo]) -> None:
+    """2.1.0（CORE-59）：edge 包零内嵌令牌，配置只含占位符，脚本自带启动命令。"""
+    for relative, info in sorted(files.items()):
+        if relative in _EDGE_CONFIG_FILES or relative in {"manifest.json", "SHA256SUMS"}:
+            continue
+        if relative.startswith("putty/"):
+            continue
+        text = _read_entry(bundle, info).decode("latin-1")
+        match = _EDGE_ENROLL_TOKEN_RE.search(text)
+        if match:
+            raise VerifyError(
+                f"edge 二进制内嵌了真令牌：{relative}（{match.group()[:16]}…）"
+            )
+
+    for relative in sorted(_EDGE_CONFIG_FILES):
+        try:
+            text = _read_entry(bundle, files[relative]).decode("utf-8")
+        except UnicodeDecodeError:
+            raise VerifyError(f"{relative} 不是 UTF-8 文本") from None
+        # 占位符（全 0）同样匹配令牌正则，先剔掉再判真令牌。
+        if _EDGE_ENROLL_TOKEN_RE.search(text.replace(_EDGE_TOKEN_PLACEHOLDER, "")):
+            raise VerifyError(f"{relative} 含真令牌")
+        if relative == "edge.yaml":
+            try:
+                document = yaml.safe_load(text)
+            except yaml.YAMLError as exc:
+                raise VerifyError(f"edge.yaml 不是合法 YAML：{exc}") from None
+            if not isinstance(document, dict):
+                raise VerifyError("edge.yaml 必须是映射")
+            tokens = document.get("tokens")
+            if not isinstance(tokens, dict):
+                raise VerifyError("edge.yaml 缺少 tokens 段")
+            if tokens.get("edge_token") != _EDGE_TOKEN_PLACEHOLDER:
+                raise VerifyError("edge.yaml 的 tokens.edge_token 必须是占位符")
+            continue
+        if "run --config" not in text:
+            raise VerifyError(f"{relative} 缺少启动命令 run --config")
 
 
 def _check_component_tree(spec: ComponentSpec, payload: set[str]) -> None:
@@ -424,7 +472,14 @@ def _check_component_tree(spec: ComponentSpec, payload: set[str]) -> None:
         elif platform == "windows-x86_64" and "coglink-edge-console.exe" not in payload:
             # Historical Windows ZIPs included both executables.
             binaries = binaries - {"coglink-edge-console.exe"}
-        _assert_exact(payload, binaries)
+        # 三件套要么全有（2.1.0 起的包），要么全无（历史纯二进制包）；
+        # 半套说明打包器漏写，必须判失败。
+        config_files = _EDGE_CONFIG_FILES & payload
+        if config_files and config_files != _EDGE_CONFIG_FILES:
+            raise VerifyError(
+                f"edge 包配置三件套不完整：缺 {sorted(_EDGE_CONFIG_FILES - config_files)}"
+            )
+        _assert_exact(payload, binaries | config_files)
         return
 
     raise VerifyError(f"未知组件：{component}")
@@ -662,6 +717,8 @@ def verify_package(
         center_id = _validate_manifest_identity(manifest, spec, release, expected_center_id)
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
         _check_component_tree(spec, payload - {_CENTER_INFO_PATH})
+        if spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES:
+            _check_edge_payload(bundle, files)
         if _CENTER_INFO_PATH in files:
             _validate_center_info(_read_entry(bundle, files[_CENTER_INFO_PATH]), spec.version)
 

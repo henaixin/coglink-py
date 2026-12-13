@@ -101,7 +101,7 @@ jobs:
 
           export_dir="${RUNNER_TEMP//\\//}/coglink-center-export"
           rm -rf "$export_dir"
-          mkdir -p "$export_dir/packages" "$export_dir/edge-config-only"
+          mkdir -p "$export_dir/packages"
           chmod 700 "$export_dir"
           info="$export_dir/center-info.yaml"
           umask 077
@@ -153,25 +153,11 @@ jobs:
       - name: Build Linux client
         run: uv run --frozen --all-extras python tools/build.py --v2 --only client
 
-      - name: Render Linux edge config
-        run: |
-          set -euo pipefail
-          uv run --frozen --all-extras python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$EXPORT_DIR/center-info.yaml" \
-            --version "$VERSION" \
-            --platform linux-x86_64 \
-            --binary dist/coglink-client \
-            --edge-config-out "$EXPORT_DIR/edge.yaml" \
-            --out "$EXPORT_DIR/edge-config-only" \
-            --edge-name "$SITE"
-
       - name: Build Linux edge
         run: |
           set -euo pipefail
           uv run --frozen --all-extras python tools/build.py \
             --v2 --only edge \
-            --edge-config "$EXPORT_DIR/edge.yaml"
 
       - name: Export Linux packages
         run: |
@@ -397,17 +383,6 @@ jobs:
           printf 'EXPORT_DIR=%s\n' "$export_dir" >> "$GITHUB_ENV"
           printf 'CENTER_ID=%s\n' "$center_id" >> "$GITHUB_ENV"
 
-      - name: Render Linux ARM64 edge config
-        run: |
-          set -euo pipefail
-          uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$EXPORT_DIR/center-info.yaml" \
-            --version "$VERSION" \
-            --platform linux-arm64 \
-            --edge-config-out "$EXPORT_DIR/edge.yaml" \
-            --edge-name "$SITE"
-
       - name: Build Linux ARM64 edge
         env:
           COGLINK_TARGET_PLATFORM: linux-arm64
@@ -415,7 +390,6 @@ jobs:
           set -euo pipefail
           uv run --frozen --no-sync python tools/build.py \
             --v2 --only edge --no-gui \
-            --edge-config "$EXPORT_DIR/edge.yaml"
 
       - name: Export Linux ARM64 edge package
         run: |
@@ -595,7 +569,7 @@ jobs:
 
           export_dir="${RUNNER_TEMP//\\//}/coglink-center-export"
           rm -rf "$export_dir"
-          mkdir -p "$export_dir/packages" "$export_dir/edge-config-only"
+          mkdir -p "$export_dir/packages"
           chmod 700 "$export_dir"
           info="$export_dir/center-info.yaml"
           umask 077
@@ -647,25 +621,11 @@ jobs:
       - name: Build Windows client
         run: uv run --frozen --no-sync python tools/build.py --v2 --only client
 
-      - name: Render Windows edge config
-        run: |
-          set -euo pipefail
-          uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$EXPORT_DIR/center-info.yaml" \
-            --version "$VERSION" \
-            --platform windows-x86_64 \
-            --binary dist/coglink-client.exe \
-            --edge-config-out "$EXPORT_DIR/edge.yaml" \
-            --out "$EXPORT_DIR/edge-config-only" \
-            --edge-name "$SITE"
-
       - name: Build Windows edge
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/build.py \
             --v2 --only edge \
-            --edge-config "$EXPORT_DIR/edge.yaml"
 
       - name: Restore Windows PuTTY
         uses: actions/cache/restore@v4

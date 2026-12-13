@@ -57,6 +57,11 @@ WINDOWS_CONSOLE_BINARY: Final = "coglink-edge-console.exe"
 _PUTTY_FILES: Final = ("plink.exe", "pscp.exe", "puttygen.exe", "LICENSE.txt")
 _PUTTY_EXECUTABLES: Final = {"putty/plink.exe", "putty/pscp.exe", "putty/puttygen.exe"}
 
+#: 2.1.0 起 edge 二进制**不内嵌任何配置**；包内这份 `edge.yaml` 是唯一可编辑的配置。
+EDGE_CONFIG_FILENAME: Final = "edge.yaml"
+START_SCRIPT_SH: Final = "start-edge.sh"
+START_SCRIPT_CMD: Final = "start-edge.cmd"
+
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 _EDGE_ENROLL_TOKEN_RE: Final = re.compile(r"edge_enroll-[0-9a-f]{32}")
@@ -70,13 +75,15 @@ _PRIVATE_KEY_MARKERS: Final = (
     "-----BEGIN EC PRIVATE KEY-----",
 )
 
+#: 2.1.0 起所有产物只写**程序目录**（`./state`、`./logs`、`./releases`），
+#: 不再使用 `/var/lib`、`/opt`、`C:\ProgramData` 等全局目录。
 _LINUX_SETTINGS: Final = {
     "binary": "coglink-edge",
-    "state_dir": "/var/lib/coglink-edge",
-    "releases_dir": "/opt/coglink-edge/releases",
-    "current_link": "/opt/coglink-edge/current",
-    "previous_link": "/opt/coglink-edge/previous",
-    "logs_dir": "/var/log/coglink-edge",
+    "state_dir": "state",
+    "releases_dir": "releases",
+    "current_link": "current",
+    "previous_link": "previous",
+    "logs_dir": "logs",
     "serial_allow": ["/dev/ttyUSB*", "/dev/ttyACM*"],
 }
 
@@ -85,11 +92,11 @@ _PLATFORM_SETTINGS: Final = {
     PLATFORM_LINUX_ARM: _LINUX_SETTINGS,
     PLATFORM_WINDOWS: {
         "binary": "coglink-edge.exe",
-        "state_dir": r"C:\ProgramData\CogLink\Edge\state",
-        "releases_dir": r"C:\ProgramData\CogLink\Edge\releases",
-        "current_link": r"C:\ProgramData\CogLink\Edge\current",
-        "previous_link": r"C:\ProgramData\CogLink\Edge\previous",
-        "logs_dir": r"C:\ProgramData\CogLink\Edge\logs",
+        "state_dir": "state",
+        "releases_dir": "releases",
+        "current_link": "current",
+        "previous_link": "previous",
+        "logs_dir": "logs",
         "serial_allow": [],
     },
 }
@@ -244,16 +251,18 @@ def _load_center_info(
         raise ExportError("center-info.tls.ca_pem 必须是非空字符串")
     ca_pem = _validate_ca_pem(raw_ca_pem)
 
-    edge_enroll_token = EDGE_TOKEN_PLACEHOLDER
-    if not edge_token_placeholder:
-        tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
-        edge_enroll_token = _require_text(
+    # 2.1.0（CORE-59）：包内 `edge.yaml` 恒为占位符，真令牌只存在于 center 侧；
+    # 若 center-info 里仍带真令牌，只做格式校验，绝不写进产物。
+    tokens = data.get("tokens")
+    if isinstance(tokens, dict) and "edge_enroll_token" in tokens:
+        real_token = _require_text(
             tokens.get("edge_enroll_token"), "center-info.tokens.edge_enroll_token"
         )
-        if _EDGE_ENROLL_TOKEN_RE.fullmatch(edge_enroll_token) is None:
+        if _EDGE_ENROLL_TOKEN_RE.fullmatch(real_token) is None:
             raise ExportError(
                 "center-info.tokens.edge_enroll_token 必须是 edge_enroll-<32 位小写十六进制>"
             )
+    edge_enroll_token = EDGE_TOKEN_PLACEHOLDER
     return CenterInfo(
         center_id=center_id,
         version=info_version,
@@ -328,6 +337,75 @@ def _render_edge_config(info: CenterInfo, *, edge_name: str, platform: str) -> s
     )
 
 
+def _render_start_script_sh() -> str:
+    """Linux 启动器：校验令牌 → 后台拉起 edge → 自己立即退出（ASCII only）。"""
+    template = """#!/usr/bin/env bash
+# CogLink Edge launcher: verify tokens.edge_token, start edge in the background,
+# then exit immediately. ASCII only.
+set -u
+cd "$(dirname "$0")" || exit 1
+
+CONFIG=./edge.yaml
+if [ ! -f "$CONFIG" ]; then
+  echo "xx missing $CONFIG: copy tokens.edge_enroll from center.yaml into tokens.edge_token" >&2
+  exit 1
+fi
+
+TOKEN=$(sed -n 's/^[[:space:]]*edge_token[[:space:]]*:[[:space:]]*//p' \
+  "$CONFIG" | head -n 1 | cut -d'#' -f1)
+TOKEN=$(printf '%s' "$TOKEN" | tr -d '"' | tr -d "'" | tr -d '[:space:]')
+if [ -z "$TOKEN" ] || [ "$TOKEN" = "__EDGE_TOKEN_PLACEHOLDER__" ]; then
+  echo "xx edge_token is still the placeholder: use tokens.edge_enroll" >&2
+  exit 1
+fi
+
+BIN=./coglink-edge
+[ -x "$BIN" ] || chmod +x "$BIN" 2>/dev/null
+mkdir -p state logs
+if [ -f state/edge.pid ] && kill -0 "$(cat state/edge.pid)" 2>/dev/null; then
+  echo "edge already running (pid $(cat state/edge.pid))"
+  exit 0
+fi
+nohup "$BIN" run --config "$CONFIG" >> logs/edge.log 2>&1 &
+echo $! > state/edge.pid
+echo "edge started in background (pid $(cat state/edge.pid)); log: logs/edge.log"
+exit 0
+"""
+    # 占位符由常量渲染，避免脚本与 `edge.yaml` 各写一份字面量而失配。
+    return template.replace("__EDGE_TOKEN_PLACEHOLDER__", EDGE_TOKEN_PLACEHOLDER)
+
+
+def _render_start_script_cmd() -> str:
+    """Windows 启动器：校验令牌 → 后台拉起 edge → 自己立即退出（CRLF 落盘）。"""
+    template = """@echo off
+setlocal
+cd /d "%~dp0"
+title CogLink Edge
+if not exist edge.yaml (
+  echo xx missing edge.yaml: copy tokens.edge_enroll from center.yaml into tokens.edge_token
+  exit /b 1
+)
+set "TOKEN="
+for /f "tokens=2 delims=:" %%%%A in ('findstr edge_token edge.yaml') do set "TOKEN=%%%%A"
+set "TOKEN=%%TOKEN: =%%"
+set "TOKEN=%%TOKEN:"=%%"
+if not defined TOKEN (
+  echo xx tokens.edge_token is missing in edge.yaml
+  exit /b 1
+)
+if "%%TOKEN%%"=="__EDGE_TOKEN_PLACEHOLDER__" (
+  echo xx edge_token is still the placeholder: use tokens.edge_enroll
+  exit /b 1
+)
+if not exist logs mkdir logs
+if not exist state mkdir state
+start "" /min cmd /c "coglink-edge.exe run --config edge.yaml >> logs\\edge.log 2>&1"
+echo edge started in background; log: logs\\edge.log
+exit /b 0
+"""
+    return template.replace("__EDGE_TOKEN_PLACEHOLDER__", EDGE_TOKEN_PLACEHOLDER)
+
+
 def _write_private(path: Path, text: str) -> None:
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
@@ -394,6 +472,8 @@ def _package_mode(relative: str, platform: str) -> int:
         platform == PLATFORM_WINDOWS and relative in _PUTTY_EXECUTABLES
     ):
         return 0o755
+    if platform in (PLATFORM_LINUX, PLATFORM_LINUX_ARM) and relative == START_SCRIPT_SH:
+        return 0o755
     return 0o644
 
 
@@ -415,7 +495,7 @@ def _manifest_files(package: Path, platform: str) -> list[dict[str, object]]:
 
 
 def _write_manifest(
-    package: Path, *, info: CenterInfo, version: str, platform: str, edge_token_placeholder: bool
+    package: Path, *, info: CenterInfo, version: str, platform: str
 ) -> None:
     payload = {
         "schema": PACKAGE_SCHEMA,
@@ -427,10 +507,7 @@ def _write_manifest(
         "built_at": utc_now_rfc3339(),
         "commit": _commit(),
         "reproducible": False,
-        "secrets": {
-            "embedded": not edge_token_placeholder,
-            "rotation": "edit-yaml" if edge_token_placeholder else "rebuild",
-        },
+        "secrets": {"embedded": False, "rotation": "edit-yaml"},
         "files": _manifest_files(package, platform),
     }
     _write_text(
@@ -467,24 +544,38 @@ def _assert_no_forbidden_contents(package: Path) -> None:
                 raise ExportError(f"包内不得包含私钥：{relative.as_posix()}")
 
 
-def _require_embedded_placeholder(binary: Path) -> None:
+def _require_token_free_binary(binary: Path) -> None:
+    """2.1.0 起 edge 二进制**零令牌**（P-PKG：不得内嵌 `edge.yaml` 与令牌）。
+
+    先做字节扫描（对任何可执行文件都成立，测试里的假二进制同样受管），
+    再尽量用 PyInstaller 归档表确认没有把 `edge.yaml` 打进 onefile。
+    """
     from PyInstaller.archive.readers import ArchiveReadError, CArchiveReader
 
-    try:
-        archive = CArchiveReader(str(binary))
-        text = archive.extract("edge.yaml").decode("utf-8")
-        config = yaml.safe_load(text)
-    except (ArchiveReadError, KeyError, OSError, ValueError, yaml.YAMLError):
-        raise ExportError(f"无法读取 {binary.name} 的内嵌 edge.yaml") from None
-    tokens = config.get("tokens") if isinstance(config, dict) else None
-    if (
-        not isinstance(tokens, dict)
-        or tokens.get("edge_token") != EDGE_TOKEN_PLACEHOLDER
-        or EDGE_TOKEN_FILENAME in archive.toc
-        or any(token != EDGE_TOKEN_PLACEHOLDER for token in _EDGE_ENROLL_TOKEN_RE.findall(text))
-    ):
+    payload = binary.read_bytes()
+    match = _EDGE_ENROLL_TOKEN_RE.search(payload.decode("latin-1"))
+    if match is not None:
         raise ExportError(
-            f"{binary.name} 必须使用 --edge-token-placeholder 生成的 edge.yaml 重新编译"
+            f"{binary.name} 的字节流里含真实注册令牌（{match.group(0)[:16]}…）："
+            "edge 二进制不得携带令牌"
+        )
+    if EDGE_TOKEN_FILENAME.encode() in payload:
+        raise ExportError(f"{binary.name} 内嵌了 {EDGE_TOKEN_FILENAME}：edge 二进制不得携带令牌")
+    try:
+        reader = CArchiveReader(str(binary))
+    except (ArchiveReadError, OSError):
+        # 未打包成 onefile 的普通二进制：字节扫描已覆盖，无需再判归档表。
+        return
+    try:
+        tokens = list(reader.toc)
+    finally:
+        closer = getattr(reader, "close", None)
+        if callable(closer):
+            closer()
+    if any(Path(name).name == EDGE_CONFIG_FILENAME for name in tokens):
+        raise ExportError(
+            f"{binary.name} 内嵌了 {EDGE_CONFIG_FILENAME}：2.1.0 起 edge 只从程序目录读取配置，"
+            "请去掉构建命令里的 --edge-config 后重新编译"
         )
 
 
@@ -496,15 +587,15 @@ def _build_package(
     binaries: dict[str, Path],
     putty_files: dict[str, Path],
     version: str,
-    edge_token_placeholder: bool,
+    edge_name: str,
 ) -> None:
+    """2.1.0 起包内自带含占位符的 `edge.yaml` 与两个启动脚本，二进制零内嵌。"""
     package.mkdir(parents=True)
     for name, source in binaries.items():
         target = package / name
         shutil.copyfile(source, target)
         target.chmod(0o755)
-        if edge_token_placeholder:
-            _require_embedded_placeholder(target)
+        _require_token_free_binary(target)
 
     if putty_files:
         (package / "putty").mkdir()
@@ -513,15 +604,33 @@ def _build_package(
             shutil.copyfile(source, target)
             target.chmod(_package_mode(relative, platform))
 
-    expected = {*binaries, *putty_files, "manifest.json", "SHA256SUMS"}
-    _assert_no_forbidden_contents(package)
-    _write_manifest(
-        package,
-        info=info,
-        version=version,
-        platform=platform,
-        edge_token_placeholder=edge_token_placeholder,
+    _write_text(
+        package / EDGE_CONFIG_FILENAME,
+        _render_edge_config(info, edge_name=edge_name, platform=platform),
+        _package_mode(EDGE_CONFIG_FILENAME, platform),
     )
+    _write_text(
+        package / START_SCRIPT_SH,
+        _render_start_script_sh(),
+        _package_mode(START_SCRIPT_SH, platform),
+    )
+    _write_text(
+        package / START_SCRIPT_CMD,
+        _render_start_script_cmd().replace("\n", "\r\n"),
+        _package_mode(START_SCRIPT_CMD, platform),
+    )
+
+    expected = {
+        *binaries,
+        *putty_files,
+        EDGE_CONFIG_FILENAME,
+        START_SCRIPT_SH,
+        START_SCRIPT_CMD,
+        "manifest.json",
+        "SHA256SUMS",
+    }
+    _assert_no_forbidden_contents(package)
+    _write_manifest(package, info=info, version=version, platform=platform)
     _write_checksums(package)
     _assert_exact_tree(package, expected)
 
@@ -641,7 +750,7 @@ def export_edge(
             platform=platform,
             binaries=binaries,
             putty_files=putty_files,
-            edge_token_placeholder=edge_token_placeholder,
+            edge_name=name,
         )
         archive = _zip_package(package, staging / final.name, platform)
         if edge_config_out is not None:

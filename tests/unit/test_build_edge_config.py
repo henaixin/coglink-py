@@ -41,6 +41,11 @@ def _fake_run(commands: list[list[str]], dist: Path, suffix: str = "") -> object
     return run
 
 
+def _embeds_yaml(command: list[str]) -> bool:
+    """2.1.0（CORE-59）：edge 二进制不得内嵌任何 YAML 配置。"""
+    return any(arg.endswith(".yaml" + os.pathsep + ".") for arg in _add_data_args(command))
+
+
 def _add_data_args(command: list[str]) -> list[str]:
     return [
         command[index + 1]
@@ -59,11 +64,13 @@ def test_edge_config_argument_default_and_custom(
     assert parser.parse_args(["--edge-config", str(custom)]).edge_config == custom
 
 
-def test_build_one_uses_custom_edge_config(
+def test_build_one_does_not_embed_edge_config(
     build_module: ModuleType,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """2.1.0（CORE-59）：edge 二进制零内嵌，`--edge-config` 只告警不生效。"""
     custom = tmp_path / "center-edge.yaml"
     custom.write_text("version: 1\n", encoding="utf-8")
     dist = tmp_path / "dist"
@@ -77,10 +84,8 @@ def test_build_one_uses_custom_edge_config(
 
     assert artifact == dist / "coglink-edge"
     assert commands
-    add_data = _add_data_args(commands[0])
-    expected = f"{custom.resolve()}{os.pathsep}."
-    assert expected in add_data
-    assert f"{build_module.EDGE_CONFIG}{os.pathsep}." not in add_data
+    assert not _embeds_yaml(commands[0])
+    assert "已废弃" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("platform, suffix", [("linux", ""), ("win32", ".exe")])
@@ -110,7 +115,7 @@ def test_build_client_excludes_edge_only_modules(
     assert "--strip" not in command
 
 
-def test_build_one_omitted_uses_default_edge_config(
+def test_build_one_omitted_does_not_embed_edge_config(
     build_module: ModuleType,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -127,7 +132,7 @@ def test_build_one_omitted_uses_default_edge_config(
 
     build_module.build_one("edge")
 
-    assert f"{default.resolve()}{os.pathsep}." in _add_data_args(commands[0])
+    assert not _embeds_yaml(commands[0])
 
 
 def test_build_windows_edge_variants(
@@ -164,7 +169,7 @@ def test_build_windows_edge_variants(
         assert excludes == {*build_module.ONEFILE_EXCLUDES, *build_module.EDGE_QT_EXCLUDES}
         assert excludes.isdisjoint({"distutils", "setuptools"})
         assert command[-1] == str(ROOT / "src/coglink/edge/__main__.py")
-        assert f"{custom.resolve()}{os.pathsep}." in _add_data_args(command)
+        assert not _embeds_yaml(command)
 
 
 def test_windows_build_main_packs_both_variants_and_checks_console_version(
@@ -214,24 +219,3 @@ def test_windows_build_main_packs_both_variants_and_checks_console_version(
     assert len(commands) == 2
     assert "coglink-edge-console.exe" in version_commands
     assert (dist / f"coglink-edge-{version}-windows-x86_64.zip").is_file()
-
-
-def test_missing_edge_config_fails_clearly(
-    build_module: ModuleType, tmp_path: Path
-) -> None:
-    missing = tmp_path / "missing-edge.yaml"
-
-    with pytest.raises(SystemExit) as exc:
-        build_module._resolve_edge_config(missing)
-
-    assert "不存在" in str(exc.value)
-    assert str(missing) in str(exc.value)
-
-
-def test_directory_as_edge_config_fails_clearly(
-    build_module: ModuleType, tmp_path: Path
-) -> None:
-    with pytest.raises(SystemExit) as exc:
-        build_module._resolve_edge_config(tmp_path)
-
-    assert "不存在" in str(exc.value)

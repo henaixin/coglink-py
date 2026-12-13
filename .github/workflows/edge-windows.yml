@@ -84,8 +84,7 @@ jobs:
           set -euo pipefail
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          cp ops/packaging/edge.example.yaml "$tmp/edge.yaml"
-          uv run --frozen --extra edge python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml"
+          uv run --frozen --extra edge python tools/build.py --v2 --only edge
 
   prepare:
     if: github.event_name == 'workflow_dispatch'
@@ -210,11 +209,7 @@ jobs:
           printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
           unset CENTER_INFO_PUBLIC_B64
           mkdir -p packages
-          uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
-            --platform "$TARGET" --edge-config-out "$tmp/edge.yaml"
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge --edge-config "$tmp/edge.yaml"
+          uv run --frozen --no-sync python tools/build.py --v2 --only edge
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --edge-token-placeholder --require-token-free \
             --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
