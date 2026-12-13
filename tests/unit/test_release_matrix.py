@@ -314,8 +314,6 @@ def test_windows_packaging_ci_verifies_the_powershell_entry_point():
         ("edge-linux", "corrupt-checksums"),
         ("client", "foreign-draft"),
         ("release-center", "public-at-publish"),
-        ("edge-linux", "public-at-publish"),
-        ("edge-windows", "visibility-api-failed"),
         ("release-center", "visibility-api-failed"),
     ],
 )

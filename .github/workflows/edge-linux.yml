@@ -144,11 +144,6 @@ jobs:
           CENTER_ID: ${{ steps.inputs.outputs.center_id }}
         run: |
           set -euo pipefail
-          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
-            echo 'Could not confirm the repository is private. Draft creation stopped.' >&2
-            exit 1
-          fi
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           if release=$(gh release view "$RELEASE_TAG" --json isDraft,body \
             --jq 'select(.isDraft) | .body' 2>&1); then
@@ -263,11 +258,6 @@ jobs:
           PACKAGE: packages/CogLink-Edge-${{ inputs.version }}-${{ matrix.target }}.zip
         run: |
           set -euo pipefail
-          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
-            echo 'Could not confirm the repository is private. Upload stopped.' >&2
-            exit 1
-          fi
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
           test -f "$PACKAGE"
@@ -337,11 +327,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
-            echo 'Could not confirm the repository is private. Publication stopped.' >&2
-            exit 1
-          fi
           export LC_ALL=C
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]

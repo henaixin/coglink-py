@@ -214,7 +214,7 @@ test "$(stat -c '%a' data/center-info.yaml)" = 600
 | 入口 | 仓库可见性 |
 |---|---|
 | `client.yml`、`release-center.yml` 的 Center 与 Admin 模板发布 | public 或 private。独立 Admin 模板必须传入 `ca_sha256`。 |
-| `edge-linux.yml`、`edge-windows.yml` | 仅 private。创建草稿、上传 ZIP 和转为正式 Release 时均检查仓库可见性。 |
+| `edge-linux.yml`、`edge-windows.yml` | public 或 private。 |
 | 已弃用的 `export-center-bundles.yml` | CORE-82 已移除此入口的 private 门禁。公开 Release 资产可匿名下载，组合导出的 Edge ZIP 含登记令牌，`linux` 和 `all` 还会导出带管理令牌的 Admin ZIP。 |
 
 派发参数参见 [Per-center v2 出包手册](CI-CD-per-center.md)，凭据输入以本节为准。
