@@ -448,10 +448,9 @@ Edge 使用 `tools/export_edge_v2.py --edge-token-placeholder --require-token-fr
 `--require-token-free` 的作用范围：client 与 client-skill 导出允许 center-info 的
 `tokens` 整块省略，或仅保留旧版 `client_id`；CI（`.github/workflows/client.yml`）里
 client-skill 步骤复用同一份 `CENTER_INFO_PUBLIC_B64`，即使未传 `--ca-sha256`、
-未重新生成站点模板，也必须能导出成功。Admin 与 Edge 导出不在此列：它们仍需要
-`tokens.admin_token`、`tokens.edge_enroll` 等条目或完整的占位符模板，缺失时按
-“必填字段缺失”失败而不是静默产出无令牌包（Admin 需要 `tokens.admin_token`，
-Edge 需要占位符模板或 `client_id`）。
+未重新生成站点模板，也必须能导出成功。显式提供的 `tokens` 必须是映射。
+Admin 使用 `--admin-token-file` 时，`tokens` 必须只包含非空的 `client_id`，令牌由文件提供。
+未传该参数时，Admin 从 `tokens.admin_token` 读取。Edge 的无令牌导出需要占位符模板或 `client_id`。
 
 导出步骤：
 

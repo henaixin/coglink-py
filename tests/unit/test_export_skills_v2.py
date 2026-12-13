@@ -279,8 +279,9 @@ def test_client_skill_cli_accepts_token_free_metadata(
             assert "客户端令牌 无效".encode() in docs
 
 
+@pytest.mark.parametrize("strict", [True, False])
 def test_client_skill_export_accepts_metadata_without_tokens(
-    exporter: ModuleType, tmp_path: Path
+    exporter: ModuleType, tmp_path: Path, strict: bool
 ) -> None:
     """CORE-75: 省略 tokens 的站点元数据也必须能导出 client-skill。
 
@@ -292,10 +293,13 @@ def test_client_skill_export_accepts_metadata_without_tokens(
     info = _write_center_info(tmp_path / "center-info.yaml", payload)
     out = tmp_path / "out"
 
-    assert exporter.main([
+    args = [
         "--center-info", str(info), "--version", VERSION, "--out", str(out),
-        "--step", "client-skill", "--require-token-free",
-    ]) == 0
+        "--step", "client-skill",
+    ]
+    if strict:
+        args.append("--require-token-free")
+    assert exporter.main(args) == 0
     archive = out / f"CogLink-Client-Skill-{VERSION}.zip"
     _assert_zip_shape(archive)
     with zipfile.ZipFile(archive) as bundle:
@@ -303,25 +307,75 @@ def test_client_skill_export_accepts_metadata_without_tokens(
             content = bundle.read(name)
             assert CLIENT_ID.encode("ascii") not in content, name
             assert not re.search(
-                rb"edge_enroll-|admin-[0-9a-f]{32}|client(?:_enroll)?-[0-9a-f]{32}|client_token",
+                rb"edge_enroll-|admin-[0-9a-f]{32}|client(?:_enroll)?-[0-9a-f]{32}",
                 content,
             ), name
+            if strict:
+                assert b"client_token" not in content, name
 
 
-def test_admin_export_without_tokens_reports_missing_token(
-    exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("tokens", [None, False, [], "", 0])
+def test_client_skill_rejects_explicit_non_mapping_tokens(
+    exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], tokens: object
+) -> None:
+    payload = _center_info_payload()
+    payload["tokens"] = tokens
+    info = _write_center_info(tmp_path / "input.yaml", payload)
+    out = tmp_path / "out"
+
+    assert exporter.main([
+        "--center-info", str(info), "--version", VERSION, "--out", str(out),
+        "--step", "client-skill", "--require-token-free",
+    ]) == 1
+    assert "center-info.tokens必须是映射" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("use_token_file", [False, True])
+def test_admin_export_without_tokens_rejects_missing_mapping(
+    exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], use_token_file: bool
 ) -> None:
     payload = _center_info_payload()
     payload.pop("tokens")
     info = _write_center_info(tmp_path / "center-info.yaml", payload)
     out = tmp_path / "out"
 
-    assert exporter.main([
+    args = [
         "--center-info", str(info), "--version", VERSION, "--out", str(out),
         "--step", "admin",
-    ]) == 1
-    assert "center-info.tokens.admin_token" in capsys.readouterr().err
-    assert not list(out.glob("*.zip"))
+    ]
+    if use_token_file:
+        token_file = tmp_path / "admin.token"
+        token_file.write_text(ADMIN_TOKEN, encoding="utf-8")
+        args.extend(["--admin-token-file", str(token_file)])
+
+    assert exporter.main(args) == 1
+    assert "center-info.tokens必须是映射" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("tokens", [{}, {"client_id": CLIENT_ID}])
+def test_admin_token_file_requires_client_id_in_metadata(
+    exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], tokens: dict[str, str]
+) -> None:
+    payload = _center_info_payload()
+    payload["tokens"] = tokens
+    info = _write_center_info(tmp_path / "input.yaml", payload)
+    token_file = tmp_path / "admin.token"
+    token_file.write_text(ADMIN_TOKEN, encoding="utf-8")
+    out = tmp_path / "out"
+
+    result = exporter.main([
+        "--center-info", str(info), "--version", VERSION, "--out", str(out),
+        "--step", "admin", "--admin-token-file", str(token_file),
+    ])
+    if tokens:
+        assert result == 0
+        _assert_zip_shape(out / f"CogLink-Admin-{VERSION}.zip")
+    else:
+        assert result == 1
+        assert "center-info.tokens 必须只包含 client_id" in capsys.readouterr().err
+        assert not out.exists()
 
 
 @pytest.mark.parametrize("step_args", [[], ["--step", "admin"]])
