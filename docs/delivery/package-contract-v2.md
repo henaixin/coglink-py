@@ -114,38 +114,19 @@ CogLink-Center-<version>-linux-<arch>/
 
 ```text
 CogLink-Edge-<version>-linux-x86_64/
-├── coglink-edge
-├── manifest.json
-└── SHA256SUMS
-```
+└── coglink-edge
 
-```text
 CogLink-Edge-<version>-windows-x86_64/
-├── coglink-edge.exe
-├── putty/
-├── manifest.json
-└── SHA256SUMS
-```
+└── coglink-edge.exe
 
-```text
 CogLink-Edge-<version>-windows-x86_64-console/
-├── coglink-edge-console.exe
-├── putty/
-├── manifest.json
-└── SHA256SUMS
+└── coglink-edge-console.exe
 ```
 
-约束：
-
-- Linux 包中的 `coglink-edge` 权限为 `0755`。ARM64 包使用 `linux-arm64` 目录名与平台值。
-- Windows 的 GUI 与 console 主程序单独装包，各带 `putty/` 下的 `plink.exe`、`pscp.exe`、
-  `puttygen.exe` 和 `LICENSE.txt`。可执行文件的 manifest `mode` 为 `0755`，许可证为 `0644`。
-  校验器兼容旧 GUI ZIP 同时包含两个主程序的结构。
-- 不得包含 `edge.yaml`、`certs/`、`install.sh`、`start.sh`、`skills/`、MCP 配置或源码。
-- 构建期内嵌 Center URL、登记 URL、公开 CA 和登记占位符。
-- 现场登记使用独立 `edge.yaml`。地址和 CA 变更时重新构建，令牌轮换时更新独立配置。
-- Windows `.exe` 必须在 Windows runner/主机上用 PyInstaller 构建；不得用 Linux 交叉
-  编译或伪造 Windows 产物。
+- 每个 ZIP 恰好一个 `0755` 可执行文件。ARM64 使用 `linux-arm64`。校验和与构建报告在 Release 级别发布。
+- Windows GUI 与 console 分开打包，每个可执行文件内置 `plink.exe`、`pscp.exe`、`puttygen.exe` 和 `LICENSE.txt`。
+- 完整 Edge 配置在构建时用站点元数据和有效的 `EDGE_ENROLL` 生成，经 Base64 编入 PyInstaller onefile。
+- Windows `.exe` 在 Windows runner 或主机上用 PyInstaller 构建。
 
 ### 3.3 Client MCP
 
@@ -404,10 +385,8 @@ logging:
   dir: "/var/log/coglink-edge"
 ```
 
-首次登记读取可执行文件旁完整的独立 `edge.yaml`，以站点元数据和上述配置模板填写连接地址及 CA，
-并使 `tokens.edge_token` 与部署站点 `center.yaml` 的 `tokens.edge_enroll` 一致。独立配置应按
-`0600` 或平台等效权限保管。缺失真实登记令牌时登记失败。轮换令牌时更新该文件。地址或 CA
-变化后按新的站点元数据重新导出和构建。
+首次登记使用程序内嵌的站点地址、CA 和令牌。配置在启动时解码至内存。站点或令牌变更时更新
+Actions Environment，再重新构建和导出 Edge。
 
 ### 5.4 CA 的落点
 
@@ -539,7 +518,7 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 | S3 | per-center 包只通过受控渠道交给目标环境；Admin ZIP 含管理凭据。 |
 | S4 | `center-info.yaml`、`client.yaml`、`admin.yaml`、`credentials.txt` 权限 `0600`；目录权限 `0700` 优先。 |
 | S5 | Linux 包内 `coglink-client`、`coglink-edge`、`install.sh`、`uninstall.sh` 权限 `0755`；Windows 包内 `.exe` 在 manifest 中记为 `0755`（解压后不使用 POSIX 位）；CA、manifest、`SHA256SUMS` 权限 `0644`。 |
-| S6 | Edge 二进制内嵌公开 CA 和登记占位符；现场独立 `edge.yaml` 按秘密文件保管。 |
+| S6 | Edge 二进制内嵌站点配置与登记令牌。Base64 可解码，产物通过私有 Release 和授权渠道交付。 |
 | S7 | 任何脚本都不得把令牌、CA 私钥或 admin 密码写入 stdout/日志；机器可读输出必须显式请求。 |
 | S8 | 包内不得有 `.env`、`*.pem` 私钥、`*.key`、`device.json`、`install_id`、日志、`__pycache__`、测试夹具。 |
 | S9 | 导出前后都对产物做 SHA-256 清单；导出机与交付目录不得残留未列入清单的文件。 |
@@ -553,7 +532,7 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 | admin token | 不变 | 编辑 `admin.yaml` | 不变 | 吊销旧 token、签发新 token |
 | center 地址（client WS/API） | 编辑 `client.yaml` | 编辑 `admin.yaml` | **重新导出/重建** | 更新 center 配置 |
 | center 地址（edge WS/enroll） | 不变 | 不变 | **重新导出/重建** | 更新 center 配置 |
-| edge enroll token | 不变 | 不变 | 更新外部 `edge.yaml` | 更新站点登记令牌 |
+| edge enroll token | 不变 | 不变 | 更新 `EDGE_ENROLL` 并重新构建 | 更新站点登记令牌 |
 | CA 轮换 | 编辑 `client.yaml` + 换 CA 文件 | 编辑 `admin.yaml` | **重新导出/重建** | 换 CA 后重新导出全部下游包 |
 | center 升级 | 通常不变 | 通常不变 | 通常不变 | 换包保留 `data/` 与 `center.yaml` |
 
@@ -600,7 +579,7 @@ curl --fail --cacert images/certs/coglink-center-ca.crt https://center.example.c
 | V8 | client MCP 配置 | 仅一份 `config/client.yaml`；无 MCP JSON/TOML；`load_client_config` 通过 | 多配置或解析失败 |
 | V9 | admin 配置 | 仅有 `admin.yaml`；无顶层 `connect/`、`openapi/`、`prompts/`、`install.sh`、MCP | 任一命中 |
 | V10 | edge 包文件集 | 按 §3.2 核对主程序、Windows PuTTY 和校验文件 | 文件缺失或多余 |
-| V11 | edge 首次登记 | 提供独立 `edge.yaml` 后对目标 Center 执行登记和状态检查；缺少真实令牌时登记失败 | 误嵌凭据或外部凭据未生效 |
+| V11 | edge 首次登记 | 直接对目标 Center 执行登记和状态检查；缺少有效令牌时构建失败 | 站点或内嵌配置错误 |
 | V12 | 秘密落点 | 通用 `client-mcp` 的 `client.yaml` 不含 client token；`admin.yaml` 含 admin token；client-skill/center 不含令牌 | 令牌越界 |
 | V13 | CA 一致 | `center-info.tls.ca_pem` == 各包内 CA/内嵌 CA；`openssl x509` 可解析 | 任意不一致 |
 | V14 | 权限 | Linux 包内 `center-info.yaml`/`client.yaml`/`admin.yaml` 为 `0600`，二进制为 `0755`；Windows 包内 `.exe` 的 manifest `mode` 为 `0755` | 任一不符 |

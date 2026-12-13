@@ -40,7 +40,10 @@ CI 日志，也不要提交到仓库。工作流只在 job 的临时目录解码
 `0600`，且该文件不会被上传到 artifact 或 Release。
 
 Edge 工作流从所选 Environment 的 `CONFIG` 读取 `center_id` 与 `server.public_url`，从
-`CA_CRT` 读取 PEM 证书。Actions 用这两项在 runner 的临时目录生成站点模板。
+`CA_CRT` 读取 PEM 证书，并从 `EDGE_ENROLL` 读取有效登记令牌。Actions 生成临时站点元数据，
+将完整 Edge 配置编码成 Base64 并编入可执行文件。每个 Edge ZIP 解压后只有一个可执行文件。
+冻结版在内存读取配置，现场直接启动或执行 `coglink-edge enroll`。轮换令牌或更换 Center 时重新构建。
+正式 Edge 发布只允许在私有仓库运行。Base64 可解码，二进制按含凭据产物交付。
 
 ## 3. 派发
 
@@ -70,7 +73,7 @@ gh workflow run release-center.yml --ref master -f arch=admin -f version="$CLIEN
 
 - `client.yml` 构建 Linux x86_64 和 Windows x86_64 client MCP，并导出 `client-skill`。
 - `edge-linux.yml` 分别构建 Linux x86_64 和 Linux ARM64。ARM64 为无 Qt 版本。
-- `edge-windows.yml` 在同一 Windows job 构建 GUI 和 console 版，分别装入两个 ZIP，均内置 PuTTY。
+- `edge-windows.yml` 在同一 Windows job 构建 GUI 和 console 版，分别装入两个 ZIP，每个可执行文件内置 PuTTY 和原始许可证。
 - `release-center.yml` 的 `arch=admin` 导出目标站点的 admin 包，发布到独立的 `center-v<version>-admin-<center_id>`。
 - Linux 二进制在 manylinux_2_28 容器构建，通过 glibc ABI 门禁并执行 `--version`。Windows 原生构建。
 - 发布前按本次组件从 `release.yaml` 选取交付条目，使用 `tools/verify_v2_packages.py` 校验全部 ZIP 和目标 `center_id`。

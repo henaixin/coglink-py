@@ -189,9 +189,9 @@ jobs:
       - name: Sync headless edge dependencies
         if: matrix.platform == 'linux-arm64'
         run: uv sync --frozen
-      # 2.1.0（CORE-59）：edge 二进制零内嵌，直接构建即可；包内 `edge.yaml` 由
-      # `tools/export_edge_v2.py` 渲染，因此这里不再生成任何 center-info 夹具。
       - name: Build edge
+        env:
+          EDGE_ENROLL: edge_enroll-11111111111111111111111111111111
         run: |
           set -euo pipefail
           build_flags=()
@@ -200,7 +200,7 @@ jobs:
             echo 'Building ARM64 edge with --no-gui'
           fi
           uv run --frozen --no-sync python tools/build.py \
-            --v2 --only edge "${build_flags[@]}"
+            --v2 --only edge --edge-example "${build_flags[@]}"
       - name: Check GLIBC ABI, Qt payload and edge startup
         run: |
           set -euo pipefail
@@ -366,7 +366,10 @@ jobs:
 
           uv run --frozen --all-extras python tools/build.py --v2 --only client
 
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge
+          EDGE_ENROLL=edge_enroll-11111111111111111111111111111111 \
+            uv run --frozen --no-sync python tools/build.py --v2 --only edge \
+              --edge-center-info "$tmp/center-info.yaml" --edge-center-version "$center_version" \
+              --edge-name ci-windows-edge --putty-dir build/putty/win64
 
           mkdir -p "$tmp/packages"
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
@@ -385,26 +388,20 @@ jobs:
             --version "$client_version" --center-version "$center_version" \
             --out "$tmp/packages" --step admin
           uv run --frozen --all-extras python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" \
-            --version "$edge_version" --center-version "$center_version" \
+            --version "$edge_version" \
+            --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
             --platform windows-x86_64 --windows-variant gui \
             --binary dist/coglink-edge.exe \
-            --out "$tmp/packages" \
-            --edge-name ci-windows-edge \
-            --putty-dir build/putty/win64
+            --out "$tmp/packages"
 
           uv run --frozen --all-extras python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" \
-            --version "$edge_version" --center-version "$center_version" \
+            --version "$edge_version" \
+            --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
             --platform windows-x86_64 --windows-variant console \
             --binary dist/coglink-edge-console.exe \
-            --out "$tmp/packages" \
-            --edge-name ci-windows-edge \
-            --putty-dir build/putty/win64
+            --out "$tmp/packages"
 
-          uv run --frozen --all-extras python tools/verify_v2_packages.py \
+          uv run --frozen --all-extras python tools/verify_v2_packages.py --edge-single-file \
             --entry client-mcp-windows --entry client-skill --entry admin \
             --entry edge-windows --entry edge-windows-console \
             --packages "$tmp/packages" \

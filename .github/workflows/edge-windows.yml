@@ -47,7 +47,7 @@ on:
         required: true
         type: string
       environment:
-        description: Environment containing CONFIG and CA_CRT
+        description: Environment containing CONFIG, CA_CRT and EDGE_ENROLL
         required: true
         type: string
         default: site-b
@@ -85,12 +85,14 @@ jobs:
           python-version: "3.12"
       - run: uv run --frozen python tools/check_release_matrix.py
       - name: Build both Windows binaries using the example configuration
+        env:
+          EDGE_ENROLL: edge_enroll-11111111111111111111111111111111
         shell: bash
         run: |
           set -euo pipefail
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          uv run --frozen --extra edge python tools/build.py --v2 --only edge
+          uv run --frozen --extra edge python tools/build.py --v2 --only edge --edge-example
 
   prepare:
     if: github.event_name == 'workflow_dispatch'
@@ -131,6 +133,11 @@ jobs:
           CENTER_ID: ${{ steps.inputs.outputs.center_id }}
         run: |
           set -euo pipefail
+          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+            echo 'Could not confirm the repository is private. Draft creation stopped.' >&2
+            exit 1
+          fi
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           if release=$(gh release view "$RELEASE_TAG" --json isDraft,body \
             --jq 'select(.isDraft) | .body' 2>&1); then
@@ -205,6 +212,7 @@ jobs:
       - run: uv sync --frozen --extra edge
       - name: Build and export edge
         env:
+          EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
           CONFIG: ${{ secrets.CONFIG }}
           CA_CRT: ${{ secrets.CA_CRT }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
@@ -222,17 +230,18 @@ jobs:
             "$tmp/center-info.yaml" --version "$CENTER_VERSION" --center-id "$CENTER_ID" "${ca_args[@]}"
           unset CONFIG CA_CRT
           mkdir -p packages
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge
+          uv run --frozen --no-sync python tools/build.py --v2 --only edge \
+            --edge-center-info "$tmp/center-info.yaml" --edge-center-version "$CENTER_VERSION" \
+            --putty-dir build/putty/win64
+          unset EDGE_ENROLL
           uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
+            --center-id "$CENTER_ID" --version "$VERSION" \
             --platform "$TARGET" --windows-variant gui --binary dist/coglink-edge.exe \
-            --out packages --putty-dir build/putty/win64
+            --out packages
           uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
+            --center-id "$CENTER_ID" --version "$VERSION" \
             --platform "$TARGET" --windows-variant console --binary dist/coglink-edge-console.exe \
-            --out packages --putty-dir build/putty/win64
+            --out packages
       - name: Upload edge GUI ZIP to draft release
         id: edge
         env:
@@ -240,6 +249,11 @@ jobs:
           PACKAGE: packages/CogLink-Edge-${{ inputs.version }}-windows-x86_64.zip
         run: &upload_zip |
           set -euo pipefail
+          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+            echo 'Could not confirm the repository is private. Upload stopped.' >&2
+            exit 1
+          fi
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
           test -f "$PACKAGE"
@@ -315,6 +329,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+            echo 'Could not confirm the repository is private. Publication stopped.' >&2
+            exit 1
+          fi
           export LC_ALL=C
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
@@ -332,7 +351,7 @@ jobs:
           if [[ -n "${CA_SHA256:-}" ]]; then
             verify_args+=(--expect-ca-sha256 "$CA_SHA256")
           fi
-          uv run --frozen --no-sync python tools/verify_v2_packages.py "${verify_args[@]}" \
+          uv run --frozen --no-sync python tools/verify_v2_packages.py --edge-single-file "${verify_args[@]}" \
             --entry edge-windows --entry edge-windows-console \
             --packages "$release_dir" --expect-center-id "$CENTER_ID"
 

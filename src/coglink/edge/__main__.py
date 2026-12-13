@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -40,13 +41,14 @@ from coglink.common.config import (
     ConfigError,
     EdgeConfig,
     load_edge_config,
+    load_embedded_edge_config,
     resolve_config_path,
 )
 from coglink.common.ids import new_request_id
 from coglink.common.licenses import print_licenses
 from coglink.common.log import configure_logging, get_logger
 from coglink.common.redact import mask_center_url, mask_center_url_in_text, redact_text
-from coglink.edge import ssh_resolve
+from coglink.edge import bundled, ssh_resolve
 from coglink.edge.commands import doctor as doctor_command
 from coglink.edge.commands import enroll as enroll_command
 from coglink.edge.commands import status as status_command
@@ -73,10 +75,10 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型
 
 logger = get_logger(__name__)
 
-#: 内嵌配置在 PyInstaller 解包根下的文件名（`--add-data edge.yaml:.`）。
+#: 源码运行时的默认配置文件名。
 EMBEDDED_CONFIG_NAME: Final = "edge.yaml"
 CONFIG_HELP: Final = (
-    f"配置文件路径（--config > ${CONFIG_PATH_ENV} > 程序目录/edge.yaml > 内嵌 edge.yaml）"
+    f"配置文件路径（--config > ${CONFIG_PATH_ENV} > 源码目录 edge.yaml）"
 )
 
 #: 本版本的 agent 标识（`05` §3.2 的 `client_version`）。
@@ -143,43 +145,32 @@ def apply_portable_defaults(
 
 
 def embedded_config_path() -> Path:
-    """返回内嵌 `edge.yaml` 的位置（P14-008/009/021）。
-
-    冻结产物只认 `sys._MEIPASS`（PyInstaller onefile 解包根）；源码树里退回构建期
-    配置文件 `ops/packaging/edge.yaml`。
-    """
-    meipass = getattr(sys, "_MEIPASS", None)
-    if isinstance(meipass, str) and meipass:
-        return Path(meipass) / EMBEDDED_CONFIG_NAME
+    """Return the default YAML path for source-tree execution."""
     return Path(__file__).resolve().parents[3] / "ops" / "packaging" / EMBEDDED_CONFIG_NAME
 
 
 def resolve_default_config_path() -> Path:
-    """冻结产物优先使用可执行文件同目录的配置。"""
-    if getattr(sys, "frozen", False) and (directory := program_dir()) is not None:
-        candidate = directory / EMBEDDED_CONFIG_NAME
-        try:
-            candidate.lstat()
-            if not candidate.is_file():
-                raise ConfigError([("path", "外部配置必须指向普通文件")], source=str(candidate))
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise ConfigError(
-                [("path", f"无法访问外部配置 {candidate}：{exc}")], source=str(candidate)
-            ) from exc
-        else:
-            return candidate
     return embedded_config_path()
 
 
-def config_sha256() -> str:
-    """内嵌配置的 sha256；`--version` 取前 12 位便于现场核对跑的是哪份配置。"""
-    path = embedded_config_path()
+def _embedded_config_bytes() -> bytes:
+    if bundled.EMBEDDED_CONFIG is None:
+        raise ConfigError([("path", "缺少内嵌配置，请重新构建 Edge")], source="内嵌 Edge 配置")
     try:
-        payload = path.read_bytes()
-    except OSError as exc:
-        raise SystemExit(f"内嵌配置不可用：{path}（{exc}）") from exc
+        return base64.b64decode(bundled.EMBEDDED_CONFIG[-1], validate=True)
+    except ValueError:
+        raise ConfigError([("path", "内嵌配置编码无效")], source="内嵌 Edge 配置") from None
+
+
+def config_sha256() -> str:
+    """Hash the configuration bytes used by the packaged executable."""
+    try:
+        payload = (
+            _embedded_config_bytes()
+            if getattr(sys, "frozen", False) else embedded_config_path().read_bytes()
+        )
+    except (OSError, ConfigError):
+        raise SystemExit("内嵌配置不可用") from None
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -713,16 +704,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser("run", help="前台运行（systemd 用这个）")
-    run.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help=CONFIG_HELP,
-    )
     run.add_argument("--no-gui", action="store_true", help="即使有显示环境也只跑 CLI（不开窗口）")
 
     enroll = sub.add_parser("enroll", help="用注册令牌申领设备身份（写 device.json，0600）")
-    enroll.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     enroll.add_argument(
         "--token",
         default=None,
@@ -733,7 +717,6 @@ def build_parser() -> argparse.ArgumentParser:
     enroll.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
     doctor = sub.add_parser("doctor", help="逐项自检：device.json、连通性、注册、SSH 客户端")
-    doctor.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     doctor.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
     doctor.add_argument(
@@ -744,7 +727,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     status = sub.add_parser("status", help="查看注册状态与最近一次错误（只读）")
-    status.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
     status.add_argument("--json", dest="as_json", action="store_true", help="输出固定 JSON")
 
     doctor.add_argument(
@@ -752,6 +734,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     status.add_argument("--show-center-url", action="store_true", help="在 JSON 中显示中心地址真值")
     for command in (run, enroll, doctor, status):
+        if not getattr(sys, "frozen", False):
+            command.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
         command.add_argument(
             "--state-dir", type=_state_dir_argument, help="使用指定的现有设备状态目录"
         )
@@ -774,15 +758,17 @@ def main(argv: list[str] | None = None) -> int:
         return print_licenses("edge", as_json=args.as_json)
 
     config_path = None
+    frozen = bool(getattr(sys, "frozen", False))
     try:
-        config_path = resolve_config_path(args.config, resolve_default_config_path)
-        config: EdgeConfig = load_edge_config(config_path)
+        if frozen:
+            config = load_embedded_edge_config(_embedded_config_bytes(), Path(sys.executable))
+        else:
+            config_path = resolve_config_path(args.config, resolve_default_config_path)
+            config = load_edge_config(config_path)
         if config.tokens and config.tokens.edge_token.get_secret_value() == EDGE_TOKEN_PLACEHOLDER:
-            directory = program_dir() if getattr(sys, "frozen", False) else None
-            deployment_path = directory / EMBEDDED_CONFIG_NAME if directory else config_path
             raise ConfigError(
-                [("tokens.edge_token", f"请在 {deployment_path} 填入真实注册令牌")],
-                source=str(config_path),
+                [("tokens.edge_token", "配置需要有效的注册令牌")],
+                source=str(config_path) if config_path else "内嵌 Edge 配置",
             )
     except ConfigError as exc:
         print(f"配置无效：{exc.source or config_path or EMBEDDED_CONFIG_NAME}", file=sys.stderr)
@@ -798,9 +784,7 @@ def main(argv: list[str] | None = None) -> int:
     config = apply_portable_defaults(
         config,
         state_dir=state_dir,
-        external_config=args.config is not None
-        or bool(os.environ.get(CONFIG_PATH_ENV, "").strip())
-        or config_path != embedded_config_path(),
+        external_config=not frozen and config_path != embedded_config_path(),
     )
 
     if args.command == "enroll":

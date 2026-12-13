@@ -6,12 +6,18 @@
 
 from __future__ import annotations
 
+from typing import Final
+
 from coglink.common.resources import resource_root
 
 __all__ = ["EDGE_TOKEN_FILENAME", "consume_bundled_token"]
 
 #: PyInstaller `--add-data` 的目标文件名；构建脚本与运行期共用同一个常量。
 EDGE_TOKEN_FILENAME = "edge_token.txt"
+
+EDGE_CONFIG_HOOK: Final = "edge_embedded"
+# Assigned by the PyInstaller runtime hook before the entry point runs.
+EMBEDDED_CONFIG: tuple[str, str, str, str, str] | None = None
 
 
 def consume_bundled_token() -> str | None:

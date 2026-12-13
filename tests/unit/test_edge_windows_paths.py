@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import sys
@@ -148,6 +149,8 @@ def portable_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[P
     )
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(executable))
+    encoded = base64.b64encode(config_path.read_bytes()).decode()
+    monkeypatch.setattr(edge.bundled, "EMBEDDED_CONFIG", ("", "", "", "", encoded))
     monkeypatch.delenv("COGLINK__AGENT__STATE_DIR", raising=False)
     monkeypatch.delenv("COGLINK__LOGGING__DIR", raising=False)
     return config_path, program
@@ -359,7 +362,7 @@ def test_packaged_startup_uses_existing_identity(
     monkeypatch.setattr(edge, "serve_once", serve_once)
     monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
     monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
-    args = ["--config", str(config_path)]
+    args = []
     if mode == "override":
         monkeypatch.setenv("COGLINK__AGENT__STATE_DIR", str(new_program / "unused"))
         args.extend(["--state-dir", str(original)])
@@ -380,9 +383,9 @@ def test_packaged_startup_uses_existing_identity(
 def test_explicit_state_path_must_exist_before_enroll(
     portable_install: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    config_path, program = portable_install
+    _, program = portable_install
     missing = program / "missing-state"
-    assert edge.main(["enroll", "--config", str(config_path), "--state-dir", str(missing)]) == 3
+    assert edge.main(["enroll", "--state-dir", str(missing)]) == 3
     assert "状态目录不存在或不可写" in capsys.readouterr().err
     assert not missing.exists()
 

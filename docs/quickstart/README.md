@@ -32,18 +32,16 @@
 
 ## 三件必须先知道的事
 
-1. **令牌在部署时注入，不在构建时写死。**
+1. **各组件的凭据来源。**
    - center：令牌在实例 `center.yaml` 里，权限 `0600`。
-   - edge：**二进制不含任何令牌**；包内 `edge.yaml` 的 `tokens.edge_token` 是占位符
-     `__EDGE_ENROLL_TOKEN__`，人补全后执行 `start-edge.sh`。
+   - edge：Actions 构建时读取 `EDGE_ENROLL`，将完整站点配置以 Base64 编入可执行文件。
    - client：安装包里没有真令牌，用**一次性登记码**在装完后执行 `coglink-client init`
      生成 `client_id` 与 token。
    - `center-info` 是给构建流水线用的**占位符模板**（`tokens.edge_enroll` /
      `tokens.admin_token` 是占位符，`admin_passwd: coglink`），不要把真令牌写进包里。
 
 2. **配置优先级（从高到低，第一个命中的生效）：**
-   - edge：`--config <路径>` → 环境变量 `COGLINK_CONFIG` → 程序目录的 `edge.yaml`。
-     2.1.0 起 edge **不再内嵌** `edge.yaml`。
+   - edge：冻结版只在内存解码内嵌配置。
    - client：`--config <路径>` → 环境变量 `COGLINK_CONFIG` → 包内 `config/client.yaml`
      → `~/.config/coglink/client.yaml`。
    - center：容器固定读 `/etc/coglink/center.yaml`，由 `compose.yaml` 把实例
@@ -51,7 +49,7 @@
 
    改了 yaml 却不生效，**九成是上面某一层把它盖住了**。
 
-3. **含令牌的文件权限必须 `0600`：** `center.yaml`、`edge.yaml`、`client.yaml`、
+3. **含令牌的文件权限必须 `0600`：** `center.yaml`、`client.yaml`、
    `data/secret_key`。这些内容不要贴进聊天、工单、日志。
 
 ## 版本与产物在哪

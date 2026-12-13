@@ -273,6 +273,7 @@ def test_edge_release_prepares_site_metadata_from_environment(platform):
     job = document["jobs"][f"build-edge-{platform}"]
     assert job["environment"] == "${{ inputs.environment }}"
     step = next(step for step in job["steps"] if step.get("name") == "Build and export edge")
+    assert step["env"]["EDGE_ENROLL"] == "${{ secrets.EDGE_ENROLL }}"
     assert step["env"]["CONFIG"] == "${{ secrets.CONFIG }}"
     assert step["env"]["CA_CRT"] == "${{ secrets.CA_CRT }}"
     script = step["run"]
@@ -280,6 +281,9 @@ def test_edge_release_prepares_site_metadata_from_environment(platform):
     assert "tools/prepare_release_center_info.py --from-env" in script
     assert '--version "$CENTER_VERSION" --center-id "$CENTER_ID" "${ca_args[@]}"' in script
     assert script.index("unset CONFIG CA_CRT") < script.index("tools/build.py")
+    assert script.index("tools/build.py") < script.index("unset EDGE_ENROLL")
+    assert "--edge-center-info" in script
+    assert "--edge-single-file" in document["jobs"]["publish"]["steps"][-1]["run"]
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
@@ -296,6 +300,8 @@ def test_edge_release_prepares_site_metadata_from_environment(platform):
         ("edge-linux", "corrupt-checksums"),
         ("client", "foreign-draft"),
         ("release-center", "public-at-publish"),
+        ("edge-linux", "public-at-publish"),
+        ("edge-windows", "visibility-api-failed"),
         ("release-center", "visibility-api-failed"),
     ],
 )
@@ -325,7 +331,7 @@ def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
     fake_commands = r"""
 gh() {
   if [[ "$1" == api ]]; then
-    [[ "$TEST_ENTRY" == admin && "$2" == "repos/$GITHUB_REPOSITORY" ]] || return 2
+    [[ "$2" == "repos/$GITHUB_REPOSITORY" ]] || return 2
     case "$TEST_PROBLEM" in
       public-at-publish) echo false ;;
       visibility-api-failed) echo true; return 1 ;;
@@ -359,7 +365,7 @@ gh() {
 }
 
 uv() {
-  [[ "$*" == *"tools/verify_v2_packages.py --entry $TEST_ENTRY"* ]]
+  [[ "$*" == *"tools/verify_v2_packages.py"* && "$*" == *"--entry $TEST_ENTRY"* ]]
 }
 """
     result = subprocess.run(
@@ -387,7 +393,7 @@ uv() {
         assert result.returncode != 0
         assert not (tmp_path / "published").exists()
         if problem in {"public-at-publish", "visibility-api-failed"}:
-            assert (assets / "SHA256SUMS").is_file()
+            assert (assets / "SHA256SUMS").is_file() == (workflow == "release-center")
             assert "Could not confirm the repository is private" in result.stderr
     else:
         assert result.returncode == 0, result.stderr
@@ -442,6 +448,7 @@ def test_upload_scans_release_zip_before_attempting_upload(tmp_path, workflow, j
     fake_commands = r"""
 gh() {
   case "$1:$2" in
+    api:repos/*) echo true ;;
     release:view)
       if [[ " $* " == *" --json assets "* ]]; then
         printf 'sha256:%s\n' "$(sha256sum -- "$PACKAGE" | cut -d' ' -f1)"

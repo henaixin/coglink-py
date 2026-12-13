@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify v2 delivery packages against `release.yaml`.
 
-Checks each component archive without unpacking it to disk:
+Checks each component archive against its delivery format:
 
 * one top-level directory equal to the zip stem;
 * `manifest.json` identity, component/platform/version, center binding;
@@ -20,9 +20,11 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import ssl
 import stat
 import sys
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +49,7 @@ from tools.build_center_package import (  # noqa: E402
     EXPECTED_PAYLOAD,
     SCRIPT_FILES,
 )
+from tools.export_edge_v2 import ExportError, read_embedded_config  # noqa: E402
 from tools.version_bump import GROUPS, SEMVER  # noqa: E402
 
 _CHUNK_SIZE: Final = 1024 * 1024
@@ -718,6 +721,40 @@ def _validate_release_payload(
             raise VerifyError("admin.yaml 必须使用 Admin 令牌占位符")
 
 
+def _verify_single_edge(
+    bundle: zipfile.ZipFile, prefix: str, spec: ComponentSpec,
+    expected_center_id: str | None, ca_sha256: str | None,
+) -> str:
+    windows = spec.platform == "windows-x86_64"
+    variant = "console" if spec.key == "edge-windows-console" else "gui" if windows else ""
+    binary = {"console": "coglink-edge-console.exe", "gui": "coglink-edge.exe"}.get(
+        variant, "coglink-edge"
+    )
+    if len(bundle.infolist()) != 1:
+        raise VerifyError("Edge ZIP 必须恰好包含一个可执行文件")
+    [entry] = bundle.infolist()
+    if (
+        entry.filename != f"{prefix}{binary}" or entry.flag_bits & 1
+        or stat.S_IFMT(entry.external_attr >> 16) != stat.S_IFREG
+        or _zip_mode(entry) != 0o755
+    ):
+        raise VerifyError("Edge ZIP 必须恰好包含一个可执行文件")
+    try:
+        with tempfile.TemporaryDirectory(prefix="coglink-edge-verify-") as directory:
+            path = Path(directory) / binary
+            with bundle.open(entry) as source, path.open("wb") as destination:
+                shutil.copyfileobj(source, destination)
+            center_id, center = read_embedded_config(
+                path, platform=spec.platform, version=spec.version, variant=variant,
+                center_id=expected_center_id, require_putty=windows,
+            )
+    except (OSError, ExportError, zipfile.BadZipFile) as exc:
+        raise VerifyError(str(exc)) from None
+    if ca_sha256 is not None:
+        _validate_pinned_ca(center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "Edge CA")
+    return center_id
+
+
 def verify_package(
     spec: ComponentSpec,
     release: ReleaseSpec,
@@ -725,6 +762,7 @@ def verify_package(
     expected_center_id: str | None,
     *,
     ca_sha256: str | None = None,
+    edge_single_file: bool = False,
 ) -> str | None:
     artifact = spec.artifact.replace("<version>", spec.version)
     archive = packages_dir / artifact
@@ -751,6 +789,9 @@ def verify_package(
                 raise VerifyError(f"顶层目录必须唯一为 {stem}/")
         if {name.split("/", 1)[0] for name in names} != {stem}:
             raise VerifyError(f"顶层目录必须唯一为 {stem}/")
+
+        if spec.component == "edge" and (edge_single_file or f"{prefix}manifest.json" not in names):
+            return _verify_single_edge(bundle, prefix, spec, expected_center_id, ca_sha256)
 
         is_center = spec.component == "center"
         template_path = CENTER_TEMPLATE_PATH if is_center else _CENTER_INFO_PATH
@@ -848,6 +889,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-version", help="断言 --component 的发布版本")
     parser.add_argument("--expect-center-id", default=None)
     parser.add_argument("--expect-ca-sha256", help="强制检查包内模板及证书的 SHA256 指纹")
+    parser.add_argument("--edge-single-file", action="store_true", help="要求 Edge 单文件交付格式")
     args = parser.parse_args(argv)
     ca_sha256 = None
     if args.expect_ca_sha256 is not None:
@@ -904,6 +946,7 @@ def main(argv: list[str] | None = None) -> int:
                     requested_center_id if spec.component == "center" else expected_center_id
                 ),
                 ca_sha256=ca_sha256,
+                edge_single_file=args.edge_single_file,
             )
         except VerifyError as exc:
             print(f"FAIL {artifact}: {exc}")
