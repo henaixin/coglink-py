@@ -1,6 +1,6 @@
 """R20：部署期凭据生成脚本 `ops/docker/center/gen-secrets.sh`。
 
-它只做一件事：生成 client id / client token / edge 登记令牌，写进三份 yaml。
+它只做一件事：生成 client id / edge 登记令牌，写进三份 yaml。
 本文件在 Linux/macOS 上直接跑真实 bash 脚本（不 mock），断言「生成 + 写回 + 保留注释」。
 """
 
@@ -100,11 +100,12 @@ def _contains_none(output: str, values: tuple[str, ...]) -> bool:
 def test_generates_and_writes_all_three(tmp_path: Path) -> None:
     center, client, edge = _stage(tmp_path)
 
+    previous_token = load_client_config(client).credentials.token
     payload = _run(center, client, edge)
 
+    assert set(payload) == {"client_id", "edge_token"}
     assert payload["client_id"].startswith("01")
     assert len(payload["client_id"]) == 26
-    assert payload["client_token"].startswith("client-")
     assert payload["edge_token"].startswith("edge_enroll-")
 
     center_cfg = load_center_config(center)
@@ -112,12 +113,11 @@ def test_generates_and_writes_all_three(tmp_path: Path) -> None:
     edge_cfg = load_edge_config(edge)
     assert center_cfg.tokens is not None
     assert center_cfg.tokens.client_id == payload["client_id"]
-    assert center_cfg.tokens.client == payload["client_token"]
+    assert center_cfg.tokens.client is None
     assert center_cfg.tokens.edge_enroll == payload["edge_token"]
     assert client_cfg.client.id == payload["client_id"]
     assert client_cfg.knowledge.node_id == payload["client_id"]
-    assert client_cfg.credentials.token is not None
-    assert client_cfg.credentials.token.get_secret_value() == payload["client_token"]
+    assert client_cfg.credentials.token == previous_token
     assert edge_cfg.tokens is not None
     assert edge_cfg.tokens.edge_token.get_secret_value() == payload["edge_token"]
 
@@ -145,7 +145,6 @@ def test_rerun_rotates_and_keeps_comments(tmp_path: Path) -> None:
     second = _run(center, client, edge)
 
     assert first["client_id"] != second["client_id"]
-    assert first["client_token"] != second["client_token"]
     assert first["edge_token"] != second["edge_token"]
     # 注释是现场操作说明，不能被生成抹掉；也不能重复插入同名键
     assert client.read_text(encoding="utf-8").splitlines()[0] == head_before
@@ -181,9 +180,8 @@ def test_default_output_hides_generated_secrets(tmp_path: Path) -> None:
     )
 
     values = _credentials(data / "credentials.txt")
-    assert {"client_id", "client_token", "edge_enroll_token", "admin_password"} <= set(values)
+    assert {"client_id", "edge_enroll_token", "admin_password"} <= set(values)
     secrets = (
-        values["client_token"],
         values["edge_enroll_token"],
         values["admin_password"],
     )
@@ -211,7 +209,6 @@ def test_show_secrets_prints_values_explicitly(tmp_path: Path) -> None:
 
     values = _credentials(data / "credentials.txt")
     secrets = (
-        values["client_token"],
         values["edge_enroll_token"],
         values["admin_password"],
     )
@@ -247,5 +244,5 @@ def test_credentials_file_is_private_and_complete(tmp_path: Path) -> None:
     assert oct(cred.stat().st_mode & 0o777) == "0o600"
     assert "admin_user=admin" in text
     assert "admin_password=Corerain@coglink2026" in text
-    assert "client_token=client-" in text
+    assert "client_token=" not in text
     assert "edge_enroll_token=edge_enroll-" in text

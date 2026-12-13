@@ -7,15 +7,18 @@ The package is one zip per architecture:
 
     CogLink-Center-<version>-linux-<arch>.zip
     └── CogLink-Center-<version>-linux-<arch>/
-        ├── images/coglink-center-<version>-linux-<arch>.tar
-        ├── compose.yaml
-        ├── install.sh
-        ├── uninstall.sh
-        ├── gen-secrets.sh
         ├── center.yaml.example
-        ├── certs/coglink-center-ca.crt
+        ├── compose.yaml
+        ├── data/ (empty)
+        ├── images/
+        │   ├── coglink-center-<version>-linux-<arch>.tar
+        │   └── certs/
+        │       ├── coglink-center-ca.crt
+        │       └── center-info.yaml (site releases)
+        ├── install.sh
         ├── manifest.json
-        └── SHA256SUMS
+        ├── SHA256SUMS
+        └── uninstall.sh
 
 Tests always pass `--image-tar`; Docker is only invoked when the caller explicitly
 allows the build path. The supplied tar must contain an image tag matching the
@@ -103,20 +106,21 @@ PRIVATE_KEY_MARKERS: Final[tuple[str, ...]] = (
     "-----BEGIN RSA PRIVATE KEY-----",
     "-----BEGIN EC PRIVATE KEY-----",
 )
+CENTER_CA_PATH: Final = "images/certs/coglink-center-ca.crt"
+CENTER_TEMPLATE_PATH: Final = f"images/certs/{TEMPLATE_FILENAME}"
+CLIENT_TOKEN_BYTES: Final = re.compile(rb"client-[0-9a-f]{32}", re.IGNORECASE)
+
+CENTER_DIRECTORIES: Final = frozenset({"data", "images", "images/certs"})
+
 SCRIPT_FILES: Final[tuple[str, ...]] = (
     "install.sh",
     "uninstall.sh",
-    "gen-secrets.sh",
-    "gen-center-info.sh",
 )
 EXPECTED_PAYLOAD: Final[tuple[str, ...]] = (
     "compose.yaml",
-    "install.sh",
-    "uninstall.sh",
-    "gen-secrets.sh",
-    "gen-center-info.sh",
+    *SCRIPT_FILES,
     "center.yaml.example",
-    "certs/coglink-center-ca.crt",
+    CENTER_CA_PATH,
 )
 
 
@@ -256,7 +260,7 @@ def _find_forbidden(root: Path, *, allow_template: bool = False) -> list[str]:
             if name in FORBIDDEN_DIRS:
                 findings.append(relative.as_posix() + "/")
             continue
-        is_template = allow_template and relative == Path(TEMPLATE_FILENAME)
+        is_template = allow_template and relative == Path(CENTER_TEMPLATE_PATH)
         if (
             (name in FORBIDDEN_NAMES and not is_template)
             or name == ".env"
@@ -272,7 +276,9 @@ def _find_forbidden(root: Path, *, allow_template: bool = False) -> list[str]:
                 payload = path.read_bytes()
             except OSError as exc:
                 raise PackageError(f"无法读取待检查文件 {relative}：{exc}") from exc
-            if any(marker in payload for marker in FORBIDDEN_TEXT):
+            if any(marker in payload for marker in FORBIDDEN_TEXT) or CLIENT_TOKEN_BYTES.search(
+                payload
+            ):
                 findings.append(relative.as_posix())
     return sorted(set(findings))
 
@@ -305,7 +311,12 @@ def _assert_exact_tree(
     }
     expected = _expected_tree(stem, image_name)
     if include_template:
-        expected.add(f"{stem}/{TEMPLATE_FILENAME}")
+        expected.add(f"{stem}/{CENTER_TEMPLATE_PATH}")
+    directories = {
+        path.relative_to(package).as_posix() for path in package.rglob("*") if path.is_dir()
+    }
+    if directories != CENTER_DIRECTORIES:
+        raise PackageError("包目录集不符合 v2 center 契约")
     if actual != expected:
         raise PackageError(
             "包文件集不符合 v2 center 契约："
@@ -365,6 +376,12 @@ def _write_checksums(package: Path) -> None:
 def _zip_package(staging: Path, package: Path, archive: Path) -> Path:
     temporary = archive.with_name(archive.name + ".tmp")
     with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as bundle:
+        # Only the runtime directory needs an explicit entry. The other directories
+        # are implied by their files, and checksums cover files only.
+        data_entry = zipfile.ZipInfo(f"{package.name}/data/")
+        data_entry.create_system = 3
+        data_entry.external_attr = ((stat.S_IFDIR | 0o755) << 16) | 0x10
+        bundle.writestr(data_entry, b"")
         for path in sorted(package.rglob("*")):
             if not path.is_file():
                 continue
@@ -479,10 +496,6 @@ def build_center_package(
     compose_source = _resolve_source(center_dir / COMPOSE_BY_ARCH[arch], "compose 模板")
     install_source = _resolve_source(center_dir / "install.sh", "install.sh")
     uninstall_source = _resolve_source(center_dir / "uninstall.sh", "uninstall.sh")
-    gen_secrets_source = _resolve_source(center_dir / "gen-secrets.sh", "gen-secrets.sh")
-    gen_center_info_source = _resolve_source(
-        center_dir / "gen-center-info.sh", "gen-center-info.sh"
-    )
     example_source = _resolve_source(center_dir / "center.yaml.example", "center.yaml.example")
     if template_ca is None and ca_file is None:
         ca_source = _resolve_source(ca_source, "center CA")
@@ -508,9 +521,8 @@ def build_center_package(
         staging = Path(temporary)
         package = staging / stem
         images = package / "images"
-        certs = package / "certs"
-        images.mkdir(parents=True)
-        certs.mkdir(parents=True)
+        (images / "certs").mkdir(parents=True)
+        (package / "data").mkdir()
 
         destination_tar = images / image_name
         if image_source is not None:
@@ -535,8 +547,6 @@ def build_center_package(
         _copy_and_render(
             uninstall_source, package / "uninstall.sh", version=version, platform=platform
         )
-        shutil.copy2(gen_secrets_source, package / "gen-secrets.sh")
-        shutil.copy2(gen_center_info_source, package / "gen-center-info.sh")
         if public_url is None:
             shutil.copy2(example_source, package / "center.yaml.example")
         else:
@@ -545,9 +555,9 @@ def build_center_package(
                 _render_public_url(example_text, public_url),
                 encoding="utf-8",
             )
-        ca_target = certs / "coglink-center-ca.crt"
+        ca_target = package / CENTER_CA_PATH
         if template is not None:
-            template_target = package / TEMPLATE_FILENAME
+            template_target = package / CENTER_TEMPLATE_PATH
             template_target.write_text(template, encoding="utf-8")
             template_target.chmod(0o600)
             assert template_ca is not None
@@ -561,7 +571,7 @@ def build_center_package(
         for relative in (
             "compose.yaml",
             "center.yaml.example",
-            "certs/coglink-center-ca.crt",
+            CENTER_CA_PATH,
         ):
             (package / relative).chmod(0o644)
 

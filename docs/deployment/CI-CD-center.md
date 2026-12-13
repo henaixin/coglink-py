@@ -17,21 +17,14 @@ GitHub → Actions → **Release center** → **Run workflow**。
 | `version` | 是 | string | center 版本，例如 `2.0.0`；同时决定包名与输出目录 `dist/<version>`。 |
 | `arch` | 是 | choice：`amd64` / `arm64`，默认 `amd64` | 只构建一个架构；ARM64 在 runner 上通过 QEMU 构建。 |
 | `public_url` | 是 | string | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息。写入包内 `center.yaml.example` 的 `server.public_url`。 |
-| `ca_cert_b64` | 否 | string | base64 编码的 PEM 证书。提供时替换仓库默认 CA；不提供时使用 `ops/packaging/certs/coglink-center-ca.crt`。 |
+| `center_id` | 是 | string | 与站点配置中的 Center ULID 一致。 |
+| `ca_sha256` | 是 | string | 站点 CA 的 SHA-256 指纹，支持带冒号的格式。 |
+| `environment` | 否 | string，默认 `site-b` | 保存 `CONFIG` 和 `CA_CRT` 的 GitHub Environment。 |
 | `release_tag` | 否 | string | GitHub Release 的 tag。默认 `center-v<version>`，可指定带后缀的 `center-v<version>-<suffix>`。 |
 
-`ca_cert_b64` 生成示例（只在本地执行，不要把中间文件提交到仓库）：
-
-```bash
-# macOS
-base64 < ops/packaging/certs/coglink-center-ca.crt | tr -d '\n' | pbcopy
-
-# Linux（Wayland）
-base64 -w0 ops/packaging/certs/coglink-center-ca.crt | wl-copy
-```
-
-工作流只在 temp 目录解码该值，权限设为 `0600`；日志和 `BUILD-REPORT.md` 不打印 CA
-内容。center 包本身不含 token，工作流也不使用 Docker secrets。
+发布前，在所选 GitHub Environment 中配置两个 secrets。`CONFIG` 为 YAML，包含 `center_id`
+和 `server.public_url`。`CA_CRT` 为单张公开 CA 的 PEM 文本。构建步骤校验派发的站点 ID、
+URL 和 CA 指纹，在临时目录生成发布模板。日志与构建报告省略证书内容和令牌。
 
 ## 产物
 
@@ -60,17 +53,21 @@ zip 内另有 center 包自己的 `manifest.json` 和 `SHA256SUMS`，并保持
 
 ```text
 CogLink-Center-<version>-linux-<arch>/
-├── images/coglink-center-<version>-linux-<arch>.tar
-├── compose.yaml
-├── install.sh
-├── uninstall.sh
-├── gen-secrets.sh
-├── gen-center-info.sh
 ├── center.yaml.example
-├── certs/coglink-center-ca.crt
+├── compose.yaml
+├── data/ (空目录)
+├── images/
+│   ├── coglink-center-<version>-linux-<arch>.tar
+│   └── certs/
+│       ├── coglink-center-ca.crt
+│       └── center-info.yaml (站点正式包)
+├── install.sh
 ├── manifest.json
-└── SHA256SUMS
+├── SHA256SUMS
+└── uninstall.sh
 ```
+
+解压和安装后的顶层均为上述 8 项。ZIP 含空的 `data/`，安装后实例配置和端口覆盖文件写入该目录。
 
 工作流发布前会调用 `tools/verify_v2_packages.py`，校验 zip 内的 manifest schema、
 文件白名单、权限、manifest 哈希与 `SHA256SUMS`。

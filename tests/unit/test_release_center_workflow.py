@@ -56,7 +56,6 @@ def test_release_center_workflow_inputs_and_job() -> None:
         "version",
         "arch",
         "public_url",
-        "ca_cert_b64",
         "ca_sha256",
         "validate_template_only",
         "release_tag",
@@ -73,12 +72,21 @@ def test_release_center_workflow_inputs_and_job() -> None:
         "options": ["amd64", "arm64", "admin"],
     }
     assert inputs["public_url"]["required"] is False
-    assert inputs["ca_cert_b64"]["required"] is False
     assert inputs["release_tag"]["required"] is False
 
     assert workflow["permissions"] == {"contents": "read"}
     job = _job(workflow)
     assert job["runs-on"] == "ubuntu-latest"
+    validate = workflow["jobs"]["validate-site-template"]
+    for release_job, step_name in [
+        (job, "Build center package"),
+        (validate, "Validate site template"),
+    ]:
+        assert release_job["environment"] == "${{ inputs.environment || 'site-b' }}"
+        step = _step_named(release_job, step_name)
+        assert step["env"]["CONFIG"] == "${{ secrets.CONFIG }}"
+        assert step["env"]["CA_CRT"] == "${{ secrets.CA_CRT }}"
+        assert "tools/prepare_release_center_info.py --from-env" in step["run"]
 
     assert job["permissions"] == {"contents": "write"}
     text = str(job).lower()
@@ -86,6 +94,65 @@ def test_release_center_workflow_inputs_and_job() -> None:
     assert "gh release upload" in text
     assert "tools/export_skills_v2.py" not in text
     assert "--step admin" in str(workflow["jobs"]["build-admin"])
+
+
+@pytest.mark.parametrize("case", ["ok", "missing-config", "missing-ca", "wrong-ca", "wrong-id"])
+def test_prepare_center_release_from_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    from tools.prepare_release_center_info import main
+
+    pem = CA_SOURCE.read_text(encoding="utf-8")
+    center_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    public_url = "https://center.example.com"
+    output = tmp_path / "center-info.yaml"
+    extra = "private-input-sentinel"
+    monkeypatch.setenv(
+        "CONFIG",
+        yaml.safe_dump(
+            {
+                "server": {"public_url": public_url},
+                "center_id": center_id if case != "wrong-id" else "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+                "unrelated": extra,
+            }
+        ),
+    )
+    monkeypatch.setenv("CA_CRT", pem)
+    for problem, variable in [("missing-config", "CONFIG"), ("missing-ca", "CA_CRT")]:
+        if case == problem:
+            monkeypatch.delenv(variable)
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prepare_release_center_info.py",
+            "--from-env",
+            str(output),
+            "--ca-sha256",
+            fingerprint if case != "wrong-ca" else "0" * 64,
+            "--version",
+            "1.0.0",
+            "--center-id",
+            center_id,
+            "--public-url",
+            public_url,
+        ],
+    )
+
+    if case == "ok":
+        main()
+        document = output.read_text()
+        payload = yaml.safe_load(document)
+        assert payload["center_id"] == center_id
+        assert payload["server"]["public_url"] == public_url
+        assert payload["tls"]["ca_pem"].strip() == pem.strip()
+        assert extra not in document
+    else:
+        with pytest.raises(SystemExit, match="required|does not match"):
+            main()
+        assert not output.exists()
+    assert extra not in capsys.readouterr().out
 
 
 def test_release_uploads_only_the_new_zip_and_waits_for_both_arches() -> None:
@@ -297,8 +364,9 @@ def test_workflow_does_not_echo_secret_material() -> None:
     ).lower()
 
     assert "set -x" not in lowered
-    assert 'echo "$ca_cert_b64"' not in lowered
-    assert 'echo "${ca_cert_b64}"' not in lowered
+    for secret in ("config", "ca_crt"):
+        assert f'echo "${secret}"' not in lowered
+        assert f'echo "${{{secret}}}"' not in lowered
     assert "ca_source" not in lowered
     assert "ca_cert_b64" not in aggregation
     assert "ca_file" not in aggregation

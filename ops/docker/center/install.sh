@@ -4,6 +4,7 @@
 #
 # 可选环境变量：
 #   COGLINK_CENTER_HOST_PORT 宿主机发布端口；省略时复用上次端口或默认 8080
+#   CENTER_CA_FILE        与包内站点 CA 一致的本地 PEM（可选）
 #   WAIT_SECONDS             等待 /admin/login 就绪的秒数（默认 90）
 # 令牌与登录密码只由 center 读取 center.yaml。导出清单要求 HTTPS。
 set +x
@@ -29,16 +30,18 @@ done
 cd "$(dirname "$0")"
 HERE="$(pwd)"
 
-#: 由发布包构建器替换为真实版本；本地直接运行源码树时保持占位符。
-CENTER_VERSION="@VERSION@"
 WAIT_SECONDS="${WAIT_SECONDS:-90}"
 
 COMPOSE_FILE="$HERE/compose.yaml"
-CONFIG="$HERE/center.yaml"
 EXAMPLE="$HERE/center.yaml.example"
 DATA_DIR="$HERE/data"
+CONFIG="$DATA_DIR/center.yaml"
+ROOT_CONFIG="$HERE/center.yaml"
 HOST_PORT_STATE="$DATA_DIR/.install-state"
 SECRET_KEY="$DATA_DIR/secret_key"
+
+CENTER_INFO="$DATA_DIR/center-info.yaml"
+CENTER_INFO_TEMPLATE="$HERE/images/certs/center-info.yaml"
 
 log()  { printf '%s\n' "$*"; }
 step() { printf '\n== [%s] %s\n' "$1" "$2"; }
@@ -61,6 +64,52 @@ yaml_value() {  # $1=文件 $2=段 $3=键
       exit
     }
   ' "$1"
+}
+
+#: 部署包自带的 center CA 证书；CENTER_CA_FILE 可显式覆盖。
+center_ca_file() {
+  local c
+  for c in "${CENTER_CA_FILE:-}" "$HERE/images/certs/coglink-center-ca.crt"; do
+    [ -n "$c" ] && [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+  done
+  return 1
+}
+
+# 兼容旧生成器的 YAML 块和构建器输出的多行字符串，比较 PEM 正文。
+pem_content() {
+  sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$1" \
+    | sed -e 's/.*-----BEGIN CERTIFICATE-----/-----BEGIN CERTIFICATE-----/' \
+          -e 's/-----END CERTIFICATE-----.*/-----END CERTIFICATE-----/' \
+          -e 's/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d'
+}
+
+check_existing_center_info() {
+  local actual_url authority ca pem info_id client_id
+  actual_url="$(yaml_value "$CONFIG" server public_url)"
+  ca="$(center_ca_file)" || return 1
+  pem="$(pem_content "$ca")"
+  info_id="$(sed -n -E 's/^center_id:[[:space:]]*"?([0-7][0-9A-HJKMNP-TV-Z]{25})"?$/\1/p' "$CENTER_INFO")"
+  [[ "$info_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || return 1
+  grep -qxE 'schema:[[:space:]]*"?coglink\.center-info/v1"?' "$CENTER_INFO" || return 1
+  grep -qxE 'api_version:[[:space:]]*"?v1"?' "$CENTER_INFO" || return 1
+  [[ "$actual_url" == https://?* ]] || return 1
+  [ "$actual_url" = "$(yaml_value "$CENTER_INFO" server public_url)" ] || return 1
+  authority="${actual_url#https://}"
+  [ "$(yaml_value "$CENTER_INFO" server client_ws_url)" = "wss://$authority/ws/v1/client" ] \
+    || return 1
+  [ "$(yaml_value "$CENTER_INFO" server edge_ws_url)" = "wss://$authority/ws/v1/edge" ] \
+    || return 1
+  [ "$(yaml_value "$CENTER_INFO" server api_url)" = "$actual_url/api/v1" ] || return 1
+  [ "$(yaml_value "$CENTER_INFO" server edge_enroll_url)" = "$actual_url/api/v1/edge/enroll" ] \
+    || return 1
+  [ "$(yaml_value "$CENTER_INFO" tls verify)" = true ] || return 1
+  [ -n "$pem" ] && [ "$pem" = "$(pem_content "$CENTER_INFO")" ] || return 1
+  client_id="$(yaml_value "$CONFIG" tokens client_id)"
+  case "$(awk '/^tokens:$/ { t=1; next } /^[^[:space:]#]/ { t=0 } t && NF { print }' "$CENTER_INFO")" in
+    "  client_id: \"${client_id:-config-client}\""|"  client_id: ${client_id:-config-client}") ;;
+    $'  edge_enroll: __EDGE_ENROLL_TOKEN__\n  admin_token: __ADMIN_TOKEN__\n  admin_passwd: coglink') ;;
+    *) return 1 ;;
+  esac
 }
 
 check_config() {
@@ -100,7 +149,7 @@ elif command -v docker-compose >/dev/null 2>&1 \
 else
   die "未找到 compose v2：既没有 docker compose 插件，也没有可用的 docker-compose 二进制"
 fi
-dc() { "${COMPOSE[@]}" -f "$COMPOSE_FILE" "$@"; }
+dc() { "${COMPOSE[@]}" --project-directory "$HERE" -f "$COMPOSE_FILE" "$@"; }
 log "   compose: ${COMPOSE[*]}  ($(${COMPOSE[@]} version 2>/dev/null | head -1))"
 
 step 2/6 "校验交付包"
@@ -154,11 +203,16 @@ has_checksum "$IMAGE_REL" || die "SHA256SUMS 未覆盖镜像包：$IMAGE_REL"
 has_checksum "manifest.json" || die "SHA256SUMS 未覆盖 manifest.json"
 has_checksum "compose.yaml" || die "SHA256SUMS 未覆盖 compose.yaml"
 has_checksum "center.yaml.example" || die "SHA256SUMS 未覆盖 center.yaml.example"
+has_checksum "images/certs/coglink-center-ca.crt" || die "SHA256SUMS 未覆盖包内 CA"
+if [ -f "$CENTER_INFO_TEMPLATE" ]; then
+  has_checksum "${CENTER_INFO_TEMPLATE#"$HERE"/}" || die "SHA256SUMS 未覆盖构建期 center-info"
+fi
 ( cd "$HERE" && sha256sum -c SHA256SUMS ) \
   || die "SHA256SUMS 校验失败：拒绝载入镜像"
 
 if [ "$CHECK" -eq 1 ]; then
   check_file="$CONFIG"
+  [ -f "$check_file" ] || check_file="$ROOT_CONFIG"
   [ -f "$check_file" ] || check_file="$EXAMPLE"
   docker load -i "$IMAGE_TAR" | sed 's/^/   /'
   check_config "$check_file" || exit 1
@@ -176,8 +230,8 @@ if [ "${COGLINK_CENTER_HOST_PORT+x}" ] || [ -e "$HOST_PORT_STATE" ]; then
   [[ "$host_port_override" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$host_port_override" -le 65535 ] \
     || die "COGLINK_CENTER_HOST_PORT 或 data/.install-state 必须为 1–65535 的十进制端口"
 
-  # 放在包根目录，使 Compose 项目名及相对挂载路径保持一致。
-  runtime_tmp="$(mktemp "$HERE/.compose.runtime.XXXXXX")"
+  mkdir -p "$DATA_DIR"
+  runtime_tmp="$(mktemp "$DATA_DIR/.compose.runtime.XXXXXX")"
   if ! awk -v port="$host_port_override" '
     /^[[:space:]]+ports: \["8080:8080"\][[:space:]]*$/ {
       sub(/8080:8080/, port ":8080")
@@ -189,18 +243,23 @@ if [ "${COGLINK_CENTER_HOST_PORT+x}" ] || [ -e "$HOST_PORT_STATE" ]; then
     rm -f "$runtime_tmp"
     die "compose.yaml 缺少唯一的 center 端口映射，无法应用宿主机端口"
   fi
-  COMPOSE_FILE="$HERE/.compose.runtime.yaml"
+  COMPOSE_FILE="$DATA_DIR/.compose.runtime.yaml"
   mv -f "$runtime_tmp" "$COMPOSE_FILE"
 fi
 
 step 3/6 "准备配置和载入镜像"
 mkdir -p "$DATA_DIR"
 if [ ! -f "$CONFIG" ]; then
-  [ -f "$EXAMPLE" ] || die "缺少 center.yaml.example，无法生成配置"
-  ( umask 077; cp "$EXAMPLE" "$CONFIG" )
-  log "   已由 center.yaml.example 生成 center.yaml"
+  if [ -f "$ROOT_CONFIG" ]; then
+    ( umask 077; cp "$ROOT_CONFIG" "$CONFIG" )
+    log "   已将旧实例配置复制到 data/center.yaml"
+  else
+    [ -f "$EXAMPLE" ] || die "缺少 center.yaml.example，无法生成配置"
+    ( umask 077; cp "$EXAMPLE" "$CONFIG" )
+    log "   已由 center.yaml.example 生成 data/center.yaml"
+  fi
 else
-  log "   已存在 center.yaml，保留不覆盖"
+  log "   已存在 data/center.yaml，保留不覆盖"
 fi
 chmod 600 "$CONFIG"
 
@@ -219,6 +278,28 @@ normalize_config() {
     log "   已把容器内路径统一到 /data/*（备份 ${backup##*/}）"
   fi
 }
+CENTER_INFO_VERSION=""
+PACKAGE_VERSION=""
+if [ -f "$CENTER_INFO_TEMPLATE" ]; then
+  CENTER_INFO_CA="$(center_ca_file)" || die "找不到 center CA 证书（可用 CENTER_CA_FILE 指定）"
+  [ -s "$CENTER_INFO_CA" ] || die "Center CA 证书为空"
+  cmp -s "$CENTER_INFO_CA" "$HERE/images/certs/coglink-center-ca.crt" \
+    || die "站点 CA 与构建期 center-info 不一致，请使用对应站点的发布包"
+  CENTER_INFO_PUBLIC_URL="$(yaml_value "$CENTER_INFO_TEMPLATE" server public_url)"
+  [ "$CENTER_INFO_PUBLIC_URL" = "$(yaml_value "$CONFIG" server public_url)" ] \
+    || die "server.public_url 与构建期 center-info 不一致，请使用对应站点的发布包"
+elif [ -f "$CENTER_INFO" ]; then
+  PACKAGE_VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$HERE/manifest.json")"
+  CENTER_INFO_VERSION="$(sed -nE "s/^version:[[:space:]]*(['\"]?)([A-Za-z0-9._+-]+)\1[[:space:]]*$/\2/p" \
+    "$CENTER_INFO")"
+  version_pattern='^[A-Za-z0-9][A-Za-z0-9._+-]*$'
+  [[ "$PACKAGE_VERSION" =~ $version_pattern && "$PACKAGE_VERSION" != *..* &&
+     "$CENTER_INFO_VERSION" =~ $version_pattern && "$CENTER_INFO_VERSION" != *..* ]] &&
+  [ "$(grep -c '^version:' "$CENTER_INFO")" -eq 1 ] &&
+  check_existing_center_info \
+    || die "现有 center-info 与当前 HTTPS 地址、CA、身份或版本不一致。请安装对应站点的正式包，或备份并移走旧清单后重试。"
+fi
 docker load -i "$IMAGE_TAR" | sed 's/^/   /'
 check_config "$CONFIG" || exit 1
 normalize_config "$CONFIG"
@@ -278,34 +359,6 @@ container_health() {
 
 # ---------------------------------------------------------------- center-info
 
-#: 发布版本：优先构建器替换的 CENTER_VERSION，其次包内 manifest.json。
-center_version() {
-  local v="${CENTER_VERSION:-}"
-  if [ -n "$v" ] && [ "$v" != "@VERSION@" ]; then printf '%s\n' "$v"; return 0; fi
-  if [ -f "$HERE/manifest.json" ]; then
-    v="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$HERE/manifest.json" | head -1)"
-  fi
-  [ -n "$v" ] || return 1
-  printf '%s\n' "$v"
-}
-
-#: 部署包自带的 center CA 证书；CENTER_CA_FILE 可显式覆盖。
-center_ca_file() {
-  local c
-  for c in "${CENTER_CA_FILE:-}" "$HERE/certs/coglink-center-ca.crt"; do
-    [ -n "$c" ] && [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
-  done
-  return 1
-}
-
-#: center-info / v2 导出只接受 https 对外地址（通常是 TLS 反向代理）。
-center_info_https() {
-  case "$1" in
-    https://*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 HOST_PORT="${host_port_override:-$(compose_host_port)}"
 HOST_PORT="${HOST_PORT:-$CONTAINER_PORT}"
 if ss -ltn 2>/dev/null | tail -n +2 | grep -qE "[:.]${HOST_PORT}[[:space:]]"; then
@@ -355,50 +408,36 @@ if [ "$ok" -ne 1 ]; then
 fi
 log "   ${URL} -> 200（宿主机 ${HOST_PORT} -> 容器 ${CONTAINER_PORT}）"
 
-step 6/6 "生成 center-info.yaml（v2 导出输入）"
-CENTER_INFO="$DATA_DIR/center-info.yaml"
-CENTER_INFO_GEN="$HERE/gen-center-info.sh"
-CENTER_INFO_CA=""
-CENTER_INFO_VERSION=""
-
-if [ -f "$CENTER_INFO" ]; then
-  chmod 600 "$CENTER_INFO" 2>/dev/null || true
-fi
-CENTER_INFO_PUBLIC_URL="$(yaml_value "$CONFIG" server public_url)"
-
-if ! center_info_https "$CENTER_INFO_PUBLIC_URL"; then
-  if [ -f "$CENTER_INFO" ]; then
-    die "server.public_url 不是 https（当前：${CENTER_INFO_PUBLIC_URL:-<空>}），但已存在 data/center-info.yaml。
-   继续保留会留下与当前配置不一致的导出信息（v2 center-info 只接受 HTTPS）。
-   请恢复 HTTPS public_url（通常是 TLS 反向代理）后重跑；
-   确认旧导出包不再使用后，可先备份并移走该文件，本次安装会跳过 center-info 生成。"
+step 6/6 "安装构建期 center-info"
+if [ -f "$CENTER_INFO_TEMPLATE" ]; then
+  if ! cmp -s "$CENTER_INFO_TEMPLATE" "$CENTER_INFO"; then
+    info_tmp="$(mktemp "$DATA_DIR/.center-info.XXXXXX")"
+    cp "$CENTER_INFO_TEMPLATE" "$info_tmp"
+    mv -f "$info_tmp" "$CENTER_INFO"
   fi
-  warn "server.public_url 不是 https（当前：${CENTER_INFO_PUBLIC_URL:-<空>}），跳过 center-info.yaml 生成。"
-  warn "v2 center-info / 导出要求 HTTPS 对外地址（通常是 TLS 反向代理）。"
-  warn "基础安装继续；配置 HTTPS 后重跑本脚本即可补生成。"
-else
-  [ -f "$CENTER_INFO_GEN" ] || die "缺少 gen-center-info.sh，部署包不完整"
-  CENTER_INFO_CA="$(center_ca_file)" || die "找不到 center CA 证书（可用 CENTER_CA_FILE 指定）"
-  CENTER_INFO_VERSION="$(center_version)" || die "无法确定 center 版本"
-  if [ -f "$CENTER_INFO" ]; then
-    bash "$CENTER_INFO_GEN" --verify --refresh-version \
-      --center-yaml "$CONFIG" --ca-file "$CENTER_INFO_CA" \
-      --version "$CENTER_INFO_VERSION" --out "$CENTER_INFO" \
-      || die "data/center-info.yaml 与当前部署不一致，已保留旧文件。请按部署手册刷新导出清单。"
-    log "   已校验 data/center-info.yaml（保留 center_id）"
+  log "   已安装构建期 center-info"
+elif [ -f "$CENTER_INFO" ]; then
+  if [ "$CENTER_INFO_VERSION" != "$PACKAGE_VERSION" ]; then
+    info_tmp="$(mktemp "$DATA_DIR/.center-info.XXXXXX")"
+    if ! sed "s/^version:.*/version: \"$PACKAGE_VERSION\"/" "$CENTER_INFO" > "$info_tmp" \
+      || ! mv -f "$info_tmp" "$CENTER_INFO"; then
+      rm -f "$info_tmp"
+      die "无法刷新 center-info 版本，已保留原清单"
+    fi
+    log "   已刷新现有 center-info 版本（保留站点身份）"
   else
-    bash "$CENTER_INFO_GEN" --center-yaml "$CONFIG" --ca-file "$CENTER_INFO_CA" \
-      --version "$CENTER_INFO_VERSION" --out "$CENTER_INFO" \
-      || die "center-info.yaml 生成失败"
-    log "   已生成 data/center-info.yaml（0600；内容不打印）"
+    log "   已校验并保留现有 center-info"
   fi
+fi
+if [ -f "$CENTER_INFO" ]; then
+  chmod 600 "$CENTER_INFO"
 fi
 
 log "安装完成"
 log "   管理页  : $URL"
 admin_user="$(yaml_value "$CONFIG" admin username)"
 [ -z "$admin_user" ] || log "   配置账号: $admin_user"
-log "   数据目录: $DATA_DIR  （备份 = data/ + center.yaml，secret_key 必须一起备份）"
+log "   数据目录: $DATA_DIR  （备份整个 data/，含实例配置与 secret_key）"
 if [ -z "$(yaml_value "$CONFIG" tokens client)" ]; then
   log "   client_token 未预设，安装完成后在平台生成。"
   log "   登录 /admin/clients，选择新建客户端并签发激活码，再用 coglink-client init --enrollment-code-file 兑换。"
@@ -407,18 +446,16 @@ CLIENT_ID_SHOWN="$(yaml_value "$CONFIG" tokens client_id)"
 if [ -n "$CLIENT_ID_SHOWN" ]; then
   log "   client_id   : $CLIENT_ID_SHOWN"
 fi
-if [ -f "$DATA_DIR/center-info.yaml" ]; then
-  log "   导出输入    : $DATA_DIR/center-info.yaml（0600，无令牌站点元数据）"
-  log "   v2 导出    : 在源码仓库按 CI/CD 交付手册执行导出工具"
-else
-  log "   v2 导出    : 先生成 data/center-info.yaml，再在源码仓库按 CI/CD 交付手册执行导出工具"
+if [ -f "$CENTER_INFO" ]; then
+  log "   站点元数据: $CENTER_INFO（0600）"
 fi
+log "   v2 导出    : 按 CI/CD 交付手册使用构建期站点配置"
 if [ -f "$DATA_DIR/credentials.txt" ]; then
   log "   凭据汇总    : $DATA_DIR/credentials.txt（0600）"
 fi
 log ""
 log "   常用命令（在 $HERE 下执行）："
-log "     ${COMPOSE[*]} -f ${COMPOSE_FILE##*/} ps"
-log "     ${COMPOSE[*]} -f ${COMPOSE_FILE##*/} logs -f --tail 50 center"
-log "     ${COMPOSE[*]} -f ${COMPOSE_FILE##*/} restart center"
-log "     ${COMPOSE[*]} -f ${COMPOSE_FILE##*/} down"
+log "     ${COMPOSE[*]} --project-directory . -f ${COMPOSE_FILE#"$HERE"/} ps"
+log "     ${COMPOSE[*]} --project-directory . -f ${COMPOSE_FILE#"$HERE"/} logs -f --tail 50 center"
+log "     ${COMPOSE[*]} --project-directory . -f ${COMPOSE_FILE#"$HERE"/} restart center"
+log "     ${COMPOSE[*]} --project-directory . -f ${COMPOSE_FILE#"$HERE"/} down"

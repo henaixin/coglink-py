@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# 生成部署期凭据：控制端 client id + client token、被控端 edge 登记令牌（R20）。
+# 生成部署期凭据：控制端 client id、被控端 edge 登记令牌（R20）。
 #
-# 由 `install.sh` 在「首次安装」时调用；也可单独跑：
+# 独立运行示例：
 #   ./gen-secrets.sh --center-yaml ./center.yaml \
 #                    --client-yaml ./client.yaml --edge-yaml ./edge.yaml \
 #                    --data-dir ./data
 #
 # 写回规则：只改目标那一行，注释原样保留；值形如
-#   center.yaml   tokens.client_id / tokens.client / tokens.edge_enroll
-#   client.yaml   client.id / knowledge.node_id / credentials.token
+#   center.yaml   tokens.client_id / tokens.edge_enroll
+#   client.yaml   client.id / knowledge.node_id
 #   edge.yaml     tokens.edge_token
 #
 # 纯 bash + awk + coreutils，不依赖 python：部署机只需要 docker 与 curl。
@@ -31,16 +31,16 @@ usage() {
   cat <<'EOF'
 用法：gen-secrets.sh --center-yaml <path> [选项]
 
-  --center-yaml <f>     center.yaml（必填）：写 tokens.client_id / client / edge_enroll
-  --client-yaml <f>     可选：写 client.id / knowledge.node_id / credentials.token
+  --center-yaml <f>     center.yaml（必填）：写 tokens.client_id / edge_enroll
+  --client-yaml <f>     可选：写 client.id / knowledge.node_id
   --edge-yaml <f>       可选：写 tokens.edge_token
   --data-dir <d>        可选：把结果另存 <d>/credentials.txt（0600）
   --admin-user <u>      可选：一并记进 credentials.txt
   --admin-password <p>  可选：一并记进 credentials.txt
   --center-url <u>      可选：一并记进 credentials.txt
   --center-install      从 stdin 读取一行 edge 令牌（空行随机生成）及可选的 NUL 结尾管理员密码
-  --json                只输出一行 JSON（显式机器可读，含 client_token / edge_token）
-  --show-secrets        人类可读输出显示 client_token / edge_token / admin_password
+  --json                只输出一行 JSON（显式机器可读，含 client_id / edge_token）
+  --show-secrets        人类可读输出显示 edge_token / admin_password
   -h, --help            本帮助
 EOF
 }
@@ -197,12 +197,9 @@ if [ "$CENTER_INSTALL" -eq 1 ]; then
   fi
   chmod 600 "$CENTER_YAML"
   CLIENT_ID="$(yaml_get "$CENTER_YAML" tokens client_id)"
-  CLIENT_TOKEN="$(yaml_get "$CENTER_YAML" tokens client)"
 else
   CLIENT_ID="$(new_ulid)"
-  CLIENT_TOKEN="client-$(rand_hex 16)"
   yaml_set "$CENTER_YAML" tokens client_id "$CLIENT_ID"
-  yaml_set "$CENTER_YAML" tokens client "$CLIENT_TOKEN"
 fi
 EDGE_TOKEN="${EDGE_TOKEN:-edge_enroll-$(rand_hex 16)}"
 
@@ -213,7 +210,6 @@ if [ -n "$CLIENT_YAML" ]; then
   if [ -f "$CLIENT_YAML" ]; then
     yaml_set "$CLIENT_YAML" client id "$CLIENT_ID"
     yaml_set "$CLIENT_YAML" knowledge node_id "$CLIENT_ID"
-    yaml_set "$CLIENT_YAML" credentials token "$CLIENT_TOKEN"
     CLIENT_NOTE="已写入 $CLIENT_YAML"
   else
     CLIENT_NOTE="未找到 $CLIENT_YAML，已跳过（构建前把它和本文件放在一起）"
@@ -243,7 +239,6 @@ if [ -n "$DATA_DIR" ]; then
       if [ -n "$ADMIN_USER" ]; then echo "admin_user=$ADMIN_USER"; fi
       if [ -n "$ADMIN_PASSWORD" ]; then printf 'admin_password=%s\n' "$ADMIN_PASSWORD"; fi
       if [ -n "$CLIENT_ID" ]; then echo "client_id=$CLIENT_ID"; fi
-      if [ -n "$CLIENT_TOKEN" ]; then echo "client_token=$CLIENT_TOKEN"; fi
       echo "edge_enroll_token=$EDGE_TOKEN"
     } >"$CRED"
   )
@@ -251,21 +246,18 @@ if [ -n "$DATA_DIR" ]; then
 fi
 
 if [ "$AS_JSON" -eq 1 ]; then
-  printf '{"client_id":"%s","client_token":"%s","edge_token":"%s"}\n' \
-    "$CLIENT_ID" "$CLIENT_TOKEN" "$EDGE_TOKEN"
+  printf '{"client_id":"%s","edge_token":"%s"}\n' "$CLIENT_ID" "$EDGE_TOKEN"
   exit 0
 fi
 
 echo "   已生成部署凭据："
 if [ -n "$CLIENT_ID" ]; then echo "     client_id   : $CLIENT_ID"; fi
 if [ "$SHOW_SECRETS" -eq 1 ]; then
-  echo "     client_token: $CLIENT_TOKEN"
   echo "     edge_token  : $EDGE_TOKEN"
   if [ -n "$ADMIN_PASSWORD" ]; then
     echo "     admin_password: $ADMIN_PASSWORD"
   fi
 elif [ "$CENTER_INSTALL" -eq 0 ]; then
-  echo "     client_token: [已隐藏；--show-secrets 显示]"
   echo "     edge_token  : [已隐藏；--show-secrets 显示]"
 fi
 if [ -n "$CLIENT_NOTE" ]; then echo "     $CLIENT_NOTE"; fi

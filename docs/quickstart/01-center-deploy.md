@@ -44,20 +44,20 @@ cd /home/corerain/naixin/coglink-center-2.1.0
 compose.yaml
 install.sh
 uninstall.sh
-gen-secrets.sh
-gen-center-info.sh
 center.yaml.example
-certs/coglink-center-ca.crt
+data/
+images/certs/coglink-center-ca.crt
+images/certs/center-info.yaml（站点正式包）
 images/coglink-center-2.1.0-linux-arm64.tar
 manifest.json
 SHA256SUMS
 ```
 
-> `center.yaml` 不在包里，由 `install.sh` 从 `center.yaml.example` 生成；
-> `data/` 与 `data/center-info.yaml` 也是安装后生成的。
+> ZIP 含空的 `data/`。`data/center.yaml` 由 `install.sh` 从 `center.yaml.example` 生成。
+> 站点包安装完成后，`data/center-info.yaml` 保存已校验的构建期模板。
 
 **`center.yaml.example` 受 `SHA256SUMS` 校验，不要改它**（改了 `sha256sum -c` 会失败）。
-要改的是实例 `center.yaml`。
+要改的是实例 `data/center.yaml`。
 
 ## 第 2 步：预检（不启动任何东西）
 
@@ -71,11 +71,12 @@ bash install.sh --check
 ## 第 3 步：生成实例配置并填令牌
 
 ```bash
-cp center.yaml.example center.yaml
-chmod 600 center.yaml
+mkdir -p data
+(umask 077; cp center.yaml.example data/center.yaml)
+chmod 600 data/center.yaml
 ```
 
-用编辑器打开 `center.yaml`，按下面三类改（键名以包内模板为准）：
+用编辑器打开 `data/center.yaml`，按下面三类改（键名以包内模板为准）：
 
 ```yaml
 server:
@@ -95,10 +96,10 @@ admin:
 ```bash
 EDGE_ENROLL="edge_enroll-$(openssl rand -hex 16)"
 ADMIN_TOKEN="admin-$(openssl rand -hex 16)"
-sed -i "s|^  edge_enroll:.*|  edge_enroll: \"$EDGE_ENROLL\"|" center.yaml
-sed -i "s|^  admin:.*|  admin: \"$ADMIN_TOKEN\"|" center.yaml
-sed -i 's|^  password:.*|  password: "ChangeMe-2.1.0"|' center.yaml
-sed -i 's|^  public_url:.*|  public_url: "https://42.4.50.11:8083"|' center.yaml
+sed -i "s|^  edge_enroll:.*|  edge_enroll: \"$EDGE_ENROLL\"|" data/center.yaml
+sed -i "s|^  admin:.*|  admin: \"$ADMIN_TOKEN\"|" data/center.yaml
+sed -i 's|^  password:.*|  password: "ChangeMe-2.1.0"|' data/center.yaml
+sed -i 's|^  public_url:.*|  public_url: "https://42.4.50.11:8083"|' data/center.yaml
 ```
 
 > `tokens.edge_enroll` 就是 edge 的注册令牌。**edge 没有「激活码」**，
@@ -118,7 +119,7 @@ COGLINK_CENTER_HOST_PORT=18080 bash install.sh
 3. 判断本机架构、载入镜像、准备配置与 `data/`
 4. 准备会话签名密钥 `data/secret_key`（已存在则复用，**不要删**，删了所有登录会话失效）
 5. 启动容器并等待 `/admin/login` 就绪（默认最多等 90 秒，可用 `WAIT_SECONDS` 调整）
-6. 从 `center.yaml` 生成 `data/center-info.yaml`
+6. 从 `images/certs/` 安装构建期站点模板到 `data/center-info.yaml`
 
 预期最后一行类似：`✓ center 已就绪：http://127.0.0.1:18080/admin/login`。
 
@@ -152,10 +153,10 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/admin/login
 浏览器打开 `https://42.4.50.11:8083/admin/login`，接受自签证书（先核对指纹）。
 
 - 账号：`admin`
-- 密码：第 3 步写进 `center.yaml` 的 `admin.password`
+- 密码：第 3 步写进 `data/center.yaml` 的 `admin.password`
 
 **登录后第一件事就是改密码**：管理页 → 账号安全 → 修改密码。
-改完密码记得同步更新 `center.yaml` 的 `admin.password`，否则下次重装/迁移会对不上。
+改完密码记得同步更新 `data/center.yaml` 的 `admin.password`，否则下次重装/迁移会对不上。
 
 ## 第 7 步：确认 center-info 与 edge 令牌
 
@@ -171,8 +172,8 @@ sed -n '1,25p' data/center-info.yaml
 - `tokens.admin_passwd: coglink`
 - `version` 与包版本一致，`tls.ca_pem` 是站点 CA
 
-真令牌只存在于 `center.yaml`（`0600`）和 edge 现场的 `edge.yaml`。
-**不要把 `center.yaml` 的内容复制进 `center-info` 或发布包。**
+真令牌只存在于 `data/center.yaml`（`0600`）和 edge 现场的 `edge.yaml`。
+**不要把 `data/center.yaml` 的内容复制进 `center-info` 或发布包。**
 
 ## 常用运维命令
 
@@ -181,7 +182,7 @@ cd /home/corerain/naixin/coglink-center-2.1.0
 bash install.sh --check                          # 只校验配置，不启停服务
 docker compose -f compose.yaml ps                # 看容器状态
 docker compose -f compose.yaml logs -f center    # 看实时日志
-docker compose -f compose.yaml restart center    # 改完 center.yaml 后重启
+docker compose -f compose.yaml restart center    # 改完 data/center.yaml 后重启
 bash uninstall.sh                                # 卸载（data/ 默认保留）
 ```
 
@@ -196,16 +197,16 @@ docker exec coglink-center python -m coglink.center backup /data/backups/manual
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | `未找到 compose v2` / `docker-compose 是 v1` | compose 版本太旧 | 装 docker compose v2 插件，或升级 docker-compose 到 v2 |
-| `SHA256SUMS 未覆盖 …` / `SHA256SUMS 校验失败` | 包不完整、下载损坏，或改了模板 `center.yaml.example` | 重新下载；只改实例 `center.yaml` |
+| `SHA256SUMS 未覆盖 …` / `SHA256SUMS 校验失败` | 包不完整、下载损坏，或改了模板 `center.yaml.example` | 重新下载；只改实例 `data/center.yaml` |
 | `manifest.json platform 与本机架构不一致` | 下错架构的包 | 换 `linux-amd64` / `linux-arm64` |
 | 等待 `/admin/login` 超时 | 端口没放开、反代没配、内存不足 | 先看日志：`docker compose -f compose.yaml logs --tail 100 center` |
-| 登录页能开但登录失败 | 密码与 `center.yaml` 不一致 | 核对 `admin.username` / `admin.password`；忘记密码按运维流程重置 |
+| 登录页能开但登录失败 | 密码与 `data/center.yaml` 不一致 | 核对 `admin.username` / `admin.password`；忘记密码按运维流程重置 |
 | 容器起不来，日志提示缺 `secret_key_file` | `data/secret_key` 缺失或为空 | 确认 `data/` 挂载正确；不要手工删该文件 |
 | 浏览器提示证书不受信任 | 自签证书 | 核对 CA 指纹后接受，不要关闭校验 |
 
 ## 安全底线
 
-- `center.yaml`、`data/secret_key` 权限必须是 `0600`
+- `data/center.yaml`、`data/secret_key` 权限必须是 `0600`
 - 任何 `tokens.*` 内容都不要贴进聊天、工单、日志
 - `install.sh` 与 `--check` 都不会打印任何令牌
 - 发布包里只有占位符；如果你在包里 grep 到真令牌，立刻按泄漏处理并上报

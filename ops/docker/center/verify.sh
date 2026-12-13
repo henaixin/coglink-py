@@ -23,15 +23,12 @@ echo "== 文件存在性 =="
 chk "install.sh 存在且非空"           '[ -s install.sh ]'
 chk "center.yaml.example 存在且非空"  '[ -s center.yaml.example ]'
 chk "gen-secrets.sh 存在且非空"        '[ -s gen-secrets.sh ]'
-chk "gen-center-info.sh 存在且非空"    '[ -s gen-center-info.sh ]'
 chk "install.sh 可执行"               '[ -x install.sh ]'
 chk "gen-secrets.sh 可执行"            '[ -x gen-secrets.sh ]'
-chk "gen-center-info.sh 可执行"        '[ -x gen-center-info.sh ]'
 
 echo "== 脚本语法 =="
 chk "bash -n install.sh"          "bash -n install.sh"
 chk "bash -n gen-secrets.sh"      "bash -n gen-secrets.sh"
-chk "bash -n gen-center-info.sh"  "bash -n gen-center-info.sh"
 
 echo "== install.sh 关键逻辑 =="
 chk "含 compose 探测（docker compose / docker-compose）" "grep -q 'docker compose' install.sh && grep -q 'docker-compose' install.sh"
@@ -43,13 +40,13 @@ chk "含 chmod 600"                                     "grep -q 'chmod 600' ins
 chk "超时会 exit 1（非假成功）"                        "grep -qE 'exit 1' install.sh"
 chk "拒绝 compose v1"                                  "grep -q 'version v1' install.sh"
 chk "compose 以数组+函数封装（不受 alias 影响）"      "grep -q 'COMPOSE=(' install.sh && grep -q 'dc()' install.sh"
-chk "center-info 走 gen-center-info.sh"               "grep -q 'gen-center-info.sh' install.sh"
-chk "升级时 --verify 保留已有 center-info"            "grep -q -- '--verify' install.sh"
+nochk "安装器无现场模板生成器依赖"                   "grep -qE 'CENTER_INFO_GEN|--refresh-version' install.sh"
+chk "安装器使用构建期 center-info"                   "grep -q 'CENTER_INFO_TEMPLATE=' install.sh"
+chk "Compose 挂载 data/center.yaml"                  "grep -qF './data/center.yaml:' compose-amd64.yaml && grep -qF './data/center.yaml:' compose-arm64.yaml"
+chk "包内 CA 路径可用作兜底"                        "grep -qF 'images/certs/coglink-center-ca.crt' install.sh"
 chk "先校验 SHA256SUMS 再 docker load"                "awk '/sha256sum -c SHA256SUMS/{s=NR} /docker load/{l=NR} END{exit !(s && l && s<l)}' install.sh"
 chk "manifest 校验在 docker load 前"                  "awk '/manifest.json schema/{m=NR} /docker load/{l=NR} END{exit !(m && l && m<l)}' install.sh"
-chk "非 https 跳过 center-info（不阻塞基础安装）"      "grep -q '跳过 center-info.yaml 生成' install.sh"
-chk "非 https 且已有 center-info 时显式失败"          "grep -q '不是 https' install.sh"
-nochk "install.sh 不打印 client_token"                "grep -qE 'client_token[[:space:]]*:' install.sh"
+nochk "install.sh 不打印 client token"                "grep -qE 'client[_]token[[:space:]]*:' install.sh"
 nochk "install.sh 不打印 edge_token"                  "grep -qE 'edge_token[[:space:]]*:' install.sh"
 nochk "install.sh 不打印 edge_enroll_token 字段"      "grep -qE 'edge_enroll_token[[:space:]]*:' install.sh"
 if [ "$#" -eq 2 ]; then
@@ -79,31 +76,9 @@ chk   "tokens.admin 是全零占位符"            "grep -qE 'admin:.*admin-0{32
 chk   "模板设置默认账号和密码"               "grep -q 'username:.*admin' center.yaml.example && grep -q 'password:.*coglink' center.yaml.example"
 nochk "模板不预设 client token"               "grep -qE '^[[:space:]]+client:' center.yaml.example"
 
-echo "== center-info 生成 =="
-check_center_info() (
-  set -e
-  tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' EXIT
-  cat > "$tmp/center.yaml" <<'EOF'
-server:
-  public_url: https://center.example
-tokens:
-  client_id: verify-client
-EOF
-  printf '%s\n' '-----BEGIN CERTIFICATE-----' fixture '-----END CERTIFICATE-----' > "$tmp/ca.crt"
-  args=(--center-yaml "$tmp/center.yaml" --ca-file "$tmp/ca.crt" --version 1.0.0 --out "$tmp/data/center-info.yaml")
-  bash gen-center-info.sh "${args[@]}" || exit 1
-  grep -A1 '^tokens:$' "$tmp/data/center-info.yaml" | grep -Fxq '  client_id: "verify-client"' || exit 1
-  if grep -qE '^[[:space:]]+(edge_enroll|edge_enroll_token|client_token|admin_token)[[:space:]]*:' "$tmp/data/center-info.yaml"; then
-    exit 1
-  fi
-  bash gen-center-info.sh "${args[@]}" --verify
-)
-chk "只凭站点身份、HTTPS 地址与 CA 生成并校验 center-info" check_center_info
-
 echo "== 校验和 =="
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum install.sh center.yaml.example gen-secrets.sh gen-center-info.sh | sed 's/^/  /'
+  sha256sum install.sh center.yaml.example gen-secrets.sh | sed 's/^/  /'
 fi
 
 echo

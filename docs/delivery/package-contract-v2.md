@@ -83,31 +83,27 @@
 ### 3.1 Center（每架构一包）
 
 ```text
-CogLink-Center-<version>-linux-amd64/
-├── images/
-│   └── coglink-center-<version>-linux-amd64.tar
-├── compose.yaml
-├── install.sh
-├── uninstall.sh
-├── gen-secrets.sh
-├── gen-center-info.sh
+CogLink-Center-<version>-linux-<arch>/
 ├── center.yaml.example
-├── certs/
-│   └── coglink-center-ca.crt
+├── compose.yaml
+├── data/ (空目录)
+├── images/
+│   ├── coglink-center-<version>-linux-<arch>.tar
+│   └── certs/
+│       ├── coglink-center-ca.crt
+│       └── center-info.yaml (站点正式包)
+├── install.sh
 ├── manifest.json
-└── SHA256SUMS
+├── SHA256SUMS
+└── uninstall.sh
 ```
+
+解压和安装后的顶层均为上述 8 项。ZIP 含空的 `data/`，安装后实例配置和端口覆盖文件写入该目录。
 
 约束：
 
-- `install.sh` 只 `docker load` 包内 tar，再 `docker compose up -d`；不得访问网络拉镜像。
-- `gen-secrets.sh` 位于包根，权限 `0755`。安装器读取部署主机上的 `center.yaml`。
-- `install.sh` 依赖同目录 `gen-center-info.sh` 在首次安装成功后生成
-  `data/center-info.yaml`；该脚本同样必须位于包根、权限 `0755`，缺失时安装必须显式失败。
-  若 `server.public_url` 不是 `https://`，基础安装必须继续，
-  但跳过 center-info 生成并明确告警（v2 导出要求 HTTPS，通常是 TLS 反向代理）；
-  若此时已存在 `data/center-info.yaml`，必须显式失败并保留原文件，不得静默沿用
-  与当前配置不一致的导出信息。
+- `install.sh` 载入包内镜像并启动 Compose。安装过程不需要拉取镜像。
+- 站点正式包的 `images/certs/center-info.yaml` 由 Actions 从 `CONFIG` 和 `CA_CRT` 生成。安装器验证文件校验和与实例 HTTPS 地址，成功后将模板复制到 `data/center-info.yaml`。通用包可省略站点模板。通用包升级会校验已有清单，发现不一致时保留原文件并提示处理。
 - `compose.yaml` 必须使用 `image:`，不得包含 `build:`，也不得引用包外源码。
 - 包内不得出现 `Dockerfile`、`src/`、`migrations/`、`pyproject.toml`、`uv.lock` 或任何构建上下文。
 - `uninstall.sh` 默认只停服务；清理数据必须显式传 `--purge`，且 `data/` 与
@@ -243,20 +239,14 @@ CogLink-Admin-<version>/
 |---|---|
 | 位置 | center 部署目录 `data/center-info.yaml`，或导出时显式传入的路径 |
 | 权限 | `0600`；父目录不得为全局可写 |
-| 生命周期 | 首次部署生成；升级保留；备份必须与 `data/` 一起做 |
-| 禁止 | 不提交 git、不放入任何交付包、不打印、不贴日志 |
+| 生命周期 | 正式 Center 包从构建期模板安装；备份与 `data/` 一起做 |
+| 分发 | Center ZIP 仅含构建期占位符模板；运行态站点文件留在部署目录 |
 | 身份 | `center_id` 在 center 生命周期内稳定；恢复备份不得改变 |
 
-生成方式：首次安装成功后由 `install.sh` 调用同目录 `gen-center-info.sh` 生成。
-`tokens` 的键集只有 `client_id`。旧 `center.yaml` 未配置 `tokens.client_id` 时，安装脚本兼容
-`tokens_sync` 的 `config-client` 默认值。`tools/build_center_info.py` 也生成同一无令牌契约，
-要求输入显式提供 `client_id`。升级用 `--verify --refresh-version` 校验后迁移安装器生成的旧清单，
-保留 `center_id` 并用 `0600` 原子替换文件。Edge 或 Admin 的令牌轮换不影响清单校验。
-
-`server.public_url` 必须是 `https://`（v2 的 client/edge URL 由它派生为 `https`/`wss`）。
-若安装时仍是 `http://`：首次安装只告警并跳过 center-info，基础服务照常可用；配置 HTTPS
-反向代理后重跑 `install.sh` 即可补生成。若已有 center-info 而 `public_url` 不是 HTTPS，
-安装必须失败并保留旧文件，由运维决定恢复 HTTPS 还是备份移走旧文件后重新生成。
+正式 Center 包在构建时从 `CONFIG` 和 `CA_CRT` 生成 `images/certs/center-info.yaml`。安装器复制经校验的模板。
+站点模板只含已批准的元数据和令牌占位符。`server.public_url` 必须为 `https://`。
+维护者应在同一站点的 `CONFIG` 中保留原 `center_id`，以便升级与恢复使用同一身份。
+以下示例描述下游工具仍支持的历史站点清单格式。
 
 ```yaml
 schema: "coglink.center-info/v1"
@@ -423,7 +413,7 @@ logging:
 
 | 消费方 | CA 形态 |
 |---|---|
-| center 包 | `certs/coglink-center-ca.crt` |
+| center 包 | `images/certs/coglink-center-ca.crt` |
 | client MCP | `client.yaml` 的 `center.ca_pem` + 包内 `certs/coglink-center-ca.crt` |
 | admin | `admin.yaml` 的 `center.ca_pem` |
 | edge | 二进制内嵌配置的 `center.ca_pem`；无外部 CA 文件 |
@@ -589,7 +579,7 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 sha256sum -c SHA256SUMS
 docker compose ps
 docker compose exec -T center python -m coglink.center --version
-curl --fail --cacert certs/coglink-center-ca.crt https://center.example.com/admin/login
+curl --fail --cacert images/certs/coglink-center-ca.crt https://center.example.com/admin/login
 ./bin/coglink-client --version
 ./coglink-edge --version
 ```
