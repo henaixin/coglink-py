@@ -141,14 +141,17 @@ def test_build_windows_edge_variants(
     windowed_command, console_command = commands
     assert "--windowed" in windowed_command
     assert "--windowed" not in console_command
-    for command in commands:
+    for command, qt_excludes in (
+        (windowed_command, build_module.EDGE_QT_EXCLUDES),
+        (console_command, build_module.EDGE_HEADLESS_EXCLUDES),
+    ):
         assert "--onefile" in command
         assert "--noupx" in command
         assert "--strip" not in command
         excludes = {
             command[index + 1] for index, item in enumerate(command) if item == "--exclude-module"
         }
-        assert excludes == {*build_module.ONEFILE_EXCLUDES, *build_module.EDGE_QT_EXCLUDES}
+        assert excludes == {*build_module.ONEFILE_EXCLUDES, *qt_excludes}
         assert excludes.isdisjoint({"distutils", "setuptools"})
         assert command[-1] == str(ROOT / "src/coglink/edge/__main__.py")
         assert not _embeds_yaml(command)
@@ -181,6 +184,8 @@ def test_windows_build_main_packs_both_variants_and_checks_console_version(
     monkeypatch.setenv("EDGE_ENROLL", "edge_enroll-" + "a" * 32)
     commands: list[list[str]] = []
     version_commands: list[str] = []
+    qt_checks: list[Path] = []
+    monkeypatch.setattr(build_module, "_verify_no_qt", qt_checks.append)
     fake_build = _fake_run(commands, dist, ".exe")
     real_run = subprocess.run
 
@@ -198,5 +203,6 @@ def test_windows_build_main_packs_both_variants_and_checks_console_version(
 
     assert build_module.main(["--only", "edge", "--edge-example"]) == 0
     assert len(commands) == 2
+    assert qt_checks == [dist / "coglink-edge-console.exe"]
     assert "coglink-edge-console.exe" in version_commands
     assert (dist / f"coglink-edge-{version}-windows-x86_64.zip").is_file()
