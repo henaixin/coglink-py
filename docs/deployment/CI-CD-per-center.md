@@ -8,9 +8,10 @@
 | 输入 | 必填 | 类型 / 默认值 | 说明 |
 |---|---|---|---|
 | `version` | 是 | string | 本组件在 `release.yaml` 中的版本 |
-| `center_version` | 是 | string | 目标 `center-info.yaml` 中的已部署 center 版本 |
-| `center_id` | 是 | string | 与 `center-info.yaml` 一致的 26 字符 ULID |
-| `environment` | 是 | string，默认 `center-delivery` | 保存 `CENTER_INFO_B64` 的 GitHub Environment |
+| `center_version` | 是 | string | 已部署的 center 版本 |
+| `center_id` | 是 | string | 目标站点的 26 字符 ULID |
+| `environment` | 是 | string | 存放站点 secrets 的 GitHub Environment，Edge 默认 `site-b`，Client 和 Admin 默认 `center-delivery` |
+| `ca_sha256` | 否 | string | Edge 可传入现场 CA 的 SHA-256 指纹，构建和发布时都会核对 |
 | `release_tag` | 否 | string | `client-v<version>`、`edge-linux-v<version>`、`edge-windows-v<version>` 或 `center-v<version>-admin-<center_id>` |
 
 ## 2. GitHub Environment 配置
@@ -38,6 +39,9 @@ rm -f "$tmp"
 CI 日志，也不要提交到仓库。工作流只在 job 的临时目录解码一次，文件权限设为
 `0600`，且该文件不会被上传到 artifact 或 Release。
 
+Edge 工作流从所选 Environment 的 `CONFIG` 读取 `center_id` 与 `server.public_url`，从
+`CA_CRT` 读取 PEM 证书。Actions 用这两项在 runner 的临时目录生成站点模板。
+
 ## 3. 派发
 
 工作流进入默认分支后，可分别派发。组件版本取自 `release.yaml`。center 的版本和 ID 取自现场的 `center-info.yaml`。
@@ -51,9 +55,9 @@ CENTER_ID='01ARZ3NDEKTSV4RRFFQ69G5FAV'
 gh workflow run client.yml --ref master -f version="$CLIENT_VERSION" \
   -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
 gh workflow run edge-linux.yml --ref master -f version="$EDGE_VERSION" \
-  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=site-b
 gh workflow run edge-windows.yml --ref master -f version="$EDGE_VERSION" \
-  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=site-b
 gh workflow run release-center.yml --ref master -f arch=admin -f version="$CLIENT_VERSION" \
   -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
 ```

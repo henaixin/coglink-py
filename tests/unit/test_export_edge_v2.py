@@ -6,15 +6,18 @@ import hashlib
 import importlib.util
 import json
 import os
+import ssl
 import stat
 import sys
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 import yaml
 from tools import verify_v2_packages as verifier
+from tools.prepare_release_center_info import main as prepare_site_metadata
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "9.9.9"
@@ -820,11 +823,48 @@ def test_split_windows_export_passes_verifier(
     spec = next(spec for spec in release.components if spec.key == component)
     assert archive.name == spec.artifact.replace("<version>", VERSION)
     # The fixture may use a different version than the checked-in manifest.
-    from dataclasses import replace
-
     verify_v2_packages.verify_package(
         replace(spec, version=VERSION), release, out, expected_center_id=None
     )
+
+
+def test_site_metadata_export_pins_runtime_ca_with_independent_versions(
+    exporter: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CONFIG", yaml.safe_dump({
+        "center_id": CENTER_ID,
+        "server": {"public_url": PUBLIC_URL},
+        "tokens": {"edge_enroll": EDGE_TOKEN},
+    }))
+    monkeypatch.setenv("CA_CRT", CA_PEM)
+    center_info = tmp_path / "center-info.yaml"
+    monkeypatch.setattr(sys, "argv", [
+        "prepare_release_center_info.py", "--from-env", str(center_info),
+        "--version", VERSION, "--center-id", CENTER_ID,
+    ])
+    prepare_site_metadata()
+    assert EDGE_TOKEN not in center_info.read_text(encoding="utf-8")
+
+    platform = "linux-x86_64"
+    release = verifier.load_release(verifier.DEFAULT_RELEASE)
+    spec = replace(
+        next(spec for spec in release.components if spec.key == "edge-linux"),
+        version="9.9.10",
+    )
+    archive = exporter.export_edge(
+        center_info=center_info, center_version=VERSION, version=spec.version,
+        platform=platform, binary=_binary(tmp_path, platform), out=tmp_path / "out",
+        edge_token_placeholder=True, require_token_free=True,
+    )
+    assert not any(name.endswith("/center-info.yaml") for name in _zip_entries(archive))
+    config = yaml.safe_load(_zip_read(archive, f"{archive.stem}/edge.yaml"))
+    assert config["center"]["ws_url"] == EDGE_WS_URL
+    assert config["center"]["ca_pem"].strip() == CA_PEM.strip()
+
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(CA_PEM)).hexdigest()
+    verifier.verify_package(spec, release, archive.parent, CENTER_ID, ca_sha256=fingerprint)
+    with pytest.raises(verifier.VerifyError, match=r"edge\.yaml\.center\.ca_pem.*SHA256"):
+        verifier.verify_package(spec, release, archive.parent, CENTER_ID, ca_sha256="0" * 64)
 
 
 @pytest.mark.parametrize("invalid", ["LICENSE.txt", "plink.exe"])

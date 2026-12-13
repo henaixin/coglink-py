@@ -367,7 +367,9 @@ def _check_skill_file(relative: str, *, component: str) -> None:
         raise VerifyError(f"Skill 内含二进制/密钥文件：{relative}")
 
 
-def _check_edge_payload(bundle: zipfile.ZipFile, files: dict[str, zipfile.ZipInfo]) -> None:
+def _check_edge_payload(
+    bundle: zipfile.ZipFile, files: dict[str, zipfile.ZipInfo], ca_sha256: str | None
+) -> None:
     """2.1.0（CORE-59）：edge 包零内嵌令牌，配置只含占位符，脚本自带启动命令。"""
     for relative, info in sorted(files.items()):
         if relative in _EDGE_CONFIG_FILES or relative in {
@@ -399,6 +401,11 @@ def _check_edge_payload(bundle: zipfile.ZipFile, files: dict[str, zipfile.ZipInf
                 raise VerifyError("edge.yaml 缺少 tokens 段")
             if tokens.get("edge_token") != _EDGE_TOKEN_PLACEHOLDER:
                 raise VerifyError("edge.yaml 的 tokens.edge_token 必须是占位符")
+            if ca_sha256 is not None:
+                center = _require_mapping(document.get("center"), "edge.yaml.center")
+                _validate_pinned_ca(
+                    center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "edge.yaml.center"
+                )
             continue
         if "run --config" not in text:
             raise VerifyError(f"{relative} 缺少启动命令 run --config")
@@ -669,6 +676,18 @@ def _validate_center_info(data: bytes, version: str) -> dict[str, Any]:
     return info
 
 
+def _validate_pinned_ca(pem_value: object, verify: object, expected: str, label: str) -> None:
+    pem = _require_text(pem_value, f"{label}.ca_pem")
+    if verify is not True or pem.count("-----BEGIN CERTIFICATE-----") != 1:
+        raise VerifyError(f"{label} 必须启用验证并包含一张 CA 证书")
+    try:
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+    except ValueError:
+        raise VerifyError(f"{label}.ca_pem 不是有效的 PEM 证书") from None
+    if fingerprint != expected:
+        raise VerifyError(f"{label}.ca_pem 的 SHA256 指纹不符")
+
+
 def _validate_release_payload(
     bundle: zipfile.ZipFile,
     files: dict[str, zipfile.ZipInfo],
@@ -677,15 +696,7 @@ def _validate_release_payload(
     ca_sha256: str,
 ) -> None:
     tls = _require_mapping(info.get("tls"), "center-info.tls")
-    pem = _require_text(tls.get("ca_pem"), "center-info.tls.ca_pem")
-    if tls.get("verify") is not True or pem.count("-----BEGIN CERTIFICATE-----") != 1:
-        raise VerifyError("center-info.tls 必须启用验证并包含一张 CA 证书")
-    try:
-        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
-    except ValueError:
-        raise VerifyError("center-info.tls.ca_pem 不是有效的 PEM 证书") from None
-    if fingerprint != ca_sha256:
-        raise VerifyError("center-info.tls.ca_pem 的 SHA256 指纹不符")
+    _validate_pinned_ca(tls.get("ca_pem"), tls.get("verify"), ca_sha256, "center-info.tls")
 
     if spec.component == "edge" and not files.keys() >= _EDGE_CONFIG_FILES:
         raise VerifyError("edge 包缺少配置或启动脚本")
@@ -778,8 +789,9 @@ def verify_package(
         center_id = _validate_manifest_identity(manifest, spec, release, expected_center_id)
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
         _check_component_tree(spec, payload - {template_path})
-        if spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES:
-            _check_edge_payload(bundle, files)
+        has_edge_config = spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES
+        if has_edge_config:
+            _check_edge_payload(bundle, files, ca_sha256)
         if template_path in files:
             info = _validate_center_info(
                 _read_entry(bundle, files[template_path]), spec.version
@@ -796,7 +808,9 @@ def verify_package(
                     raise VerifyError("center-info.center_id 与目标站点不符")
                 if ca_sha256 is not None:
                     _validate_release_payload(bundle, files, spec, info, ca_sha256)
-        elif ca_sha256 is not None or (is_center and expected_center_id is not None):
+        elif (ca_sha256 is not None and not has_edge_config) or (
+            is_center and expected_center_id is not None
+        ):
             raise VerifyError("包内缺少 center-info 占位符模板")
 
         try:

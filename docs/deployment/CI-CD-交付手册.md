@@ -199,13 +199,13 @@ test "$(stat -c '%a' data/center-info.yaml)" = 600
 |---|---|---|
 | Center 安装 ZIP | `release-center.yml` 调用 `tools/build_center_package.py`，打包 `ops/docker/center/center.yaml.example` | 现场 `data/center.yaml` |
 | Client MCP（Linux/Windows）和 client-skill | `client.yml` 解码 `CENTER_INFO_PUBLIC_B64` 到临时 `center-info.yaml`，交给各导出器 | MCP 首次激活时兑换终端令牌，skill 无凭据 |
-| Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 解码同一元数据；**2.1.0 起二进制零内嵌**，导出器直接把带占位符的 `edge.yaml` 与 `start-edge.sh`/`start-edge.cmd` 写进 zip | 部署方把包内 `edge.yaml` 放到可执行文件旁并替换 `tokens.edge_token`（值取站点 `data/center.yaml` 的 `tokens.edge_enroll`） |
+| Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 从 `site-b` 的 `CONFIG` 和 `CA_CRT` 生成临时站点模板；**2.1.0 起二进制零内嵌**，导出器直接把带占位符的 `edge.yaml` 与 `start-edge.sh`/`start-edge.cmd` 写进 zip | 部署方把包内 `edge.yaml` 放到可执行文件旁并替换 `tokens.edge_token`（值取站点 `data/center.yaml` 的 `tokens.edge_enroll`） |
 | Admin ZIP | `release-center.yml` 的 `arch=admin` 解码站点元数据，并将 `ADMIN_TOKEN` 写入临时的单行令牌文件，向导出器传入 `--admin-token-file` | 对应站点有效的 Admin 令牌，写入私有 Admin ZIP 内的 `admin.yaml` |
 
 按站点执行切换：
 
 1. 在维护者控制的环境准备独立的 Admin 令牌和 Edge 运行时配置。已有下游工作流继续使用其对应的站点输入，核对 `center_id` 与目标站点一致。
-2. 将 `CENTER_INFO_PUBLIC_B64` 写入相应的 GitHub Environment，例如 `center-delivery`。用 `gh secret set CENTER_INFO_PUBLIC_B64 --env "$ENVIRONMENT" --repo "$REPO" < <(base64 < "$DOWNSTREAM_CENTER_INFO" | tr -d '\n')` 从文件读取。分别为需要导出 Admin 的站点环境配置 `ADMIN_TOKEN`。先保留旧 Secret 供回滚使用。
+2. 将 `CENTER_INFO_PUBLIC_B64` 写入相应的 GitHub Environment，例如 `center-delivery`。用 `gh secret set CENTER_INFO_PUBLIC_B64 --env "$ENVIRONMENT" --repo "$REPO" < <(base64 < "$DOWNSTREAM_CENTER_INFO" | tr -d '\n')` 从文件读取。Client 和 Admin 使用此输入。分别为需要导出 Admin 的站点环境配置 `ADMIN_TOKEN`。Edge 使用 `site-b` 的 `CONFIG`（含 `center_id` 与 `server.public_url` 的 YAML）和 `CA_CRT`（PEM），可传入 `ca_sha256` 复核 CA 指纹。
 3. 用实际的 `center_version`、`center_id` 和各组件版本验收 Client、Edge 和独立 Admin 的构建。解包检查 Client 与 Edge 无真实令牌；用独立 `edge.yaml` 验证首次登记；检查 Admin 包仅在 `admin.yaml` 中携带对应令牌。
 4. `export-center-bundles.yml` 仍为已弃用的手动入口，只适用于 Center、Client、Edge 使用同一发布版本的组合导出。继续使用该入口的站点用相同的公开元数据和独立 Admin Secret 验证它，Windows-only 派发无 Admin 导出。待全部在用入口和回滚范围确认后，再移除旧的共享 Secret。
 
@@ -312,6 +312,7 @@ coglink-client doctor --config config/client.yaml
 | 现象 | 常见原因 | 处理 |
 |---|---|---|
 | `CENTER_INFO_PUBLIC_B64 missing` 或 `ADMIN_TOKEN missing` | Environment 选错、secret 名称错误或未配置 | 确认 `environment=center-delivery`，并在对应 Environment 写入 secret |
+| `CONFIG and CA_CRT are required` | Edge 发布的 Environment 缺少站点输入 | 确认所选 Environment（默认 `site-b`）已设置 `CONFIG` 和 `CA_CRT` |
 | admin API 返回 401 / 包已过 TTL | admin token 过期（默认 90 天） | 重新签发 admin token，更新 `ADMIN_TOKEN` 并使用新 tag 重新导出 |
 | `center-info center_id does not match` | 派发 `center_id` 与 secret 中的 center-info 不一致 | 从目标 center 的 `data/center-info.yaml` 读取准确 ULID；不要修改 secret 绕过校验 |
 | `center-info version does not match` | `center_version` 与 center-info 不一致 | 使用现场 center 版本；升级 center 后刷新 center-info |

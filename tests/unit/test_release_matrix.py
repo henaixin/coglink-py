@@ -201,14 +201,13 @@ def test_active_files_use_site_b():
 def test_downstream_linux_build_and_publishing(workflow):
     document = load_yaml(ROOT / f".github/workflows/{workflow}.yml")
     jobs = document["jobs"]
-    assert (
-        document["on"]["workflow_dispatch"]["inputs"]["environment"]["default"] == "center-delivery"
-    )
     linux = jobs["build-client-linux" if workflow == "client" else "build-edge-linux"]
     script = "\n".join(step.get("run", "") for step in linux["steps"])
     assert "tools/check_glibc_abi.py --onefile --baseline 2.28" in script
     assert f"dist/coglink-{workflow.split('-')[0]} --version" in script
     if workflow == "client":
+        inputs = document["on"]["workflow_dispatch"]["inputs"]
+        assert inputs["environment"]["default"] == "center-delivery"
         assert linux["container"] == "quay.io/pypa/manylinux_2_28_x86_64"
         assert "--enrollment-template" in script
     else:
@@ -264,6 +263,23 @@ def test_downstream_linux_build_and_publishing(workflow):
         assert all(
             path.startswith("packages/CogLink-") and path.endswith(".zip") for path in uploads
         )
+
+
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_edge_release_prepares_site_metadata_from_environment(platform):
+    document = load_yaml(ROOT / f".github/workflows/edge-{platform}.yml")
+    inputs = document["on"]["workflow_dispatch"]["inputs"]
+    assert inputs["environment"]["default"] == "site-b"
+    job = document["jobs"][f"build-edge-{platform}"]
+    assert job["environment"] == "${{ inputs.environment }}"
+    step = next(step for step in job["steps"] if step.get("name") == "Build and export edge")
+    assert step["env"]["CONFIG"] == "${{ secrets.CONFIG }}"
+    assert step["env"]["CA_CRT"] == "${{ secrets.CA_CRT }}"
+    script = step["run"]
+    assert "CENTER_INFO_PUBLIC_B64" not in str(step)
+    assert "tools/prepare_release_center_info.py --from-env" in script
+    assert '--version "$CENTER_VERSION" --center-id "$CENTER_ID" "${ca_args[@]}"' in script
+    assert script.index("unset CONFIG CA_CRT") < script.index("tools/build.py")
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
