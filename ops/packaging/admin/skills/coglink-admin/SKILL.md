@@ -48,7 +48,7 @@ description: 通过 CogLink center 的 /api/v1/admin 接口审核知识库提交
 
 以下流程只在需要自行签发新令牌时使用。
 
-1. 用管理员账号登录 `https://center.example.com:10083` 管理页。
+1. 用管理员账号登录 `api_base` 指向的 center 管理页。
 2. 用页面会话调用 `POST /api/v1/admin/tokens`（可带 `{"name":"workbuddy"}`），取响应中的一次性明文 token。
 3. 写入 `~/.workbuddy/credentials/coglink-admin.token`，格式 `{"token":"<admin token>"}`，并 `chmod 600`。
 
@@ -64,9 +64,9 @@ Windows 下 `~` 不展开，路径写成 `%USERPROFILE%\.workbuddy\credentials\c
 
 ## 连接方式
 
-- `connect/coglink-admin.json`：`api_base` 为 `https://center.example.com:10083`，`auth.token_ref` 指向凭据文件
+- `connect/coglink-admin.json`：首次连接前将 `coglink.api_base` 改为实际 center 的 HTTPS 地址。证书校验见 `connect/README.md`，`auth.token_ref` 指向凭据文件。
 - `connect/targets.json`：各客户端凭据落点（Windows 使用 `%USERPROFILE%`）
-- `openapi/coglink-admin.openapi.json`：1.3.2 真实路由快照，`servers` 已填真实地址
+- `openapi/coglink-admin.openapi.json`：1.3.2 路由快照，使用该文件发起请求前，将 `servers` 中的 URL 改为实际 `api_base` 加 `/api/v1`。
 
 - **admin token**：调用管理接口
 - **client_token**：节点身份，不能调用管理接口

@@ -1,5 +1,10 @@
 # 连接与凭据说明
 
+## 地址与证书
+
+1. 首次连接前，编辑安装目录中的 `connect/coglink-admin.json`，将 `coglink.api_base` 里的示例 URL `https://center.example.com:10083` 换成实际部署地址。使用部署配置的 HTTPS 端口，默认 `10083`。
+2. 确认 TLS 证书的主题备用名称（SAN）匹配 `api_base` 中的实际主机名。若使用 IP 地址，证书需要对应的 IP SAN。使用自签证书时，将部署提供的 `coglink-center-ca.crt` 导入客户端信任库，或在 curl 中用 `--cacert` 指定该证书。
+
 ## 三类凭据不可混用
 
 | 凭据 | 用途 | 由谁签发 | 不能做什么 |
@@ -20,7 +25,7 @@
 
 以下流程只在需要自行签发新令牌时使用。
 
-1. 用管理员账号登录 `https://center.example.com:10083` 管理页。
+1. 用管理员账号登录 `api_base` 指向的 center 管理页。
 2. 用该页面会话调用 `POST /api/v1/admin/tokens`，请求体可带 `{"name": "workbuddy"}`，响应中取一次性明文 token。
 3. 写入凭据文件（Linux/macOS）：
 
@@ -39,11 +44,6 @@
    ```
 
 4. 验证：`GET /api/v1/admin/me` 返回 200。
-
-## 地址与证书
-
-- `api_base`：`https://center.example.com:10083`，端口就是 **10083**，不是 443。
-- 该入口使用自签证书（SAN 含 `center.example.com`）。curl 需 `-k` 或用包内 `coglink-center-ca.crt`；严格校验证书的客户端需先导入该 CA。
 
 ## 凭据落点
 

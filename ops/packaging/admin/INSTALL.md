@@ -11,7 +11,7 @@
 装完后：
 
 - Skill：`<prefix>/skills/coglink-admin/SKILL.md`
-- 连接配置：`<prefix>/connect/coglink-admin.json`（`api_base` 已填 `https://center.example.com:10083`）
+- 连接配置：首次连接前将 `<prefix>/connect/coglink-admin.json` 中的 `coglink.api_base` 改为实际 center 的 HTTPS 地址，详见 `connect/README.md`。
 - 凭据说明：`<prefix>/connect/README.md`（admin token 的签发与落盘）
 - 接口快照：`<prefix>/openapi/coglink-admin.openapi.json`（1.3.2）
 

@@ -10,16 +10,18 @@ center 的管理面就是一组 HTTP 接口：`https://center.example.com:10083/
 
 ## 一、先确认能连上
 
+先把命令里的示例 URL 换成实际 center 的 HTTPS 地址，保留部署使用的端口（默认 `10083`）。探活和登录请在同一个 shell 中执行。
+
 ```bash
+export COGLINK_CENTER="https://center.example.com:10083"
 bash scripts/admin.sh ping
 ```
 
-期望：`{"ok": true, "version": "..."}` 或 200。连不上就是网络/地址问题，不要继续。
+`status:200` 表示接口已响应。首次探活未登录时，`status:401` 也表示已连到接口，可以继续登录。连接失败时先检查地址和网络。
 
 ## 二、登录（一次，会自动保存会话）
 
 ```bash
-export COGLINK_CENTER="https://center.example.com:10083"
 export COGLINK_ADMIN_USER="admin"
 export COGLINK_ADMIN_PASSWORD="<密码>"
 bash scripts/admin.sh login
