@@ -300,7 +300,9 @@ class SingleWriter:
         work: Callable[[sqlite3.Connection], _T],
         *,
         before_commit: Callable[[_T], Awaitable[None]] | None = None,
-        commit_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
+        commit_context: (
+            Callable[[sqlite3.Connection], AbstractAsyncContextManager[None]] | None
+        ) = None,
     ) -> _T:
         """在单个 `BEGIN IMMEDIATE` 事务里执行 `work`；抛异常即整体回滚。
 
@@ -330,7 +332,7 @@ class SingleWriter:
                 result = await asyncio.to_thread(work, conn)
                 async with AsyncExitStack() as stack:
                     if commit_context is not None:
-                        await stack.enter_async_context(commit_context())
+                        await stack.enter_async_context(commit_context(conn))
                     if before_commit is not None:
                         await before_commit(result)
                     conn.execute("COMMIT")

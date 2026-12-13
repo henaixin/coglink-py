@@ -254,7 +254,7 @@ class SubmissionService:
             (change.path, change.content) for change in changes if change.content is not None
         ]
         return await self._writer.transaction(
-            work, commit_context=lambda: self._release.originals(originals)
+            work, commit_context=lambda conn: self._release.originals(conn, originals)
         )
 
     # ------------------------------------------------------------------ 审核

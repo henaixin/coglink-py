@@ -16,15 +16,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
 import tempfile
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from types import TracebackType
 from typing import Final, cast
 
 from coglink.center.knowledge.manifest import ManifestFile, manifest_md5
@@ -135,88 +135,126 @@ class ReleaseService:
         root = ensure_within_root(self._data_dir, "kb/originals")
         return ensure_within_root(root, f"{document_id('center', path)}/{filename}")
 
+    def _original_journals(self) -> Path:
+        return ensure_within_root(self._data_dir, "kb/.original-transactions")
+
+    async def recover_originals(self) -> None:
+        """启动时在同一个 knowledge 写锁下恢复未提交的原文。"""
+        await self._writer.transaction(self._recover_originals)
+
+    def _recover_originals(self, conn: sqlite3.Connection) -> None:
+        root = self._original_journals()
+        if root.exists():
+            committed = {
+                row[0] for row in conn.execute("SELECT transaction_id FROM kb_original_transaction")
+            }
+            for journal in sorted(root.iterdir()):
+                if journal.name.startswith(("staging-", "done-")):
+                    shutil.rmtree(journal, ignore_errors=True)
+                elif journal.name.startswith("pending-"):
+                    if journal.name not in committed:
+                        self._restore_originals(journal)
+                    self._discard_journal(journal)
+        conn.execute("DELETE FROM kb_original_transaction")
+
     @asynccontextmanager
-    async def originals(self, files: Sequence[tuple[str, bytes]]) -> AsyncIterator[None]:
-        """在 SQLite 写者的队列内暂存、安装原文，审计或提交失败时恢复。"""
-        context = self._replace_originals(files)
-
-        async def restore(
-            exc_type: type[BaseException] | None,
-            exc: BaseException | None,
-            traceback: TracebackType | None,
-        ) -> None:
-            await asyncio.to_thread(context.__exit__, exc_type, exc, traceback)
-
-        async with AsyncExitStack() as stack:
-            await asyncio.to_thread(context.__enter__)
-            stack.push_async_exit(restore)
-            yield
-
-    @contextmanager
-    def _replace_originals(self, files: Sequence[tuple[str, bytes]]) -> Iterator[None]:
+    async def originals(
+        self, conn: sqlite3.Connection, files: Sequence[tuple[str, bytes]]
+    ) -> AsyncIterator[None]:
+        """暂存原文，并让决定恢复方向的标记与业务记录一起提交。"""
         if not files:
             yield
             return
-
-        # 每个原文的暂存文件与目标同目录，支持同文件系统上的原子替换。
-        staged: list[tuple[str, Path, Path, Path | None]] = []
-        installed: list[tuple[Path, Path | None]] = []
-        temporary_dirs: list[Path] = []
-        created_dirs: list[Path] = []
-        preserve_backups = False
+        staging = await asyncio.to_thread(self._stage_originals, files)
+        journal = staging.with_name(staging.name.replace("staging-", "pending-", 1))
         try:
-            for path, content in files:
-                target = self._original_path(path)
-                if not target.parent.is_dir():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    created_dirs.append(target.parent)
-                temporary = Path(tempfile.mkdtemp(prefix=".upload-", dir=target.parent))
-                temporary_dirs.append(temporary)
-                new = temporary / "original"
-                atomic_write_bytes(new, content, mode=0o600)
-                backup = temporary / "previous"
-                try:
-                    os.link(target, backup, follow_symlinks=False)
-                except FileNotFoundError:
-                    staged.append((path, target, new, None))
-                else:
-                    staged.append((path, target, new, backup))
-            for staged_path, target, new, previous in staged:
-                path = staged_path
-                os.replace(new, target)
-                installed.append((target, previous))
-        except OSError as exc:
-            preserve_backups = True
-            self._restore_originals(installed)
-            preserve_backups = False
-            raise CogLinkError(
-                ErrorCode.E_INTERNAL,
-                "保存知识库原文失败",
-                details={"path": path, "reason": "original_write_failed"},
-            ) from exc
+            conn.execute("INSERT INTO kb_original_transaction VALUES (?)", (journal.name,))
+            staging.rename(journal)
+            await asyncio.to_thread(self._install_originals, journal, files)
+            yield
+        except BaseException:
+            if journal.exists():
+                await asyncio.to_thread(self._restore_originals, journal)
+                await asyncio.to_thread(self._discard_journal, journal)
+            else:
+                await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
+            raise
         else:
+            # 此处 COMMIT 已成功。保留清理失败的日志和提交标记，交给重启恢复。
+            with suppress(OSError, sqlite3.Error):
+                await asyncio.to_thread(self._discard_journal, journal)
+                conn.execute(
+                    "DELETE FROM kb_original_transaction WHERE transaction_id = ?", (journal.name,)
+                )
+
+    def _stage_originals(self, files: Sequence[tuple[str, bytes]]) -> Path:
+        root = self._original_journals()
+        staging: Path | None = None
+        path = files[0][0]
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix="staging-", dir=root))
+            entries = []
+            for index, (path, content) in enumerate(files):
+                target = self._original_path(path)
+                atomic_write_bytes(staging / f"{index}.new", content, mode=0o600)
+                previous = staging / f"{index}.old"
+                try:
+                    os.link(target, previous, follow_symlinks=False)
+                except FileNotFoundError:
+                    had_original = False
+                else:
+                    had_original = True
+                entries.append((path, had_original))
+            atomic_write_bytes(staging / "entries.json", json.dumps(entries).encode(), mode=0o600)
+        except BaseException as exc:
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
+            if isinstance(exc, OSError):
+                raise self._original_write_error(path) from exc
+            raise
+        return staging
+
+    def _install_originals(self, journal: Path, files: Sequence[tuple[str, bytes]]) -> None:
+        for index, (path, _) in enumerate(files):
+            target = self._original_path(path)
             try:
-                yield
-            except BaseException:
-                preserve_backups = True
-                self._restore_originals(installed)
-                preserve_backups = False
-                raise
-        finally:
-            if not preserve_backups:
-                for temporary in temporary_dirs:
-                    shutil.rmtree(temporary, ignore_errors=True)
-                for directory in created_dirs:
-                    with suppress(OSError):
-                        directory.rmdir()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(journal / f"{index}.new", target)
+            except OSError as exc:
+                raise self._original_write_error(path) from exc
+
+    def _restore_originals(self, journal: Path) -> None:
+        entries: list[tuple[str, bool]] = json.loads((journal / "entries.json").read_bytes())
+        for index, (path, had_original) in reversed(list(enumerate(entries))):
+            # 存在暂存文件意味着该原文从未替换，回滚时无需触碰目标。
+            if (journal / f"{index}.new").exists():
+                continue
+            target = self._original_path(path)
+            if had_original:
+                restore = journal / f"{index}.restore"
+                restore.unlink(missing_ok=True)
+                os.link(journal / f"{index}.old", restore, follow_symlinks=False)
+                os.replace(restore, target)
+            else:
+                target.unlink(missing_ok=True)
+                with suppress(OSError):
+                    target.parent.rmdir()
 
     @staticmethod
-    def _restore_originals(installed: Sequence[tuple[Path, Path | None]]) -> None:
-        for target, backup in reversed(installed):
-            if backup is None:
-                target.unlink(missing_ok=True)
-            else:
-                os.replace(backup, target)
+    def _discard_journal(journal: Path) -> None:
+        # 删除到一半时可凭目录名识别，无需再读已删除的日志内容。
+        done = journal.with_name(journal.name.replace("pending-", "done-", 1))
+        journal.rename(done)
+        shutil.rmtree(done, ignore_errors=True)
+
+    @staticmethod
+    def _original_write_error(path: str) -> CogLinkError:
+        return CogLinkError(
+            ErrorCode.E_INTERNAL,
+            "保存知识库原文失败",
+            details={"path": path, "reason": "original_write_failed"},
+        )
 
     # ------------------------------------------------------------------ 写
 

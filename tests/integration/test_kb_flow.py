@@ -14,6 +14,8 @@ import json
 import os
 import random
 import sqlite3
+import subprocess
+import sys
 import warnings
 import zipfile
 from collections.abc import AsyncIterator, Sequence
@@ -24,6 +26,7 @@ import httpx
 import pytest
 
 from coglink.center.app import create_app
+from coglink.center.knowledge import bundle as bundle_module
 from coglink.center.knowledge.bundle import (
     BuiltBundle,
     BundleService,
@@ -34,6 +37,7 @@ from coglink.center.knowledge.draft import DraftService
 from coglink.center.knowledge.release import ReleaseRecord, ReleaseService
 from coglink.center.knowledge.submission import SubmissionChange, SubmissionService
 from coglink.center.knowledge.sync import NodeSyncService
+from coglink.center.runtime import CenterRuntime
 from coglink.client.kb_tools import KbTools
 from coglink.client.sync_tools import SyncTools
 from coglink.common.config import CenterConfig
@@ -242,6 +246,7 @@ async def test_kb_006_delta_bundle_only_contains_changed_files(kb: Kb) -> None:
     assert set(entries) == {
         "manifest.json",
         "changes.json",
+        "search-index.json",
         "files/docs/b.md",
         "files/docs/g.md",
     }
@@ -283,10 +288,10 @@ async def test_kb_006_delta_bundle_only_contains_changed_files(kb: Kb) -> None:
 async def test_bundle_rejects_search_index_with_wrong_paths(kb: Kb) -> None:
     built = await kb.bundle.build("V1.0", None)
     entries = _read_zip(built.payload)
-    manifest = json.loads(entries["manifest.json"])
-    terms = manifest["search_index"]["entries"]
+    index = json.loads(entries["search-index.json"])
+    terms = index["entries"]
     terms["docs/other.md"] = terms.pop("docs/a.md")
-    entries["manifest.json"] = json.dumps(manifest).encode()
+    entries["search-index.json"] = json.dumps(index).encode()
 
     with pytest.raises(CogLinkError) as exc:
         verify_bundle(_write_zip(entries), expected_from=None, expected_to="V1.0")
@@ -310,6 +315,7 @@ async def test_kb_007_full_fallback_when_base_unavailable(kb: Kb) -> None:
     assert set(entries) == {
         "manifest.json",
         "changes.json",
+        "search-index.json",
         "files/docs/a.md",
         "files/docs/b.md",
         "files/docs/c.md",
@@ -1061,6 +1067,155 @@ async def test_submission_restores_originals_when_second_replace_fails(
     assert list(originals.rglob(".upload-*")) == []
     page = await sync_flow.submissions.list_submissions(node_id=sync_flow.tools.node_id)
     assert page.submissions == ()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_center_restart_recovers_original_upload(tmp_path: Path, committed: bool) -> None:
+    config = _sync_center_config(tmp_path)
+    runtime = CenterRuntime(config)
+    await runtime.start()
+    try:
+        release = ReleaseService(runtime.knowledge_writer)
+        draft = DraftService(runtime.knowledge_writer, release)
+        await _seed_bootstrap(release, draft)
+    finally:
+        await runtime.close()
+
+    originals = tmp_path / "kb" / "originals"
+    existing = originals / document_id("center", "docs/a.md") / "a.md"
+    previous = existing.read_bytes()
+    added = originals / document_id("center", "docs/new.png") / "new.png"
+    child = """
+import asyncio
+import os
+import sys
+from pathlib import Path
+from coglink.center.knowledge.draft import DraftService
+from coglink.center.knowledge.release import ReleaseService
+from coglink.center.knowledge.submission import SubmissionChange, SubmissionService
+from coglink.common.db import Database, SingleWriter, default_migrations_dir
+
+class InterruptedRelease(ReleaseService):
+    def _install_originals(self, journal, files):
+        super()._install_originals(journal, files)
+        if sys.argv[2] == 'False':
+            os._exit(42)
+
+    def _discard_journal(self, journal):
+        os._exit(42)
+
+async def main():
+    writer = SingleWriter(Database(Path(sys.argv[1]), default_migrations_dir('center_knowledge')))
+    await writer.start()
+    release = InterruptedRelease(writer)
+    submissions = SubmissionService(writer, release, DraftService(writer, release))
+    await submissions.create(
+        node_id='test-node', base_version='V1.0', summary='interrupted',
+        changes=[SubmissionChange('docs/a.md', 'modify', b'replacement'),
+                 SubmissionChange('docs/new.png', 'add', b'attachment')],
+    )
+
+asyncio.run(main())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child, config.storage.knowledge_db, str(committed)],
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 42, result.stderr.decode()
+    assert existing.read_bytes() == b"replacement"
+    assert added.read_bytes() == b"attachment"
+
+    for _ in range(2):
+        await runtime.start()
+        try:
+            assert existing.read_bytes() == (b"replacement" if committed else previous)
+            if committed:
+                assert added.read_bytes() == b"attachment"
+            else:
+                assert not added.exists()
+            assert not list((tmp_path / "kb" / ".original-transactions").iterdir())
+            rows = await runtime.knowledge_writer.fetch_all("SELECT * FROM kb_submission")
+            assert len(rows) == int(committed)
+            markers = await runtime.knowledge_writer.fetch_all(
+                "SELECT * FROM kb_original_transaction"
+            )
+            assert markers == []
+        finally:
+            await runtime.close()
+
+
+async def test_search_index_has_separate_bundle_budget(kb: Kb, tmp_path: Path) -> None:
+    content = b"calibration " * 8192
+    await _publish(kb.release, kb.draft, [("docs/a.md", content)], summary="V1.1")
+    legacy = await kb.bundle.build("V1.1", "V1.0", include_index=False)
+    indexed = await kb.bundle.build("V1.1", "V1.0")
+    original_size = sum(len(data) for data in _read_zip(legacy.payload).values())
+    assert len(indexed.payload) > len(legacy.payload)
+    assert "search-index.json" not in _read_zip(legacy.payload)
+
+    path = tmp_path / "near-limit.zip"
+    path.write_bytes(indexed.payload)
+    verified = bundle_module.verify_bundle_file(
+        path,
+        expected_from="V1.0",
+        expected_to="V1.1",
+        max_bundle_bytes=len(legacy.payload),
+        max_unpacked_bytes=original_size,
+    )
+    assert "calibration" in verified.index_terms["docs/a.md"].tokens
+    with pytest.raises(CogLinkError) as exc:
+        bundle_module.verify_bundle_file(
+            path,
+            expected_from="V1.0",
+            expected_to="V1.1",
+            max_bundle_bytes=len(legacy.payload),
+            max_unpacked_bytes=original_size - 1,
+        )
+    assert exc.value.details["reason"] == "unpacked_size"
+
+
+async def test_client_syncs_near_unpacked_limit_without_rebuilding_index(
+    sync_flow: SyncFlow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 唯一词项使新增索引超过原文留下的容量余量。
+    words = " ".join(f"calibration{number}" for number in range(1024)).encode()
+    content = words + b" " * (1024 * 1024 - 4096 - len(words))
+    current = await sync_flow.draft.get_draft()
+    await sync_flow.draft.put_file(
+        path="docs/near-limit.md", content=content, expected_revision=current.revision,
+        updated_by="admin",
+    )
+    await sync_flow.release.publish(summary="V1.1", created_by="admin")
+    tools = SyncTools(
+        node_id=sync_flow.tools.node_id, workspace=sync_flow.workspace,
+        state_dir=sync_flow.state_dir, api_url=sync_flow.tools.api_url,
+        client_token=sync_flow.tools.client_token, http_client=sync_flow.http, max_bundle_mb=1,
+    )
+
+    def refuse_rebuild(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Client tried rebuilding the published index from originals")
+
+    monkeypatch.setattr(KnowledgeIndex, "rebuild", refuse_rebuild)
+    result = await tools.sync_download()
+    assert result.get("version") == "V1.1", result
+    found = await sync_flow.kb.kb_search("calibration1023")
+    assert found["rows"][0][0] == "docs/near-limit.md"
+    assert MirrorStore(sync_flow.state_dir).read_active_file("docs/near-limit.md") == content
+
+
+async def test_oversized_search_index_omitted_or_rejected(
+    kb: Kb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    indexed = await kb.bundle.build("V1.0", None)
+    monkeypatch.setattr(bundle_module, "MAX_SEARCH_INDEX_BYTES", 1)
+    with pytest.raises(CogLinkError) as exc:
+        kb.bundle.verify(indexed.payload, expected_from=None, expected_to="V1.0")
+    assert exc.value.details["reason"] == "search_index_size"
+    fallback = await kb.bundle.build("V1.0", None)
+    verified = kb.bundle.verify(fallback.payload, expected_from=None, expected_to="V1.0")
+    assert verified.index_terms == {}
 
 
 async def test_kb_012_already_latest_and_no_download(sync_flow: SyncFlow) -> None:

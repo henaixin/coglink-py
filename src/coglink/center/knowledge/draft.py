@@ -121,7 +121,7 @@ class DraftService:
         return await self._writer.transaction(
             work,
             before_commit=before_commit,
-            commit_context=lambda: self._release.originals(((path, content),)),
+            commit_context=lambda conn: self._release.originals(conn, ((path, content),)),
         )
 
     async def delete_file(
