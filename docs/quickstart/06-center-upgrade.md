@@ -97,8 +97,10 @@ x86_64 机器把文件名换成 `CogLink-Center-2.1.0-linux-amd64.zip`。
 ## 第 3 步：把配置和数据搬进新目录
 
 ```bash
-cp -a "$OLD/center.yaml" "$NEW/center.yaml"
 sudo cp -a "$OLD/data" "$NEW/data"
+if [ ! -f "$NEW/data/center.yaml" ]; then
+  install -m 600 "$OLD/center.yaml" "$NEW/data/center.yaml"
+fi
 ```
 
 **只搬这两样**：`center.yaml` 和 `data/`。新包的 `compose.yaml`、`install.sh`、
@@ -107,7 +109,7 @@ sudo cp -a "$OLD/data" "$NEW/data"
 对照新模板补键（**不要整份覆盖**）：
 
 ```bash
-diff -u "$NEW/center.yaml.example" "$NEW/center.yaml" || true
+diff -u "$NEW/center.yaml.example" "$NEW/data/center.yaml" || true
 ```
 
 - 只有新模板里**多出来**的键才补进 `center.yaml`
@@ -119,8 +121,8 @@ diff -u "$NEW/center.yaml.example" "$NEW/center.yaml" || true
 确认权限：
 
 ```bash
-chmod 600 "$NEW/center.yaml"
-ls -l "$NEW/center.yaml" "$NEW/data/secret_key"
+chmod 600 "$NEW/data/center.yaml"
+ls -l "$NEW/data/center.yaml" "$NEW/data/secret_key"
 ```
 
 两者都应是 `-rw-------`。
@@ -139,7 +141,7 @@ COGLINK_CENTER_HOST_PORT=18080 bash install.sh
 3. 载入 2.1.0 镜像（旧镜像仍在，回滚要用，**先别 `docker image prune`**）
 4. 复用 `data/secret_key`（已存在就不重建）
 5. `docker compose up -d` 并等 `/admin/login` 返回 200
-6. 需要时刷新 `data/center-info.yaml`
+6. 从站点包安装构建期 `data/center-info.yaml`
 
 数据库 schema 的加法迁移在**容器启动时**执行；日志里能看到 migration 记录。
 迁移失败时容器不会进入就绪状态，`install.sh` 会因等待超时报错——这时直接走第 6 步回滚。

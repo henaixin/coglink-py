@@ -5,7 +5,7 @@
 >
 > 事实来源：`.github/workflows/release-center.yml`、
 > `.github/workflows/client.yml`、`.github/workflows/edge-linux.yml`、`.github/workflows/edge-windows.yml`、`ops/docker/center/install.sh`、
-> `ops/docker/center/gen-center-info.sh`、`docs/delivery/package-contract-v2.md`。
+> `tools/prepare_release_center_info.py`、`docs/delivery/package-contract-v2.md`。
 >
 > 发布命名：`docs/delivery/发布命名规范.md`。
 >
@@ -19,7 +19,7 @@ A、B、C 三个阶段。阶段边界不能交换：
 | 阶段 | 动作 | 入口 | 输出 | 关键约束 |
 |---|---|---|---|---|
 | A | 构建 center 基础包 | `release-center.yml` | `CogLink-Center-<version>-linux-<arch>.zip`、`SHA256SUMS`、`BUILD-REPORT.md` | 包内不含 token、admin 密码或 CA 私钥 |
-| B | 部署 center | 包内 `install.sh` | 运行中的 center、`data/center-info.yaml` | 部署时生成 token、admin、`center_id`；`center-info.yaml` 权限 `0600` |
+| B | 部署 center | 包内 `install.sh` | 运行中的 center、`data/center-info.yaml` | 从构建期模板安装站点元数据；`center-info.yaml` 权限 `0600` |
 | C | 按 center 导出下游包 | `client.yml`、`edge-linux.yml`、`edge-windows.yml`、`release-center.yml`（`arch=admin`） | 通用 client MCP、client skill、admin、edge 的私有 Release | 只使用目标 center 的 `center-info.yaml`，不得跨 center 复用 |
 
 **center 与下游组件独立验收。** 发布 center 时，同一站点的 center Release 必须
@@ -43,9 +43,7 @@ center 及其 `center-info.yaml`，直接执行阶段 C。
 - admin password
 - CA private key
 
-这些值由 center 首次部署时的 `install.sh` / `gen-secrets.sh` 生成，随后由
-`gen-center-info.sh` 汇总到 `data/center-info.yaml`。构建工作流只接收公开证书，
-不接收任何令牌或私钥。
+站点管理员配置运行态令牌。Center 构建期模板从 `CONFIG` 和 `CA_CRT` 取得站点身份、HTTPS 地址及公开 CA。
 
 **client MCP 已是通用包**：CI 用 `--enrollment-template` 导出，包内
 `config/client.yaml` 的身份是 `__enroll__`、token 为空；同一个 center 的终端共用
@@ -125,7 +123,7 @@ gh run list --workflow release-center.yml
 gh run watch <run-id>
 ```
 
-## 4. 阶段 B：部署 center 并生成 center-info
+## 4. 阶段 B：部署 center 并安装站点元数据
 
 三段版本的 v2 包使用本节流程。`tools/deploy_center.sh` 仅适用 v1 包布局。
 
@@ -163,12 +161,12 @@ cd "release-$tag"
 unzip -q "CogLink-Center-2.0.0-linux-amd64.zip"
 cd "CogLink-Center-2.0.0-linux-amd64"
 
-cp -n center.yaml.example center.yaml
-chmod 600 center.yaml
+mkdir -p data
+(umask 077; cp -n center.yaml.example data/center.yaml)
+chmod 600 data/center.yaml
 ```
 
-把 `center.yaml` 的 `server.public_url` 改成该站点公网地址。必须是 HTTPS，且不带
-路径、查询串或片段：
+确认 `data/center.yaml` 的 `server.public_url` 与构建时配置的 HTTPS 站点公网地址一致：
 
 ```yaml
 server:
@@ -176,7 +174,7 @@ server:
 ```
 
 按 `center.yaml.example` 的说明在部署主机填好 `tokens.edge_enroll`、`tokens.admin`
-和管理员密码，保持 `center.yaml` 权限为 `0600`。然后运行 `./install.sh`。运行配置和密码保存在部署主机。
+和管理员密码，保持 `data/center.yaml` 权限为 `0600`。然后运行 `./install.sh`。运行配置和密码保存在部署主机。
 
 安装成功后检查：
 
@@ -190,35 +188,24 @@ stat -c '%a %n' data/center-info.yaml
 test "$(stat -c '%a' data/center-info.yaml)" = 600
 ```
 
-`install.sh` 在 HTTPS 部署成功后调用同目录的 `gen-center-info.sh`，写入
-`data/center-info.yaml`。文件含站点身份、地址、公开 CA，`tokens` 只有 `client_id`。
-
-升级时保留 `center.yaml` 与 `data/`。已有清单由安装器调用 `--verify --refresh-version`
-校验身份、地址、CA 和客户端标识，然后原子替换旧清单，保留 `center_id`，去掉旧令牌字段。
-直调生成器时使用下列命令，`CENTER_VERSION` 为实际部署版本，`SITE_CA` 为受信任的站点 CA 路径。
-
-```bash
-./gen-center-info.sh --center-yaml center.yaml --ca-file "$SITE_CA" \
-  --out data/center-info.yaml --version "$CENTER_VERSION" --verify --refresh-version
-```
-
-Edge 或 Admin 令牌轮换后仍可通过清单校验。若地址、CA 或 `client_id` 发生预期变更，
-确认原 `center_id` 后，以 `--force --center-id "$CENTER_ID"` 重生成清单并刷新站点输入。
-若 `server.public_url` 退回 `http://`，首次安装会跳过生成，已有清单时安装会失败并保留旧文件。
+站点包安装成功后，`install.sh` 将 `certs/center-info.yaml` 复制到 `data/center-info.yaml`。
+该模板含站点身份、HTTPS 地址、公开 CA 与占位符。升级时备份整个 `data/`。旧安装若把实例配置
+保存在包根 `center.yaml`，请复制到新版包的 `data/center.yaml` 并限制为 `0600`。
+站点地址或 CA 变更时，更新 GitHub Environment 中的站点输入后重新构建。
 
 ## 5. 阶段 C：按站点导出下游包
 
 | 产物 | 构建时实际读取的文件 | 凭据来源 |
 |---|---|---|
-| Center 安装 ZIP | `release-center.yml` 调用 `tools/build_center_package.py`，打包 `ops/docker/center/center.yaml.example` | 现场 `center.yaml` |
+| Center 安装 ZIP | `release-center.yml` 调用 `tools/build_center_package.py`，打包 `ops/docker/center/center.yaml.example` | 现场 `data/center.yaml` |
 | Client MCP（Linux/Windows）和 client-skill | `client.yml` 解码 `CENTER_INFO_PUBLIC_B64` 到临时 `center-info.yaml`，交给各导出器 | MCP 首次激活时兑换终端令牌，skill 无凭据 |
-| Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 解码同一元数据；**2.1.0 起二进制零内嵌**，导出器直接把带占位符的 `edge.yaml` 与 `start-edge.sh`/`start-edge.cmd` 写进 zip | 部署方把包内 `edge.yaml` 放到可执行文件旁并替换 `tokens.edge_token`（值取站点 `center.yaml` 的 `tokens.edge_enroll`） |
+| Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 解码同一元数据；**2.1.0 起二进制零内嵌**，导出器直接把带占位符的 `edge.yaml` 与 `start-edge.sh`/`start-edge.cmd` 写进 zip | 部署方把包内 `edge.yaml` 放到可执行文件旁并替换 `tokens.edge_token`（值取站点 `data/center.yaml` 的 `tokens.edge_enroll`） |
 | Admin ZIP | `release-center.yml` 的 `arch=admin` 解码站点元数据，并将 `ADMIN_TOKEN` 写入临时的单行令牌文件，向导出器传入 `--admin-token-file` | 对应站点有效的 Admin 令牌，写入私有 Admin ZIP 内的 `admin.yaml` |
 
 按站点执行切换：
 
-1. 在维护者控制的环境准备独立的 Admin 令牌和 Edge 运行时配置。用新版安装器或上面的迁移命令生成公开清单，检查 `center_id` 与旧清单一致，`tokens` 的键集只有 `client_id`。
-2. 将 `CENTER_INFO_PUBLIC_B64` 写入相应的 GitHub Environment，例如 `center-delivery`。用 `gh secret set CENTER_INFO_PUBLIC_B64 --env "$ENVIRONMENT" --repo "$REPO" < <(base64 < data/center-info.yaml | tr -d '\n')` 从文件读取。分别为需要导出 Admin 的站点环境配置 `ADMIN_TOKEN`。先保留旧 Secret 供回滚使用。
+1. 在维护者控制的环境准备独立的 Admin 令牌和 Edge 运行时配置。已有下游工作流继续使用其对应的站点输入，核对 `center_id` 与目标站点一致。
+2. 将 `CENTER_INFO_PUBLIC_B64` 写入相应的 GitHub Environment，例如 `center-delivery`。用 `gh secret set CENTER_INFO_PUBLIC_B64 --env "$ENVIRONMENT" --repo "$REPO" < <(base64 < "$DOWNSTREAM_CENTER_INFO" | tr -d '\n')` 从文件读取。分别为需要导出 Admin 的站点环境配置 `ADMIN_TOKEN`。先保留旧 Secret 供回滚使用。
 3. 用实际的 `center_version`、`center_id` 和各组件版本验收 Client、Edge 和独立 Admin 的构建。解包检查 Client 与 Edge 无真实令牌；用独立 `edge.yaml` 验证首次登记；检查 Admin 包仅在 `admin.yaml` 中携带对应令牌。
 4. `export-center-bundles.yml` 仍为已弃用的手动入口，只适用于 Center、Client、Edge 使用同一发布版本的组合导出。继续使用该入口的站点用相同的公开元数据和独立 Admin Secret 验证它，Windows-only 派发无 Admin 导出。待全部在用入口和回滚范围确认后，再移除旧的共享 Secret。
 
@@ -329,8 +316,7 @@ coglink-client doctor --config config/client.yaml
 | `center-info center_id does not match` | 派发 `center_id` 与 secret 中的 center-info 不一致 | 从目标 center 的 `data/center-info.yaml` 读取准确 ULID；不要修改 secret 绕过校验 |
 | `center-info version does not match` | `center_version` 与 center-info 不一致 | 使用现场 center 版本；升级 center 后刷新 center-info |
 | CA 不一致 / TLS 校验失败 | 使用了错误的 CA、Nginx 证书轮换，或 center-info 未刷新 | 用该站点公开证书重建 center 包并更新 center-info，再重新导出全部下游包；不要长期关闭 TLS 校验 |
-| HTTP `public_url` 导致跳过 center-info | `server.public_url` 不是 HTTPS | 配置 HTTPS 反向代理并改成 `https://host[:port]`，再重跑 `install.sh` |
-| 已有 center-info 但 public_url 改成 HTTP，安装失败 | 防止导出信息与运行配置不一致 | 恢复 HTTPS；确认旧包不再使用后，才备份并移走 `data/center-info.yaml` |
+| `server.public_url 与构建期 center-info 不一致` | 实例配置与站点包的 HTTPS 地址不同 | 核对实例地址。站点地址变更时，先更新 Actions 的站点配置并重新构建 |
 | Windows 构建失败或找不到 PySide6 | `uv sync` 失败、Windows runner 环境异常 | 查看 `build-client-windows` 或 `build-edge-windows` job，按需重跑对应工作流 |
 | `private repository required` | 仓库被设为 public | 恢复 private；public 仓库不得导出含凭据的 per-center 包 |
 | Release 404 / 下载失败 | private 仓库未认证、tag 拼写错误或 Release 未创建 | 执行 `gh auth login`，检查 `gh release list` 与 release tag |
@@ -354,7 +340,7 @@ coglink-client doctor --config config/client.yaml
 
 - [ ] center 包使用生产环境的公开证书构建
 - [ ] center 包下载并校验通过
-- [ ] `center.yaml` 的 `server.public_url` 为生产环境的实际 HTTPS 地址
+- [ ] `data/center.yaml` 的 `server.public_url` 为生产环境的实际 HTTPS 地址
 - [ ] `ADMIN_PASSWORD` 在部署时设置，未进入构建输入
 - [ ] `/admin/login` 返回 200
 - [ ] `data/center-info.yaml` 权限为 `0600`
