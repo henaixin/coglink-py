@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -118,7 +119,12 @@ class DraftService:
             self._bump(conn, revision, expected_revision, updated_by, now)
             return self._read_draft(conn)
 
-        return cast(Draft, await self._writer.transaction(work, before_commit=before_commit))
+        async def persist(draft: Draft) -> None:
+            if before_commit is not None:
+                await before_commit(draft)
+            await asyncio.to_thread(self._release.save_original, path, content)
+
+        return cast(Draft, await self._writer.transaction(work, before_commit=persist))
 
     async def delete_file(
         self,

@@ -249,6 +249,10 @@ class SingleWriter:
         self._task: asyncio.Task[None] | None = None
 
     @property
+    def database_path(self) -> Path:
+        return self._database.path
+
+    @property
     def name(self) -> str:
         return self._name
 

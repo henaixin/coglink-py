@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -30,13 +31,16 @@ from coglink.center.knowledge.bundle import (
 )
 from coglink.center.knowledge.draft import DraftService
 from coglink.center.knowledge.release import ReleaseRecord, ReleaseService
+from coglink.center.knowledge.submission import SubmissionService
 from coglink.center.knowledge.sync import NodeSyncService
 from coglink.client.kb_tools import KbTools
 from coglink.client.sync_tools import SyncTools
 from coglink.common.config import CenterConfig
 from coglink.common.db import Database, SingleWriter, default_migrations_dir
 from coglink.common.errors import CogLinkError
+from coglink.kb.mirror import MirrorStore
 from coglink.protocol.errors import ErrorCode
+from coglink.protocol.routes import CLIENT_NODE_HEADER, KB_SUBMISSIONS_PATH
 
 _BASE_FILES: tuple[tuple[str, bytes], ...] = (
     ("docs/a.md", b"a0"),
@@ -805,10 +809,12 @@ async def test_sec_006_package_size_limit(kb: Kb) -> None:
 
 @dataclass(slots=True)
 class SyncFlow:
+    http: httpx.AsyncClient
     tools: SyncTools
     kb: KbTools
     release: ReleaseService
     draft: DraftService
+    submissions: SubmissionService
     workspace: Path
     state_dir: Path
     requests: list[str]
@@ -890,10 +896,12 @@ async def sync_flow(
             kb = KbTools(workspace=workspace, state_dir=state_dir)
             try:
                 yield SyncFlow(
+                    http=http,
                     tools=tools,
                     kb=kb,
                     release=release,
                     draft=draft,
+                    submissions=SubmissionService(writer, release, draft),
                     workspace=workspace,
                     state_dir=state_dir,
                     requests=requests,
@@ -924,6 +932,68 @@ async def _download_v1(flow: SyncFlow) -> None:
     assert "error" not in result, result
     assert result["version"] == "V1.0"
     await flow.kb.kb_reindex()
+
+
+async def test_uploaded_originals_follow_release_to_client(sync_flow: SyncFlow) -> None:
+    path = "docs/操作指南.md"
+    attachment_path = "docs/图示.png"
+    text = "---\ntitle: 操作指南\n---\n端子校准\n![图示](图示.png)\n"
+    attachment = b"\x89PNG\r\n\x1a\n\x00\xff"
+    upload = await sync_flow.http.post(
+        KB_SUBMISSIONS_PATH,
+        headers={
+            CLIENT_NODE_HEADER: sync_flow.tools.node_id,
+            "Authorization": f"Bearer {sync_flow.tools.client_token}",
+        },
+        json={
+            "node_id": sync_flow.tools.node_id,
+            "changes": [
+                {"path": path, "action": "add", "content": text},
+                {
+                    "path": attachment_path,
+                    "action": "add",
+                    "content_base64": base64.b64encode(attachment).decode(),
+                },
+            ],
+        },
+    )
+    assert upload.status_code == 201, upload.text
+    originals = sync_flow.state_dir.parent / "kb" / "originals"
+    for name, raw in ((path, text.encode()), (attachment_path, attachment)):
+        doc_id = hashlib.md5(f"center\x00{name}".encode()).hexdigest()
+        assert (originals / doc_id / Path(name).name).read_bytes() == raw
+
+    submission_id = upload.json()["submission_id"]
+    await sync_flow.submissions.review(
+        submission_id, status="accepted", comment=None, reviewed_by="admin"
+    )
+    await sync_flow.submissions.apply_to_draft(submission_id, updated_by="admin")
+    await sync_flow.release.publish(summary="V1.1", created_by="admin")
+
+    # 更新磁盘上的同路径原文，但保留已发布版本的内容。
+    draft = await sync_flow.draft.get_draft()
+    await sync_flow.draft.put_file(
+        path=path, content=b"unpublished", expected_revision=draft.revision, updated_by="admin"
+    )
+    doc_id = hashlib.md5(f"center\x00{path}".encode()).hexdigest()
+    saved_path = originals / doc_id / Path(path).name
+    assert saved_path.read_bytes() == b"unpublished"
+    with pytest.raises(CogLinkError) as exc:
+        await sync_flow.draft.put_file(
+            path=path, content=b"stale", expected_revision=draft.revision, updated_by="admin"
+        )
+    assert exc.value.code is ErrorCode.E_KB_REVISION_CONFLICT
+    assert saved_path.read_bytes() == b"unpublished"
+
+    result = await sync_flow.tools.sync_download()
+    assert result.get("version") == "V1.1", result
+    requests = sync_flow.requests.copy()
+    hits = await sync_flow.kb.kb_search("端子校准")
+    assert [row[0] for row in hits["rows"]] == [path]
+    assert "text" not in hits
+    assert (await sync_flow.kb.kb_read(path))["text"] == text
+    assert MirrorStore(sync_flow.state_dir).read_active_file(attachment_path) == attachment
+    assert sync_flow.requests == requests
 
 
 async def test_kb_012_already_latest_and_no_download(sync_flow: SyncFlow) -> None:

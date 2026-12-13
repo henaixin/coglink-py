@@ -35,6 +35,7 @@ __all__ = [
     "ScanResult",
     "ScanWarning",
     "ScannedFile",
+    "document_id",
     "read_workspace_bytes",
     "read_workspace_text",
     "scan_workspace",
@@ -217,6 +218,11 @@ def scan_workspace(
         total_bytes=total_bytes,
         truncated=truncated,
     )
+
+
+def document_id(origin: str, path: str) -> str:
+    """用来源和完整相对路径计算稳定文档 ID。"""
+    return hashlib.md5(f"{origin}\x00{path}".encode()).hexdigest()
 
 
 def read_workspace_bytes(root: str | Path, path: str) -> bytes:

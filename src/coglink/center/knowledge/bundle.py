@@ -175,7 +175,7 @@ class BundleService:
                 assert item.md5 is not None
                 archive.writestr(
                     f"{_FILES_PREFIX}{item.path}",
-                    await self._release.blob_content(item.md5),
+                    await self._release.released_original(item.path, item.md5),
                 )
         return buffer.getvalue()
 

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
@@ -250,7 +251,17 @@ class SubmissionService:
                 duplicates=duplicates,
             )
 
-        return cast(SubmissionReceipt, await self._writer.transaction(work))
+        def save_originals() -> None:
+            for change in changes:
+                if change.content is not None:
+                    self._release.save_original(change.path, change.content)
+
+        async def persist(_: SubmissionReceipt) -> None:
+            await asyncio.to_thread(save_originals)
+
+        return cast(
+            SubmissionReceipt, await self._writer.transaction(work, before_commit=persist)
+        )
 
     # ------------------------------------------------------------------ 审核
 

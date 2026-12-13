@@ -18,14 +18,19 @@ import hashlib
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final, cast
 
 from coglink.center.knowledge.manifest import ManifestFile, manifest_md5
+from coglink.center.knowledge.paths import validate_relative_path
+from coglink.common.atomic_write import atomic_write_bytes
 from coglink.common.db import SingleWriter
 from coglink.common.errors import CogLinkError
 from coglink.common.ids import new_release_id
 from coglink.common.time import utc_now_rfc3339
+from coglink.kb.paths import ensure_within_root
 from coglink.kb.version import next_version, parse_version
+from coglink.kb.workspace import document_id
 from coglink.protocol.errors import ErrorCode
 
 __all__ = [
@@ -117,6 +122,23 @@ class ReleaseService:
 
     def __init__(self, writer: SingleWriter) -> None:
         self._writer = writer
+        self._data_dir = writer.database_path.parent.resolve()
+
+    def _original_path(self, path: str) -> Path:
+        filename = validate_relative_path(path).rsplit("/", 1)[-1]
+        root = ensure_within_root(self._data_dir, "kb/originals")
+        return ensure_within_root(root, f"{document_id('center', path)}/{filename}")
+
+    def save_original(self, path: str, content: bytes) -> None:
+        """保存最近一次上传的原始字节；版本历史由 `kb_blob` 保留。"""
+        try:
+            atomic_write_bytes(self._original_path(path), content, mode=0o600)
+        except OSError as exc:
+            raise CogLinkError(
+                ErrorCode.E_INTERNAL,
+                "保存知识库原文失败",
+                details={"path": path, "reason": "original_write_failed"},
+            ) from exc
 
     # ------------------------------------------------------------------ 写
 
@@ -221,6 +243,17 @@ class ReleaseService:
                     FileChange(path=path, action="modify", md5=after.md5, size=after.size)
                 )
         return tuple(changes)
+
+    async def released_original(self, path: str, md5: str) -> bytes:
+        """用清单哈希确认磁盘原文，兼容旧版本、备份恢复和后续上传。"""
+        try:
+            original = self._original_path(path).read_bytes()
+        except (OSError, CogLinkError):
+            pass
+        else:
+            if hashlib.md5(original).hexdigest() == md5:
+                return original
+        return await self.blob_content(md5)
 
     async def blob_content(self, md5: str) -> bytes:
         """按内容哈希取正文；发布清单里的引用必须存在，缺失即内部不一致。"""

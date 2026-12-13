@@ -20,6 +20,7 @@ from coglink.common.time import utc_now_rfc3339
 from coglink.kb.frontmatter import parse_metadata, stem_of
 from coglink.kb.paths import is_markdown, validate_kb_path
 from coglink.kb.tokenizer import build_match_query, tokenize_for_index
+from coglink.kb.workspace import document_id
 from coglink.protocol.errors import ErrorCode
 
 __all__ = [
@@ -242,9 +243,8 @@ class KnowledgeIndex:
             body = meta.body
             warnings = meta.warnings
         tokens = tokenize_for_index(" ".join((document.path, title, " ".join(tags), body)))
-        doc_id = hashlib.md5(f"{document.origin}\x00{document.path}".encode()).hexdigest()
         return _Prepared(
-            doc_id=doc_id,
+            doc_id=document_id(document.origin, document.path),
             origin=document.origin,
             path=document.path,
             title=title,
