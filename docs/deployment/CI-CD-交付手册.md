@@ -200,19 +200,19 @@ test "$(stat -c '%a' data/center-info.yaml)" = 600
 | Center 安装 ZIP | `release-center.yml` 调用 `tools/build_center_package.py`，打包 `ops/docker/center/center.yaml.example` | 现场 `data/center.yaml` |
 | Client MCP（Linux/Windows）和 client-skill | `client.yml` 解码 `CENTER_INFO_PUBLIC_B64` 到临时 `center-info.yaml`，交给各导出器 | MCP 首次激活时兑换终端令牌，skill 无凭据 |
 | Edge（Linux x86_64/ARM64、Windows GUI/console） | `edge-linux.yml`、`edge-windows.yml` 解码同一元数据；**2.1.0 起二进制零内嵌**，导出器直接把带占位符的 `edge.yaml` 与 `start-edge.sh`/`start-edge.cmd` 写进 zip | 部署方把包内 `edge.yaml` 放到可执行文件旁并替换 `tokens.edge_token`（值取站点 `data/center.yaml` 的 `tokens.edge_enroll`） |
-| Admin ZIP | `release-center.yml` 的 `arch=admin` 解码站点元数据，并将 `ADMIN_TOKEN` 写入临时的单行令牌文件，向导出器传入 `--admin-token-file` | 对应站点有效的 Admin 令牌，写入私有 Admin ZIP 内的 `admin.yaml` |
+| Admin ZIP | `release-center.yml` 的 `arch=admin` 解码站点模板，并用必填的 `ca_sha256` 固定 CA 指纹 | 独立发布的 Admin 模板使用占位符。仅旧版私有 Linux 组合导出读取 `ADMIN_TOKEN` 并生成含有效令牌的 `admin.yaml` |
 
 按站点执行切换：
 
 1. 在维护者控制的环境准备独立的 Admin 令牌和 Edge 运行时配置。已有下游工作流继续使用其对应的站点输入，核对 `center_id` 与目标站点一致。
-2. 将 `CENTER_INFO_PUBLIC_B64` 写入相应的 GitHub Environment，例如 `center-delivery`。用 `gh secret set CENTER_INFO_PUBLIC_B64 --env "$ENVIRONMENT" --repo "$REPO" < <(base64 < "$DOWNSTREAM_CENTER_INFO" | tr -d '\n')` 从文件读取。分别为需要导出 Admin 的站点环境配置 `ADMIN_TOKEN`。先保留旧 Secret 供回滚使用。
-3. 用实际的 `center_version`、`center_id` 和各组件版本验收 Client、Edge 和独立 Admin 的构建。解包检查 Client 与 Edge 无真实令牌；用独立 `edge.yaml` 验证首次登记；检查 Admin 包仅在 `admin.yaml` 中携带对应令牌。
-4. `export-center-bundles.yml` 仍为已弃用的手动入口，只适用于 Center、Client、Edge 使用同一发布版本的组合导出。继续使用该入口的站点用相同的公开元数据和独立 Admin Secret 验证它，Windows-only 派发无 Admin 导出。待全部在用入口和回滚范围确认后，再移除旧的共享 Secret。
+2. 将 `CENTER_INFO_PUBLIC_B64` 写入相应的 GitHub Environment，例如 `center-delivery`。用 `gh secret set CENTER_INFO_PUBLIC_B64 --env "$ENVIRONMENT" --repo "$REPO" < <(base64 < "$DOWNSTREAM_CENTER_INFO" | tr -d '\n')` 从文件读取。使用旧版私有 Linux 组合导出的站点还需配置 `ADMIN_TOKEN`。先保留旧 Secret 供回滚使用。
+3. 用实际的 `center_version`、`center_id` 和各组件版本验收 Client、Edge 和独立 Admin 的构建。核对 Client 与独立 Admin 模板只使用登记信息或占位符，并按所用的 Edge 交付方式验证首次登记。
+4. `export-center-bundles.yml` 仍为已弃用的手动入口，只适用于 Center、Client、Edge 使用同一发布版本的组合导出。仅私有仓库的 `linux` 和 `all` 派发会构建和发布含凭据的 Admin ZIP。公开组合 Release 的资产和校验清单仅包含所选平台的 Client 与 Edge 产物。
 
 正式工作流发布到仓库 Release（public 仓库亦可），提供 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`。
 派发参数参见 [Per-center v2 出包手册](CI-CD-per-center.md)，凭据输入以本节为准。
 
-> **风险声明（已接受）**：Edge 产物的 `edge.yaml` 以 base64 内嵌，令牌可被 `base64 -d` 解出。本项目接受该风险：发布产物视为**非机密**，仓库可为 public。若某站点的令牌需要保密，应改用外部 `edge.yaml` 部署方式（`CORE-60` 语义）。
+> **风险声明（已接受）**：按 CORE-76 构建的 Edge 单文件以 base64 内嵌 `edge.yaml`，启动时仅在内存中解码。提取内嵌内容后，令牌仍可用 `base64 -d` 解出。本项目接受该风险，公开发布的产物按**非机密**处理。若站点需要保密，应采用独立的外部 `edge.yaml` 部署方式（例如从源码运行，沿用 CORE-60 的外部配置方式）。CORE-76 的单文件始终使用内嵌配置。
 
 ## 6. 下载与校验
 
@@ -257,9 +257,9 @@ gh release download "$tag" \
 
 - `SHA256SUMS` 覆盖该 Release 全部的 zip 与 `BUILD-REPORT.md`；必须下载清单中的全部
   文件后再执行 `sha256sum -c`。
+- 公开 Release 可匿名下载，下载者可从 Edge 单文件中提取内嵌登记令牌（见第 5 节风险声明）。
 - 私有仓库的 Release asset 需要认证；未登录 `gh` 或缺少 `repo` 读权限时，下载会
-  失败或表现为 404。public 仓库可匿名下载，但仍应通过受控渠道传递（见 5 节风险声明：
-  发布产物按非机密对待，Edge 内嵌令牌可被逆向解出）。
+  失败或表现为 404。
 - 解压后还必须校验包内清单：
 
 ```bash
@@ -302,9 +302,9 @@ coglink-client doctor --config config/client.yaml
 | 规则 | 要求 |
 |---|---|
 | 证书边界 | 构建输入只允许公开证书 PEM；CA/Nginx 私钥只留在 Nginx 主机 |
-| 凭据边界 | Client 与 Edge 构建只读取站点元数据；Admin 导出单独读取 Admin 令牌；管理员密码只在部署时设置 |
-| Secret 边界 | `CENTER_INFO_PUBLIC_B64` 和 `ADMIN_TOKEN` 仅写入对应的 GitHub Environment |
-| 产物边界 | 通用 client MCP 含 center 地址/CA 但不含固定 client token；Edge 含登记占位符，Admin 含独立管理令牌。整个 Release 可发布到 public 或 private GitHub Release；发布产物按非机密对待 |
+| 凭据边界 | Client 构建读取站点元数据，Edge 单文件构建另读取登记令牌，旧版私有 Linux 组合导出才读取 Admin 令牌。管理员密码只在部署时设置 |
+| Secret 边界 | `CENTER_INFO_PUBLIC_B64`、`EDGE_ENROLL` 和 `ADMIN_TOKEN` 仅写入对应的 GitHub Environment |
+| 产物边界 | 通用 client MCP 含 center 地址/CA，但无固定 client token。Edge 单文件内嵌可逆的登记令牌。公开组合 Release 省略 Admin ZIP，独立 Admin 发布提供占位符模板 |
 | 站点边界 | 不共享 center、`center_id`、token、CA、Release 或 per-center 包 |
 | 轮换边界 | Edge 令牌轮换更新现场 `edge.yaml`；Admin 轮换更新 `ADMIN_TOKEN` 并重新导出；CA、URL 或版本变化刷新元数据；终端重置使用新 code |
 | admin TTL | admin token 默认 90 天；记录签发/过期时间，在到期前重新签发并重新导出 |
@@ -347,7 +347,7 @@ coglink-client doctor --config config/client.yaml
 - [ ] `ADMIN_PASSWORD` 在部署时设置，未进入构建输入
 - [ ] `/admin/login` 返回 200
 - [ ] `data/center-info.yaml` 权限为 `0600`
-- [ ] `CENTER_INFO_PUBLIC_B64` 写入目标站点环境，Admin 导出环境已配置 `ADMIN_TOKEN`
+- [ ] `CENTER_INFO_PUBLIC_B64` 写入目标站点环境，旧版私有 Linux 组合导出环境已配置 `ADMIN_TOKEN`
 - [ ] 使用独立 `center_id` 与 [各组件的 Release tag](../delivery/发布命名规范.md)
 
 ### per-center 导出
