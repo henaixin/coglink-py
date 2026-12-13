@@ -366,12 +366,12 @@ def test_publish_collects_and_hashes_optional_arm_archive(
     assert [line.split()[1] for line in sums] == [*expected_names, "BUILD-REPORT.md"]
 
 
-def test_public_repository_is_rejected_before_export() -> None:
+def test_export_workflow_does_not_gate_on_repository_visibility() -> None:
     workflow = _load_workflow()
     for name in ("linux-export", "linux-arm-export", "windows-export"):
-        runs = _run_text(_job(workflow, name))
-        assert "private repository required" in runs.lower()
-        assert "::error" in runs
+        runs = _run_text(_job(workflow, name)).lower()
+        assert "private repository" not in runs
+        assert "requires a private repository" not in runs
 
 
 def test_embedded_bash_blocks_parse() -> None:
