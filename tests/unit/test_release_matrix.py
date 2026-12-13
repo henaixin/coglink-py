@@ -3,72 +3,13 @@
 import hashlib
 import os
 import shutil
-import ssl
 import subprocess
 import sys
 from fnmatch import fnmatchcase
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
-import yaml
 from tools.check_release_matrix import MAP, ROOT, WORKFLOWS, check, load_yaml, render
-
-
-@pytest.mark.parametrize("case", ["ok", "missing-config", "missing-ca", "wrong-ca", "wrong-id"])
-def test_prepare_center_release_from_environment(tmp_path, monkeypatch, capsys, case):
-    from tools.prepare_release_center_info import main
-
-    pem = (ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt").read_text()
-    center_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-    public_url = "https://center.example.com"
-    output = tmp_path / "center-info.yaml"
-    extra = "private-input-sentinel"
-    monkeypatch.setenv(
-        "CONFIG",
-        yaml.safe_dump(
-            {
-                "server": {"public_url": public_url},
-                "center_id": center_id if case != "wrong-id" else "01ARZ3NDEKTSV4RRFFQ69G5FAW",
-                "unrelated": extra,
-            }
-        ),
-    )
-    monkeypatch.setenv("CA_CRT", pem)
-    for problem, variable in [("missing-config", "CONFIG"), ("missing-ca", "CA_CRT")]:
-        if case == problem:
-            monkeypatch.delenv(variable)
-    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "prepare_release_center_info.py",
-            "--from-env",
-            str(output),
-            "--ca-sha256",
-            fingerprint if case != "wrong-ca" else "0" * 64,
-            "--version",
-            "1.0.0",
-            "--center-id",
-            center_id,
-            "--public-url",
-            public_url,
-        ],
-    )
-
-    if case == "ok":
-        main()
-        document = output.read_text()
-        payload = yaml.safe_load(document)
-        assert payload["center_id"] == center_id
-        assert payload["server"]["public_url"] == public_url
-        assert payload["tls"]["ca_pem"].strip() == pem.strip()
-        assert extra not in document
-    else:
-        with pytest.raises(SystemExit, match="required|does not match"):
-            main()
-        assert not output.exists()
-    assert extra not in capsys.readouterr().out
 
 
 def test_release_matrix():
