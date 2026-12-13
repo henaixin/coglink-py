@@ -84,18 +84,14 @@ pem_content() {
 }
 
 check_existing_center_info() {
-  local actual_url authority version ca pem info_id client_id
+  local actual_url authority ca pem info_id client_id
   actual_url="$(yaml_value "$CONFIG" server public_url)"
-  version="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-    "$HERE/manifest.json")"
   ca="$(center_ca_file)" || return 1
   pem="$(pem_content "$ca")"
   info_id="$(sed -n -E 's/^center_id:[[:space:]]*"?([0-7][0-9A-HJKMNP-TV-Z]{25})"?$/\1/p' "$CENTER_INFO")"
   [[ "$info_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || return 1
   grep -qxE 'schema:[[:space:]]*"?coglink\.center-info/v1"?' "$CENTER_INFO" || return 1
   grep -qxE 'api_version:[[:space:]]*"?v1"?' "$CENTER_INFO" || return 1
-  grep -Fxq -e "version: $version" -e "version: \"$version\"" -e "version: '$version'" \
-    "$CENTER_INFO" || return 1
   [[ "$actual_url" == https://?* ]] || return 1
   [ "$actual_url" = "$(yaml_value "$CENTER_INFO" server public_url)" ] || return 1
   authority="${actual_url#https://}"
@@ -282,6 +278,8 @@ normalize_config() {
     log "   已把容器内路径统一到 /data/*（备份 ${backup##*/}）"
   fi
 }
+CENTER_INFO_VERSION=""
+PACKAGE_VERSION=""
 if [ -f "$CENTER_INFO_TEMPLATE" ]; then
   CENTER_INFO_CA="$(center_ca_file)" || die "找不到 center CA 证书（可用 CENTER_CA_FILE 指定）"
   [ -s "$CENTER_INFO_CA" ] || die "Center CA 证书为空"
@@ -291,6 +289,14 @@ if [ -f "$CENTER_INFO_TEMPLATE" ]; then
   [ "$CENTER_INFO_PUBLIC_URL" = "$(yaml_value "$CONFIG" server public_url)" ] \
     || die "server.public_url 与构建期 center-info 不一致，请使用对应站点的发布包"
 elif [ -f "$CENTER_INFO" ]; then
+  PACKAGE_VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$HERE/manifest.json")"
+  CENTER_INFO_VERSION="$(sed -nE "s/^version:[[:space:]]*(['\"]?)([A-Za-z0-9._+-]+)\1[[:space:]]*$/\2/p" \
+    "$CENTER_INFO")"
+  version_pattern='^[A-Za-z0-9][A-Za-z0-9._+-]*$'
+  [[ "$PACKAGE_VERSION" =~ $version_pattern && "$PACKAGE_VERSION" != *..* &&
+     "$CENTER_INFO_VERSION" =~ $version_pattern && "$CENTER_INFO_VERSION" != *..* ]] &&
+  [ "$(grep -c '^version:' "$CENTER_INFO")" -eq 1 ] &&
   check_existing_center_info \
     || die "现有 center-info 与当前 HTTPS 地址、CA、身份或版本不一致。请安装对应站点的正式包，或备份并移走旧清单后重试。"
 fi
@@ -411,7 +417,17 @@ if [ -f "$CENTER_INFO_TEMPLATE" ]; then
   fi
   log "   已安装构建期 center-info"
 elif [ -f "$CENTER_INFO" ]; then
-  log "   已校验并保留现有 center-info"
+  if [ "$CENTER_INFO_VERSION" != "$PACKAGE_VERSION" ]; then
+    info_tmp="$(mktemp "$DATA_DIR/.center-info.XXXXXX")"
+    if ! sed "s/^version:.*/version: \"$PACKAGE_VERSION\"/" "$CENTER_INFO" > "$info_tmp" \
+      || ! mv -f "$info_tmp" "$CENTER_INFO"; then
+      rm -f "$info_tmp"
+      die "无法刷新 center-info 版本，已保留原清单"
+    fi
+    log "   已刷新现有 center-info 版本（保留站点身份）"
+  else
+    log "   已校验并保留现有 center-info"
+  fi
 fi
 if [ -f "$CENTER_INFO" ]; then
   chmod 600 "$CENTER_INFO"

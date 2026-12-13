@@ -97,7 +97,7 @@ x86_64 机器把文件名换成 `CogLink-Center-2.1.0-linux-amd64.zip`。
 ## 第 3 步：把配置和数据搬进新目录
 
 ```bash
-sudo cp -a "$OLD/data" "$NEW/data"
+sudo cp -a "$OLD/data/." "$NEW/data/"
 if [ ! -f "$NEW/data/center.yaml" ]; then
   install -m 600 "$OLD/center.yaml" "$NEW/data/center.yaml"
 fi
@@ -141,7 +141,7 @@ COGLINK_CENTER_HOST_PORT=18080 bash install.sh
 3. 载入 2.1.0 镜像（旧镜像仍在，回滚要用，**先别 `docker image prune`**）
 4. 复用 `data/secret_key`（已存在就不重建）
 5. `docker compose up -d` 并等 `/admin/login` 返回 200
-6. 从站点包安装构建期 `data/center-info.yaml`
+6. 站点包安装构建期清单。通用包校验已有 `data/center-info.yaml` 后，在服务就绪时刷新版本并保留站点身份
 
 数据库 schema 的加法迁移在**容器启动时**执行；日志里能看到 migration 记录。
 迁移失败时容器不会进入就绪状态，`install.sh` 会因等待超时报错——这时直接走第 6 步回滚。

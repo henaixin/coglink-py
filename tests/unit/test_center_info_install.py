@@ -1094,7 +1094,7 @@ def test_install_ignores_legacy_credential_environment(
     assert "exec" not in (bin_dir / "docker.log").read_text()
 
 
-@pytest.mark.parametrize("change", ["none", "url", "http", "ca", "version", "token", "derived"])
+@pytest.mark.parametrize("change", ["none", "url", "http", "ca", "bad-version", "token", "derived"])
 def test_unbound_package_checks_existing_metadata(tmp_path: Path, change: str) -> None:
     pkg, bin_dir = _fake_install_package(tmp_path)
     info = pkg / "data" / "center-info.yaml"
@@ -1109,7 +1109,7 @@ def test_unbound_package_checks_existing_metadata(tmp_path: Path, change: str) -
     text = info.read_text()
     replacements = {
         "url": (PUBLIC_URL, "https://old.example"),
-        "version": (VERSION, "1.0.0"),
+        "bad-version": (VERSION, "1..0"),
         "ca": (CA_PEM.splitlines()[1], OTHER_CA_PEM.splitlines()[1]),
         "token": ('  client_id: "config-client"', f'  client_id: "{CLIENT_TOKEN}"'),
         "derived": ("/ws/v1/client", "/ws/v1/wrong"),
@@ -1128,6 +1128,71 @@ def test_unbound_package_checks_existing_metadata(tmp_path: Path, change: str) -
         assert "站点元数据:" not in result.stdout
         assert "load " not in (bin_dir / "docker.log").read_text()
         assert CLIENT_TOKEN not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("at_root", [True, False], ids=["root-config", "data-config"])
+def test_upgrade_into_extracted_center_package(tmp_path: Path, at_root: bool) -> None:
+    old, bin_dir = _fake_install_package(tmp_path)
+    data = old / "data"
+    config = data / "center.yaml"
+    config.write_text(config.read_text().replace("http://127.0.0.1:8080", PUBLIC_URL))
+    ca = old / "images" / "certs" / "coglink-center-ca.crt"
+    info = data / TEMPLATE_FILENAME
+    result = _run("--center-yaml", config, "--ca-file", ca,
+                  "--center-id", CENTER_ID, "--version", "1.0.0", "--out", info)
+    assert result.returncode == 0, result.stderr
+    old_info = info.read_text()
+    key = data / "secret_key"
+    key.write_bytes(b"k" * 32)
+    key.chmod(0o600)
+    database = data / "admin.db"
+    database.write_bytes(b"preserved database fixture")
+    artifacts = {path.name: path.read_bytes() for path in (config, key, database)}
+    if at_root:
+        config.rename(old / config.name)
+
+    arch = "arm64" if platform.machine().lower() in {"aarch64", "arm64"} else "amd64"
+    archive = build_center_package(
+        arch=arch, version=VERSION, out=tmp_path, ca_file=ca,
+        image_tar=old / "images" / f"coglink-center-{arch}.tar", public_url=PUBLIC_URL,
+    )
+    with zipfile.ZipFile(archive) as bundle:
+        bundle.extractall(tmp_path)
+    new = tmp_path / archive.stem
+    assert not list((new / "data").iterdir())
+    guide = (ROOT / "docs" / "quickstart" / "06-center-upgrade.md").read_text()
+    copy_step = guide.split("## 第 3 步", 1)[1].split("```bash\n", 1)[1].split("```", 1)[0]
+    subprocess.run(
+        ["bash", "-ec", "sudo() { \"$@\"; }\n" + copy_step], check=True,
+        env={**os.environ, "OLD": str(old), "NEW": str(new)},
+    )
+
+    # A failed launch must leave the previous release metadata intact.
+    curl = bin_dir / "curl"
+    curl_script = curl.read_text()
+    _write_exec(curl, "#!/bin/bash\nprintf 503\n")
+    result = _run_install(new, bin_dir)
+    new_info = new / "data" / TEMPLATE_FILENAME
+    assert result.returncode == 1
+    assert new_info.read_text() == old_info
+    _write_exec(curl, curl_script)
+    result = _run_install(new, bin_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert "已刷新现有 center-info 版本" in result.stdout
+    assert new_info.read_text() == old_info.replace('version: "1.0.0"', f'version: "{VERSION}"')
+    assert stat.S_IMODE(new_info.stat().st_mode) == 0o600
+    assert info.read_text() == old_info
+    assert not (new / "data" / "data").exists()
+    assert {path.name for path in new.iterdir()} == {
+        "center.yaml.example", "compose.yaml", "data", "images", "install.sh",
+        "manifest.json", "SHA256SUMS", "uninstall.sh",
+    }
+    for name, contents in artifacts.items():
+        assert (new / "data" / name).read_bytes() == contents
+    again = _run_install(new, bin_dir)
+    assert again.returncode == 0, again.stderr
+    assert "已校验并保留现有 center-info" in again.stdout
 
 
 def test_installer_imports_legacy_config_into_data(tmp_path: Path) -> None:
