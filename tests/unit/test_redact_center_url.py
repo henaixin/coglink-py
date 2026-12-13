@@ -9,6 +9,7 @@ CENTER_URL_CASES = [
     (" \t", ""),
     ("172.19.11.152:8081", "172.***.***.152:8081"),
     ("http://172.19.11.152:8081/api", "http://172.***.***.152:8081/api"),
+    ("https://10.1.2.3:8083", "https://10.***.***.3:8083"),
     ("coglink.example.com", "co***.example.com"),
     ("localhost:8081", "lo***:8081"),
     ("::1", "::***"),
@@ -48,6 +49,15 @@ def test_center_ipv6_in_diagnostics() -> None:
         )
         == "connect [2001:***]:443 or 2001:***"
     )
+
+
+def test_center_ipv4_in_diagnostics() -> None:
+    center = "https://10.1.2.3:8083"
+    text = f'failed at "{center}/ws" (10.1.2.3:8083); tried 10.1.2.3:8084'
+    display = 'failed at "https://10.***.***.3:8083/ws" (10.***.***.3:8083); tried 10.1.2.3:8084'
+
+    assert mask_center_url_in_text(text, center) == display
+    assert mask_center_url_in_text(display, center) == display
 
 
 @pytest.mark.parametrize(
