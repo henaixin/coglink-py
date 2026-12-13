@@ -270,25 +270,20 @@ jobs:
           uv run --frozen python tools/verify_v2_packages.py "${verify_args[@]}" \
             --component center --entry "center-$ARCH" --packages "dist/$VERSION"
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: ${{ steps.release-tag.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          overwrite_files: false
-          name: CogLink Center ${{ inputs.version }} (${{ inputs.arch }})
-          body: |
-            CogLink center package for version `${{ inputs.version }}` (`${{ inputs.arch }}`).
-
-            Additional component packages are delivered by their release workflows.
-            `SHA256SUMS` and `BUILD-REPORT.md` are regenerated from all center packages
-            attached to this tag after each run.
-          files: |
-            dist/${{ inputs.version }}/CogLink-Center-${{ inputs.version }}-linux-${{ inputs.arch }}.zip
-          fail_on_unmatched_files: true
-          draft: false
-          prerelease: false
+      - name: Upload center ZIP to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release-tag.outputs.tag }}
+          VERSION: ${{ inputs.version }}
+          PACKAGE: dist/${{ inputs.version }}/CogLink-Center-${{ inputs.version }}-linux-${{ inputs.arch }}.zip
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" --json tagName >/dev/null; then
+            gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
+              --title "CogLink Center $VERSION" \
+              --notes "Center amd64 and arm64 bundles. Verify downloads with SHA256SUMS."
+          fi
+          gh release upload "$RELEASE_TAG" "$PACKAGE"
 
       - name: Aggregate release checksums and build report
         env:
@@ -374,6 +369,25 @@ jobs:
             "$release_dir/BUILD-REPORT.md" \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
+
+      - name: Publish complete center release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release-tag.outputs.tag }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          names=$(gh release view "$RELEASE_TAG" --json assets \
+            --jq '.assets[] | select(.state == "uploaded") | .name')
+          for arch in amd64 arm64; do
+            if ! grep -Fxq "CogLink-Center-${VERSION}-linux-${arch}.zip" <<< "$names"; then
+              echo "Waiting for the $arch package before publishing."
+              exit 0
+            fi
+          done
+          grep -Fxq SHA256SUMS <<< "$names"
+          grep -Fxq BUILD-REPORT.md <<< "$names"
+          gh release edit "$RELEASE_TAG" --draft=false
 
   prepare-admin:
     if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch == 'admin'

@@ -41,12 +41,6 @@ def _step_named(job: dict[str, Any], name: str) -> dict[str, Any]:
     return matches[0]
 
 
-def _step_using(job: dict[str, Any], action: str) -> dict[str, Any]:
-    matches = [step for step in _steps(job) if action in str(step.get("uses", ""))]
-    assert len(matches) == 1
-    return matches[0]
-
-
 def test_release_center_workflow_inputs_and_job() -> None:
     workflow = _load_workflow()
     triggers = workflow.get("on", workflow.get(True))
@@ -85,32 +79,25 @@ def test_release_center_workflow_inputs_and_job() -> None:
     assert job["permissions"] == {"contents": "write"}
     text = str(job).lower()
     assert "tools/build_center_package.py" in text
-    assert "softprops/action-gh-release" in text
+    assert "gh release upload" in text
     assert "tools/export_skills_v2.py" not in text
     assert "--step admin" in str(workflow["jobs"]["build-admin"])
 
 
-def test_release_action_uploads_only_the_new_zip() -> None:
-    release = _step_using(_job(_load_workflow()), "softprops/action-gh-release")
-    with_ = release["with"]
-    files = str(with_["files"]).strip().splitlines()
-
-    assert files == [
+def test_release_uploads_only_the_new_zip_and_waits_for_both_arches() -> None:
+    job = _job(_load_workflow())
+    upload_step = _step_named(job, "Upload center ZIP to Release")
+    upload = upload_step["run"]
+    assert 'gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA"' in upload
+    assert upload_step["env"]["PACKAGE"] == (
         "dist/${{ inputs.version }}/"
         "CogLink-Center-${{ inputs.version }}-linux-${{ inputs.arch }}.zip"
-    ]
-    assert "SHA256SUMS" not in with_["files"]
-    assert "BUILD-REPORT.md" not in with_["files"]
-    assert with_["token"] == "${{ secrets.GITHUB_TOKEN }}"
-    assert with_["tag_name"] == "${{ steps.release-tag.outputs.tag }}"
-    assert with_["fail_on_unmatched_files"] is True
-    assert with_["overwrite_files"] is False
-    assert with_["draft"] is False
-    assert with_["prerelease"] is False
-    assert "Additional component packages are delivered by their release workflows." in (
-        with_["body"]
     )
-    assert "private" not in with_["body"].lower()
+    assert 'gh release upload "$RELEASE_TAG" "$PACKAGE"' in upload
+    assert "--clobber" not in upload
+    publish = _step_named(job, "Publish complete center release")["run"]
+    assert "for arch in amd64 arm64" in publish
+    assert 'gh release edit "$RELEASE_TAG" --draft=false' in publish
 
 
 def test_aggregation_downloads_and_combines_all_center_zips() -> None:
