@@ -389,6 +389,34 @@ def test_embedded_bash_blocks_parse() -> None:
             assert result.returncode == 0, f"{job_id} step {index}: {result.stderr}"
 
 
+def test_admin_dispatch_requires_ca_sha256_on_any_repository(tmp_path: Path) -> None:
+    workflow = _load_workflow()
+    step = next(
+        step
+        for step in workflow["jobs"]["prepare-admin"]["steps"]
+        if step.get("name") == "Validate dispatch inputs"
+    )
+    assert "PRIVATE_REPO" not in step["env"]
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "CA_SHA256": "",
+            "VERSION": "2.0.0",
+            "CENTER_ID": "01M8BRG6CXZ1GEE5CCFVXZQ3V8",
+            "CENTER_VERSION": "2.0.0",
+            "RELEASE_TAG": "",
+            "GITHUB_OUTPUT": str(tmp_path / "github-output"),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "CA_SHA256 is required to pin the release template" in result.stderr
+
+
 def test_delivery_doc_covers_combined_download_and_verification() -> None:
     text = DOC.read_text(encoding="utf-8")
     for needle in (
