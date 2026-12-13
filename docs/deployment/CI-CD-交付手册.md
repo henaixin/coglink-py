@@ -78,15 +78,13 @@ tag 构建 `amd64` 和 `arm64`，工作流会聚合两个包的校验和与构�
 | `version` | 是 | `2.0.0` | center 版本；决定包名与输出目录 `dist/<version>` |
 | `arch` | 是 | `amd64` | choice：`amd64` / `arm64` |
 | `public_url` | 是 | `https://center.example.com` | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息 |
-| `ca_cert_b64` | 否 | `<base64 单行公开 PEM>` | 仅公开 CA/服务器证书 PEM；省略时使用仓库默认 CA |
+| `center_id` | 是 | `<Center ULID>` | 与站点配置中的 `center_id` 一致 |
+| `ca_sha256` | 是 | `<SHA-256 指纹>` | 公开 CA 证书的指纹 |
+| `environment` | 否 | `site-b` | 默认 `site-b`，存放构建期输入的 GitHub Environment |
 | `release_tag` | 否 | `center-v2.0.0` | 默认 `center-v<version>` |
 
-`ca_cert_b64` 只能包含 `CERTIFICATE` 块，不能包含 `PRIVATE KEY`。生成 base64 时不要
-把私钥或中间文件放进仓库：
-
-```bash
-base64 -w0 /secure/deployment/coglink-center-ca.crt
-```
+在 GitHub Environment 配置 `CONFIG` 和 `CA_CRT`。`CONFIG` 是含 `center_id` 和
+`server.public_url` 的 YAML。`CA_CRT` 存放单张公开 CA 的 PEM 原文。
 
 ### 3.2 明确不是构建输入
 
@@ -105,14 +103,16 @@ base64 -w0 /secure/deployment/coglink-center-ca.crt
 ```bash
 ARCH=arm64  # 再用 amd64 运行一次以补齐两套资产
 PUBLIC_URL='https://<生产环境主机>:<端口>'
-CA_B64="$(base64 -w0 /secure/deployment/coglink-center-ca.crt)"
+CENTER_ID='<Center ULID>'
+CA_SHA256="$(openssl x509 -in /secure/deployment/coglink-center-ca.crt -noout -fingerprint -sha256 | cut -d= -f2)"
 
 gh workflow run release-center.yml \
   --ref master \
   -f version=2.0.0 \
   -f arch="$ARCH" \
   -f public_url="$PUBLIC_URL" \
-  -f ca_cert_b64="$CA_B64" \
+  -f center_id="$CENTER_ID" \
+  -f ca_sha256="$CA_SHA256" \
   -f release_tag=center-v2.0.0
 ```
 
@@ -345,7 +345,7 @@ coglink-client doctor --config config/client.yaml
 
 - [ ] 确认 `version`、`arch`、`public_url` 与站点对应关系
 - [ ] 使用生产环境的公开证书
-- [ ] `ca_cert_b64` 只含公开 PEM，不含 `PRIVATE KEY`
+- [ ] `site-b` 中的 `CONFIG` 和 `CA_CRT` 与派发的站点身份及 CA 指纹一致
 - [ ] `release_tag` 使用 `center-v<version>`
 - [ ] 同一站点的 center Release 含 amd64 与 arm64 两个 v2 zip、`SHA256SUMS` 和 `BUILD-REPORT.md`
 - [ ] `sha256sum -c SHA256SUMS` 通过
