@@ -38,6 +38,7 @@ state/
 .r20t/
 .r20v2/
 *.bak
+/.agent-flow/
 specs/.review-*.md
 .aider*
 
