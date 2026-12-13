@@ -256,7 +256,7 @@ def test_client_yaml_values_and_platform_paths(
 
     assert config == {
         "version": 1,
-        "client": {"id": CLIENT_ID, "name": "client"},
+        "client": {"id": "__enroll__", "name": "__enroll__"},
         "center": {
             "ws_url": CLIENT_WS_URL,
             "api_url": API_URL,
@@ -266,9 +266,9 @@ def test_client_yaml_values_and_platform_paths(
             "reconnect_min_ms": 1000,
             "reconnect_max_ms": 60000,
         },
-        "credentials": {"token_store": "inline", "token": CLIENT_TOKEN},
+        "credentials": {"token_store": "inline", "token": ""},
         "knowledge": {
-            "node_id": CLIENT_ID,
+            "node_id": "__enroll__",
             "workspace": paths["workspace"],
             "state_dir": paths["state_dir"],
             "ignore_file": ".coglinkignore",
@@ -340,15 +340,17 @@ def test_enrollment_template_contains_no_client_identity_or_token(
 
 
 @pytest.mark.parametrize("platform", list(PLATFORM_PATHS))
-def test_cli_enrollment_template_with_token_free_input(
+@pytest.mark.parametrize("require_token_free", [False, True])
+def test_cli_exports_without_client_token_or_enrollment_flag(
     exporter: ModuleType,
     tmp_path: Path,
     elf_binary: Path,
     pe_binary: Path,
     platform: str,
+    require_token_free: bool,
 ) -> None:
     payload = _center_info_payload()
-    payload["tokens"] = {"client_id": CLIENT_ID}
+    del payload["tokens"]
     center_info = _write_center_info(tmp_path / "center-info.yaml", payload)
     out = tmp_path / "template-cli-out"
     code = exporter.main(
@@ -363,8 +365,7 @@ def test_cli_enrollment_template_with_token_free_input(
             str(_binary_for(platform, elf_binary, pe_binary)),
             "--out",
             str(out),
-            "--enrollment-template",
-            "--require-token-free",
+            *(["--require-token-free"] if require_token_free else []),
         ]
     )
 
@@ -373,7 +374,7 @@ def test_cli_enrollment_template_with_token_free_input(
     config = yaml.safe_load(
         _zip_read(archive, f"{archive.stem}/config/client.yaml").decode("utf-8")
     )
-    assert config["client"]["id"] == "__enroll__"
+    assert config["client"]["id"] == config["knowledge"]["node_id"] == "__enroll__"
     assert config["credentials"]["token"] == ""
     with zipfile.ZipFile(archive) as bundle:
         for name in bundle.namelist():
@@ -390,7 +391,6 @@ def test_cli_enrollment_template_with_token_free_input(
         ("edge_enroll_token", "CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64"),
         ("admin_token", "CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64"),
         ("extra_key", "CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64"),
-        ("no_template", "--enrollment-template"),
         ("version", "center-info.version"),
         ("tls", "center-info.tls.verify"),
         ("embedded_token", "包内不得包含令牌或私钥"),
@@ -421,7 +421,6 @@ def test_require_token_free_rejects_invalid_input_or_package(
             out,
             platform="linux-x86_64",
             binary=elf_binary,
-            enrollment_template=case != "no_template",
             require_token_free=True,
         )
     assert not list(out.glob("*.zip"))
@@ -429,15 +428,12 @@ def test_require_token_free_rejects_invalid_input_or_package(
 
 def test_exported_enrollment_template_can_be_consumed_by_init(
     exporter: ModuleType,
-    center_info: Path,
     tmp_path: Path,
     elf_binary: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     payload = _center_info_payload()
-    tokens = payload["tokens"]
-    assert isinstance(tokens, dict)
-    del tokens["client_token"]
+    del payload["tokens"]
     tls = payload["tls"]
     assert isinstance(tls, dict)
     tls["ca_pem"] = REPO_CA_PEM
@@ -448,7 +444,6 @@ def test_exported_enrollment_template_can_be_consumed_by_init(
         tmp_path / "out",
         platform="linux-x86_64",
         binary=elf_binary,
-        enrollment_template=True,
     )
     prefix = f"{archive.stem}/"
     config = tmp_path / "client.yaml"
@@ -525,7 +520,7 @@ def test_manifest_fields_and_checksums(
     assert isinstance(manifest["built_at"], str) and manifest["built_at"]
     assert manifest["commit"]
     assert manifest["reproducible"] is False
-    assert manifest["secrets"] == {"embedded": True, "rotation": "edit-yaml"}
+    assert manifest["secrets"] == {"embedded": False, "rotation": "enrollment"}
 
     config_binary = PLATFORM_PATHS[platform]["binary"]
     payload_files = {
@@ -636,8 +631,6 @@ def test_version_mismatch_fails(
         "api_url",
         "tls_verify",
         "ca_pem",
-        "client_id",
-        "client_token",
     ],
 )
 def test_bad_center_info_fails(
@@ -663,10 +656,6 @@ def test_bad_center_info_fails(
         payload["tls"]["verify"] = False
     elif mutate == "ca_pem":
         payload["tls"]["ca_pem"] = "not a certificate"
-    elif mutate == "client_id":
-        payload["tokens"].pop("client_id")
-    elif mutate == "client_token":
-        payload["tokens"].pop("client_token")
 
     info = _write_center_info(tmp_path / f"bad-{mutate}.yaml", payload)
     with pytest.raises(exporter.ExportError):
@@ -747,13 +736,19 @@ def test_cli_prints_zip_path_only_and_does_not_leak_secrets(
     assert captured.err == ""
     assert captured.out.strip() == f"client-mcp: {expected}"
     assert expected.is_file()
+    with zipfile.ZipFile(expected) as bundle:
+        for name in bundle.namelist():
+            data = bundle.read(name)
+            assert b"client_token" not in data
+            for secret in (CLIENT_ID, CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN):
+                assert secret.encode() not in data
     _assert_text_absent(
         captured.out + captured.err,
         (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN, CA_PEM.strip()),
     )
 
 
-def test_client_name_is_rendered(
+def test_legacy_client_name_is_not_embedded(
     exporter: ModuleType,
     center_info: Path,
     tmp_path: Path,
@@ -769,4 +764,4 @@ def test_client_name_is_rendered(
     )
     prefix = f"{archive.stem}/"
     config = yaml.safe_load(_zip_read(archive, f"{prefix}config/client.yaml"))
-    assert config["client"]["name"] == "lab-node-1"
+    assert config["client"]["name"] == "__enroll__"

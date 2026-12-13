@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from coglink.client.enroll import ENROLL_PLACEHOLDER
 from coglink.common.time import utc_now_rfc3339
 
 ROOT: Final = Path(__file__).resolve().parents[1]
@@ -53,7 +54,6 @@ CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
 PLATFORM_WINDOWS: Final = "windows-x86_64"
 PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_WINDOWS)
-ENROLL_PLACEHOLDER: Final = "__enroll__"
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
@@ -101,8 +101,6 @@ class CenterInfo:
     client_ws_url: str
     api_url: str
     ca_pem: str
-    client_id: str
-    client_token: str
 
 
 class _BlockDumper(yaml.SafeDumper):
@@ -188,7 +186,7 @@ def _canonical_pem(value: str) -> str:
 
 
 def _load_center_info(
-    path: Path, version: str, *, enrollment_template: bool, require_token_free: bool = False
+    path: Path, version: str, *, require_token_free: bool = False
 ) -> CenterInfo:
     text = _read_text(path.expanduser(), "center-info.yaml")
     try:
@@ -224,19 +222,12 @@ def _load_center_info(
         raise ExportError("center-info.tls.verify 必须为 true")
     ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))
 
-    tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
-    if require_token_free and template is None and tokens.keys() != {"client_id"}:
+    tokens = _require_mapping(data.get("tokens", {}), "center-info.tokens")
+    if require_token_free and template is None and tokens.keys() - {"client_id"}:
         raise ExportError(
-            "center-info.tokens 必须只包含 client_id；"
+            "center-info.tokens 只允许可选的 client_id；"
             "请改用 CENTER_INFO_PUBLIC_B64（client）与 EDGE_ENROLL_B64（edge）"
         )
-    client_id = (
-        ENROLL_PLACEHOLDER if enrollment_template and template is not None
-        else _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
-    )
-    client_token = ""
-    if not enrollment_template:
-        client_token = _require_text(tokens.get("client_token"), "center-info.tokens.client_token")
     return CenterInfo(
         center_id=center_id,
         version=info_version,
@@ -246,8 +237,6 @@ def _load_center_info(
         client_ws_url=client_ws_url,
         api_url=api_url,
         ca_pem=ca_pem,
-        client_id=client_id,
-        client_token=client_token,
     )
 
 
@@ -268,25 +257,11 @@ def _validate_binary(binary: Path, platform: str) -> None:
         raise ExportError("windows-x86_64 包需要 PE/MZ 二进制")
 
 
-def _render_client_yaml(
-    info: CenterInfo,
-    *,
-    client_name: str,
-    platform: str,
-    enrollment_template: bool,
-) -> str:
+def _render_client_yaml(info: CenterInfo, *, platform: str) -> str:
     paths = _PLATFORM_PATHS[platform]
-    if enrollment_template:
-        client = {"id": ENROLL_PLACEHOLDER, "name": ENROLL_PLACEHOLDER}
-        node_id = ENROLL_PLACEHOLDER
-        credentials = {"token_store": "inline", "token": ""}
-    else:
-        client = {"id": info.client_id, "name": client_name}
-        node_id = info.client_id
-        credentials = {"token_store": "inline", "token": info.client_token}
     payload: dict[str, object] = {
         "version": 1,
-        "client": client,
+        "client": {"id": ENROLL_PLACEHOLDER, "name": ENROLL_PLACEHOLDER},
         "center": {
             "ws_url": info.client_ws_url,
             "api_url": info.api_url,
@@ -296,9 +271,9 @@ def _render_client_yaml(
             "reconnect_min_ms": 1000,
             "reconnect_max_ms": 60000,
         },
-        "credentials": credentials,
+        "credentials": {"token_store": "inline", "token": ""},
         "knowledge": {
-            "node_id": node_id,
+            "node_id": ENROLL_PLACEHOLDER,
             "workspace": paths["workspace"],
             "state_dir": paths["state_dir"],
             "ignore_file": ".coglinkignore",
@@ -400,7 +375,7 @@ def _manifest_files(package: Path, platform: str) -> list[dict[str, object]]:
 
 
 def _write_manifest(
-    package: Path, *, info: CenterInfo, version: str, platform: str, enrollment_template: bool
+    package: Path, *, info: CenterInfo, version: str, platform: str
 ) -> None:
     payload = {
         "schema": PACKAGE_SCHEMA,
@@ -412,11 +387,7 @@ def _write_manifest(
         "built_at": utc_now_rfc3339(),
         "commit": _commit(),
         "reproducible": False,
-        "secrets": (
-            {"embedded": False, "rotation": "enrollment"}
-            if enrollment_template
-            else {"embedded": True, "rotation": "edit-yaml"}
-        ),
+        "secrets": {"embedded": False, "rotation": "enrollment"},
         "files": _manifest_files(package, platform),
     }
     _write_text(
@@ -444,24 +415,12 @@ def _assert_exact_tree(package: Path, expected: set[str]) -> None:
         )
 
 
-def _assert_no_private_keys(package: Path) -> None:
-    for path in _files_under(package):
-        if path.suffix.lower() not in {".yaml", ".crt", ".json", ".txt", ".md"}:
-            continue
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if any(marker in text for marker in _PRIVATE_KEY_MARKERS):
-            relative = path.relative_to(package).as_posix()
-            raise ExportError(f"包内不得包含私钥：{relative}")
-
-
 def _build_package(
     package: Path,
     *,
     info: CenterInfo,
     platform: str,
     binary: Path,
-    client_name: str,
-    enrollment_template: bool,
     version: str,
 ) -> None:
     paths = _PLATFORM_PATHS[platform]
@@ -473,15 +432,7 @@ def _build_package(
 
     config_target = package / "config" / "client.yaml"
     config_target.parent.mkdir(parents=True)
-    _write_private(
-        config_target,
-        _render_client_yaml(
-            info,
-            client_name=client_name,
-            platform=platform,
-            enrollment_template=enrollment_template,
-        ),
-    )
+    _write_private(config_target, _render_client_yaml(info, platform=platform))
 
     cert_target = package / "certs" / "coglink-center-ca.crt"
     cert_target.parent.mkdir(parents=True)
@@ -492,14 +443,7 @@ def _build_package(
         _write_private(package / TEMPLATE_FILENAME, info.template)
         template_paths.add(TEMPLATE_FILENAME)
 
-    _assert_no_private_keys(package)
-    _write_manifest(
-        package,
-        info=info,
-        version=version,
-        platform=platform,
-        enrollment_template=enrollment_template,
-    )
+    _write_manifest(package, info=info, version=version, platform=platform)
     _write_checksums(package)
     _assert_exact_tree(
         package,
@@ -566,19 +510,17 @@ def export_client_mcp(
     enrollment_template: bool = False,
     require_token_free: bool = False,
 ) -> Path:
-    """Build one client MCP zip archive and return its path."""
-    if require_token_free and not enrollment_template:
-        raise ExportError("--require-token-free 必须与 --enrollment-template 一起使用")
+    """Build a client MCP enrollment archive and return its path.
+
+    `client_name` and `enrollment_template` remain accepted for existing callers.
+    The center assigns the client name when issuing the enrollment code.
+    """
     version = _validate_version(version)
     if platform not in PLATFORMS:
         raise ExportError(f"不支持的平台：{platform}")
-    name = client_name.strip()
-    if not name:
-        raise ExportError("--client-name 必须是非空字符串")
     info = _load_center_info(
         center_info,
         version if center_version is None else _validate_version(center_version),
-        enrollment_template=enrollment_template,
         require_token_free=require_token_free,
     )
     _validate_binary(binary, platform)
@@ -598,14 +540,11 @@ def export_client_mcp(
             info=info,
             platform=platform,
             binary=binary,
-            client_name=name,
             version=version,
-            enrollment_template=enrollment_template,
         )
-        if require_token_free:
-            for path in _files_under(package):
-                if path.name != TEMPLATE_FILENAME and _SECRET_PATTERN.search(path.read_bytes()):
-                    raise ExportError(f"包内不得包含令牌或私钥：{path.relative_to(package)}")
+        for path in _files_under(package):
+            if _SECRET_PATTERN.search(path.read_bytes()):
+                raise ExportError(f"包内不得包含令牌或私钥：{path.relative_to(package)}")
         archive = _zip_package(package, staging / final.name, platform)
         if final.exists() or final.is_symlink():
             _remove_existing(final)
@@ -621,13 +560,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--platform", choices=PLATFORMS, required=True)
     parser.add_argument("--binary", type=Path, required=True, help="预编译的 client 可执行文件")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--client-name", default="client")
+    parser.add_argument("--client-name", default="client", help="兼容参数，名称由登记码决定")
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出文件")
     parser.add_argument("--require-token-free", action="store_true", help="仅接受无令牌的元数据")
     parser.add_argument(
         "--enrollment-template",
         action="store_true",
-        help="生成一次性登记码模板包（不嵌入 client_id/client_token）",
+        help="兼容参数，默认生成一次性登记码模板包",
     )
     args = parser.parse_args(argv)
 

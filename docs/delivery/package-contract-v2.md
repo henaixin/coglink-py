@@ -181,7 +181,7 @@ CogLink-Client-MCP-<version>-windows-x86_64/
   `mcpServers` 模板、环境变量配置或第二份 `client.yaml`。
 - 不得包含 Skill、`skills/`、安装器、源码或额外的令牌文件；Windows client MCP 包
   同样不得包含 skills。
-- 带 `--enrollment-template` 导出的通用包中，`client.id`、`client.name` 与
+- Client MCP 导出包均为待登记模板。`client.id`、`client.name` 与
   `knowledge.node_id` 固定为 `__enroll__`，`credentials.token_store` 为 `inline`、
   `credentials.token` 为空。不得出现固定 `client_id` 或 `client_token`。
 - 终端运行 `coglink-client init --enrollment-code-file code.txt`，从
@@ -269,6 +269,7 @@ tls:
     <CA PEM>
     -----END CERTIFICATE-----
 
+# 可选：client 与 client-skill 导出不需要任何令牌字段，整块可省略
 tokens:
   client_id: "<client_id>"
 ```
@@ -283,7 +284,8 @@ tokens:
 | `api_version` | 是 | 固定 `v1` |
 | `server.*` | 是 | 均为绝对 URL；client/edge 的 WS 与 enroll 路径必须与 center 一致 |
 | `tls.ca_pem` | 是 | 完整 PEM；必须与 center 实际服务的证书链和包内 CA 一致 |
-| `tokens.client_id` | 是 | 同时作为 `client.yaml.client.id` 与 `knowledge.node_id` |
+| `tokens.client_id` | 否 | 旧版兼容字段；v2 已不再由它推导 `client.yaml.client.id` 或 `knowledge.node_id` |
+| `tokens` | 按导出类型 | client 与 client-skill 可整块省略；Admin 与 Edge 的输入要求见 §6.2 |
 
 `CENTER_INFO_PUBLIC_B64` 保存元数据的 Base64 形式。Admin 独立工作流用 `ADMIN_TOKEN` 生成
 受限的令牌文件，详细切换顺序见 [CI/CD 交付手册](../deployment/CI-CD-交付手册.md#5-阶段-c按站点导出下游包)。
@@ -299,7 +301,7 @@ tokens:
 version: 1
 client:
   id: "__enroll__"
-  name: "<导出参数 --client-name>"
+  name: "__enroll__"
 center:
   ws_url: "<center-info.server.client_ws_url>"
   api_url: "<center-info.server.api_url>"
@@ -315,7 +317,7 @@ credentials:
   token_store: inline
   token: ""
 knowledge:
-  node_id: "<必须等于 client.id>"
+  node_id: "__enroll__"
   workspace: "~/.local/state/coglink/workspace"
   state_dir: "~/.local/state/coglink"
   ignore_file: ".coglinkignore"
@@ -337,6 +339,11 @@ logging:
 
 不变量：`knowledge.node_id == client.id`；未知字段必须拒绝（`extra=forbid`）；
 真实 `client.yaml` 权限 `0600` 且不得提交。
+
+构建期 `client.id`、`client.name` 与 `knowledge.node_id` 一律为 `__enroll__` 占位符，
+`credentials.token` 为空字符串；`--client-name` 仅为兼容旧脚本而保留，不再影响包内容。
+终端执行 `coglink-client init --enrollment-code-file <code>` 用一次性登记码换回真实的
+`node_id` + `token`，两者同时写回 `client.yaml`（`0600`）并删除登记码文件。
 
 ### 5.2 admin.yaml
 
@@ -425,18 +432,25 @@ logging:
 ### 6.1 前置条件
 
 1. center 已按对应架构包部署并通过 `/admin/login` 健康检查。
-2. `data/center-info.yaml` 已生成，权限 `0600`，`tokens` 仅含 `client_id`。
+2. `data/center-info.yaml` 已生成，权限 `0600`，Client MCP 只需站点连接元数据，`tokens` 可省略。
 3. 导出环境持有 v2 release 模板与目标平台构建工具链；若导出机不是 center 主机，
    `center-info.yaml` 必须以受控方式传输，不得进入工单、聊天或普通日志。
 
 ### 6.2 导出器契约
 
-Client 使用 `tools/export_client_mcp_v2.py --enrollment-template --require-token-free`，
+Client 使用 `tools/export_client_mcp_v2.py --require-token-free`，
 client-skill 使用 `tools/export_skills_v2.py --step client-skill --require-token-free`。
 Admin 使用同一技能导出器的 `--step admin --admin-token-file <path>`。
 Edge 使用 `tools/export_edge_v2.py --edge-token-placeholder --require-token-free` 先渲染临时配置，
 然后由 `tools/build.py --v2 --only edge --edge-config <path>` 构建并用相同导出模式打包。
 这些导出器均通过 `--center-info <path>` 获取站点元数据，`--center-version` 为已部署版本。
+
+`--require-token-free` 的作用范围：client 与 client-skill 导出允许 center-info 的
+`tokens` 整块省略，或仅保留旧版 `client_id`；CI（`.github/workflows/client.yml`）里
+client-skill 步骤复用同一份 `CENTER_INFO_PUBLIC_B64`，即使未传 `--ca-sha256`、
+未重新生成站点模板，也必须能导出成功。显式提供的 `tokens` 必须是映射。
+Admin 使用 `--admin-token-file` 时，`tokens` 必须只包含非空的 `client_id`，令牌由文件提供。
+未传该参数时，Admin 从 `tokens.admin_token` 读取。Edge 的无令牌导出需要占位符模板或 `client_id`。
 
 导出步骤：
 
@@ -514,8 +528,8 @@ Edge 使用 `tools/export_edge_v2.py --edge-token-placeholder --require-token-fr
 | `built_at` | 是 | RFC 3339 |
 | `commit` | 是 | 构建源 commit；无法取得时写 `"unknown"` |
 | `reproducible` | 是 | PyInstaller 产物固定 `false`，不得伪装可复现 |
-| `secrets.embedded` | 是 | client-mcp 登记模板、edge 占位符包、center/client-skill 为 `false`；固定身份 client-mcp、admin、内嵌真实令牌的 edge 包为 `true` |
-| `secrets.rotation` | 是 | client-mcp 登记模板为 `enrollment`；固定身份 client-mcp/admin 和 edge 占位符包为 `edit-yaml`；内嵌真实令牌的 edge 包为 `rebuild`；center/client-skill 为 `none` |
+| `secrets.embedded` | 是 | client-mcp、edge 占位符包、center/client-skill 为 `false`；admin 与内嵌真实令牌的 edge 包为 `true` |
+| `secrets.rotation` | 是 | client-mcp 为 `enrollment`；admin 和 edge 占位符包为 `edit-yaml`；内嵌真实令牌的 edge 包为 `rebuild`；center/client-skill 为 `none` |
 | `files[]` | 是 | 每项含 `path`、`size`、`sha256`、`mode` |
 
 Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[].path`
