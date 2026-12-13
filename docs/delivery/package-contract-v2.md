@@ -269,6 +269,7 @@ tls:
     <CA PEM>
     -----END CERTIFICATE-----
 
+# 可选：client 与 client-skill 导出不需要任何令牌字段，整块可省略
 tokens:
   client_id: "<client_id>"
 ```
@@ -283,7 +284,8 @@ tokens:
 | `api_version` | 是 | 固定 `v1` |
 | `server.*` | 是 | 均为绝对 URL；client/edge 的 WS 与 enroll 路径必须与 center 一致 |
 | `tls.ca_pem` | 是 | 完整 PEM；必须与 center 实际服务的证书链和包内 CA 一致 |
-| `tokens.client_id` | 是 | 同时作为 `client.yaml.client.id` 与 `knowledge.node_id` |
+| `tokens.client_id` | 否 | 旧版兼容字段；v2 已不再由它推导 `client.yaml.client.id` 或 `knowledge.node_id` |
+| `tokens` | 否 | client 与 client-skill 导出可整块省略；Admin 与 Edge 导出仍需要各自的令牌条目或占位符模板 |
 
 `CENTER_INFO_PUBLIC_B64` 保存元数据的 Base64 形式。Admin 独立工作流用 `ADMIN_TOKEN` 生成
 受限的令牌文件，详细切换顺序见 [CI/CD 交付手册](../deployment/CI-CD-交付手册.md#5-阶段-c按站点导出下游包)。
@@ -299,7 +301,7 @@ tokens:
 version: 1
 client:
   id: "__enroll__"
-  name: "<导出参数 --client-name>"
+  name: "__enroll__"
 center:
   ws_url: "<center-info.server.client_ws_url>"
   api_url: "<center-info.server.api_url>"
@@ -315,7 +317,7 @@ credentials:
   token_store: inline
   token: ""
 knowledge:
-  node_id: "<必须等于 client.id>"
+  node_id: "__enroll__"
   workspace: "~/.local/state/coglink/workspace"
   state_dir: "~/.local/state/coglink"
   ignore_file: ".coglinkignore"
@@ -337,6 +339,11 @@ logging:
 
 不变量：`knowledge.node_id == client.id`；未知字段必须拒绝（`extra=forbid`）；
 真实 `client.yaml` 权限 `0600` 且不得提交。
+
+构建期 `client.id`、`client.name` 与 `knowledge.node_id` 一律为 `__enroll__` 占位符，
+`credentials.token` 为空字符串；`--client-name` 仅为兼容旧脚本而保留，不再影响包内容。
+终端执行 `coglink-client init --enrollment-code-file <code>` 用一次性登记码换回真实的
+`node_id` + `token`，两者同时写回 `client.yaml`（`0600`）并删除登记码文件。
 
 ### 5.2 admin.yaml
 
@@ -437,6 +444,14 @@ Admin 使用同一技能导出器的 `--step admin --admin-token-file <path>`。
 Edge 使用 `tools/export_edge_v2.py --edge-token-placeholder --require-token-free` 先渲染临时配置，
 然后由 `tools/build.py --v2 --only edge --edge-config <path>` 构建并用相同导出模式打包。
 这些导出器均通过 `--center-info <path>` 获取站点元数据，`--center-version` 为已部署版本。
+
+`--require-token-free` 的作用范围：client 与 client-skill 导出允许 center-info 的
+`tokens` 整块省略，或仅保留旧版 `client_id`；CI（`.github/workflows/client.yml`）里
+client-skill 步骤复用同一份 `CENTER_INFO_PUBLIC_B64`，即使未传 `--ca-sha256`、
+未重新生成站点模板，也必须能导出成功。Admin 与 Edge 导出不在此列：它们仍需要
+`tokens.admin_token`、`tokens.edge_enroll` 等条目或完整的占位符模板，缺失时按
+“必填字段缺失”失败而不是静默产出无令牌包（Admin 需要 `tokens.admin_token`，
+Edge 需要占位符模板或 `client_id`）。
 
 导出步骤：
 

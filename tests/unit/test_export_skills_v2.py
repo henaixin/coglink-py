@@ -279,6 +279,51 @@ def test_client_skill_cli_accepts_token_free_metadata(
             assert "客户端令牌 无效".encode() in docs
 
 
+def test_client_skill_export_accepts_metadata_without_tokens(
+    exporter: ModuleType, tmp_path: Path
+) -> None:
+    """CORE-75: 省略 tokens 的站点元数据也必须能导出 client-skill。
+
+    回归场景：CI 复用同一份 CENTER_INFO_PUBLIC_B64 且未传 --ca-sha256 时，
+    center-info 可能整块没有 tokens，导出不得因必填校验中止整批发布。
+    """
+    payload = _center_info_payload()
+    payload.pop("tokens")
+    info = _write_center_info(tmp_path / "center-info.yaml", payload)
+    out = tmp_path / "out"
+
+    assert exporter.main([
+        "--center-info", str(info), "--version", VERSION, "--out", str(out),
+        "--step", "client-skill", "--require-token-free",
+    ]) == 0
+    archive = out / f"CogLink-Client-Skill-{VERSION}.zip"
+    _assert_zip_shape(archive)
+    with zipfile.ZipFile(archive) as bundle:
+        for name in bundle.namelist():
+            content = bundle.read(name)
+            assert CLIENT_ID.encode("ascii") not in content, name
+            assert not re.search(
+                rb"edge_enroll-|admin-[0-9a-f]{32}|client(?:_enroll)?-[0-9a-f]{32}|client_token",
+                content,
+            ), name
+
+
+def test_admin_export_without_tokens_reports_missing_token(
+    exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    payload = _center_info_payload()
+    payload.pop("tokens")
+    info = _write_center_info(tmp_path / "center-info.yaml", payload)
+    out = tmp_path / "out"
+
+    assert exporter.main([
+        "--center-info", str(info), "--version", VERSION, "--out", str(out),
+        "--step", "admin",
+    ]) == 1
+    assert "center-info.tokens.admin_token" in capsys.readouterr().err
+    assert not list(out.glob("*.zip"))
+
+
 @pytest.mark.parametrize("step_args", [[], ["--step", "admin"]])
 @pytest.mark.parametrize("strict", [True, False])
 def test_admin_export_rejects_token_free_input(

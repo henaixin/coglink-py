@@ -217,14 +217,14 @@ def _load_center_info(
         tls = _require_mapping(data.get("tls"), "center-info.tls")
         ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))
 
-    tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
+    tokens = _require_mapping(data.get("tokens") or {}, "center-info.tokens")
     if require_token_free or admin_token_file is not None:
-        if template is None and tokens.keys() != {"client_id"}:
+        if template is None and tokens.keys() - {"client_id"}:
             raise ExportError(
-                "center-info.tokens 必须只包含 client_id；"
+                "center-info.tokens 只允许可选的 client_id；"
                 "请改用 CENTER_INFO_PUBLIC_B64（client）与 EDGE_ENROLL_B64（edge）"
             )
-        if template is None:
+        if template is None and "client_id" in tokens:
             _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
     admin_token = ""
     token_values: list[str] = []
