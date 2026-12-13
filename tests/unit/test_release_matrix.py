@@ -313,8 +313,6 @@ def test_windows_packaging_ci_verifies_the_powershell_entry_point():
         ("edge-linux", "extra-asset"),
         ("edge-linux", "corrupt-checksums"),
         ("client", "foreign-draft"),
-        ("release-center", "public-at-publish"),
-        ("release-center", "visibility-api-failed"),
     ],
 )
 def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
@@ -342,15 +340,6 @@ def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
 
     fake_commands = r"""
 gh() {
-  if [[ "$1" == api ]]; then
-    [[ "$2" == "repos/$GITHUB_REPOSITORY" ]] || return 2
-    case "$TEST_PROBLEM" in
-      public-at-publish) echo false ;;
-      visibility-api-failed) echo true; return 1 ;;
-      *) echo true ;;
-    esac
-    return
-  fi
   [[ "$1" == release && "$3" == "$RELEASE_TAG" ]]
   case "$2:${5:-}" in
     view:isDraft,body)
@@ -404,9 +393,6 @@ uv() {
     if problem:
         assert result.returncode != 0
         assert not (tmp_path / "published").exists()
-        if problem in {"public-at-publish", "visibility-api-failed"}:
-            assert (assets / "SHA256SUMS").is_file() == (workflow == "release-center")
-            assert "Could not confirm the repository is private" in result.stderr
     else:
         assert result.returncode == 0, result.stderr
         assert (tmp_path / "published").exists()

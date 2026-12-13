@@ -154,7 +154,7 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 - 轮换后旧 tag 下的包整体失效。建议发布新的 `release_tag`，并删除或明确标记旧
   Release；不要同时分发新旧两套 per-center 包。
 - `center_id` 变化等同新 center，必须使用新 center 的 center-info 和 tag。
-- Release 继承仓库可见性。`client.yml`、`release-center.yml` 的 Admin 模板发布、`edge-linux.yml` 和 `edge-windows.yml` 均支持 public 或 private。私有 Release 的下载权限由仓库访问权限控制。
+- Release 继承仓库可见性。`client.yml`、`release-center.yml` 的 Admin 模板发布、`edge-linux.yml` 和 `edge-windows.yml` 均支持 public 或 private，发布不再做可见性检查。私有 Release 的下载权限由仓库访问权限控制。
 - CORE-82 已移除旧版 `export-center-bundles.yml` 的 private 门禁。公开 Release 的资产可匿名下载，包内 Edge 登记令牌可从 Base64 还原。旧入口的 `linux` 和 `all` 还会导出带管理令牌的 Admin ZIP。详见 [CI/CD 交付手册第 5 节](CI-CD-交付手册.md#5-阶段-c按站点导出下游包)。
 - 发布前先确认 tag 对应关系。失败时可在原运行中重跑失败作业，覆盖仅限该运行的草稿资产。
   重新派发请使用新 tag。已发布的 tag 拒绝再次上传。
