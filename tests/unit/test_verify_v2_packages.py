@@ -337,10 +337,13 @@ def _run(
     capsys: pytest.CaptureFixture[str],
     *,
     expect_center_id: str | None = None,
+    expect_center_url: str | None = None,
 ) -> tuple[int, str]:
     argv = ["--release", str(release), "--packages", str(packages)]
     if expect_center_id is not None:
         argv.extend(["--expect-center-id", expect_center_id])
+    if expect_center_url is not None:
+        argv.extend(["--expect-center-url", expect_center_url])
     code = verifier.main(argv)
     captured = capsys.readouterr()
     return code, captured.out + captured.err
@@ -699,6 +702,95 @@ def test_expect_center_id_mismatch_fails(
 
     assert code == 1
     assert "manifest.center_id" in output
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual"),
+    [
+        ("https://center.example:8443", "https://center.example:8443"),
+        ("https://center.example:8443/", "https://center.example:8443"),
+        ("https://center.example:8443", "https://center.example:8443/"),
+    ],
+)
+def test_expect_center_url_matches(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    expected: str,
+    actual: str,
+) -> None:
+    release = _write_release(tmp_path, ["edge-linux"])
+    packages = tmp_path / "packages"
+    _build_package(packages, "edge-linux", manifest_overrides={"center": {"public_url": actual}})
+
+    code, output = _run(verifier, release, packages, capsys, expect_center_url=expected)
+
+    assert code == 0, output
+
+
+@pytest.mark.parametrize("actual", ["https://other.example:8443", "https://center.example:443"])
+def test_expect_center_url_mismatch_fails(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    actual: str,
+) -> None:
+    expected = "https://center.example:8443"
+    release = _write_release(tmp_path, ["edge-linux"])
+    packages = tmp_path / "packages"
+    _build_package(packages, "edge-linux", manifest_overrides={"center": {"public_url": actual}})
+
+    code, output = _run(verifier, release, packages, capsys, expect_center_url=expected)
+
+    assert code == 1
+    assert "manifest.center.public_url" in output
+    assert f"expected={expected} actual={actual}" in output
+
+
+@pytest.mark.parametrize("actual", [None, "https://center.example", "https://center.example:65536"])
+def test_expect_center_url_requires_valid_manifest_endpoint(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    actual: str | None,
+) -> None:
+    release = _write_release(tmp_path, ["edge-linux"])
+    packages = tmp_path / "packages"
+    overrides = None if actual is None else {"center": {"public_url": actual}}
+    _build_package(packages, "edge-linux", manifest_overrides=overrides)
+
+    code, output = _run(verifier, release, packages, capsys)
+    assert code == 0, output
+
+    code, output = _run(
+        verifier, release, packages, capsys, expect_center_url="https://center.example:8443"
+    )
+    assert code == 1
+    assert "manifest.center.public_url" in output
+
+
+@pytest.mark.parametrize(
+    ("expected", "exit_code"),
+    [("https://center.example:8443/", 0), ("https://center.example:443", 1)],
+)
+def test_expect_center_url_checks_standalone_center_info(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    expected: str,
+    exit_code: int,
+) -> None:
+    actual = "https://center.example:8443"
+    center_info = tmp_path / "center-info.yaml"
+    center_info.write_text(yaml.safe_dump({"server": {"public_url": actual}}), encoding="utf-8")
+
+    code = verifier.main(["--center-info", str(center_info), "--expect-center-url", expected])
+
+    output = capsys.readouterr().out
+    assert code == exit_code
+    assert "center-info.server.public_url" in output
+    if exit_code:
+        assert f"expected={expected} actual={actual}" in output
 
 
 def test_bad_checksum_fails(
