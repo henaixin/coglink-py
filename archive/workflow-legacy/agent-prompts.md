@@ -1,6 +1,6 @@
 # CogLink 多 Agent 开发流程 · 提示词手册
 
-> ⚠️ **已作废（2026-11-12）** —— 执行一律以 [runbook-v4.md](runbook-v4.md) 为准。
+> ⚠️ **已作废（2026-11-12）** —— 执行一律以 [runbook-v4.md](../../docs/workflow/runbook-v4.md) 为准。
 > 本文只作设计理由与早期版本存档。已被推翻的两处：① 起草从 WorkBuddy 改到 DSH（定标准的人不能是施工的人）；「Harness / Pi 写不了文件」的说法不再成立。
 
 

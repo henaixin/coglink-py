@@ -2,7 +2,7 @@
 
 状态：已实现（代码 + CI + 打包；Windows 真机验收见 `docs/delivery/Windows-验收清单.md`）。
 取代：R25 的「随包 OpenSSH + coglink-askpass」在 Windows 上的部分（`specs/R25-edge-openssh.md`）。
-并存：R26（macOS）已放弃，`specs/R26-macos-arm64.md` 只作历史记录。
+并存：R26（macOS）已放弃，`archive/specs-r1-r6/R26-macos-arm64.md` 只作历史记录。
 
 ## 1. 为什么换
 
