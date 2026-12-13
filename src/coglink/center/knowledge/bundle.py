@@ -24,7 +24,7 @@ import io
 import json
 import zipfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
@@ -32,12 +32,15 @@ from coglink.center.knowledge.manifest import ManifestFile, manifest_md5
 from coglink.center.knowledge.release import FileChange, ReleaseManifest, ReleaseService
 from coglink.center.knowledge.sync import NodeSyncService
 from coglink.common.errors import CogLinkError
+from coglink.kb.index import INDEX_SCHEMA, IndexTerms, prepare_index_terms
 from coglink.protocol.errors import ErrorCode
 
 __all__ = [
     "BundlePlan",
     "BundleService",
     "BuiltBundle",
+    "MAX_SEARCH_INDEX_BYTES",
+    "bundle_download_limit",
     "VerifiedBundle",
     "change_wire",
     "verify_bundle",
@@ -50,6 +53,14 @@ _ALL_ACTIONS: Final = frozenset({"add", "modify", "delete"})
 _MANIFEST_NAME: Final = "manifest.json"
 _CHANGES_NAME: Final = "changes.json"
 _FILES_PREFIX: Final = "files/"
+_SEARCH_INDEX_NAME: Final = "search-index.json"
+MAX_SEARCH_INDEX_BYTES: Final = 32 * 1024 * 1024
+# 两个 ZIP 文件头（本地 30 字节、中央目录 46 字节）与 ASCII 文件名。
+_SEARCH_INDEX_HEADERS: Final = 30 + 46 + 2 * len(_SEARCH_INDEX_NAME)
+
+
+def bundle_download_limit(max_bundle_bytes: int) -> int:
+    return max_bundle_bytes + MAX_SEARCH_INDEX_BYTES + _SEARCH_INDEX_HEADERS
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +95,7 @@ class VerifiedBundle:
     files: dict[str, bytes]
     bundle_md5: str
     source: Path | None = None
+    index_terms: dict[str, IndexTerms] = field(default_factory=dict)
 
 
 class BundleService:
@@ -131,12 +143,14 @@ class BundleService:
             changes=changes,
         )
 
-    async def build(self, version: str, from_version: str | None) -> BuiltBundle:
+    async def build(
+        self, version: str, from_version: str | None, *, include_index: bool = True
+    ) -> BuiltBundle:
         plan = await self.plan(version, from_version)
-        payload = await self._render(plan)
-        if plan.mode == "delta" and len(payload) > self._max_bundle_bytes:
+        payload, original_size = await self._render(plan, include_index=include_index)
+        if plan.mode == "delta" and original_size > self._max_bundle_bytes:
             plan = _full_plan(plan.manifest, plan.from_version, "bundle_too_large")
-            payload = await self._render(plan)
+            payload, _ = await self._render(plan, include_index=include_index)
         return BuiltBundle(
             payload=payload,
             from_version=plan.from_version,
@@ -148,8 +162,8 @@ class BundleService:
             changed_files=len(plan.changes),
         )
 
-    async def _render(self, plan: BundlePlan) -> bytes:
-        manifest_payload = {
+    async def _render(self, plan: BundlePlan, *, include_index: bool) -> tuple[bytes, int]:
+        manifest_payload: dict[str, object] = {
             "version": plan.manifest.version,
             "manifest_md5": plan.manifest.manifest_md5,
             "files": [
@@ -167,17 +181,35 @@ class BundleService:
 
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            index: dict[str, object] | None = {} if include_index else None
+            index_size = len(_compact_json({"schema": INDEX_SCHEMA, "entries": {}}))
             archive.writestr(_MANIFEST_NAME, _compact_json(manifest_payload))
             archive.writestr(_CHANGES_NAME, _compact_json(changes_payload))
             for item in plan.changes:
                 if item.action == "delete":
                     continue
                 assert item.md5 is not None
+                original = await self._release.released_original(item.path, item.md5)
+                archive.writestr(f"{_FILES_PREFIX}{item.path}", original)
+                if index is not None:
+                    terms = prepare_index_terms(item.path, original).to_wire()
+                    index_size += len(_compact_json({item.path: terms})) - 2 + bool(index)
+                    if index_size > MAX_SEARCH_INDEX_BYTES:
+                        index = None  # 保留原文包，客户端用已同步的原文建立索引。
+                    else:
+                        index[item.path] = terms
+            if index is not None:
+                # STORED 避免接近预算时 DEFLATE 产生额外字节。
                 archive.writestr(
-                    f"{_FILES_PREFIX}{item.path}",
-                    await self._release.blob_content(item.md5),
+                    _SEARCH_INDEX_NAME,
+                    _compact_json({"schema": INDEX_SCHEMA, "entries": index}),
+                    compress_type=zipfile.ZIP_STORED,
                 )
-        return buffer.getvalue()
+        payload = buffer.getvalue()
+        original_size = len(payload)
+        if index is not None:
+            original_size -= index_size + _SEARCH_INDEX_HEADERS
+        return payload, original_size
 
     # ------------------------------------------------------------------ 校验
 
@@ -266,7 +298,7 @@ def verify_bundle(
     unpacked_limit = max_bundle_bytes if max_unpacked_bytes is None else max_unpacked_bytes
     actual_bundle_md5 = _md5(payload)
     _check_bundle_md5(actual_bundle_md5, expected_bundle_md5)
-    if len(payload) > max_bundle_bytes:
+    if len(payload) > bundle_download_limit(max_bundle_bytes):
         raise _too_large("bundle_size", size=len(payload), max_bytes=max_bundle_bytes)
 
     try:
@@ -282,6 +314,8 @@ def verify_bundle(
             expected_to=expected_to,
             max_files=max_files,
             max_unpacked_bytes=unpacked_limit,
+            max_bundle_bytes=max_bundle_bytes,
+            bundle_size=len(payload),
             keep_contents=True,
             source=None,
         )
@@ -300,11 +334,11 @@ def verify_bundle_file(
     """从磁盘上的包文件校验；逐条流式读取，不把整包或全部正文放进内存。"""
     unpacked_limit = max_bundle_bytes if max_unpacked_bytes is None else max_unpacked_bytes
     source = Path(path)
+    size = source.stat().st_size
+    if size > bundle_download_limit(max_bundle_bytes):
+        raise _too_large("bundle_size", size=size, max_bytes=max_bundle_bytes)
     actual_bundle_md5 = _md5_file(source)
     _check_bundle_md5(actual_bundle_md5, expected_bundle_md5)
-    size = source.stat().st_size
-    if size > max_bundle_bytes:
-        raise _too_large("bundle_size", size=size, max_bytes=max_bundle_bytes)
 
     try:
         archive = zipfile.ZipFile(source, "r")
@@ -319,6 +353,8 @@ def verify_bundle_file(
             expected_to=expected_to,
             max_files=max_files,
             max_unpacked_bytes=unpacked_limit,
+            max_bundle_bytes=max_bundle_bytes,
+            bundle_size=size,
             keep_contents=False,
             source=source,
         )
@@ -332,6 +368,8 @@ def _verify_archive(
     expected_to: str,
     max_files: int,
     max_unpacked_bytes: int,
+    max_bundle_bytes: int,
+    bundle_size: int,
     keep_contents: bool,
     source: Path | None,
 ) -> VerifiedBundle:
@@ -343,6 +381,7 @@ def _verify_archive(
 
     manifest_info: zipfile.ZipInfo | None = None
     changes_info: zipfile.ZipInfo | None = None
+    index_info: zipfile.ZipInfo | None = None
     file_infos: dict[str, zipfile.ZipInfo] = {}
     for info in infos:
         name = info.filename
@@ -353,6 +392,9 @@ def _verify_archive(
             continue
         if name == _CHANGES_NAME:
             changes_info = info
+            continue
+        if name == _SEARCH_INDEX_NAME:
+            index_info = info
             continue
         if not name.startswith(_FILES_PREFIX):
             raise _path_error("unexpected_entry", path=name)
@@ -365,11 +407,20 @@ def _verify_archive(
     if len(file_infos) > max_files:
         raise _too_large("file_count", count=len(file_infos), max_files=max_files)
 
-    total_size = sum(info.file_size for info in infos)
+    if index_info is not None:
+        index_size = max(index_info.file_size, index_info.compress_size)
+        if index_size > MAX_SEARCH_INDEX_BYTES:
+            raise _too_large("search_index_size", size=index_size, max_bytes=MAX_SEARCH_INDEX_BYTES)
+        bundle_size -= index_info.compress_size + _SEARCH_INDEX_HEADERS
+    if bundle_size > max_bundle_bytes:
+        raise _too_large("bundle_size", size=bundle_size, max_bytes=max_bundle_bytes)
+
+    total_size = sum(info.file_size for info in infos if info is not index_info)
     if total_size > max_unpacked_bytes:
         raise _too_large("unpacked_size", size=total_size, max_bytes=max_unpacked_bytes)
 
-    manifest = _parse_manifest(_read_json(archive, manifest_info, label="manifest_json"))
+    manifest_json = _read_json(archive, manifest_info, label="manifest_json")
+    manifest = _parse_manifest(manifest_json)
     changes = _parse_changes(
         _read_json(archive, changes_info, label="changes_json"),
         manifest=manifest,
@@ -380,6 +431,15 @@ def _verify_archive(
         raise _hash_error("from_version", expected=expected_from, actual=changes.from_version)
 
     _check_entry_set(file_infos, changes.mode, changes.changes, manifest)
+    assert isinstance(manifest_json, dict)
+    raw_index = (
+        _read_json(archive, index_info, label="search_index")
+        if index_info is not None
+        else manifest_json.get("search_index")
+    )
+    if index_info is not None and (raw_index is None or "search_index" in manifest_json):
+        raise _hash_error("search_index")
+    index_terms = _parse_index(raw_index, file_infos)
 
     by_path = {item.path: item for item in manifest.files}
     files: dict[str, bytes] = {}
@@ -409,7 +469,29 @@ def _verify_archive(
         files=files,
         bundle_md5=bundle_md5,
         source=source,
+        index_terms=index_terms,
     )
+
+
+def _parse_index(
+    raw: object, files: Mapping[str, zipfile.ZipInfo]
+) -> dict[str, IndexTerms]:
+    if raw is None:
+        return {}  # 兼容旧 Center 的同步包。
+    if not isinstance(raw, dict) or not isinstance(raw.get("schema"), str):
+        raise _hash_error("search_index")
+    if raw["schema"] != INDEX_SCHEMA:
+        return {}  # 旧 Client 从随包原文重建。
+    entries = raw.get("entries")
+    if not isinstance(entries, dict) or entries.keys() != files.keys():
+        raise _hash_error("search_index_entries")
+    terms: dict[str, IndexTerms] = {}
+    for path in files:
+        entry = IndexTerms.from_wire(entries[path])
+        if entry is None:
+            raise _hash_error("search_index_entry", path=path)
+        terms[path] = entry
+    return terms
 
 
 @dataclass(frozen=True, slots=True)

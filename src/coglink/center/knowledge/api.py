@@ -50,6 +50,7 @@ from coglink.protocol.routes import (
     KB_MANIFEST_PATH,
     KB_NODE_APPLIED_PATH,
     KB_NODE_STATUS_PATH,
+    KB_SEARCH_INDEX_HEADER,
     KB_SUBMISSION_DETAIL_PATH,
     KB_SUBMISSIONS_PATH,
 )
@@ -150,7 +151,11 @@ def build_kb_router(
                 request.headers.get("authorization"), node_id=_header_node_id(request)
             )
             started = utc_now()
-            built = await bundle.build(version, from_version)
+            built = await bundle.build(
+                version,
+                from_version,
+                include_index=request.headers.get(KB_SEARCH_INDEX_HEADER) == "1",
+            )
             duration_ms = max(0, int((utc_now() - started).total_seconds() * 1000))
             await sync.record_download(
                 node_id=identity.node_id,
