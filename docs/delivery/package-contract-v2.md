@@ -425,13 +425,13 @@ logging:
 ### 6.1 前置条件
 
 1. center 已按对应架构包部署并通过 `/admin/login` 健康检查。
-2. `data/center-info.yaml` 已生成，权限 `0600`，`tokens` 仅含 `client_id`。
+2. `data/center-info.yaml` 已生成，权限 `0600`，Client MCP 只需站点连接元数据，`tokens` 可省略。
 3. 导出环境持有 v2 release 模板与目标平台构建工具链；若导出机不是 center 主机，
    `center-info.yaml` 必须以受控方式传输，不得进入工单、聊天或普通日志。
 
 ### 6.2 导出器契约
 
-Client 使用 `tools/export_client_mcp_v2.py --enrollment-template --require-token-free`，
+Client 使用 `tools/export_client_mcp_v2.py --require-token-free`，
 client-skill 使用 `tools/export_skills_v2.py --step client-skill --require-token-free`。
 Admin 使用同一技能导出器的 `--step admin --admin-token-file <path>`。
 Edge 使用 `tools/export_edge_v2.py --edge-token-placeholder --require-token-free` 先渲染临时配置，
@@ -514,8 +514,8 @@ Edge 使用 `tools/export_edge_v2.py --edge-token-placeholder --require-token-fr
 | `built_at` | 是 | RFC 3339 |
 | `commit` | 是 | 构建源 commit；无法取得时写 `"unknown"` |
 | `reproducible` | 是 | PyInstaller 产物固定 `false`，不得伪装可复现 |
-| `secrets.embedded` | 是 | client-mcp 登记模板、edge 占位符包、center/client-skill 为 `false`；固定身份 client-mcp、admin、内嵌真实令牌的 edge 包为 `true` |
-| `secrets.rotation` | 是 | client-mcp 登记模板为 `enrollment`；固定身份 client-mcp/admin 和 edge 占位符包为 `edit-yaml`；内嵌真实令牌的 edge 包为 `rebuild`；center/client-skill 为 `none` |
+| `secrets.embedded` | 是 | client-mcp、edge 占位符包、center/client-skill 为 `false`；admin 与内嵌真实令牌的 edge 包为 `true` |
+| `secrets.rotation` | 是 | client-mcp 为 `enrollment`；admin 和 edge 占位符包为 `edit-yaml`；内嵌真实令牌的 edge 包为 `rebuild`；center/client-skill 为 `none` |
 | `files[]` | 是 | 每项含 `path`、`size`、`sha256`、`mode` |
 
 Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[].path`
