@@ -1,6 +1,6 @@
 """端到端：真 center + 真 edge + 真 local-client，全部走产品代码路径（D-3）。
 
-**这个文件要证明的东西**（对照 `specs/.test-report-R2.md` §3 的 D-1 / D-2 / D-3）：
+**这个文件要证明的东西**（对照 `archive/specs-r1-r6/.test-report-R2.md` §3 的 D-1 / D-2 / D-3）：
 
 1. 三端能靠产品代码跑起来——不是靠验收方自己写 300 行夹具拼出来。
    每个进程/连接用的都是 `coglink.center` / `coglink.edge` / `coglink.client` 里的

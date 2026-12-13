@@ -226,7 +226,7 @@ def create_app(config: CenterConfig) -> FastAPI:
 
         不注册这个处理器时，FastAPI 会返回自己的 422 `{"detail": [...]}`——
         与「所有错误都是统一错误对象」直接冲突，而且**连 `X-Request-ID` 响应头都没有**
-        （盲验收在真 center 上实测到，见 `specs/.test-report-R2.md` ADMIN-014）。
+        （盲验收在真 center 上实测到，见 `archive/specs-r1-r6/.test-report-R2.md` ADMIN-014）。
 
         状态码取 400 而不是沿用 422：`03` §1 把「参数错误」定为 400，
         调用方按 body 的 `code` 分派（ERR-005），但状态码也不该自相矛盾。

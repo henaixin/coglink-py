@@ -1,4 +1,4 @@
-"""真实 WebSocket 链路（`specs/.test-report-R2.md` 专项① 的回归防线）。
+"""真实 WebSocket 链路（`archive/specs-r1-r6/.test-report-R2.md` 专项① 的回归防线）。
 
 **为什么必须有这个文件**
 

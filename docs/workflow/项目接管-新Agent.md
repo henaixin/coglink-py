@@ -235,7 +235,7 @@ bash tools/deploy_center.sh $V
 | center amd64 | 部署包存在，`sha256sum -c` OK，容器 healthy，`/admin/login=200` |
 | center arm64 | 部署包存在，`sha256sum -c` OK，镜像 `arm64`，QEMU/真机 `login=200` |
 | admin | 包存在，token 已注入，`/api/v1/admin/me=200` |
-| 回归 | `tc-crip-003-client-checks.py` FAIL=0；`pytest -k crip` 全绿；`ruff`/`mypy` 全绿 |
+| 回归 | `archive/tc-crip-003/tc-crip-003-client-checks.py` FAIL=0；`pytest -k crip` 全绿；`ruff`/`mypy` 全绿 |
 | 文档 | `RELEASE.md`、`SHA256SUMS`、测试记录、状态页同步 |
 
 历史值：当时现场验收 58 项（PASS 53 / FAIL 0 / BLOCKED 4 / SKIP 1），`pytest -k crip` 149 passed。项目状态 R20 章节中的单测 1137 passed 也是历史值。当前基线见[项目状态](项目状态.md)。

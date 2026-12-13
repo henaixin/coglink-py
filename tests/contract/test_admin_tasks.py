@@ -103,7 +103,7 @@ def test_admin_014_non_integer_limit_is_a_unified_400(
     这条原来写的是「框架 422 或 `E_INVALID_PARAMS` 都算安全」——那个「或」正是漏洞：
     真 center 上它一直走 422 分支，返回 `{"detail": [...]}` 且**不带 `X-Request-ID`**，
     违反 `03` §1「所有错误都是统一错误对象」与 ERR-002。盲验收实测到这一点
-    （`specs/.test-report-R2.md` ADMIN-014），本用例随之收紧，不再接受 422。
+    （`archive/specs-r1-r6/.test-report-R2.md` ADMIN-014），本用例随之收紧，不再接受 422。
     """
     response = _get(center, admin_headers, limit=limit)
 
