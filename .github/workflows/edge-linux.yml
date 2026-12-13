@@ -73,11 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-latest
-            headless: false
-          - runner: ubuntu-24.04-arm
-            headless: true
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -87,23 +83,12 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - run: uv run --frozen python tools/check_release_matrix.py
-      - if: ${{ !matrix.headless }}
-        run: uv sync --frozen --extra edge
+      - run: uv sync --frozen
+      - run: uv run --frozen --no-sync python tools/check_release_matrix.py
       - name: Build edge using the example configuration
         env:
-          HEADLESS: ${{ matrix.headless }}
           EDGE_ENROLL: edge_enroll-11111111111111111111111111111111
-        run: |
-          set -euo pipefail
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          build_flags=()
-          if [[ "$HEADLESS" == true ]]; then
-            build_flags+=(--no-gui)
-          fi
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge --edge-example \
-            "${build_flags[@]}"
+        run: uv run --frozen --no-sync python tools/build.py --v2 --only edge --no-gui --edge-example
 
   prepare:
     if: github.event_name == 'workflow_dispatch'
@@ -196,11 +181,7 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.12"
-      - name: Sync GUI edge dependencies
-        if: matrix.target == 'linux-x86_64'
-        run: uv sync --frozen --extra edge
       - name: Sync headless edge dependencies
-        if: matrix.target == 'linux-arm64'
         run: uv sync --frozen
       - name: Build and export edge
         env:
@@ -222,11 +203,7 @@ jobs:
             "$tmp/center-info.yaml" --version "$CENTER_VERSION" --center-id "$CENTER_ID" "${ca_args[@]}"
           unset CONFIG CA_CRT
           mkdir -p packages
-          build_flags=()
-          if [[ "$TARGET" == linux-arm64 ]]; then
-            build_flags+=(--no-gui)
-          fi
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge "${build_flags[@]}" \
+          uv run --frozen --no-sync python tools/build.py --v2 --only edge --no-gui \
             --edge-center-info "$tmp/center-info.yaml" --edge-center-version "$CENTER_VERSION"
           unset EDGE_ENROLL
           uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-edge

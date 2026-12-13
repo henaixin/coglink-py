@@ -206,6 +206,18 @@ def _verify_onefile_version(binary: Path, expected: str, *, windowed: bool = Fal
         raise SystemExit(f"{binary.name} 的 CogLink METADATA 必须只有一个版本 {expected}")
 
 
+def _verify_no_qt(binary: Path) -> None:
+    from PyInstaller.archive.readers import CArchiveReader
+
+    qt_markers = ("pyside6", "shiboken", "qt6", "opengl32sw", "pyi_rth_pyside")
+    archive = CArchiveReader(str(binary))
+    matches = sorted(
+        name for name in archive.toc if any(marker in name.casefold() for marker in qt_markers)
+    )
+    if matches:
+        raise SystemExit(f"{binary.name} 含 Qt 归档条目：\n" + "\n".join(matches))
+
+
 def build_one(
     target: str,
     *,
@@ -302,7 +314,11 @@ def build_one(
             command.extend(["--exclude-module", module])
     elif target == "edge":
         # R14：裁掉用不到的 Qt 大模块并 strip，把体积压回 120 MB 以内（P14-022）。
-        for module in EDGE_HEADLESS_EXCLUDES if no_gui else EDGE_QT_EXCLUDES:
+        excludes = (
+            EDGE_QT_EXCLUDES if sys.platform == "win32" and not (console or no_gui)
+            else EDGE_HEADLESS_EXCLUDES
+        )
+        for module in excludes:
             command.extend(["--exclude-module", module])
         # PyInstaller 不推荐在 Windows 上使用 --strip；Windows runner 也可能没有可用的 strip。
         if sys.platform != "win32":
@@ -460,7 +476,7 @@ def build_parser(kinds: list[str]) -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-gui",
         action="store_true",
-        help="构建不含 Qt 的 Linux edge CLI 版",
+        help="显式选择不含 Qt 的 Linux edge CLI 版（Linux 默认）",
     )
     parser.add_argument("--v2", action="store_true", help="仅按 v2 清单编译指定端的 onefile")
     return parser
@@ -510,30 +526,29 @@ def main(argv: list[str] | None = None) -> int:
         release = rc.load_release()
         legacy_version = release.version
         targets = tuple(args.only) if args.only else release.kinds
-    if args.no_gui and (sys.platform != "linux" or args.assemble_only or "edge" not in targets):
-        parser.error("--no-gui 仅用于编译 Linux edge")
+    if args.no_gui and (sys.platform != "linux" or "edge" not in targets):
+        parser.error("--no-gui 仅用于 Linux edge")
     admin_token = os.environ.get("COGLINK_ADMIN_TOKEN") or None
     binaries: dict[str, Path] = {}
+    windows_edge = "edge" in targets and sys.platform == "win32"
 
     if "edge" in targets and not args.assemble_only and not os.environ.get("EDGE_ENROLL"):
         print("[build] EDGE_ENROLL is required to build Edge", file=sys.stderr)
         return 2
 
-    # 编 edge 前先确认 Qt 在环境里：缺了会静默编出「没有页面」的二进制，
+    # 编 Windows GUI 前先确认 Qt 在环境里：缺了会静默编出「没有页面」的二进制，
     # 现场启动才崩（R15 在 Windows 上实际踩到）。
-    if "edge" in targets and not args.assemble_only and not args.no_gui:
+    if windows_edge and not args.assemble_only:
         import importlib.util
 
         if importlib.util.find_spec("PySide6") is None:
             print(
-                "[build] 编 edge 需要 PySide6（GUI 首启向导）。"
-                "请先 `uv sync` 或 `pip install PySide6`；"
-                "构建 Linux 无界面版请加 --no-gui。",
+                "[build] 编 Windows edge 需要 PySide6（GUI 首启向导）。"
+                "请先 `uv sync --extra edge`。",
                 file=sys.stderr,
             )
             return 2
 
-    windows_edge = "edge" in targets and sys.platform == "win32"
     build_targets = (*targets, "edge-console") if windows_edge else targets
     for target in build_targets:
         if target not in BINARY_NAMES:
@@ -541,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         console = target == "edge-console"
         kind = "edge" if console else target
+        headless = kind == "edge" and (console or not windows_edge)
         version = v2_release.group_version(kind) if v2_release else legacy_version
         path = (
             DIST / f"{BINARY_NAMES[target]}{EXE_SUFFIX}"
@@ -553,12 +569,14 @@ def main(argv: list[str] | None = None) -> int:
                 edge_name=args.edge_name,
                 putty_dir=args.putty_dir,
                 console=console,
-                no_gui=args.no_gui and target == "edge",
+                no_gui=headless,
                 version=version,
             )
         )
         if not path.is_file():
             raise SystemExit(f"找不到已有产物：{path}（先跑一次完整构建）")
+        if headless:
+            _verify_no_qt(path)
         if v2_release is not None and version is not None:
             _verify_onefile_version(path, version, windowed=windows_edge and target == "edge")
         binaries[target] = path

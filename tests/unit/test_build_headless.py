@@ -5,6 +5,7 @@ import subprocess
 
 import pytest
 from PyInstaller.archive import readers
+from PyInstaller.archive.writers import CArchiveWriter
 from tools import build
 
 
@@ -19,8 +20,9 @@ def test_linux_edge_qt_excludes(monkeypatch, tmp_path, no_gui):
     def fake_pyinstaller(command, **kwargs):
         excludes = [command[index + 1] for index, arg in enumerate(command)
                     if arg == "--exclude-module"]
-        qt_excludes = ("PySide6", "shiboken6") if no_gui else build.EDGE_QT_EXCLUDES
-        assert tuple(excludes) == build.ONEFILE_EXCLUDES + ("distutils", "setuptools") + qt_excludes
+        assert tuple(excludes) == (
+            build.ONEFILE_EXCLUDES + ("distutils", "setuptools") + ("PySide6", "shiboken6")
+        )
         assert "--noupx" in command
         assert "--strip" in command
         (build.DIST / "coglink-edge").touch()
@@ -31,7 +33,8 @@ def test_linux_edge_qt_excludes(monkeypatch, tmp_path, no_gui):
     assert build.build_one("edge", edge_example=True, **options).is_file()
 
 
-def test_headless_cli_bypasses_qt_requirement(monkeypatch, capsys):
+@pytest.mark.parametrize("flags", [[], ["--no-gui"]])
+def test_linux_cli_bypasses_qt_requirement(monkeypatch, flags):
     monkeypatch.setattr(build.sys, "platform", "linux")
     monkeypatch.setattr(importlib.util, "find_spec", lambda _: None)
     monkeypatch.setenv("EDGE_ENROLL", "edge_enroll-" + "a" * 32)
@@ -45,17 +48,51 @@ def test_headless_cli_bypasses_qt_requirement(monkeypatch, capsys):
         raise BuildStarted
 
     monkeypatch.setattr(build, "build_one", fake_build_one)
-    assert build.main(["--only", "edge"]) == 2
-    assert "需要 PySide6" in capsys.readouterr().err
     with pytest.raises(BuildStarted):
-        build.main(["--only", "edge", "--no-gui"])
+        build.main(["--only", "edge", *flags])
 
 
-@pytest.mark.parametrize("args", [["--only", "client"], ["--only", "edge", "--assemble-only"]])
-def test_linux_headless_requires_compiling_edge(monkeypatch, args):
-    monkeypatch.setattr(build.sys, "platform", "linux")
+@pytest.mark.parametrize("platform, target", [("linux", "client"), ("win32", "edge")])
+def test_no_gui_requires_linux_edge(monkeypatch, platform, target):
+    monkeypatch.setattr(build.sys, "platform", platform)
     with pytest.raises(SystemExit, match="2"):
-        build.main([*args, "--no-gui"])
+        build.main(["--only", target, "--no-gui"])
+
+
+def test_verify_no_qt_reads_onefile_archive(tmp_path):
+    payload = tmp_path / "payload"
+    payload.write_bytes(b"example")
+    clean = tmp_path / "clean"
+    CArchiveWriter(str(clean), [("libexample.so", str(payload), True, "b")], "python312.dll")
+    build._verify_no_qt(clean)
+
+    contaminated = tmp_path / "contaminated.exe"
+    names = (
+        r"PySide6\QtCore.pyd", "Shiboken6/sample.pyd", "libQt6Core.so.6",
+        "OpenGL32SW.DLL", "pyi_rth_pyside6",
+    )
+    CArchiveWriter(
+        str(contaminated), [(name, str(payload), True, "b") for name in names], "python312.dll"
+    )
+    with pytest.raises(SystemExit, match="含 Qt 归档条目") as exc:
+        build._verify_no_qt(contaminated)
+    assert all(name.replace("\\", "/") in str(exc.value).replace("\\", "/") for name in names)
+
+
+@pytest.mark.parametrize("platform, suffix", [("linux", ""), ("win32", ".exe")])
+def test_assemble_only_rejects_qt_in_headless_edge(monkeypatch, tmp_path, platform, suffix):
+    monkeypatch.setattr(build.sys, "platform", platform)
+    monkeypatch.setattr(build, "EXE_SUFFIX", suffix)
+    monkeypatch.setattr(build, "DIST", tmp_path)
+    (tmp_path / f"coglink-edge{suffix}").touch()
+    name = "coglink-edge-console.exe" if platform == "win32" else "coglink-edge"
+    binary = tmp_path / name
+    payload = tmp_path / "payload"
+    payload.write_bytes(b"example")
+    CArchiveWriter(str(binary), [("PySide6/QtCore.pyd", str(payload), True, "b")], "python312.dll")
+
+    with pytest.raises(SystemExit, match=r"PySide6[/\\]QtCore\.pyd"):
+        build.main(["--only", "edge", "--assemble-only"])
 
 
 @pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
