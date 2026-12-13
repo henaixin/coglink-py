@@ -26,7 +26,7 @@ on:
           - linux
           - windows
       environment:
-        description: "GitHub Environment with CENTER_INFO_PUBLIC_B64 and ADMIN_TOKEN (Linux Admin export only)"
+        description: "GitHub Environment with CENTER_INFO_PUBLIC_B64 and ADMIN_TOKEN (private Linux Admin export only)"
         required: true
         default: center-delivery
         type: string
@@ -49,6 +49,7 @@ jobs:
       VERSION: ${{ inputs.version }}
       SITE: ${{ inputs.site }}
       PLATFORMS: ${{ inputs.platforms }}
+      INCLUDE_ADMIN: ${{ github.event.repository.private }}
     defaults:
       run:
         shell: bash
@@ -176,6 +177,7 @@ jobs:
             --out "$EXPORT_DIR/packages"
 
       - name: Export Linux Admin package
+        if: ${{ env.INCLUDE_ADMIN == 'true' }}
         env:
           ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
         run: |
@@ -208,7 +210,9 @@ jobs:
           components = payload.get("components")
           if not isinstance(components, dict):
               raise SystemExit("release.yaml components must be a mapping")
-          keep = ("client-mcp-linux", "client-skill", "admin", "edge-linux")
+          keep = ("client-mcp-linux", "client-skill", "edge-linux")
+          if os.environ.get("INCLUDE_ADMIN") == "true":
+              keep += ("admin",)
           missing = [key for key in keep if key not in components]
           if missing:
               raise SystemExit(f"release.yaml is missing components: {', '.join(missing)}")
@@ -228,6 +232,16 @@ jobs:
         run: |
           set -euo pipefail
           out="$EXPORT_DIR/packages"
+          components="client-mcp, client-skill, edge"
+          archives=(
+            "CogLink-Client-MCP-${VERSION}-linux-x86_64.zip"
+            "CogLink-Client-Skill-${VERSION}.zip"
+            "CogLink-Edge-${VERSION}-linux-x86_64.zip"
+          )
+          if [[ "$INCLUDE_ADMIN" == true ]]; then
+            components+=", admin"
+            archives+=("CogLink-Admin-${VERSION}.zip")
+          fi
           cat > "$out/BUILD-REPORT.md" <<EOF
           # CogLink per-center Linux bundle export
 
@@ -237,18 +251,13 @@ jobs:
           - platforms: \`$PLATFORMS\`
           - commit: \`$GITHUB_SHA\`
           - bundle_platform: \`linux-x86_64\`
-          - components: \`client-mcp, client-skill, admin, edge\`
+          - components: \`$components\`
 
           This report intentionally contains no tokens or CA material.
           EOF
           (
             cd "$out"
-            sha256sum \
-              "CogLink-Client-MCP-${VERSION}-linux-x86_64.zip" \
-              "CogLink-Client-Skill-${VERSION}.zip" \
-              "CogLink-Admin-${VERSION}.zip" \
-              "CogLink-Edge-${VERSION}-linux-x86_64.zip" \
-              BUILD-REPORT.md > SHA256SUMS
+            sha256sum "${archives[@]}" BUILD-REPORT.md > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
 
@@ -720,7 +729,7 @@ jobs:
           enableCrossOsArchive: true
 
   publish:
-    name: Publish private clients release
+    name: Publish clients release
     needs:
       - linux-export
       - windows-export
@@ -739,6 +748,7 @@ jobs:
       CENTER_ID: ${{ inputs.center_id }}
       SITE: ${{ inputs.site }}
       PLATFORMS: ${{ inputs.platforms }}
+      INCLUDE_ADMIN: ${{ github.event.repository.private }}
     defaults:
       run:
         shell: bash
@@ -809,7 +819,6 @@ jobs:
               expected+=(
                 "CogLink-Client-MCP-${VERSION}-linux-x86_64.zip"
                 "CogLink-Client-Skill-${VERSION}.zip"
-                "CogLink-Admin-${VERSION}.zip"
                 "CogLink-Edge-${VERSION}-linux-x86_64.zip"
                 "CogLink-Client-MCP-${VERSION}-windows-x86_64.zip"
                 "CogLink-Edge-${VERSION}-windows-x86_64.zip"
@@ -819,7 +828,6 @@ jobs:
               expected+=(
                 "CogLink-Client-MCP-${VERSION}-linux-x86_64.zip"
                 "CogLink-Client-Skill-${VERSION}.zip"
-                "CogLink-Admin-${VERSION}.zip"
                 "CogLink-Edge-${VERSION}-linux-x86_64.zip"
               )
               ;;
@@ -836,6 +844,9 @@ jobs:
           esac
 
           if [[ "$PLATFORMS" == all || "$PLATFORMS" == linux ]]; then
+            if [[ "$INCLUDE_ADMIN" == true ]]; then
+              expected+=("CogLink-Admin-${VERSION}.zip")
+            fi
             arm_archive="CogLink-Edge-${VERSION}-linux-arm64.zip"
             if [[ -f "release/$arm_archive" ]]; then
               expected+=("$arm_archive")
@@ -872,9 +883,7 @@ jobs:
           - commit: \`$GITHUB_SHA\`
           - workflow_run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
 
-          This is a private per-center clients release. The bundles may contain embedded
-          client, edge, and admin credentials plus CA material. This report
-          intentionally contains no tokens or CA material.
+          This report intentionally contains no tokens or CA material.
           EOF
           (
             cd release
@@ -882,7 +891,7 @@ jobs:
             sha256sum -c SHA256SUMS
           )
 
-      - name: Publish private GitHub Release
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -898,9 +907,8 @@ jobs:
             - platforms: `${{ inputs.platforms }}`
             - commit: `${{ github.sha }}`
 
-            This release is private to the repository. The bundles may contain
-            embedded credentials and CA material; distribute them only through
-            approved private channels.
+            Credential-bearing Admin bundles are included only in private Linux exports.
+            An embedded Edge enrollment token can be recovered from the executable.
           files: |
             release/*.zip
             release/SHA256SUMS

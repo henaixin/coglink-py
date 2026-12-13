@@ -76,7 +76,7 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
     assert inputs["environment"] == {
         "description": (
             "GitHub Environment with CENTER_INFO_PUBLIC_B64 and ADMIN_TOKEN "
-            "(Linux Admin export only)"
+            "(private Linux Admin export only)"
         ),
         "required": True,
         "default": "center-delivery",
@@ -161,12 +161,15 @@ def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
     admin_step = next(
         step for step in _steps(linux) if step["name"] == "Export Linux Admin package"
     )
+    assert linux["env"]["INCLUDE_ADMIN"] == "${{ github.event.repository.private }}"
+    assert admin_step["if"] == "${{ env.INCLUDE_ADMIN == 'true' }}"
     assert admin_step["env"] == {"ADMIN_TOKEN": "${{ secrets.ADMIN_TOKEN }}"}
     assert '--admin-token-file "$token_file"' in admin_step["run"]
     assert "umask 077" in admin_step["run"]
     assert "tools/verify_v2_packages.py" in runs
     assert '--expect-center-id "$CENTER_ID"' in runs
-    assert 'keep = ("client-mcp-linux", "client-skill", "admin", "edge-linux")' in runs
+    assert 'keep = ("client-mcp-linux", "client-skill", "edge-linux")' in runs
+    assert 'if os.environ.get("INCLUDE_ADMIN") == "true":\n    keep += ("admin",)' in runs
     assert "dist/coglink-client.exe" not in runs
     assert "windows-x86_64" not in runs
 
@@ -247,13 +250,14 @@ def test_linux_arm64_builds_and_verifies_only_edge() -> None:
     assert '"CogLink-Edge-${VERSION}-linux-arm64.zip"' in runs
 
 
-def test_publish_requires_selected_success_and_creates_private_release() -> None:
+def test_publish_requires_selected_success_and_creates_release() -> None:
     workflow = _load_workflow()
     publish = _job(workflow, "publish")
     assert publish["needs"] == [
         "linux-export", "windows-export", "linux-arm-export",
     ]
     assert publish["permissions"] == {"contents": "write"}
+    assert publish["env"]["INCLUDE_ADMIN"] == "${{ github.event.repository.private }}"
 
     condition = str(publish["if"])
     assert "always()" in condition
@@ -296,7 +300,6 @@ def test_publish_requires_selected_success_and_creates_private_release() -> None
     assert "release/*.zip" in with_["files"]
     assert "release/SHA256SUMS" in with_["files"]
     assert "release/BUILD-REPORT.md" in with_["files"]
-    assert "private" in with_["body"].lower()
 
     tag_steps = [step for step in _steps(publish) if step.get("id") == "release-tag"]
     assert len(tag_steps) == 1
@@ -315,19 +318,23 @@ def test_publish_requires_selected_success_and_creates_private_release() -> None
         ("windows", False),
     ],
 )
-def test_publish_collects_and_hashes_optional_arm_archive(
-    tmp_path: Path, platforms: str, with_arm: bool
+@pytest.mark.parametrize("private", [False, True], ids=["public", "private"])
+def test_publish_collects_and_hashes_expected_archives(
+    tmp_path: Path, platforms: str, with_arm: bool, private: bool
 ) -> None:
     publish = _job(_load_workflow(), "publish")
     scripts = {step["name"]: step["run"] for step in _steps(publish) if "run" in step}
     runner_temp = tmp_path / "runner-temp"
     runner_temp.mkdir()
     bundle_names = {}
+    admin_archive = "CogLink-Admin-1.0.zip"
     if platforms in {"all", "linux"}:
         bundle_names["linux"] = [
             "CogLink-Client-MCP-1.0-linux-x86_64.zip", "CogLink-Client-Skill-1.0.zip",
-            "CogLink-Admin-1.0.zip", "CogLink-Edge-1.0-linux-x86_64.zip",
+            "CogLink-Edge-1.0-linux-x86_64.zip",
         ]
+        if private:
+            bundle_names["linux"].append(admin_archive)
     if platforms in {"all", "windows"}:
         bundle_names["windows"] = [
             "CogLink-Client-MCP-1.0-windows-x86_64.zip", "CogLink-Edge-1.0-windows-x86_64.zip",
@@ -348,6 +355,7 @@ def test_publish_collects_and_hashes_optional_arm_archive(
     env = {
         "DOWNLOADS": str(runner_temp / "downloaded-center-bundles"),
         "PLATFORMS": platforms, "VERSION": "1.0",
+        "INCLUDE_ADMIN": str(private).lower(),
         "CENTER_ID": "test", "SITE": "test", "RELEASE_TAG_VALUE": "test",
         "GITHUB_SHA": "test", "GITHUB_REPOSITORY": "test", "GITHUB_RUN_ID": "test",
     }
@@ -363,6 +371,16 @@ def test_publish_collects_and_hashes_optional_arm_archive(
     sums = (tmp_path / "release" / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
     expected_names = sorted(name for names in bundle_names.values() for name in names)
     assert [line.split()[1] for line in sums] == [*expected_names, "BUILD-REPORT.md"]
+
+    if not private:
+        restored = Path(env["DOWNLOADS"]) / next(iter(bundle_names))
+        (restored / admin_archive).write_bytes(b"unexpected archive")
+        collect = subprocess.run(
+            ["bash", "-c", scripts["Collect and validate release archives"]],
+            env=env, cwd=tmp_path, check=False, capture_output=True, text=True,
+        )
+        assert collect.returncode == 1
+        assert "Unexpected release assets" in collect.stderr
 
 
 def test_export_workflow_does_not_gate_on_repository_visibility() -> None:
