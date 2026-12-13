@@ -150,13 +150,12 @@ def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
     assert "--binary dist/coglink-client" in runs
     assert "--platform linux-x86_64" in runs
     assert '--only edge' in runs
-    # 2.1.0（CORE-59）：edge 二进制不内嵌配置，包内 `edge.yaml` 由导出器渲染。
-    assert "--edge-config" not in runs
+    assert "--edge-center-info" in runs
     assert "--edge-config-out" not in runs
     assert '--edge-name "$SITE"' in runs
     assert "tools/export_client_mcp_v2.py" in runs
     assert "--enrollment-template --require-token-free" in runs
-    assert runs.count("--edge-token-placeholder --require-token-free") == 1
+    assert "--edge-token-placeholder" not in runs
     assert '--client-name "$SITE"' not in runs
     assert "--step client-skill --require-token-free" in runs
     admin_step = next(
@@ -185,13 +184,13 @@ def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
     assert "uv run --frozen --no-sync python tools/build.py" in runs
     assert "--only edge" in runs
     # 2.1.0（CORE-59）：同上，配置只进包，不进二进制。
-    assert "--edge-config" not in runs
+    assert "--edge-center-info" in runs
     assert "--edge-config-out" not in runs
     assert '--edge-name "$SITE"' in runs
     assert "dist/coglink-edge.exe" in runs
     assert "tools/export_client_mcp_v2.py" in runs
     assert "--enrollment-template --require-token-free" in runs
-    assert runs.count("--edge-token-placeholder --require-token-free") == 1
+    assert "--edge-token-placeholder" not in runs
     assert '--client-name "$SITE"' not in runs
     assert "tools/export_edge_v2.py" in runs
     assert 'keep = ("client-mcp-windows", "edge-windows")' in runs
@@ -230,7 +229,7 @@ def test_windows_putty_payload_is_required_in_ci() -> None:
     assert "tools/fetch_openssh.py" not in runs
     assert "--ssh-dir" not in runs
     assert "--putty-dir build/putty/win64" in runs
-    assert runs.index("--putty-dir") < runs.index("archive.namelist()")
+    assert runs.index("--putty-dir") < runs.index("tools/export_edge_v2.py")
 
 
 def test_linux_arm64_builds_and_verifies_only_edge() -> None:

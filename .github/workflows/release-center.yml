@@ -528,18 +528,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE: packages/CogLink-Admin-${{ inputs.version }}.zip
-          CA_SHA256: ${{ inputs.ca_sha256 }}
         run: |
           set -euo pipefail
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
           test -f "$PACKAGE"
           for attempt in 1 2 3; do
-            if [[ -z "${CA_SHA256:-}" ]] && { ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; }; then
-              echo 'Could not confirm the repository is private. Upload stopped.' >&2
-              exit 1
-            fi
             if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
               digest=$(sha256sum -- "$PACKAGE" | cut -d' ' -f1)
               name=$(basename -- "$PACKAGE")
@@ -632,9 +626,4 @@ jobs:
             --dir "$release_dir/metadata"
           cmp "$release_dir/SHA256SUMS" "$release_dir/metadata/SHA256SUMS"
           cmp "$release_dir/BUILD-REPORT.md" "$release_dir/metadata/BUILD-REPORT.md"
-          if [[ -z "${CA_SHA256:-}" ]] && { ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; }; then
-            echo 'Could not confirm the repository is private. Publication stopped.' >&2
-            exit 1
-          fi
           gh release edit "$RELEASE_TAG" --draft=false

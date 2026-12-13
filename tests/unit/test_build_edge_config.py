@@ -1,7 +1,8 @@
-"""`tools/build.py --edge-config` selection without running PyInstaller."""
+"""Edge build hooks and Windows entry points without running PyInstaller."""
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import os
 import subprocess
@@ -10,6 +11,9 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import yaml
+
+from coglink.edge import bundled
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -54,38 +58,37 @@ def _add_data_args(command: list[str]) -> list[str]:
     ]
 
 
-def test_edge_config_argument_default_and_custom(
-    build_module: ModuleType, tmp_path: Path
-) -> None:
-    parser = build_module.build_parser(["edge", "client"])
-
-    assert parser.parse_args([]).edge_config == build_module.EDGE_CONFIG
-    custom = tmp_path / "center-edge.yaml"
-    assert parser.parse_args(["--edge-config", str(custom)]).edge_config == custom
+def test_build_rejects_missing_token_before_pyinstaller(build_module, monkeypatch, capsys):
+    monkeypatch.delenv("EDGE_ENROLL", raising=False)
+    assert build_module.main(["--v2", "--only", "edge", "--edge-example"]) == 2
+    assert capsys.readouterr().err == "[build] EDGE_ENROLL is required to build Edge\n"
 
 
-def test_build_one_does_not_embed_edge_config(
-    build_module: ModuleType,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """2.1.0（CORE-59）：edge 二进制零内嵌，`--edge-config` 只告警不生效。"""
-    custom = tmp_path / "center-edge.yaml"
-    custom.write_text("version: 1\n", encoding="utf-8")
-    dist = tmp_path / "dist"
-    build = tmp_path / "build"
-    monkeypatch.setattr(build_module, "DIST", dist)
-    monkeypatch.setattr(build_module, "BUILD", build)
-    commands: list[list[str]] = []
-    monkeypatch.setattr(build_module.subprocess, "run", _fake_run(commands, dist))
+def test_build_one_compiles_constant_into_runtime_hook(build_module, tmp_path, monkeypatch):
+    token = "edge_enroll-" + "a1" * 16
+    monkeypatch.setenv("EDGE_ENROLL", token)
+    monkeypatch.setattr(build_module, "DIST", tmp_path / "dist")
+    monkeypatch.setattr(build_module, "BUILD", tmp_path / "build")
+    commands = []
+    fake_run = _fake_run(commands, build_module.DIST)
 
-    artifact = build_module.build_one("edge", edge_config=custom)
+    def run(command, **kwargs):
+        assert "--onefile" in command
+        assert "EDGE_ENROLL" not in kwargs["env"]
+        hook = Path(command[command.index("--runtime-hook") + 1])
+        text = hook.read_text(encoding="utf-8")
+        assert "edge_enroll-" not in text
+        assert not _embeds_yaml(command)
+        exec(compile(text, str(hook), "exec"), {})
+        payload = yaml.safe_load(base64.b64decode(bundled.EMBEDDED_CONFIG[-1], validate=True))
+        assert payload["tokens"]["edge_token"] == token
+        return fake_run(command)
 
-    assert artifact == dist / "coglink-edge"
-    assert commands
-    assert not _embeds_yaml(commands[0])
-    assert "已废弃" in capsys.readouterr().out
+    monkeypatch.setattr(bundled, "EMBEDDED_CONFIG", None)
+    monkeypatch.setattr(build_module.subprocess, "run", run)
+    assert build_module.build_one("edge", edge_example=True).is_file()
+    assert len(commands) == 1
+    assert not Path(commands[0][commands[0].index("--runtime-hook") + 1]).exists()
 
 
 @pytest.mark.parametrize("platform, suffix", [("linux", ""), ("win32", ".exe")])
@@ -115,33 +118,12 @@ def test_build_client_excludes_edge_only_modules(
     assert "--strip" not in command
 
 
-def test_build_one_omitted_does_not_embed_edge_config(
-    build_module: ModuleType,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    default = tmp_path / "edge.yaml"
-    default.write_text("version: 1\n", encoding="utf-8")
-    dist = tmp_path / "dist"
-    build = tmp_path / "build"
-    monkeypatch.setattr(build_module, "EDGE_CONFIG", default)
-    monkeypatch.setattr(build_module, "DIST", dist)
-    monkeypatch.setattr(build_module, "BUILD", build)
-    commands: list[list[str]] = []
-    monkeypatch.setattr(build_module.subprocess, "run", _fake_run(commands, dist))
-
-    build_module.build_one("edge")
-
-    assert not _embeds_yaml(commands[0])
-
-
 def test_build_windows_edge_variants(
     build_module: ModuleType,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    custom = tmp_path / "center-edge.yaml"
-    custom.write_text("version: 1\n", encoding="utf-8")
+    monkeypatch.setenv("EDGE_ENROLL", "edge_enroll-" + "a" * 32)
     dist = tmp_path / "dist"
     build = tmp_path / "build"
     monkeypatch.setattr(build_module, "DIST", dist)
@@ -151,8 +133,8 @@ def test_build_windows_edge_variants(
     commands: list[list[str]] = []
     monkeypatch.setattr(build_module.subprocess, "run", _fake_run(commands, dist, ".exe"))
 
-    windowed = build_module.build_one("edge", edge_config=custom)
-    console = build_module.build_one("edge", edge_config=custom, console=True)
+    windowed = build_module.build_one("edge", edge_example=True)
+    console = build_module.build_one("edge", edge_example=True, console=True)
 
     assert windowed == dist / "coglink-edge.exe"
     assert console == dist / "coglink-edge-console.exe"
@@ -196,8 +178,7 @@ def test_windows_build_main_packs_both_variants_and_checks_console_version(
         ),
     )
     version = rc.load_release().version
-    config = tmp_path / "edge.yaml"
-    config.write_text("version: 1\n", encoding="utf-8")
+    monkeypatch.setenv("EDGE_ENROLL", "edge_enroll-" + "a" * 32)
     commands: list[list[str]] = []
     version_commands: list[str] = []
     fake_build = _fake_run(commands, dist, ".exe")
@@ -215,7 +196,7 @@ def test_windows_build_main_packs_both_variants_and_checks_console_version(
 
     monkeypatch.setattr(build_module.subprocess, "run", run)
 
-    assert build_module.main(["--only", "edge", "--edge-config", str(config)]) == 0
+    assert build_module.main(["--only", "edge", "--edge-example"]) == 0
     assert len(commands) == 2
     assert "coglink-edge-console.exe" in version_commands
     assert (dist / f"coglink-edge-{version}-windows-x86_64.zip").is_file()

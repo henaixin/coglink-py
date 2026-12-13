@@ -147,10 +147,13 @@ jobs:
         run: uv run --frozen --all-extras python tools/build.py --v2 --only client
 
       - name: Build Linux edge
+        env:
+          EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
         run: |
           set -euo pipefail
           uv run --frozen --all-extras python tools/build.py \
-            --v2 --only edge \
+            --v2 --only edge --edge-center-info "$EXPORT_DIR/center-info.yaml" \
+            --edge-center-version "$VERSION" --edge-name "$SITE"
 
       - name: Export Linux packages
         run: |
@@ -167,13 +170,10 @@ jobs:
             --version "$VERSION" \
             --out "$EXPORT_DIR/packages" --step client-skill --require-token-free
           uv run --frozen --all-extras python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$EXPORT_DIR/center-info.yaml" \
-            --version "$VERSION" \
+            --center-id "$CENTER_ID" --version "$VERSION" \
             --platform linux-x86_64 \
             --binary dist/coglink-edge \
-            --out "$EXPORT_DIR/packages" \
-            --edge-name "$SITE"
+            --out "$EXPORT_DIR/packages"
 
       - name: Export Linux Admin package
         env:
@@ -371,23 +371,22 @@ jobs:
 
       - name: Build Linux ARM64 edge
         env:
+          EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
           COGLINK_TARGET_PLATFORM: linux-arm64
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/build.py \
-            --v2 --only edge --no-gui \
+            --v2 --only edge --no-gui --edge-center-info "$EXPORT_DIR/center-info.yaml" \
+            --edge-center-version "$VERSION" --edge-name "$SITE"
 
       - name: Export Linux ARM64 edge package
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$EXPORT_DIR/center-info.yaml" \
-            --version "$VERSION" \
+            --center-id "$CENTER_ID" --version "$VERSION" \
             --platform linux-arm64 \
             --binary dist/coglink-edge \
-            --out "$EXPORT_DIR/packages" \
-            --edge-name "$SITE"
+            --out "$EXPORT_DIR/packages"
 
       - name: Verify Linux ARM64 package subset
         run: |
@@ -600,12 +599,6 @@ jobs:
       - name: Build Windows client
         run: uv run --frozen --no-sync python tools/build.py --v2 --only client
 
-      - name: Build Windows edge
-        run: |
-          set -euo pipefail
-          uv run --frozen --no-sync python tools/build.py \
-            --v2 --only edge \
-
       - name: Restore Windows PuTTY
         uses: actions/cache/restore@v4
         with:
@@ -629,6 +622,15 @@ jobs:
           print("putty payload:", ", ".join(sorted(required)))
           PY
 
+      - name: Build Windows edge
+        env:
+          EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync python tools/build.py \
+            --v2 --only edge --edge-center-info "$EXPORT_DIR/center-info.yaml" \
+            --edge-center-version "$VERSION" --edge-name "$SITE" --putty-dir build/putty/win64
+
       - name: Export Windows packages
         run: |
           set -euo pipefail
@@ -640,14 +642,10 @@ jobs:
             --out "$EXPORT_DIR/packages" \
             --enrollment-template --require-token-free
           uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$EXPORT_DIR/center-info.yaml" \
-            --version "$VERSION" \
+            --center-id "$CENTER_ID" --version "$VERSION" \
             --platform windows-x86_64 \
             --binary dist/coglink-edge.exe \
-            --putty-dir build/putty/win64 \
-            --out "$EXPORT_DIR/packages" \
-            --edge-name "$SITE"
+            --out "$EXPORT_DIR/packages"
 
       - name: Verify Windows package subset
         run: |
@@ -707,31 +705,6 @@ jobs:
               BUILD-REPORT.md > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
-
-      - name: Assert bundled PuTTY in Windows edge archive
-        run: |
-          set -euo pipefail
-          uv run --frozen --no-sync python - "$EXPORT_DIR/packages" "$VERSION" <<'PY'
-          import sys
-          from pathlib import Path
-          from zipfile import ZipFile
-
-          stem = f"CogLink-Edge-{sys.argv[2]}-windows-x86_64"
-          required = {
-              f"{stem}/putty/plink.exe",
-              f"{stem}/putty/pscp.exe",
-              f"{stem}/putty/puttygen.exe",
-              f"{stem}/putty/LICENSE.txt",
-          }
-          with ZipFile(Path(sys.argv[1]) / f"{stem}.zip") as archive:
-              names = set(archive.namelist())
-          missing = sorted(required - names)
-          if missing:
-              raise SystemExit(f"Windows edge archive is missing: {', '.join(missing)}")
-          leaked = sorted(name for name in names if name.startswith(f"{stem}/ssh/"))
-          if leaked:
-              raise SystemExit(f"Windows edge archive still carries OpenSSH: {', '.join(leaked)}")
-          PY
 
       - name: Stage Windows bundles for cache
         run: |

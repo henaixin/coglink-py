@@ -39,7 +39,7 @@ on:
         required: true
         type: string
       center_version:
-        description: Deployed center version recorded in center-info.yaml
+        description: Deployed center version
         required: true
         type: string
       center_id:
@@ -47,10 +47,10 @@ on:
         required: true
         type: string
       environment:
-        description: Environment containing CENTER_INFO_PUBLIC_B64
+        description: Environment containing CONFIG, CA_CRT and EDGE_ENROLL
         required: true
         type: string
-        default: center-delivery
+        default: site-b
       ca_sha256:
         description: Expected SHA256 fingerprint for a site-bound center-info template
         required: false
@@ -85,12 +85,14 @@ jobs:
           python-version: "3.12"
       - run: uv run --frozen python tools/check_release_matrix.py
       - name: Build both Windows binaries using the example configuration
+        env:
+          EDGE_ENROLL: edge_enroll-11111111111111111111111111111111
         shell: bash
         run: |
           set -euo pipefail
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          uv run --frozen --extra edge python tools/build.py --v2 --only edge
+          uv run --frozen --extra edge python tools/build.py --v2 --only edge --edge-example
 
   prepare:
     if: github.event_name == 'workflow_dispatch'
@@ -205,7 +207,9 @@ jobs:
       - run: uv sync --frozen --extra edge
       - name: Build and export edge
         env:
-          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
+          CONFIG: ${{ secrets.CONFIG }}
+          CA_CRT: ${{ secrets.CA_CRT }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
           CENTER_ID: ${{ inputs.center_id }}
         run: |
@@ -213,25 +217,26 @@ jobs:
           umask 077
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          ca_args=()
           if [[ -n "${CA_SHA256:-}" ]]; then
-            uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
-              --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID"
+            ca_args+=(--ca-sha256 "$CA_SHA256")
           fi
-          unset CENTER_INFO_PUBLIC_B64
+          uv run --frozen --no-sync python tools/prepare_release_center_info.py --from-env \
+            "$tmp/center-info.yaml" --version "$CENTER_VERSION" --center-id "$CENTER_ID" "${ca_args[@]}"
+          unset CONFIG CA_CRT
           mkdir -p packages
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge
+          uv run --frozen --no-sync python tools/build.py --v2 --only edge \
+            --edge-center-info "$tmp/center-info.yaml" --edge-center-version "$CENTER_VERSION" \
+            --putty-dir build/putty/win64
+          unset EDGE_ENROLL
           uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
+            --center-id "$CENTER_ID" --version "$VERSION" \
             --platform "$TARGET" --windows-variant gui --binary dist/coglink-edge.exe \
-            --out packages --putty-dir build/putty/win64
+            --out packages
           uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
+            --center-id "$CENTER_ID" --version "$VERSION" \
             --platform "$TARGET" --windows-variant console --binary dist/coglink-edge-console.exe \
-            --out packages --putty-dir build/putty/win64
+            --out packages
       - name: Upload edge GUI ZIP to draft release
         id: edge
         env:
@@ -331,7 +336,7 @@ jobs:
           if [[ -n "${CA_SHA256:-}" ]]; then
             verify_args+=(--expect-ca-sha256 "$CA_SHA256")
           fi
-          uv run --frozen --no-sync python tools/verify_v2_packages.py "${verify_args[@]}" \
+          uv run --frozen --no-sync python tools/verify_v2_packages.py --edge-single-file "${verify_args[@]}" \
             --entry edge-windows --entry edge-windows-console \
             --packages "$release_dir" --expect-center-id "$CENTER_ID"
 

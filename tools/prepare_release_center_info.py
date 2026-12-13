@@ -1,4 +1,4 @@
-"""Build a release template using only a pinned CA and site identity from CI input."""
+"""Build a release template using only a CA and site identity from CI input."""
 
 from __future__ import annotations
 
@@ -21,11 +21,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
     parser.add_argument("--from-env", action="store_true", help="Read CONFIG YAML and CA_CRT PEM")
-    parser.add_argument("--ca-sha256", required=True)
+    parser.add_argument("--ca-sha256")
     parser.add_argument("--version", required=True)
     parser.add_argument("--center-id", required=True)
     parser.add_argument("--public-url")
     args = parser.parse_args()
+
+    if args.ca_sha256 is None and not args.from_env:
+        parser.error("--ca-sha256 is required for a file input")
 
     if args.from_env:
         config_yaml = os.environ.pop("CONFIG", "")
@@ -48,7 +51,7 @@ def main() -> None:
     except (KeyError, OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
         raise SystemExit("Could not read a single PEM CA from site metadata") from None
     print("Site CA SHA-256: " + bytes.fromhex(fingerprint).hex(":").upper(), flush=True)
-    if fingerprint != args.ca_sha256.replace(":", "").lower():
+    if args.ca_sha256 is not None and fingerprint != args.ca_sha256.replace(":", "").lower():
         raise SystemExit("Site CA fingerprint does not match the dispatch")
     try:
         public_url = info["server"]["public_url"]

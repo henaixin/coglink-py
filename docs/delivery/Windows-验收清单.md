@@ -1,7 +1,7 @@
 # Windows 验收清单（R28 内置 PuTTY）
 
 > 用途：Windows edge 包内置 PuTTY（plink / pscp / puttygen）的交付验收。逐项勾选，**未跑 = 未验收**。
-> 适用版本：1.4.2.7 起（R28 随版）· 平台：`windows-x86_64` · 最后更新：2026-12-10
+> 适用平台：`windows-x86_64`。包结构按 CORE-76 单文件交付验收。
 
 ## 〇、准备
 
@@ -17,34 +17,33 @@ where.exe ssh          # 期望：找不到（验收机不能装 OpenSSH 客户�
 ## 一、包内容（Linux 预检，不需要 Windows）
 
 ```bash
-unzip -l CogLink-Edge-<v>-windows-x86_64.zip | grep -E 'putty/|ssh/|askpass'
+uv run --frozen python tools/verify_v2_packages.py --edge-single-file \
+  --entry edge-windows --entry edge-windows-console --packages "$PACKAGES_DIR" \
+  --expect-center-id "$CENTER_ID"
 ```
 
-- [ ] 包内 `putty/` 四项齐全：`plink.exe`、`pscp.exe`、`puttygen.exe`、`LICENSE.txt`
-- [ ] 四项与 edge 根同级（`<edge 根>/putty/`），不是 `bin/putty/`
-- [ ] 包内**没有** `ssh/` 目录，也**没有** `coglink-askpass.exe`
-- [ ] `LICENSE.txt` 为 PuTTY 0.85 的 MIT 文本
-- [ ] 缺任一 PuTTY 文件 → 导出失败，**不产出半成品包**
-- [ ] `verify_v2_packages.py` 对该包判定 `OK`
+- [ ] GUI ZIP 只含 `coglink-edge.exe`，console ZIP 只含 `coglink-edge-console.exe`
+- [ ] 严格校验通过，两个程序分别内嵌 `plink.exe`、`pscp.exe`、`puttygen.exe` 和 PuTTY 的 `LICENSE.txt`
+- [ ] `strings` 与 `grep -a` 扫描可执行文件均无 `edge_enroll-` 明文前缀
+- [ ] 建包时缺任一 PuTTY 文件会失败
 
-## 二、CI（Windows 导出 job）
+## 二、CI（Windows 构建与导出）
 
-> 前置：`version` 输入必须等于 center 上 `center-info.yaml` 的 version；
-> 该工作流的 `publish` 是 `always()`，**派发即发布私有 Release**。
+工作流的 `version` 取 Edge 版本，`center_version` 取目标 Center 已部署版本。以 PR 的
+`packaging-windows` 作业验证构建入口和包格式。
 
-- [ ] Windows 导出 job 成功，不再有 askpass 构建/取回步骤
-- [ ] 产物 zip 内含 `putty/` 四项，且不含 `ssh/`、`coglink-askpass.exe`
-- [ ] 导出结束的"断言内置 PuTTY"步骤通过
+- [ ] PowerShell 构建入口产出 GUI 和 console 两个 ZIP
+- [ ] `verify_v2_packages.py --edge-single-file` 对两个 ZIP 均判定 `OK`
 
 ## 三、开箱（Windows 真机，未装 OpenSSH）
 
+在控制台版 ZIP 的解压目录运行：
+
 ```powershell
-putty\plink.exe -V
+.\coglink-edge-console.exe doctor --json
 ```
 
-- [ ] `putty\plink.exe -V` 输出含 `Release 0.85`
-- [ ] 解压后 `putty\plink.exe`、`pscp.exe`、`puttygen.exe`、`LICENSE.txt` 都在
-- [ ] `coglink-edge-console.exe doctor --json` 的 `ssh_client` 显示 `plink`、版本 `Release 0.85`
+- [ ] `ssh_client` 显示 `plink`，版本为 `Release 0.85`
 - [ ] `ssh_exec`（密钥）成功：`details.engine=plink`、`details.ppk.converted=true`
 - [ ] `ssh_exec`（密码）成功：`details.password_channel.kind=pwfile`
 - [ ] 机器上 `where ssh` 为空时，上面两条仍然成功
@@ -63,7 +62,7 @@ putty\plink.exe -V
 - [ ] 第二次用同一私钥，`details.ppk.converted=false`（命中缓存）
 - [ ] 已经是指定的 PPK 时直接使用，不做多余转换
 - [ ] 损坏/不可读的私钥 → `reason=ppk_failed`，hint 可执行
-- [ ] 临时挪走 `putty\puttygen.exe` → `reason=puttygen_missing`（做完立即放回）
+- [ ] 使用故意缺少 `puttygen.exe` 的测试产物 → `reason=puttygen_missing`。旧版附带独立 `putty/` 的包可临时移走该工具。
 
 ## 六、主机密钥首连两段式
 
@@ -77,7 +76,7 @@ putty\plink.exe -V
 
 ## 七、pscp 经 `exec` 传文件
 
-逐项记录 OK 或失败。以下调用沿用默认 `shell=true`，由 Windows 被控端的 `cmd.exe /c` 启动 PowerShell。按现场环境替换 PuTTY 安装目录、账号、主机和文件路径。
+逐项记录 OK 或失败。以下调用沿用默认 `shell=true`，由 Windows 被控端的 `cmd.exe /c` 启动 PowerShell。CORE-76 ZIP 无独立 `putty/` 目录，手动传文件示例使用验收机上另外准备的 PuTTY。按现场环境替换其安装目录、账号、主机和文件路径。
 
 - [ ] 首连探测选用 PuTTY 尚未缓存主机密钥的验收目标。执行下方探测命令，仅用 `-batch`，省略 `-hostkey` 和 `-pwfile`。预期 `exit_code` 非零，从 `stderr` 记录待核对的 `SHA256:` 指纹。若未出现主机密钥拒连和指纹，本项记失败。
 
@@ -105,7 +104,7 @@ putty\plink.exe -V
 ## 八、回退与故障注入
 
 - [ ] `COGLINK_SSH_ENGINE=openssh` 重启 edge → `details.engine=openssh`（系统 OpenSSH）
-- [ ] 临时改名 `putty\plink.exe` → `details.engine_fallback=plink_missing`，系统 ssh 可用时能连
+- [ ] 使用故意缺少 `plink.exe` 的测试产物 → `details.engine_fallback=plink_missing`，系统 ssh 可用时能连。旧版附带独立 `putty/` 的包可临时改名该工具。
 - [ ] plink 存在但不可执行（ACL/EDR 拦） → `engine_fallback=plink_unusable`
 - [ ] 包内无 plink 且系统无 ssh → `reason=plink_missing`，hint 指向补包/`COGLINK_SSH_BIN`
 - [ ] `COGLINK_SSH_CONNECT_PROBE=off` 时跳过前置 TCP 预探测，`connect_probe_failed` 不再出现
@@ -113,8 +112,8 @@ putty\plink.exe -V
 
 ## 九、安全软件与窗口
 
-- [ ] Defender 全盘扫描后 `putty\` 仍在
-- [ ] 一台企业 EDR 环境：`putty\plink.exe` 不被拦；被拦时报 `plink_unusable` 并给出回退结果
+- [ ] Defender 全盘扫描后运行控制台版 `doctor --json`，内嵌 PuTTY 仍可用
+- [ ] 一台企业 EDR 环境：运行时解包的 `plink.exe` 可用；被拦时报告 `plink_unusable` 并给出回退结果
 - [ ] windowed edge 起 `plink.exe`/`puttygen.exe` **不弹控制台黑窗**
 - [ ] 记录 SmartScreen/AV 对 `plink.exe` 的实际提示（PuTTY 官方签名是否被认可）
 
@@ -123,14 +122,14 @@ putty\plink.exe -V
 - [ ] 只读/受限目录：PuTTY 工具不可写不影响执行（工具只读）
 - [ ] 升级：覆盖解压后 `state\device.json` 仍在，不重复注册
 - [ ] 手工回滚：`COGLINK_SSH_ENGINE=openssh` 指回系统 ssh，确认可用
-- [ ] 删除 `putty\` 后行为回到"未内置"，不崩溃
+- [ ] 旧版附带独立 `putty/` 的包：临时移除其目录后行为回到“未内置”，程序可运行
 
 ## 十一、已知限制（记录，不是缺陷）
 
 | 限制 | 说明 |
 |---|---|
 | 仅 Windows 内置 | Linux 用系统 ssh，密码只走 `sshpass -e`（`SSHPASS` 环境变量） |
-| 没有 scp 工具 | 用 `exec` 执行包内 `pscp.exe`，见 §七 |
+| 没有 scp 工具 | 用 `exec` 调用验收机上的 `pscp.exe`，见 §七 |
 | plink 不读 `~/.ssh/known_hosts` | 读 PuTTY 自己的注册表存储；钉指纹用 `known_hosts` 参数或 `-hostkey` |
 | plink 私钥只认 PPK | OpenSSH 私钥运行时用 `puttygen` 转换并缓存 |
 | askpass 已整体删除 | Windows 与 Linux 都不再有 askpass 通道 |

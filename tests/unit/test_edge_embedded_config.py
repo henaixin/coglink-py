@@ -1,7 +1,8 @@
-"""冻结产物的外部配置、内嵌配置与登记行为。"""
+"""冻结产物内嵌配置、版本指纹与登记行为。"""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import sys
@@ -13,7 +14,7 @@ import pytest
 import coglink
 from coglink.common.config import EDGE_TOKEN_PLACEHOLDER
 from coglink.edge import __main__ as entry
-from coglink.edge import commands
+from coglink.edge import bundled, commands
 
 TOKEN = "edge_enroll-" + "0123456789abcdef" * 2
 EXTERNAL_TOKEN = "edge_enroll-" + "a" * 32
@@ -49,9 +50,15 @@ def frozen_edge(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
     monkeypatch.setattr(sys, "executable", str(executable))
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(embedded.parent), raising=False)
+    _set_embedded(monkeypatch, CONFIG.encode())
     monkeypatch.delenv("COGLINK_CONFIG", raising=False)
     monkeypatch.setattr(entry, "install_bundled_ca", lambda: None)
     return executable, embedded
+
+
+def _set_embedded(monkeypatch, data: bytes) -> None:
+    encoded = base64.b64encode(data).decode()
+    monkeypatch.setattr(bundled, "EMBEDDED_CONFIG", ("", "", "", "", encoded))
 
 
 def test_version_reports_only_embedded_hash(frozen_edge, capsys) -> None:
@@ -69,7 +76,7 @@ def test_version_reports_only_embedded_hash(frozen_edge, capsys) -> None:
 
 
 @pytest.mark.parametrize("use_external", [False, True])
-def test_enroll_selects_token_next_to_copied_executable(
+def test_enroll_ignores_external_yaml_next_to_copied_executable(
     frozen_edge, tmp_path: Path, monkeypatch, use_external: bool
 ) -> None:
     executable, _ = frozen_edge
@@ -82,8 +89,7 @@ def test_enroll_selects_token_next_to_copied_executable(
         executable = copied
 
     def register(request: httpx.Request) -> httpx.Response:
-        expected_token = EXTERNAL_TOKEN if use_external else TOKEN
-        assert json.loads(request.content)["edge_token"] == expected_token
+        assert json.loads(request.content)["edge_token"] == TOKEN
         return httpx.Response(
             201,
             json={
@@ -93,6 +99,9 @@ def test_enroll_selects_token_next_to_copied_executable(
             },
         )
 
+    monkeypatch.setenv("COGLINK_CONFIG", str(executable.with_name("edge.yaml")))
+    monkeypatch.setenv("COGLINK__TOKENS__EDGE_TOKEN", EXTERNAL_TOKEN)
+    monkeypatch.setattr(entry, "load_edge_config", lambda *a: pytest.fail("external file read"))
     client = httpx.Client(transport=httpx.MockTransport(register))
     monkeypatch.setattr(commands.httpx, "Client", lambda **kwargs: client)
     assert entry.main(["enroll"]) == 0
@@ -107,26 +116,30 @@ def test_enroll_selects_token_next_to_copied_executable(
         (b"\xff", "path"),
     ],
 )
-def test_invalid_external_config_does_not_fall_back(frozen_edge, capsys, payload, field) -> None:
-    executable, _ = frozen_edge
-    external = executable.with_name("edge.yaml")
-    external.write_bytes(payload)
+def test_invalid_embedded_config_is_redacted(frozen_edge, monkeypatch, capsys, payload, field):
+    _set_embedded(monkeypatch, payload)
     assert entry.main(["enroll"]) == 2
     error = capsys.readouterr().err
-    assert str(external) in error
+    assert "内嵌 Edge 配置" in error
     assert f"{field}:" in error
     assert "invalid-token" not in error
 
 
-def test_embedded_placeholder_requires_deployment_config(frozen_edge, capsys) -> None:
-    executable, embedded = frozen_edge
-    _write(embedded, CONFIG.replace(TOKEN, EDGE_TOKEN_PLACEHOLDER))
+def test_embedded_placeholder_is_rejected(frozen_edge, monkeypatch, capsys) -> None:
+    _set_embedded(monkeypatch, CONFIG.replace(TOKEN, EDGE_TOKEN_PLACEHOLDER).encode())
     assert entry.main(["run"]) == 2
-    assert f"请在 {executable.with_name('edge.yaml')} 填入真实注册令牌" in capsys.readouterr().err
+    assert "配置需要有效的注册令牌" in capsys.readouterr().err
 
 
-def test_missing_both_configs_fails(frozen_edge, capsys) -> None:
-    _, embedded = frozen_edge
-    embedded.unlink()
+def test_missing_constant_does_not_fall_back_to_disk(frozen_edge, monkeypatch, capsys) -> None:
+    executable, _ = frozen_edge
+    _write(executable.with_name("edge.yaml"))
+    monkeypatch.setattr(bundled, "EMBEDDED_CONFIG", None)
     assert entry.main(["run"]) == 2
-    assert str(embedded) in capsys.readouterr().err
+    assert "缺少内嵌配置" in capsys.readouterr().err
+
+
+def test_frozen_parser_rejects_explicit_config_path(frozen_edge, capsys):
+    with pytest.raises(SystemExit, match="2"):
+        entry.main(["run", "--config", "edge.yaml"])
+    assert "unrecognized arguments: --config edge.yaml" in capsys.readouterr().err
