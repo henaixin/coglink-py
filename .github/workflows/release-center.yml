@@ -17,6 +17,7 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
+      - 'tools/prepare_release_center_info.py'
   pull_request:
     paths:
       - 'src/coglink/center/**'
@@ -32,8 +33,13 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
+      - 'tools/prepare_release_center_info.py'
   workflow_dispatch:
     inputs:
+      validate_template_only:
+        description: Validate site template and print its CA fingerprint without publishing
+        type: boolean
+        default: false
       version:
         description: "Version declared in release.yaml (client version for admin)"
         required: true
@@ -60,14 +66,18 @@ on:
         required: false
         type: string
       center_id:
-        description: Target center ULID (admin only)
+        description: Target center ULID for site template validation
         required: false
         type: string
       environment:
-        description: Environment containing CENTER_INFO_PUBLIC_B64 and ADMIN_TOKEN (admin only)
+        description: Environment containing the site center-info template
         required: false
         type: string
         default: center-delivery
+      ca_sha256:
+        description: Expected site CA SHA256 fingerprint (required for Center packages)
+        required: false
+        type: string
       release_tag:
         description: "Optional center-v<version>-<suffix> or center-v<version>-admin-<center_id>-<suffix>"
         required: false
@@ -112,11 +122,41 @@ jobs:
       - name: Check the admin and client skill export contracts
         run: uv run --frozen --extra center pytest -q tests/unit/test_export_skills_v2.py
 
+  validate-site-template:
+    if: github.event_name == 'workflow_dispatch' && inputs.validate_template_only
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Validate site template
+        env:
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
+          VERSION: ${{ inputs.version }}
+          CENTER_ID: ${{ inputs.center_id }}
+          PUBLIC_URL: ${{ inputs.public_url }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          unset CENTER_INFO_PUBLIC_B64
+          uv run --frozen python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
+            --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID" \
+            --public-url "$PUBLIC_URL"
+
   release-center:
-    if: github.event_name == 'workflow_dispatch' && inputs.arch != 'admin'
+    if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch != 'admin'
     permissions:
       contents: write
     name: Build center ${{ inputs.version }} (${{ inputs.arch }})
+    environment: ${{ inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -179,6 +219,9 @@ jobs:
 
       - name: Build center package
         env:
+          CA_SHA256: ${{ inputs.ca_sha256 }}
+          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          CENTER_ID: ${{ inputs.center_id }}
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
           PUBLIC_URL: ${{ inputs.public_url }}
@@ -191,6 +234,19 @@ jobs:
             --public-url "$PUBLIC_URL"
             --out "dist/$VERSION"
           )
+          : "${CA_SHA256:?ca_sha256 is required for Center releases}"
+          : "${CENTER_ID:?center_id is required for Center releases}"
+          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          unset CENTER_INFO_PUBLIC_B64
+          uv run --frozen python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
+            --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID" \
+            --public-url "$PUBLIC_URL"
+          args+=(--center-info "$tmp/center-info.yaml")
+          umask 022
           if [[ -n "${CA_FILE:-}" ]]; then
             args+=(--ca-file "$CA_FILE")
           fi
@@ -198,6 +254,8 @@ jobs:
 
       - name: Verify center package
         env:
+          CENTER_ID: ${{ inputs.center_id }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
         run: |
@@ -205,27 +263,41 @@ jobs:
           zip="dist/$VERSION/CogLink-Center-${VERSION}-linux-${ARCH}.zip"
           test -f "$zip"
           uv run --frozen python tools/verify_v2_packages.py \
-            --component center --entry "center-$ARCH" --packages "dist/$VERSION"
+            --component center --entry "center-$ARCH" --packages "dist/$VERSION" \
+            --expect-ca-sha256 "$CA_SHA256" --expect-center-id "$CENTER_ID"
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: ${{ steps.release-tag.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          overwrite_files: false
-          name: CogLink Center ${{ inputs.version }} (${{ inputs.arch }})
-          body: |
-            CogLink center package for version `${{ inputs.version }}` (`${{ inputs.arch }}`).
-
-            Additional component packages are delivered by their release workflows.
-            `SHA256SUMS` and `BUILD-REPORT.md` are regenerated from all center packages
-            attached to this tag after each run.
-          files: |
-            dist/${{ inputs.version }}/CogLink-Center-${{ inputs.version }}-linux-${{ inputs.arch }}.zip
-          fail_on_unmatched_files: true
-          draft: false
-          prerelease: false
+      - name: Upload center ZIP to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release-tag.outputs.tag }}
+          VERSION: ${{ inputs.version }}
+          PACKAGE: dist/${{ inputs.version }}/CogLink-Center-${{ inputs.version }}-linux-${{ inputs.arch }}.zip
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" --json tagName >/dev/null; then
+            gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
+              --title "CogLink Center $VERSION" \
+              --notes "Center amd64 and arm64 bundles. Verify downloads with SHA256SUMS."
+          fi
+          name=$(basename -- "$PACKAGE")
+          local_digest=$(sha256sum -- "$PACKAGE" | cut -d' ' -f1)
+          existing_digest=$(gh release view "$RELEASE_TAG" --json assets \
+            --jq ".assets[] | select(.name == \"$name\") |
+              if .state == \"uploaded\" then (.digest // \"missing digest\")
+              else \"incomplete upload\" end")
+          if [[ -n "$existing_digest" ]]; then
+            if [[ "$existing_digest" == "sha256:$local_digest" ]]; then
+              echo "Reusing $name with matching SHA-256 ($local_digest)."
+              exit 0
+            fi
+            echo "::error::$name already exists with a different or unavailable digest (expected sha256:$local_digest; got $existing_digest)." >&2
+            exit 1
+          fi
+          if [[ $(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft) != true ]]; then
+            echo "::error::Cannot add $name to the published release $RELEASE_TAG." >&2
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "$PACKAGE"
 
       - name: Aggregate release checksums and build report
         env:
@@ -257,6 +329,8 @@ jobs:
             echo "::error title=Missing uploaded package::$current_zip was not found on $RELEASE_TAG_VALUE." >&2
             exit 1
           fi
+
+          cmp "dist/$VERSION/$current_zip" "$release_dir/$current_zip"
 
           platforms=()
           for name in "${zips[@]}"; do
@@ -310,8 +384,48 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --clobber
 
+      - name: Publish complete center release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release-tag.outputs.tag }}
+          VERSION: ${{ inputs.version }}
+          CENTER_ID: ${{ inputs.center_id }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
+        run: |
+          set -euo pipefail
+          : "${CA_SHA256:?ca_sha256 is required for Center releases}"
+          : "${CENTER_ID:?center_id is required for Center releases}"
+          names=$(gh release view "$RELEASE_TAG" --json assets \
+            --jq '.assets[] | select(.state == "uploaded") | .name')
+          for arch in amd64 arm64; do
+            if ! grep -Fxq "CogLink-Center-${VERSION}-linux-${arch}.zip" <<< "$names"; then
+              echo "Waiting for the $arch package before publishing."
+              exit 0
+            fi
+          done
+          grep -Fxq SHA256SUMS <<< "$names"
+          grep -Fxq BUILD-REPORT.md <<< "$names"
+          release_dir=$(mktemp -d)
+          trap 'rm -rf "$release_dir"' EXIT
+          gh release download "$RELEASE_TAG" --dir "$release_dir" \
+            --pattern 'CogLink-Center-*.zip' --pattern SHA256SUMS --pattern BUILD-REPORT.md
+          zips=("$release_dir"/*.zip)
+          if (( ${#zips[@]} != 2 )); then
+            echo 'Expected exactly two Center ZIP assets.' >&2
+            exit 1
+          fi
+          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+            --component center --packages "$release_dir" \
+            --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
+          (
+            cd "$release_dir"
+            sha256sum -- CogLink-Center-*.zip BUILD-REPORT.md | LC_ALL=C sort -k2,2 > actual.sums
+            cmp SHA256SUMS actual.sums
+          )
+          gh release edit "$RELEASE_TAG" --draft=false
+
   prepare-admin:
-    if: github.event_name == 'workflow_dispatch' && inputs.arch == 'admin'
+    if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch == 'admin'
     permissions:
       contents: write
     runs-on: ubuntu-22.04
@@ -329,14 +443,14 @@ jobs:
         id: inputs
         env:
           PRIVATE_REPO: ${{ github.event.repository.private }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
           VERSION: ${{ inputs.version }}
           CENTER_ID: ${{ inputs.center_id }}
           CENTER_VERSION: ${{ inputs.center_version }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          # The current Admin exporter embeds a management token in admin.yaml.
-          if [[ "$PRIVATE_REPO" != true ]]; then
+          if [[ -z "${CA_SHA256:-}" && "$PRIVATE_REPO" != true ]]; then
             echo 'The credential-bearing Admin package requires a private repository' >&2
             exit 1
           fi
@@ -403,7 +517,9 @@ jobs:
       - name: Export admin
         env:
           CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
-          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          ADMIN_TOKEN: ${{ inputs.ca_sha256 == '' && secrets.ADMIN_TOKEN || '' }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
+          CENTER_ID: ${{ inputs.center_id }}
         run: |
           set +x
           set -euo pipefail
@@ -412,30 +528,48 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
           printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
-          [[ -n "$ADMIN_TOKEN" ]] || { echo 'ADMIN_TOKEN missing' >&2; exit 1; }
-          printf '%s\n' "$ADMIN_TOKEN" > "$tmp/admin.token"
+          if [[ -n "${CA_SHA256:-}" ]]; then
+            uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
+              --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID"
+          fi
+          admin_args=()
+          if [[ -z "$CA_SHA256" ]]; then
+            [[ -n "$ADMIN_TOKEN" ]] || { echo 'ADMIN_TOKEN missing' >&2; exit 1; }
+            printf '%s\n' "$ADMIN_TOKEN" > "$tmp/admin.token"
+            admin_args+=(--admin-token-file "$tmp/admin.token")
+          fi
           unset CENTER_INFO_PUBLIC_B64 ADMIN_TOKEN
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
-            --center-info "$tmp/center-info.yaml" --admin-token-file "$tmp/admin.token" \
+            --center-info "$tmp/center-info.yaml" "${admin_args[@]}" \
             --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
+          if [[ -n "${CA_SHA256:-}" ]]; then
+            uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
+              --packages packages --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
+          fi
       - name: Upload admin ZIP to draft release
         id: admin
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE: packages/CogLink-Admin-${{ inputs.version }}.zip
+          CA_SHA256: ${{ inputs.ca_sha256 }}
         run: |
           set -euo pipefail
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
           test -f "$PACKAGE"
           for attempt in 1 2 3; do
-            if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+            if [[ -z "${CA_SHA256:-}" ]] && { ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; }; then
               echo 'Could not confirm the repository is private. Upload stopped.' >&2
               exit 1
             fi
             if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
+              digest=$(sha256sum -- "$PACKAGE" | cut -d' ' -f1)
+              name=$(basename -- "$PACKAGE")
+              uploaded=$(gh release view "$RELEASE_TAG" --json assets \
+                --jq ".assets[] | select(.name == \"$name\") | .digest")
+              [[ "$uploaded" == "sha256:$digest" ]]
               exit 0
             fi
             if (( attempt < 3 )); then
@@ -466,6 +600,7 @@ jobs:
       - run: uv sync --frozen
       - name: Verify draft release assets and publish
         env:
+          CA_SHA256: ${{ inputs.ca_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -482,7 +617,11 @@ jobs:
             echo 'Expected exactly 1 admin ZIP asset' >&2
             exit 1
           fi
-          uv run --frozen --no-sync python tools/verify_v2_packages.py \
+          verify_args=()
+          if [[ -n "${CA_SHA256:-}" ]]; then
+            verify_args+=(--expect-ca-sha256 "$CA_SHA256")
+          fi
+          uv run --frozen --no-sync python tools/verify_v2_packages.py "${verify_args[@]}" \
             --entry admin \
             --packages "$release_dir" --expect-center-id "$CENTER_ID"
 
@@ -517,8 +656,8 @@ jobs:
             --dir "$release_dir/metadata"
           cmp "$release_dir/SHA256SUMS" "$release_dir/metadata/SHA256SUMS"
           cmp "$release_dir/BUILD-REPORT.md" "$release_dir/metadata/BUILD-REPORT.md"
-          if ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; then
+          if [[ -z "${CA_SHA256:-}" ]] && { ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
+            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; }; then
             echo 'Could not confirm the repository is private. Publication stopped.' >&2
             exit 1
           fi

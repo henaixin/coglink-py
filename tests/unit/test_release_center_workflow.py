@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,9 @@ from typing import Any
 
 import pytest
 import yaml
+from tools.build_center_info import build_center_info
+from tools.build_center_package import CA_SOURCE, build_center_package
+from tools.verify_v2_packages import DEFAULT_RELEASE, load_release
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "release-center.yml"
@@ -41,12 +45,6 @@ def _step_named(job: dict[str, Any], name: str) -> dict[str, Any]:
     return matches[0]
 
 
-def _step_using(job: dict[str, Any], action: str) -> dict[str, Any]:
-    matches = [step for step in _steps(job) if action in str(step.get("uses", ""))]
-    assert len(matches) == 1
-    return matches[0]
-
-
 def test_release_center_workflow_inputs_and_job() -> None:
     workflow = _load_workflow()
     triggers = workflow.get("on", workflow.get(True))
@@ -59,6 +57,8 @@ def test_release_center_workflow_inputs_and_job() -> None:
         "arch",
         "public_url",
         "ca_cert_b64",
+        "ca_sha256",
+        "validate_template_only",
         "release_tag",
         "center_version",
         "center_id",
@@ -83,32 +83,25 @@ def test_release_center_workflow_inputs_and_job() -> None:
     assert job["permissions"] == {"contents": "write"}
     text = str(job).lower()
     assert "tools/build_center_package.py" in text
-    assert "softprops/action-gh-release" in text
+    assert "gh release upload" in text
     assert "tools/export_skills_v2.py" not in text
     assert "--step admin" in str(workflow["jobs"]["build-admin"])
 
 
-def test_release_action_uploads_only_the_new_zip() -> None:
-    release = _step_using(_job(_load_workflow()), "softprops/action-gh-release")
-    with_ = release["with"]
-    files = str(with_["files"]).strip().splitlines()
-
-    assert files == [
+def test_release_uploads_only_the_new_zip_and_waits_for_both_arches() -> None:
+    job = _job(_load_workflow())
+    upload_step = _step_named(job, "Upload center ZIP to Release")
+    upload = upload_step["run"]
+    assert 'gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA"' in upload
+    assert upload_step["env"]["PACKAGE"] == (
         "dist/${{ inputs.version }}/"
         "CogLink-Center-${{ inputs.version }}-linux-${{ inputs.arch }}.zip"
-    ]
-    assert "SHA256SUMS" not in with_["files"]
-    assert "BUILD-REPORT.md" not in with_["files"]
-    assert with_["token"] == "${{ secrets.GITHUB_TOKEN }}"
-    assert with_["tag_name"] == "${{ steps.release-tag.outputs.tag }}"
-    assert with_["fail_on_unmatched_files"] is True
-    assert with_["overwrite_files"] is False
-    assert with_["draft"] is False
-    assert with_["prerelease"] is False
-    assert "Additional component packages are delivered by their release workflows." in (
-        with_["body"]
     )
-    assert "private" not in with_["body"].lower()
+    assert 'gh release upload "$RELEASE_TAG" "$PACKAGE"' in upload
+    assert "--clobber" not in upload
+    publish = _step_named(job, "Publish complete center release")["run"]
+    assert "for arch in amd64 arm64" in publish
+    assert 'gh release edit "$RELEASE_TAG" --draft=false' in publish
 
 
 def test_aggregation_downloads_and_combines_all_center_zips() -> None:
@@ -228,6 +221,9 @@ esac
     )
     fake_gh.chmod(0o755)
 
+    build_dir = tmp_path / "dist" / "1.4.0"
+    build_dir.mkdir(parents=True)
+    (build_dir / arm64_name).write_bytes(payloads[arm64_name])
     uploads = tmp_path / "uploads"
     uploads.mkdir()
     log = tmp_path / "gh.log"
@@ -256,6 +252,7 @@ esac
         text=True,
         capture_output=True,
         check=False,
+        cwd=tmp_path,
         env=env,
     )
     assert result.returncode == 0, result.stderr
@@ -337,3 +334,154 @@ def test_delivery_doc_covers_combined_download_and_verification() -> None:
         "BUILD-REPORT.md",
     ):
         assert needle in text
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux release shell")
+@pytest.mark.parametrize(
+    "scenario", ["new", "matching", "different", "missing digest", "published"]
+)
+def test_center_upload_reuses_only_matching_digest(tmp_path: Path, scenario: str) -> None:
+    upload = _step_named(_job(_load_workflow()), "Upload center ZIP to Release")["run"]
+    package = tmp_path / "CogLink-Center-2.1.0-linux-amd64.zip"
+    package.write_bytes(b"test package")
+    digest = hashlib.sha256(package.read_bytes()).hexdigest()
+    existing = {
+        "new": "",
+        "published": "",
+        "matching": f"sha256:{digest}",
+        "different": f"sha256:{'0' * 64}",
+        "missing digest": "missing digest",
+    }[scenario]
+    marker = tmp_path / "uploaded"
+    fake_gh = r'''
+gh() {
+  case "$2:${5:-}" in
+    view:tagName) ;;
+    view:isDraft) printf '%s\n' "$DRAFT" ;;
+    view:assets) printf '%s\n' "$EXISTING_DIGEST" ;;
+    upload:*) touch "$UPLOAD_MARKER" ;;
+    *) return 2 ;;
+  esac
+}
+'''
+    result = subprocess.run(
+        ["bash", "-c", fake_gh + upload],
+        env={
+            **os.environ,
+            "RELEASE_TAG": "center-v2.1.0",
+            "PACKAGE": str(package),
+            "EXISTING_DIGEST": existing,
+            "DRAFT": "false" if scenario == "published" else "true",
+            "UPLOAD_MARKER": str(marker),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert marker.exists() == (scenario == "new")
+    if scenario == "matching":
+        assert f"Reusing {package.name} with matching SHA-256 ({digest})." in result.stdout
+    if scenario in {"different", "missing digest"}:
+        assert result.returncode == 1
+        assert "already exists with a different or unavailable digest" in result.stderr
+    elif scenario == "published":
+        assert result.returncode == 1
+        assert "Cannot add" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux release shell")
+@pytest.mark.parametrize(
+    "scenario", ["matching", "mixed-ca", "mixed-site", "missing-template", "missing-pin"]
+)
+def test_publish_verifies_both_downloaded_center_arches(tmp_path: Path, scenario: str) -> None:
+    publish = _step_named(_job(_load_workflow()), "Publish complete center release")["run"]
+    version = load_release(DEFAULT_RELEASE).version
+    center_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    other_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+    # A different DER payload provides a distinct fixture fingerprint without a private key.
+    alternate_ca = tmp_path / "other.crt"
+    alternate_ca.write_text(
+        "-----BEGIN CERTIFICATE-----\nMIIBczCCAVk=\n-----END CERTIFICATE-----\n",
+        encoding="utf-8",
+    )
+    assets = tmp_path / "assets"
+    config = tmp_path / "center.yaml"
+    config.write_text("{}", encoding="utf-8")
+    image = tmp_path / "fixture.tar"
+    image.write_bytes(b"fixture image")
+    for arch in ("amd64", "arm64"):
+        is_second = arch == "arm64"
+        template = build_center_info(
+            center_yaml=config,
+            public_url="https://center.example.com:8083",
+            ca_file=alternate_ca if scenario == "mixed-ca" and is_second else CA_SOURCE,
+            out=tmp_path / f"{arch}.yaml",
+            version=version,
+            center_id=other_id if scenario == "mixed-site" and is_second else center_id,
+        )
+        build_center_package(
+            arch=arch,
+            version=version,
+            out=assets,
+            image_tar=image,
+            center_info=None if scenario == "missing-template" and is_second else template,
+        )
+    report = assets / "BUILD-REPORT.md"
+    report.write_text("fixture report\n", encoding="utf-8")
+    files = sorted(assets.iterdir(), key=lambda file: file.name)
+    (assets / "SHA256SUMS").write_text(
+        "".join(
+            f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}\n" for file in files
+        ),
+        encoding="utf-8",
+    )
+    fake_commands = r'''
+gh() {
+  case "$2" in
+    view) printf '%s\n' "$ASSETS"/* | xargs -n1 basename ;;
+    download) cp "$ASSETS"/* "$5/" ;;
+    edit) touch "$PUBLISHED" ;;
+    *) return 2 ;;
+  esac
+}
+uv() { [[ "$1 $2 $3" == 'run --frozen --no-sync' ]] && "$TEST_PYTHON" "${@:5}"; }
+'''
+    published = tmp_path / "published"
+    ca_der = ssl.PEM_cert_to_DER_cert(CA_SOURCE.read_text(encoding="utf-8"))
+    result = subprocess.run(
+        ["bash", "-c", fake_commands + publish],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "ASSETS": str(assets),
+            "PUBLISHED": str(published),
+            "TEST_PYTHON": sys.executable,
+            "RELEASE_TAG": f"center-v{version}",
+            "VERSION": version,
+            "CENTER_ID": center_id,
+            "CA_SHA256": "" if scenario == "missing-pin" else hashlib.sha256(ca_der).hexdigest(),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if scenario == "matching":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "OK   2 package(s)" in result.stdout
+        assert published.exists()
+    else:
+        assert result.returncode != 0
+        assert not published.exists()
+        if scenario == "missing-pin":
+            assert "ca_sha256 is required" in result.stderr
+        else:
+            assert f"OK   CogLink-Center-{version}-linux-amd64.zip" in result.stdout
+            assert f"FAIL CogLink-Center-{version}-linux-arm64.zip" in result.stdout
+            expected = {
+                "mixed-ca": "SHA256 指纹不符",
+                "mixed-site": "center_id 与目标站点不符",
+                "missing-template": "包内缺少 center-info 占位符模板",
+            }[scenario]
+            assert expected in result.stdout

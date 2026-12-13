@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import re
+import ssl
 import stat
 import sys
 import zipfile
@@ -48,6 +49,10 @@ _DRIVE_RE: Final = re.compile(r"^[A-Za-z]:")
 _CENTER_INFO_PATH: Final = "center-info.yaml"
 _EDGE_ENROLL_TOKEN_RE: Final = re.compile(r"edge_enroll-[0-9a-fA-F]{32}")
 
+_RELEASE_TOKEN_RE: Final = re.compile(
+    r"(?:edge_enroll|admin|client(?:_enroll)?)-[0-9a-f]{32}", re.IGNORECASE
+)
+
 _COMPONENT_PLATFORMS: Final = {
     "center": frozenset({"linux-amd64", "linux-arm64"}),
     "client-mcp": frozenset({"linux-x86_64", "windows-x86_64"}),
@@ -60,7 +65,7 @@ _SECRETS: Final = {
     "center": frozenset({(False, "none")}),
     "client-mcp": frozenset({(True, "edit-yaml"), (False, "enrollment")}),
     "client-skill": frozenset({(False, "none")}),
-    "admin": frozenset({(True, "edit-yaml")}),
+    "admin": frozenset({(True, "edit-yaml"), (False, "edit-yaml")}),
     "edge": frozenset({(True, "rebuild"), (False, "edit-yaml")}),
 }
 
@@ -374,16 +379,14 @@ def _check_skill_file(relative: str, *, component: str) -> None:
 def _check_edge_payload(bundle: zipfile.ZipFile, files: dict[str, zipfile.ZipInfo]) -> None:
     """2.1.0（CORE-59）：edge 包零内嵌令牌，配置只含占位符，脚本自带启动命令。"""
     for relative, info in sorted(files.items()):
-        if relative in _EDGE_CONFIG_FILES or relative in {"manifest.json", "SHA256SUMS"}:
+        if relative in _EDGE_CONFIG_FILES or relative in {
+            "manifest.json", "SHA256SUMS", _CENTER_INFO_PATH
+        }:
             continue
         if relative.startswith("putty/"):
             continue
-        text = _read_entry(bundle, info).decode("latin-1")
-        match = _EDGE_ENROLL_TOKEN_RE.search(text)
-        if match:
-            raise VerifyError(
-                f"edge 二进制内嵌了真令牌：{relative}（{match.group()[:16]}…）"
-            )
+        if b"edge_enroll-" in _read_entry(bundle, info):
+            raise VerifyError(f"edge 二进制内嵌了令牌标记：{relative}")
 
     for relative in sorted(_EDGE_CONFIG_FILES):
         try:
@@ -640,15 +643,15 @@ def _validate_checksums(
         )
 
 
-def _validate_center_info(data: bytes, version: str) -> None:
+def _validate_center_info(data: bytes, version: str) -> dict[str, Any]:
     try:
         text = data.decode("utf-8")
-        if _EDGE_ENROLL_TOKEN_RE.search(text) or any(
-            isinstance(token, yaml.ScalarToken) and _EDGE_ENROLL_TOKEN_RE.search(token.value)
+        info = yaml.safe_load(text)
+        if _RELEASE_TOKEN_RE.search(text) or any(
+            isinstance(token, yaml.ScalarToken) and _RELEASE_TOKEN_RE.search(token.value)
             for token in yaml.scan(text)
         ):
-            raise VerifyError("包内 center-info 含真令牌（edge_enroll）")
-        info = yaml.safe_load(text)
+            raise VerifyError("包内 center-info 含真令牌")
     except (UnicodeDecodeError, yaml.YAMLError):
         raise VerifyError("包内 center-info 必须是有效的 UTF-8 YAML") from None
 
@@ -661,6 +664,45 @@ def _validate_center_info(data: bytes, version: str) -> None:
         )
     if info.get("version") != version:
         raise VerifyError(f"包内 center-info.version 必须与包版本 {version} 一致")
+    return info
+
+
+def _validate_release_payload(
+    bundle: zipfile.ZipFile,
+    files: dict[str, zipfile.ZipInfo],
+    spec: ComponentSpec,
+    info: dict[str, Any],
+    ca_sha256: str,
+) -> None:
+    tls = _require_mapping(info.get("tls"), "center-info.tls")
+    pem = _require_text(tls.get("ca_pem"), "center-info.tls.ca_pem")
+    if tls.get("verify") is not True or pem.count("-----BEGIN CERTIFICATE-----") != 1:
+        raise VerifyError("center-info.tls 必须启用验证并包含一张 CA 证书")
+    try:
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+    except ValueError:
+        raise VerifyError("center-info.tls.ca_pem 不是有效的 PEM 证书") from None
+    if fingerprint != ca_sha256:
+        raise VerifyError("center-info.tls.ca_pem 的 SHA256 指纹不符")
+
+    if spec.component == "edge" and not files.keys() >= _EDGE_CONFIG_FILES:
+        raise VerifyError("edge 包缺少配置或启动脚本")
+    if spec.component in {"client-mcp", "client-skill", "admin"}:
+        for relative, entry in files.items():
+            if relative == _CENTER_INFO_PATH:
+                continue
+            data = _read_entry(bundle, entry)
+            if b"edge_enroll-" in data or _RELEASE_TOKEN_RE.search(data.decode("latin-1")):
+                raise VerifyError(f"包内含令牌标记：{relative}")
+    if spec.component == "admin":
+        try:
+            config = yaml.safe_load(_read_entry(bundle, files["admin.yaml"]))
+        except (UnicodeError, yaml.YAMLError):
+            raise VerifyError("admin.yaml 必须是有效的 YAML") from None
+        admin = _require_mapping(config, "admin.yaml")
+        credentials = _require_mapping(admin.get("credentials"), "admin.yaml.credentials")
+        if credentials != {"admin_token": TOKEN_TEMPLATE["admin_token"]}:
+            raise VerifyError("admin.yaml 必须使用 Admin 令牌占位符")
 
 
 def verify_package(
@@ -668,6 +710,8 @@ def verify_package(
     release: ReleaseSpec,
     packages_dir: Path,
     expected_center_id: str | None,
+    *,
+    ca_sha256: str | None = None,
 ) -> str | None:
     artifact = spec.artifact.replace("<version>", spec.version)
     archive = packages_dir / artifact
@@ -720,7 +764,17 @@ def verify_package(
         if spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES:
             _check_edge_payload(bundle, files)
         if _CENTER_INFO_PATH in files:
-            _validate_center_info(_read_entry(bundle, files[_CENTER_INFO_PATH]), spec.version)
+            info = _validate_center_info(
+                _read_entry(bundle, files[_CENTER_INFO_PATH]), spec.version
+            )
+            if ca_sha256 is not None:
+                target_id = center_id or expected_center_id
+                info_id = _require_text(info.get("center_id"), "center-info.center_id")
+                if target_id is not None and target_id.upper() != info_id.upper():
+                    raise VerifyError("center-info.center_id 与目标站点不符")
+                _validate_release_payload(bundle, files, spec, info, ca_sha256)
+        elif ca_sha256 is not None:
+            raise VerifyError("包内缺少 center-info 占位符模板")
 
         try:
             sums_text = _read_entry(bundle, files["SHA256SUMS"]).decode("utf-8")
@@ -757,7 +811,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--entry", action="append", help="仅校验指定的清单条目，可重复传入")
     parser.add_argument("--check-version", help="断言 --component 的发布版本")
     parser.add_argument("--expect-center-id", default=None)
+    parser.add_argument("--expect-ca-sha256", help="强制检查包内模板及证书的 SHA256 指纹")
     args = parser.parse_args(argv)
+    ca_sha256 = None
+    if args.expect_ca_sha256 is not None:
+        ca_sha256 = args.expect_ca_sha256.replace(":", "").lower()
+        if _HEX_RE.fullmatch(ca_sha256) is None:
+            parser.error("--expect-ca-sha256 must be a SHA256 fingerprint")
 
     try:
         release = load_release(args.release)
@@ -802,7 +862,8 @@ def main(argv: list[str] | None = None) -> int:
         artifact = spec.artifact.replace("<version>", spec.version)
         try:
             center_id = verify_package(
-                spec, release, packages_dir, expected_center_id=expected_center_id
+                spec, release, packages_dir, expected_center_id=expected_center_id,
+                ca_sha256=ca_sha256,
             )
         except VerifyError as exc:
             print(f"FAIL {artifact}: {exc}")

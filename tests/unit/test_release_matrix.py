@@ -426,7 +426,12 @@ def test_upload_scans_release_zip_before_attempting_upload(tmp_path, workflow, j
     fake_commands = r"""
 gh() {
   case "$1:$2" in
-    release:view) echo "Build run: https://github.com/example/coglink/actions/runs/12345" ;;
+    release:view)
+      if [[ " $* " == *" --json assets "* ]]; then
+        printf 'sha256:%s\n' "$(sha256sum -- "$PACKAGE" | cut -d' ' -f1)"
+      else
+        echo "Build run: https://github.com/example/coglink/actions/runs/12345"
+      fi ;;
     release:upload)
       if [[ ! -s "$ATTEMPTS" ]]; then
         echo attempt >> "$ATTEMPTS"
@@ -475,6 +480,7 @@ sleep() { :; }
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
 @pytest.mark.parametrize("workflow", ["client", "edge-linux", "edge-windows", "release-center"])
 def test_release_preflight_with_public_repository(tmp_path, workflow):
+    version = load_yaml(ROOT / "release.yaml")["version"]
     jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
     if workflow == "release-center":
         step_name = "Resolve release tag"
@@ -501,14 +507,14 @@ def test_release_preflight_with_public_repository(tmp_path, workflow):
             "PRIVATE_REPO": "false",
             "RELEASE_TAG": "",
             "TEST_PYTHON": sys.executable,
-            "VERSION": "2.0.0",
+            "VERSION": version,
         },
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stderr
     prefix = "center" if workflow == "release-center" else workflow
-    expected = [f"tag={prefix}-v2.0.0"]
+    expected = [f"tag={prefix}-v{version}"]
     if workflow != "release-center":
         expected.append(f"center_id={center_id}")
     assert output.read_text(encoding="utf-8").splitlines() == expected

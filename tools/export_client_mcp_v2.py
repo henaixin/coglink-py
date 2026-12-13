@@ -38,6 +38,16 @@ import yaml
 from coglink.common.time import utc_now_rfc3339
 
 ROOT: Final = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.build_center_info import (  # noqa: E402
+    TEMPLATE_FILENAME,
+    TOKEN_TEMPLATE,
+    CenterInfoError,
+    package_template,
+)
+
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
 CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
@@ -86,6 +96,7 @@ class CenterInfo:
     center_id: str
     version: str
     api_version: str
+    template: str | None
     public_url: str
     client_ws_url: str
     api_url: str
@@ -184,7 +195,8 @@ def _load_center_info(
         loaded = yaml.safe_load(text)
     except yaml.YAMLError:
         raise ExportError(f"center-info.yaml 解析失败：{path}") from None
-    data = _require_mapping(loaded, "center-info.yaml")
+    data = _require_mapping(loaded, TEMPLATE_FILENAME)
+    template = package_template(data) if data.get("tokens") == TOKEN_TEMPLATE else None
 
     if data.get("schema") != CENTER_INFO_SCHEMA:
         raise ExportError(f"center-info.schema 必须是 {CENTER_INFO_SCHEMA}")
@@ -213,12 +225,15 @@ def _load_center_info(
     ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))
 
     tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
-    if require_token_free and tokens.keys() != {"client_id"}:
+    if require_token_free and template is None and tokens.keys() != {"client_id"}:
         raise ExportError(
             "center-info.tokens 必须只包含 client_id；"
             "请改用 CENTER_INFO_PUBLIC_B64（client）与 EDGE_ENROLL_B64（edge）"
         )
-    client_id = _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
+    client_id = (
+        ENROLL_PLACEHOLDER if enrollment_template and template is not None
+        else _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
+    )
     client_token = ""
     if not enrollment_template:
         client_token = _require_text(tokens.get("client_token"), "center-info.tokens.client_token")
@@ -226,6 +241,7 @@ def _load_center_info(
         center_id=center_id,
         version=info_version,
         api_version=api_version,
+        template=template,
         public_url=public_url,
         client_ws_url=client_ws_url,
         api_url=api_url,
@@ -361,7 +377,7 @@ def _package_mode(relative: str, platform: str) -> int:
     """Contract modes independent of host filesystem chmod semantics."""
     if relative == _PLATFORM_PATHS[platform]["binary"]:
         return 0o755
-    if relative == "config/client.yaml":
+    if relative in {"config/client.yaml", TEMPLATE_FILENAME}:
         return 0o600
     return 0o644
 
@@ -471,6 +487,11 @@ def _build_package(
     cert_target.parent.mkdir(parents=True)
     _write_text(cert_target, info.ca_pem, 0o644)
 
+    template_paths = set()
+    if info.template is not None and info.version == version:
+        _write_private(package / TEMPLATE_FILENAME, info.template)
+        template_paths.add(TEMPLATE_FILENAME)
+
     _assert_no_private_keys(package)
     _write_manifest(
         package,
@@ -484,6 +505,7 @@ def _build_package(
         package,
         {
             binary_relative,
+            *template_paths,
             "config/client.yaml",
             "certs/coglink-center-ca.crt",
             "manifest.json",
@@ -582,7 +604,7 @@ def export_client_mcp(
         )
         if require_token_free:
             for path in _files_under(package):
-                if _SECRET_PATTERN.search(path.read_bytes()):
+                if path.name != TEMPLATE_FILENAME and _SECRET_PATTERN.search(path.read_bytes()):
                     raise ExportError(f"包内不得包含令牌或私钥：{path.relative_to(package)}")
         archive = _zip_package(package, staging / final.name, platform)
         if final.exists() or final.is_symlink():
@@ -622,7 +644,7 @@ def main(argv: list[str] | None = None) -> int:
             enrollment_template=args.enrollment_template,
             require_token_free=args.require_token_free,
         )
-    except ExportError as exc:
+    except (ExportError, CenterInfoError) as exc:
         print(f"xx {exc}", file=sys.stderr)
         return 1
     print(f"client-mcp: {archive}")
