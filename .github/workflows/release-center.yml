@@ -123,7 +123,7 @@ jobs:
         run: uv run --frozen --extra center pytest -q tests/unit/test_export_skills_v2.py
 
   validate-site-template:
-    if: github.event_name == 'workflow_dispatch' && inputs.validate_template_only
+    if: github.event_name == 'workflow_dispatch' && inputs.validate_template_only && inputs.release_tag != 'verify-published'
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     steps:
@@ -150,6 +150,43 @@ jobs:
           uv run --frozen python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
             --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID" \
             --public-url "$PUBLIC_URL"
+
+  verify-published:
+    if: github.event_name == 'workflow_dispatch' && inputs.validate_template_only && inputs.release_tag == 'verify-published'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          CENTER_ID: ${{ inputs.center_id }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/verify-release"
+          mkdir -p "$root/all"
+          for tag in "center-v$VERSION" "center-v$VERSION-admin-$CENTER_ID" "client-v$VERSION" "edge-linux-v$VERSION" "edge-windows-v$VERSION"; do
+            mkdir -p "$root/$tag"
+            [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == false ]]
+            gh release download "$tag" --dir "$root/$tag"
+            (cd "$root/$tag" && sha256sum -c SHA256SUMS)
+            ln "$root/$tag"/*.zip "$root/all/"
+          done
+          uv run --frozen python tools/verify_v2_packages.py --packages "$root/all" \
+            --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
+          for archive in "$root/all"/CogLink-Edge-*.zip; do
+            member=$(unzip -Z1 "$archive" | awk -F / '$NF ~ /^coglink-edge(-console)?(\.exe)?$/ {print}')
+            hits=$(unzip -p "$archive" "$member" | strings | awk '/edge_enroll-/{n++} END {print n+0}')
+            echo "$(basename "$archive") strings matches=$hits"
+            test "$hits" = 0
+          done
+          cd "$root/all"
+          sha256sum -- *.zip
 
   release-center:
     if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch != 'admin'
