@@ -1,32 +1,14 @@
-"""R20：包内 yaml 必须**逐字**来自 `ops/packaging/*.yaml`，编译不碰 token。
-
-编译链里不再有 token 参数、token 文件、占位校验或地址注入——`ops/packaging/*.yaml`
-里写什么，包里就是什么（edge 的 token 行在**展示副本**上脱敏，二进制里仍是 yaml 原文）。
-"""
+"""Client bundle config and the Edge launcher shim."""
 
 from __future__ import annotations
 
 import sys
-import zipfile
 from pathlib import Path
 
 import pytest
 from tools import make_bundle as mb
 
 from coglink.client import __main__ as entry
-
-EDGE_YAML = """\
-version: 1
-agent:
-  name: "edge-site-b"
-  state_dir: "./state"
-center:
-  ws_url: "wss://10.0.0.9:10083/ws/v1/edge"
-  enroll_url: "https://10.0.0.9:10083/api/v1/edge/enroll"
-tokens:
-  # 现场构建前替换成 center 部署脚本生成的值
-  edge_token: "edge_enroll-aaaabbbbccccddddeeeeffff00001111"
-"""
 
 CLIENT_YAML = """\
 version: 1
@@ -59,48 +41,6 @@ def test_client_yaml_is_verbatim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert mb._client_yaml() == CLIENT_YAML
 
 
-def test_edge_yaml_keeps_everything_but_token(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _fake_root(tmp_path, monkeypatch, "edge", EDGE_YAML)
-
-    out = mb._edge_yaml()
-
-    assert 'name: "edge-site-b"' in out
-    assert 'ws_url: "wss://10.0.0.9:10083/ws/v1/edge"' in out
-    assert 'enroll_url: "https://10.0.0.9:10083/api/v1/edge/enroll"' in out
-    # 注释与结构不动，只有 token 行脱敏
-    assert "现场构建前替换成 center 部署脚本生成的值" in out
-    assert "edge_enroll-aaaabbbb" not in out
-    assert 'edge_token: ""' in out
-    assert out.count("edge_token:") == 1
-
-
-def test_placeholder_values_are_not_blocking(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """占位地址与占位 token 都不再让编译失败：编译不解释 token。"""
-    text = EDGE_YAML.replace("10.0.0.9:10083", "coglink.example.com").replace(
-        "edge_enroll-aaaabbbbccccddddeeeeffff00001111",
-        "edge_enroll-0123456789abcdef0123456789abcdef",
-    )
-    _fake_root(tmp_path, monkeypatch, "edge", text)
-
-    out = mb._edge_yaml()
-
-    assert "coglink.example.com" in out
-    assert 'edge_token: ""' in out
-
-
-def test_no_token_reader_left(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`_read_token` 必须消失——它曾是「编译要 token」的入口。"""
-    _fake_root(tmp_path, monkeypatch, "edge", EDGE_YAML)
-
-    assert not hasattr(mb, "_read_token")
-    assert not hasattr(mb, "_TOKEN_FILE")
-    assert not hasattr(mb, "_TOKEN_ENV")
-
-
 def test_doctor_reports_config_origin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -117,41 +57,19 @@ def test_doctor_reports_config_origin(
     assert sys.version_info >= (3, 12)
 
 
-def test_windows_v1_putty_payload_archive_and_assertions(tmp_path, monkeypatch):
-    _fake_root(tmp_path, monkeypatch, "edge", EDGE_YAML)
+def test_windows_edge_uses_onefile_export_for_each_variant(tmp_path, monkeypatch):
+    config = tmp_path / "site.yaml"
+    monkeypatch.setenv("EDGE_ENROLL", "edge_enroll-" + "a" * 32)
     monkeypatch.setattr(mb, "DIST", tmp_path / "dist")
-    putty = tmp_path / "build" / "putty" / "win64"
-    putty.mkdir(parents=True)
-    binary = tmp_path / "coglink-edge.exe"
-    binary.write_bytes(b"MZedge")
-    files = ("plink.exe", "pscp.exe", "puttygen.exe", "LICENSE.txt")
-    for name in files:
-        (putty / name).write_bytes(name.encode())
-    platform = "windows-x86_64"
-    package = mb._populate("edge", platform, "1.0", binary)
-    archive = tmp_path / "edge.zip"
-    mb._write_zip(package, archive)
-    mb._verify(archive, package.name, "edge", platform)
-    paths = {f"bin/putty/{name}" for name in files}
-    with zipfile.ZipFile(archive) as bundle:
-        included = {name.removeprefix(f"{package.name}/") for name in bundle.namelist()}
-        assert paths <= included
-    assert paths <= set(mb._required("edge", platform))
-    (package / "bin/putty/LICENSE.txt").unlink()
-    mb._write_zip(package, archive)
-    with pytest.raises(SystemExit, match="bin/putty/LICENSE.txt"):
-        mb._verify(archive, package.name, "edge", platform)
-
-
-def test_windows_v1_missing_putty_payload_warns(tmp_path, monkeypatch, capsys):
-    _fake_root(tmp_path, monkeypatch, "edge", EDGE_YAML)
-    monkeypatch.setattr(mb, "DIST", tmp_path / "dist")
-    binary = tmp_path / "coglink-edge.exe"
-    binary.write_bytes(b"MZedge")
-    platform = "windows-x86_64"
-    package = mb._populate("edge", platform, "1.0", binary)
-    assert not (package / "bin" / "putty").exists()
-    assert "warning" in capsys.readouterr().err
-    assert not any(
-        path.startswith("bin/putty/") for path in mb._required("edge", platform)
-    )
+    monkeypatch.setattr(mb.subprocess, "check_output", lambda *args, **kwargs: "2.1.0\n")
+    commands = []
+    monkeypatch.setattr(mb, "_run", lambda label, command, env: commands.append((command, env)))
+    assert mb.main([
+        "--kind", "edge", "--platform", "windows-x86_64", "--edge-center-info", str(config),
+    ]) == 0
+    [(build, build_env), (gui, gui_env), (console, console_env)] = commands
+    assert "--edge-center-info" in build and "--putty-dir" in build
+    assert "EDGE_ENROLL" in build_env
+    assert "EDGE_ENROLL" not in gui_env and "EDGE_ENROLL" not in console_env
+    assert gui[-2:] == ["--windows-variant", "gui"]
+    assert console[-2:] == ["--windows-variant", "console"]

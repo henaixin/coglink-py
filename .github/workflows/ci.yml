@@ -76,7 +76,22 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen --all-extras
       - name: Unit and contract tests
-        run: uv run --frozen pytest -q tests/unit tests/contract
+        # 并行执行（pytest-xdist）。GitHub 托管的 ubuntu-latest 是 4 核，用 `-n 4`；
+        # 内存受限的机器（本仓库实测 8 核 / 15 GB 且 swap 已满）不要超过 `-n 4`，
+        # 3 核机器降到 `-n 2`。serial 用例由下一步串行跑。
+        run: uv run --frozen pytest -q -n 4 -m "not serial" tests/unit tests/contract
+      - name: Serial-only tests
+        # `@pytest.mark.serial` 标记的用例独占固定端口/共享全局状态，必须在单进程里跑。
+        # 当前清单与原因见 docs/delivery/测试流程.md「并行执行」；允许没有选中的用例。
+        run: |
+          set -euo pipefail
+          status=0
+          uv run --frozen pytest -q -m serial -p no:cacheprovider tests/unit tests/contract || status=$?
+          if [[ "$status" == 5 ]]; then
+            echo "::notice::没有选中 serial 用例"
+          else
+            exit "$status"
+          fi
 
   test-python-311:
     name: Test on Python 3.11
@@ -96,9 +111,21 @@ jobs:
         run: uv run --frozen ruff check .
       - name: Unit tests
         # This test asserts Python >= 3.12 and still runs in the 3.12 job.
+        # 并行度同 3.12 作业：4 核 `-n 4`，内存受限的机器不要超过它。
         run: >-
-          uv run --frozen pytest -q tests/unit
+          uv run --frozen pytest -q -n 4 -m "not serial" tests/unit
           --deselect=tests/unit/test_bundle_config.py::test_doctor_reports_config_origin
+      - name: Serial-only tests
+        run: |
+          set -euo pipefail
+          status=0
+          uv run --frozen pytest -q -m serial -p no:cacheprovider tests/unit \
+            --deselect=tests/unit/test_bundle_config.py::test_doctor_reports_config_origin || status=$?
+          if [[ "$status" == 5 ]]; then
+            echo "::notice::没有选中 serial 用例"
+          else
+            exit "$status"
+          fi
 
   build-putty:
     name: Build Windows PuTTY
@@ -183,43 +210,35 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.12"
-      - name: Sync GUI edge dependencies
-        if: matrix.platform == 'linux-x86_64'
-        run: uv sync --frozen --extra edge
       - name: Sync headless edge dependencies
-        if: matrix.platform == 'linux-arm64'
         run: uv sync --frozen
-      # 2.1.0（CORE-59）：edge 二进制零内嵌，直接构建即可；包内 `edge.yaml` 由
-      # `tools/export_edge_v2.py` 渲染，因此这里不再生成任何 center-info 夹具。
       - name: Build edge
+        env:
+          EDGE_ENROLL: edge_enroll-11111111111111111111111111111111
         run: |
           set -euo pipefail
-          build_flags=()
-          if [[ "$COGLINK_TARGET_PLATFORM" == linux-arm64 ]]; then
-            build_flags+=(--no-gui)
-            echo 'Building ARM64 edge with --no-gui'
-          fi
           uv run --frozen --no-sync python tools/build.py \
-            --v2 --only edge "${build_flags[@]}"
-      - name: Check GLIBC ABI, Qt payload and edge startup
+            --v2 --only edge --no-gui --edge-example
+      - name: Check GLIBC ABI, dynamic links and edge startup
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-edge
-          uv run --frozen --no-sync python - <<'PY'
-          import os
-
-          from PyInstaller.archive.readers import CArchiveReader
-
-          members = CArchiveReader("dist/coglink-edge").toc
-          qt_modules = {name.split("/", 1)[1].split(".", 1)[0] for name in members if name.startswith("PySide6/")}
-          if os.environ["COGLINK_TARGET_PLATFORM"] == "linux-arm64":
-              assert not qt_modules, "Headless edge contains PySide6"
-              assert not any(name.startswith("shiboken6/") for name in members), "Headless edge contains shiboken6"
-          else:
-              assert {"QtCore", "QtGui", "QtWidgets"} <= qt_modules, "GUI edge is missing required Qt modules"
-          PY
+          # build.py checks the onefile payload; ldd checks the outer ELF's dynamic links.
+          dependencies=$(ldd dist/coglink-edge)
+          echo "$dependencies"
+          if grep -i 'libQt6' <<< "$dependencies"; then
+            exit 1
+          fi
           dist/coglink-edge --version
-          tar -C dist -czf "dist/coglink-edge-$COGLINK_TARGET_PLATFORM.tar.gz" coglink-edge
+          archive="dist/coglink-edge-$COGLINK_TARGET_PLATFORM.tar.gz"
+          tar -C dist -czf "$archive" coglink-edge
+          stat -c '%n %s bytes' "$archive"
+          if [[ "$COGLINK_TARGET_PLATFORM" == linux-x86_64 ]] && (( $(stat -c %s "$archive") > 32000000 )); then
+            uv run --frozen --no-sync python -m PyInstaller.utils.cliutils.archive_viewer \
+              --list dist/coglink-edge
+            echo '::error::Linux x86_64 edge archive exceeds 32 MB'
+            exit 1
+          fi
       - uses: actions/cache/save@v4
         with:
           path: dist/coglink-edge-${{ matrix.platform }}.tar.gz
@@ -326,7 +345,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          tmp="${RUNNER_TEMP//\\//}/coglink-v2-win"
+          tmp="${RUNNER_TEMP//\\//}/coglink v2 win"
           if [ -e "$tmp" ]; then
             rm -rf "$tmp"
           fi
@@ -336,7 +355,6 @@ jobs:
           umask 077
 
           printf 'version: 1\n' > "$tmp/center.yaml"
-          uv run --frozen --all-extras python -c 'import secrets; print("admin-" + secrets.token_hex(16))' > "$tmp/admin.token"
           # Exercise the real packaging path with three distinct component versions.
           uv run --frozen --all-extras python tools/version_bump.py --component client --impact patch
           uv run --frozen --all-extras python tools/version_bump.py --component edge --impact patch
@@ -366,7 +384,25 @@ jobs:
 
           uv run --frozen --all-extras python tools/build.py --v2 --only client
 
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge
+          EDGE_ENROLL=edge_enroll-11111111111111111111111111111111 \
+            powershell.exe -NoProfile -ExecutionPolicy Bypass \
+              -File "$(cygpath -w ops/windows/build-windows.ps1)" -EdgeOnly \
+              -EdgeCenterInfo "$(cygpath -w "$tmp/center-info.yaml")" \
+              -EdgeCenterVersion "$center_version" -PuttyDir "$(cygpath -w build/putty/win64)"
+
+          uv run --frozen --no-sync python - <<'PY'
+          from pathlib import Path
+
+          from PyInstaller.archive.readers import CArchiveReader
+
+          members = CArchiveReader("dist/coglink-edge.exe").toc
+          names = [name.replace("\\", "/").casefold() for name in members]
+          pyside_count = sum(name.startswith("pyside6/") for name in names)
+          print(f"Windows GUI: {pyside_count} PySide6 entries")
+          assert any(name.rsplit("/", 1)[-1] == "qt6core.dll" for name in names)
+          for archive in sorted(Path("dist").glob("CogLink-Edge-*-windows-x86_64*.zip")):
+              print(f"{archive.name}: {archive.stat().st_size} bytes")
+          PY
 
           mkdir -p "$tmp/packages"
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
@@ -381,30 +417,13 @@ jobs:
             --version "$client_version" --center-version "$center_version" \
             --out "$tmp/packages" --step client-skill --require-token-free
           uv run --frozen --all-extras python tools/export_skills_v2.py \
-            --center-info "$tmp/center-info.yaml" --admin-token-file "$tmp/admin.token" \
+            --center-info "$tmp/center-info.yaml" \
             --version "$client_version" --center-version "$center_version" \
             --out "$tmp/packages" --step admin
-          uv run --frozen --all-extras python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" \
-            --version "$edge_version" --center-version "$center_version" \
-            --platform windows-x86_64 --windows-variant gui \
-            --binary dist/coglink-edge.exe \
-            --out "$tmp/packages" \
-            --edge-name ci-windows-edge \
-            --putty-dir build/putty/win64
+          cp "dist/CogLink-Edge-${edge_version}-windows-x86_64.zip" \
+            "dist/CogLink-Edge-${edge_version}-windows-x86_64-console.zip" "$tmp/packages/"
 
-          uv run --frozen --all-extras python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" \
-            --version "$edge_version" --center-version "$center_version" \
-            --platform windows-x86_64 --windows-variant console \
-            --binary dist/coglink-edge-console.exe \
-            --out "$tmp/packages" \
-            --edge-name ci-windows-edge \
-            --putty-dir build/putty/win64
-
-          uv run --frozen --all-extras python tools/verify_v2_packages.py \
+          uv run --frozen --all-extras python tools/verify_v2_packages.py --edge-single-file \
             --entry client-mcp-windows --entry client-skill --entry admin \
             --entry edge-windows --entry edge-windows-console \
             --packages "$tmp/packages" \

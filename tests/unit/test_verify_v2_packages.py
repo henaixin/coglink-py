@@ -110,7 +110,7 @@ SECRETS = {
     "center": (False, "none"),
     "client-mcp": (True, "edit-yaml"),
     "client-skill": (False, "none"),
-    "admin": (True, "edit-yaml"),
+    "admin": (False, "edit-yaml"),
     "edge": (True, "rebuild"),
 }
 
@@ -165,7 +165,10 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
         }
     if component == "admin":
         return {
-            "admin.yaml": (b"version: 1\n", 0o600),
+            "admin.yaml": (
+                b"version: 1\ncredentials:\n  admin_token: admin-" + b"0" * 32 + b"\n",
+                0o600,
+            ),
             "skills/coglink-admin/SKILL.md": (b"# admin\n", 0o644),
             "skills/coglink-admin/scripts/helper.sh": (b"#!/bin/sh\n", 0o755),
         }
@@ -710,18 +713,22 @@ def test_expect_center_id_mismatch_fails(
         ("https://center.example:8443", "https://center.example:8443"),
         ("https://center.example:8443/", "https://center.example:8443"),
         ("https://center.example:8443", "https://center.example:8443/"),
+        ("https://Center.Example:8443", "https://CENTER.example:8443/"),
+        ("https://[2001:DB8::1]:8443", "https://[2001:db8::1]:8443/"),
     ],
 )
 def test_expect_center_url_matches(
     verifier: ModuleType,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
     expected: str,
     actual: str,
 ) -> None:
     release = _write_release(tmp_path, ["edge-linux"])
     packages = tmp_path / "packages"
     _build_package(packages, "edge-linux", manifest_overrides={"center": {"public_url": actual}})
+    monkeypatch.setenv("CENTER_URL", "https://other.example:443")
 
     code, output = _run(verifier, release, packages, capsys, expect_center_url=expected)
 
@@ -752,12 +759,14 @@ def test_expect_center_url_requires_valid_manifest_endpoint(
     verifier: ModuleType,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
     actual: str | None,
 ) -> None:
     release = _write_release(tmp_path, ["edge-linux"])
     packages = tmp_path / "packages"
     overrides = None if actual is None else {"center": {"public_url": actual}}
     _build_package(packages, "edge-linux", manifest_overrides=overrides)
+    monkeypatch.setenv("CENTER_URL", "https://center.example:8443")
 
     code, output = _run(verifier, release, packages, capsys)
     assert code == 0, output
@@ -771,26 +780,54 @@ def test_expect_center_url_requires_valid_manifest_endpoint(
 
 @pytest.mark.parametrize(
     ("expected", "exit_code"),
-    [("https://center.example:8443/", 0), ("https://center.example:443", 1)],
+    [("https://center.example:8443/", 0), ("https://center.example:443", 1), (None, 1)],
 )
-def test_expect_center_url_checks_standalone_center_info(
+def test_expect_center_url_reads_release_environment(
     verifier: ModuleType,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    expected: str,
+    monkeypatch: pytest.MonkeyPatch,
+    expected: str | None,
     exit_code: int,
 ) -> None:
     actual = "https://center.example:8443"
-    center_info = tmp_path / "center-info.yaml"
-    center_info.write_text(yaml.safe_dump({"server": {"public_url": actual}}), encoding="utf-8")
+    release = _write_release(tmp_path, ["edge-linux"])
+    packages = tmp_path / "packages"
+    _build_package(packages, "edge-linux", manifest_overrides={"center": {"public_url": actual}})
+    if expected is None:
+        monkeypatch.delenv("CENTER_URL", raising=False)
+    else:
+        monkeypatch.setenv("CENTER_URL", expected)
 
-    code = verifier.main(["--center-info", str(center_info), "--expect-center-url", expected])
+    code = verifier.main(
+        ["--release", str(release), "--packages", str(packages), "--expect-center-url"]
+    )
 
     output = capsys.readouterr().out
     assert code == exit_code
-    assert "center-info.server.public_url" in output
-    if exit_code:
+    if expected is None:
+        assert "FAIL release: CENTER_URL" in output
+    elif exit_code:
         assert f"expected={expected} actual={actual}" in output
+
+
+def test_expect_center_url_fails_for_single_file_edge_without_manifest(
+    verifier: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    release = _write_release(tmp_path, ["edge-linux"])
+    artifact = SPECS["edge-linux"]["artifact"].replace("<version>", VERSION)
+    archive = tmp_path / artifact
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr(_zip_info(f"{archive.stem}/coglink-edge", 0o755), b"executable")
+
+    expected = "https://center.example:8443"
+    code, output = _run(verifier, release, tmp_path, capsys, expect_center_url=expected)
+
+    assert code == 1
+    assert "manifest.center.public_url" in output
+    assert f"expected={expected} actual=<missing>" in output
 
 
 def test_bad_checksum_fails(
@@ -808,6 +845,17 @@ def test_bad_checksum_fails(
 
     assert code == 1
     assert "SHA256SUMS 校验失败" in output
+
+
+@pytest.mark.parametrize("relative", ["admin.yaml", "skills/coglink-admin/SKILL.md"])
+def test_admin_archive_rejects_real_token_without_ca_pin(verifier, tmp_path, capsys, relative):
+    payload = _payload("admin")
+    data, mode = payload[relative]
+    payload[relative] = (data + b"\n# " + ADMIN_TOKEN.encode() + b"\n", mode)
+    code, output, _, _ = _one_component(verifier, tmp_path, capsys, "admin", payload=payload)
+    assert code == 1
+    assert relative in output
+    assert ADMIN_TOKEN not in output
 
 
 def test_admin_yaml_mode_mismatch_fails(

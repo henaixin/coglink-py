@@ -502,6 +502,9 @@ class EdgeLogging(_Section):
     dir: str = Field(min_length=1)
 
 
+ADMIN_TOKEN_PLACEHOLDER: Final = "admin-" + "0" * 32
+
+
 EDGE_TOKEN_PLACEHOLDER: Final = "edge_enroll-" + "0" * 32
 
 
@@ -559,6 +562,10 @@ def _read_raw(path: Path) -> dict[str, object]:
         raise ConfigError([("path", f"无法读取配置文件 {path}：{exc}")], source=str(path)) from exc
     except UnicodeDecodeError:
         raise ConfigError([("path", f"{path} 必须使用 UTF-8 编码")], source=str(path)) from None
+    return _parse_yaml(text, str(path))
+
+
+def _parse_yaml(text: str, path: str) -> dict[str, object]:
     try:
         loaded = yaml.safe_load(text)
     except yaml.YAMLError as exc:
@@ -848,6 +855,16 @@ def load_center_config(path: str | Path, *, env: Mapping[str, str] | None = None
 def load_edge_config(path: str | Path, *, env: Mapping[str, str] | None = None) -> EdgeConfig:
     """读取并校验 `agent.yaml`；出现 `device_id` / `device_secret` / `secret_ref` 即失败。"""
     return load_edge_layers(path, env=env).config
+
+
+def load_embedded_edge_config(payload: bytes, executable: Path) -> EdgeConfig:
+    source = "内嵌 Edge 配置"
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError([("path", "内嵌配置必须使用 UTF-8 编码")], source=source) from None
+    config = _validate(EdgeConfig, _parse_yaml(text, source), source=source, target="edge")
+    return _resolve_edge_paths(config, executable)
 
 
 def load_client_layers(

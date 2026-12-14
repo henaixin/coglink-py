@@ -1,14 +1,19 @@
 """Static release contracts and regression tests for their shared checker."""
 
+import base64
 import hashlib
 import os
+import re
 import shutil
+import ssl
 import subprocess
 import sys
 from fnmatch import fnmatchcase
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
+import yaml
+from tools.build_center_package import CA_SOURCE
 from tools.check_release_matrix import MAP, ROOT, WORKFLOWS, check, load_yaml, render
 
 
@@ -201,14 +206,13 @@ def test_active_files_use_site_b():
 def test_downstream_linux_build_and_publishing(workflow):
     document = load_yaml(ROOT / f".github/workflows/{workflow}.yml")
     jobs = document["jobs"]
-    assert (
-        document["on"]["workflow_dispatch"]["inputs"]["environment"]["default"] == "center-delivery"
-    )
     linux = jobs["build-client-linux" if workflow == "client" else "build-edge-linux"]
     script = "\n".join(step.get("run", "") for step in linux["steps"])
     assert "tools/check_glibc_abi.py --onefile --baseline 2.28" in script
     assert f"dist/coglink-{workflow.split('-')[0]} --version" in script
     if workflow == "client":
+        inputs = document["on"]["workflow_dispatch"]["inputs"]
+        assert inputs["environment"]["default"] == "center-delivery"
         assert linux["container"] == "quay.io/pypa/manylinux_2_28_x86_64"
         assert "--enrollment-template" in script
     else:
@@ -217,12 +221,14 @@ def test_downstream_linux_build_and_publishing(workflow):
             "quay.io/pypa/manylinux_2_28_x86_64",
             "quay.io/pypa/manylinux_2_28_aarch64",
         }
-        assert 'if [[ "$TARGET" == linux-arm64 ]]; then\n  build_flags+=(--no-gui)' in script
-        assert any(
-            step.get("if") == "matrix.target == 'linux-arm64'"
-            and step.get("run") == "uv sync --frozen"
-            for step in linux["steps"]
-        )
+        for job in (jobs["check-release"], linux):
+            edge_script = "\n".join(step.get("run", "") for step in job["steps"])
+            assert "tools/build.py --v2 --only edge --no-gui" in edge_script
+            assert "--extra edge" not in edge_script
+            assert any(
+                step.get("run") == "uv sync --frozen" and "if" not in step
+                for step in job["steps"]
+            )
 
     publish = jobs["publish"]
     assert document["concurrency"]["queue"] == "max"
@@ -246,16 +252,6 @@ def test_downstream_linux_build_and_publishing(workflow):
         uploads = []
         for step in job["steps"]:
             command = step.get("run", "")
-            if job_name == "build-admin" and step.get("name") == "Export admin":
-                assert step["env"] == {
-                    "CENTER_INFO_PUBLIC_B64": "${{ secrets.CENTER_INFO_PUBLIC_B64 }}",
-                    "ADMIN_TOKEN": "${{ secrets.ADMIN_TOKEN }}",
-                }
-                assert '--admin-token-file "$tmp/admin.token"' in command
-                assert 'unset CENTER_INFO_PUBLIC_B64 ADMIN_TOKEN' in command
-                assert "umask 077" in command
-                assert "trap 'rm -rf \"$tmp\"' EXIT" in command
-                assert "set -x" not in command
             if 'gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber' in command:
                 uploads.append(step["env"]["PACKAGE"])
                 assert "for attempt in 1 2 3" in command
@@ -264,6 +260,41 @@ def test_downstream_linux_build_and_publishing(workflow):
         assert all(
             path.startswith("packages/CogLink-") and path.endswith(".zip") for path in uploads
         )
+
+
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_edge_release_prepares_site_metadata_from_environment(platform):
+    document = load_yaml(ROOT / f".github/workflows/edge-{platform}.yml")
+    inputs = document["on"]["workflow_dispatch"]["inputs"]
+    assert inputs["environment"]["default"] == "site-b"
+    job = document["jobs"][f"build-edge-{platform}"]
+    assert job["environment"] == "${{ inputs.environment }}"
+    step = next(step for step in job["steps"] if step.get("name") == "Build and export edge")
+    assert step["env"]["EDGE_ENROLL"] == "${{ secrets.EDGE_ENROLL }}"
+    assert step["env"]["CONFIG"] == "${{ secrets.CONFIG }}"
+    assert step["env"]["CA_CRT"] == "${{ secrets.CA_CRT }}"
+    script = step["run"]
+    assert "CENTER_INFO_PUBLIC_B64" not in str(step)
+    assert "tools/prepare_release_center_info.py --from-env" in script
+    assert '--version "$CENTER_VERSION" --center-id "$CENTER_ID" "${ca_args[@]}"' in script
+    assert script.index("unset CONFIG CA_CRT") < script.index("tools/build.py")
+    assert script.index("tools/build.py") < script.index("unset EDGE_ENROLL")
+    assert "--edge-center-info" in script
+    assert "--edge-single-file" in document["jobs"]["publish"]["steps"][-1]["run"]
+
+
+def test_windows_packaging_ci_verifies_the_powershell_entry_point():
+    document = load_yaml(ROOT / ".github/workflows/ci.yml")
+    job = document["jobs"]["packaging-windows"]
+    step = next(
+        step for step in job["steps"] if step.get("name") == "Real Windows v2 build validation"
+    )
+    script = step["run"]
+    assert 'ops/windows/build-windows.ps1)" -EdgeOnly' in script
+    assert '-EdgeCenterVersion "$center_version" -PuttyDir' in script
+    assert script.index("-EdgeCenterInfo") < script.index("--edge-single-file")
+    for suffix in ("", "-console"):
+        assert f'dist/CogLink-Edge-${{edge_version}}-windows-x86_64{suffix}.zip' in script
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
@@ -279,8 +310,6 @@ def test_downstream_linux_build_and_publishing(workflow):
         ("edge-linux", "extra-asset"),
         ("edge-linux", "corrupt-checksums"),
         ("client", "foreign-draft"),
-        ("release-center", "public-at-publish"),
-        ("release-center", "visibility-api-failed"),
     ],
 )
 def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
@@ -308,15 +337,6 @@ def test_publish_verifies_draft_before_promoting(tmp_path, workflow, problem):
 
     fake_commands = r"""
 gh() {
-  if [[ "$1" == api ]]; then
-    [[ "$TEST_ENTRY" == admin && "$2" == "repos/$GITHUB_REPOSITORY" ]] || return 2
-    case "$TEST_PROBLEM" in
-      public-at-publish) echo false ;;
-      visibility-api-failed) echo true; return 1 ;;
-      *) echo true ;;
-    esac
-    return
-  fi
   [[ "$1" == release && "$3" == "$RELEASE_TAG" ]]
   case "$2:${5:-}" in
     view:isDraft,body)
@@ -343,13 +363,14 @@ gh() {
 }
 
 uv() {
-  [[ "$*" == *"tools/verify_v2_packages.py --entry $TEST_ENTRY"* ]]
+  [[ "$*" == *"tools/verify_v2_packages.py"* && "$*" == *"--entry $TEST_ENTRY"* ]]
 }
 """
     result = subprocess.run(
         ["bash", "-c", fake_commands + script],
         env={
             **os.environ,
+            "CA_SHA256": "a" * 64,
             "ASSETS": str(assets),
             "CENTER_ID": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "GITHUB_SERVER_URL": "https://github.com",
@@ -370,9 +391,6 @@ uv() {
     if problem:
         assert result.returncode != 0
         assert not (tmp_path / "published").exists()
-        if problem in {"public-at-publish", "visibility-api-failed"}:
-            assert (assets / "SHA256SUMS").is_file()
-            assert "Could not confirm the repository is private" in result.stderr
     else:
         assert result.returncode == 0, result.stderr
         assert (tmp_path / "published").exists()
@@ -426,6 +444,7 @@ def test_upload_scans_release_zip_before_attempting_upload(tmp_path, workflow, j
     fake_commands = r"""
 gh() {
   case "$1:$2" in
+    api:repos/*) echo true ;;
     release:view)
       if [[ " $* " == *" --json assets "* ]]; then
         printf 'sha256:%s\n' "$(sha256sum -- "$PACKAGE" | cut -d' ' -f1)"
@@ -518,3 +537,70 @@ def test_release_preflight_with_public_repository(tmp_path, workflow):
     if workflow != "release-center":
         expected.append(f"center_id={center_id}")
     assert output.read_text(encoding="utf-8").splitlines() == expected
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
+@pytest.mark.parametrize("deployed_version", [None, "2.0.0"])
+def test_public_admin_release_build(tmp_path, deployed_version):
+    version = load_yaml(ROOT / "release.yaml")["version"]
+    center_id = "01M8BRG6CXZ1GEE5CCFVXZQ3V8"
+    ca_pem = CA_SOURCE.read_text(encoding="utf-8")
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest()
+    metadata = yaml.safe_dump({
+        "center_id": center_id,
+        "server": {"public_url": "https://center.example.com:18080"},
+        "tls": {"ca_pem": ca_pem},
+    })
+    workflow = load_yaml(ROOT / ".github/workflows/release-center.yml")
+    jobs = workflow["jobs"]
+    prepare = next(step for step in jobs["prepare-admin"]["steps"] if step.get("id") == "inputs")
+    steps = jobs["build-admin"]["steps"]
+    build = next(step for step in steps if step.get("name") == "Export admin")
+    upload = next(step for step in steps if step.get("id") == "admin")
+    assert steps.index(build) < steps.index(upload)
+    for job_name in ("prepare-admin", "build-admin", "publish-admin"):
+        assert "github.event.repository.private" not in str(jobs[job_name])
+        assert "secrets.ADMIN_TOKEN" not in str(jobs[job_name])
+    publish = jobs["publish-admin"]["steps"][-1]["run"]
+    assert publish.index("tools/verify_v2_packages.py") < publish.index("gh release edit")
+
+    (tmp_path / "tools").symlink_to(ROOT / "tools", target_is_directory=True)
+    shell = """
+uv() {
+  shift 2
+  if [[ "$1" == --no-sync ]]; then shift; fi
+  shift
+  "$TEST_PYTHON" "$@"
+}
+git() { command git -C "$TEST_REPO" "$@"; }
+"""
+    for step in (prepare, build):
+        result = subprocess.run(
+            ["bash", "-c", shell + step["run"]],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "CA_SHA256": fingerprint,
+                "CENTER_ID": center_id,
+                "CENTER_INFO_PUBLIC_B64": base64.b64encode(metadata.encode()).decode(),
+                "CENTER_VERSION": deployed_version or version,
+                "GITHUB_OUTPUT": str(tmp_path / "github-output"),
+                "PRIVATE_REPO": "false",
+                "RELEASE_TAG": "",
+                "RUNNER_TEMP": str(tmp_path),
+                "TEST_PYTHON": sys.executable,
+                "TEST_REPO": str(ROOT),
+                "VERSION": version,
+            },
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    stem = f"CogLink-Admin-{version}"
+    with ZipFile(tmp_path / "packages" / f"{stem}.zip") as archive:
+        matches = [
+            (name, token)
+            for name in archive.namelist()
+            for token in re.findall(rb"admin-[0-9a-f]{32}", archive.read(name))
+        ]
+    assert matches == [(f"{stem}/admin.yaml", b"admin-" + b"0" * 32)]

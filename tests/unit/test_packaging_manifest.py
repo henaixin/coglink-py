@@ -163,6 +163,7 @@ def test_global_manifest_uses_only_md5(
     monkeypatch.setattr(build_module, "DIST", dist)
     monkeypatch.setattr(build_module, "BUILD", tmp_path / "build")
     monkeypatch.setattr(build_module, "PACKS", tmp_path / "packs")
+    monkeypatch.setattr(build_module, "_verify_no_qt", lambda _: None)
 
     assert build_module.main(["--only", "edge", "--assemble-only"]) == 0
     manifest = json.loads((dist / "manifest.json").read_text(encoding="utf-8"))
@@ -212,20 +213,17 @@ def test_installer_error_codes_are_subset_of_install_json(
     assert found <= registered, sorted(found - registered)
 
 
-def test_edge_token_never_embedded_in_binary(
+def test_edge_token_not_written_to_legacy_package_files(
     build_module: ModuleType,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """2.1.0（CORE-59）：edge 二进制零内嵌，令牌只存在于包内 `edge.yaml`。"""
     token = "edge_enroll-" + "0123456789abcdef" * 2
-    config = tmp_path / "edge.yaml"
-    config.write_text("version: 1\ntokens:\n  edge_token: " + token + "\n", encoding="utf-8")
+    monkeypatch.setenv("EDGE_ENROLL", token)
     dist = tmp_path / "dist"
     build = tmp_path / "build"
     monkeypatch.setattr(build_module, "DIST", dist)
     monkeypatch.setattr(build_module, "BUILD", build)
-    monkeypatch.setattr(build_module, "EDGE_CONFIG", config)
 
     commands: list[list[str]] = []
 
@@ -238,7 +236,7 @@ def test_edge_token_never_embedded_in_binary(
 
     with monkeypatch.context() as scoped:
         scoped.setattr(build_module.subprocess, "run", fake_pyinstaller)
-        artifact = build_module.build_one("edge")
+        artifact = build_module.build_one("edge", edge_example=True)
 
     assert commands
     embedded = [

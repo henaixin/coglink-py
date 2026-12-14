@@ -44,6 +44,8 @@ Python 3.12 + uv；测试 `pytest`；打包 PyInstaller onefile。
 .venv/bin/ruff check .                 # 风格
 .venv/bin/mypy src                     # 当前有 1 处既有 explicit-any（src/coglink/edge/commands.py:415），不属本轮新增
 env -u DISPLAY -u WAYLAND_DISPLAY -u http_proxy .venv/bin/python -m pytest tests/unit -q --ignore=tests/unit/test_edge_gui_style.py
+# 并行（pytest-xdist）：4 核 `-n 4`，内存受限的机器不要超过；serial 用例单列串行
+uv run --frozen pytest -q -n 4 -m "not serial" tests/unit tests/contract
 .venv/bin/python tools/build.py --only edge --only client   # 编译产物
 .venv/bin/python tools/make_build_kit.py --kind edge --version <v>   # 编译不碰 token
 .venv/bin/python tools/verify_pack.py  # 包校验

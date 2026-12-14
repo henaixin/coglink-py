@@ -20,8 +20,7 @@ C 扩展的构建期路径等），因此包内 `manifest.json` 固定写 `repro
     .venv/bin/python tools/build.py --only edge      # 只 build/assemble/verify/package edge
     .venv/bin/python tools/build.py --assemble-only  # 跳过 PyInstaller，用 dist/ 已有二进制
 
-编译**不涉及任何 token**：edge 的内嵌配置就是 `ops/packaging/edge.yaml` 原文，
-yaml 由 center 部署脚本生成后放进去；本脚本不生成、不校验、不改写它。
+Edge builds take site metadata and EDGE_ENROLL, then compile the encoded configuration.
 """
 
 from __future__ import annotations
@@ -29,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -46,6 +46,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools import assemble as assemble_mod  # noqa: E402
+from tools import export_edge_v2 as edge_export  # noqa: E402
 from tools import package as package_mod  # noqa: E402
 from tools import release_common as rc  # noqa: E402
 from tools import verify_pack as verify_mod  # noqa: E402
@@ -57,9 +58,6 @@ DIST: Final = rc.DIST
 BUILD: Final = rc.BUILD
 PACKS: Final = rc.PACKS
 PACKAGING: Final = ROOT / "ops" / "packaging"
-
-#: 构建期 edge 配置：原样 `--add-data` 内嵌；token 由 center 部署脚本写入这份文件。
-EDGE_CONFIG: Final = PACKAGING / "edge.yaml"
 
 #: Windows 产物带 `.exe`；其余平台为空串。装配与 install.json 都按它命名。
 EXE_SUFFIX: Final = ".exe" if sys.platform == "win32" else ""
@@ -208,10 +206,26 @@ def _verify_onefile_version(binary: Path, expected: str, *, windowed: bool = Fal
         raise SystemExit(f"{binary.name} 的 CogLink METADATA 必须只有一个版本 {expected}")
 
 
+def _verify_no_qt(binary: Path) -> None:
+    from PyInstaller.archive.readers import CArchiveReader
+
+    qt_markers = ("pyside6", "shiboken", "qt6", "opengl32sw", "pyi_rth_pyside")
+    archive = CArchiveReader(str(binary))
+    matches = sorted(
+        name for name in archive.toc if any(marker in name.casefold() for marker in qt_markers)
+    )
+    if matches:
+        raise SystemExit(f"{binary.name} 含 Qt 归档条目：\n" + "\n".join(matches))
+
+
 def build_one(
     target: str,
     *,
-    edge_config: Path | None = None,
+    edge_center_info: Path | None = None,
+    edge_center_version: str | None = None,
+    edge_example: bool = False,
+    edge_name: str = "edge",
+    putty_dir: Path | None = None,
     console: bool = False,
     no_gui: bool = False,
     version: str | None = None,
@@ -219,10 +233,6 @@ def build_one(
     """跑一次 PyInstaller，返回产物路径。构建日志留在 `build/<name>.log`。
 
     Windows edge 默认构建窗口版，额外调用时可用 `console=True` 构建控制台版。
-    `edge` 的配置来自 `--edge-config`（默认 `ops/packaging/edge.yaml`）：
-    用 `--add-data` 内嵌进 onefile，
-    源码目录那份不进入装配包，包内也没有可编辑的 `config/edge.yaml`。
-    token 就在这份 yaml 里，本函数不读也不改它——改 yaml 后重新编译即可。
     """
     if target not in ENTRYPOINTS:
         raise SystemExit(f"{target} 没有 PyInstaller 入口")
@@ -237,14 +247,31 @@ def build_one(
     BUILD.mkdir(parents=True, exist_ok=True)
     log_path = BUILD / f"{name}.log"
 
-    # 2.1.0（CORE-59）：edge 二进制**不内嵌**任何配置，包内 `edge.yaml` 由
-    # `tools/export_edge_v2.py` 渲染。`--edge-config` 仅为兼容旧调用保留，传了也不生效。
-    if target == "edge" and edge_config is not None and edge_config != EDGE_CONFIG:
-        print(
-            f"[build] --edge-config {edge_config} 已废弃："
-            "edge 二进制不内嵌配置，请改包内 edge.yaml",
-            flush=True,
+    edge_constant = None
+    if target == "edge":
+        variant = ("console" if console else "gui") if sys.platform == "win32" else ""
+        machine = platform.machine().lower()
+        target_platform = "windows-x86_64" if variant else (
+            "linux-arm64" if machine in {"aarch64", "arm64"} else "linux-x86_64"
         )
+        try:
+            if not os.environ.get("EDGE_ENROLL"):
+                raise edge_export.ExportError("EDGE_ENROLL is required to build Edge")
+            if edge_center_info is None and not edge_example:
+                raise edge_export.ExportError("Edge build requires --edge-center-info")
+            edge_constant = edge_export.build_constant(
+                edge_center_info, center_version=edge_center_version, platform=target_platform,
+                version=version or distribution_version("coglink"), variant=variant,
+                edge_name=edge_name,
+            )
+        except (edge_export.ExportError, OSError) as exc:
+            raise SystemExit(f"[build] {exc}") from None
+        if putty_dir is not None:
+            if sys.platform != "win32":
+                raise SystemExit("[build] --putty-dir 仅用于 Windows Edge")
+            for filename in edge_export.PUTTY_FILES:
+                if not (putty_dir / filename).is_file():
+                    raise SystemExit(f"[build] PuTTY 缺少 {filename}")
 
     command = [
         sys.executable,
@@ -287,7 +314,11 @@ def build_one(
             command.extend(["--exclude-module", module])
     elif target == "edge":
         # R14：裁掉用不到的 Qt 大模块并 strip，把体积压回 120 MB 以内（P14-022）。
-        for module in EDGE_HEADLESS_EXCLUDES if no_gui else EDGE_QT_EXCLUDES:
+        excludes = (
+            EDGE_QT_EXCLUDES if sys.platform == "win32" and not (console or no_gui)
+            else EDGE_HEADLESS_EXCLUDES
+        )
+        for module in excludes:
             command.extend(["--exclude-module", module])
         # PyInstaller 不推荐在 Windows 上使用 --strip；Windows runner 也可能没有可用的 strip。
         if sys.platform != "win32":
@@ -301,7 +332,20 @@ def build_one(
             command.extend(["--add-binary", f"{dll}{os.pathsep}."])
 
     with tempfile.TemporaryDirectory(prefix="coglink-version-") as temporary:
-        environment = _build_environment(Path(temporary), version)
+        staging = Path(temporary)
+        environment = _build_environment(staging, version)
+        if edge_constant is not None:
+            hook = staging / f"{edge_export.EDGE_CONFIG_HOOK}.py"
+            with hook.open("x", encoding="utf-8") as handle:
+                handle.write("from coglink.edge import bundled\n")
+                handle.write(f"bundled.EMBEDDED_CONFIG = {edge_constant!r}\n")
+            command.extend(["--runtime-hook", str(hook)])
+            if putty_dir is not None:
+                for filename in edge_export.PUTTY_FILES:
+                    source = putty_dir.resolve() / filename
+                    command.extend(["--add-data", f"{source}{os.pathsep}putty"])
+            environment = dict(os.environ) if environment is None else environment
+            environment.pop("EDGE_ENROLL", None)
         command.extend(["--log-level", "WARN", str(entry)])
         print(f"[build] {' '.join(command)}", flush=True)
         result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=environment)
@@ -423,16 +467,16 @@ def build_parser(kinds: list[str]) -> argparse.ArgumentParser:
         action="store_true",
         help="跳过 PyInstaller，用 dist/ 里已有的二进制装配",
     )
-    parser.add_argument(
-        "--edge-config",
-        type=Path,
-        default=EDGE_CONFIG,
-        help="edge 构建期内嵌配置（默认 ops/packaging/edge.yaml）",
-    )
+    site = parser.add_mutually_exclusive_group()
+    site.add_argument("--edge-center-info", type=Path, help="Edge 构建期站点元数据")
+    site.add_argument("--edge-example", action="store_true", help="用示例站点执行 CI 冒烟构建")
+    parser.add_argument("--edge-center-version", help="校验已部署 Center 的版本")
+    parser.add_argument("--edge-name", default="edge")
+    parser.add_argument("--putty-dir", type=Path, help="Windows Edge 内嵌 PuTTY 目录")
     parser.add_argument(
         "--no-gui",
         action="store_true",
-        help="构建不含 Qt 的 Linux edge CLI 版",
+        help="显式选择不含 Qt 的 Linux edge CLI 版（Linux 默认）",
     )
     parser.add_argument("--v2", action="store_true", help="仅按 v2 清单编译指定端的 onefile")
     return parser
@@ -482,26 +526,29 @@ def main(argv: list[str] | None = None) -> int:
         release = rc.load_release()
         legacy_version = release.version
         targets = tuple(args.only) if args.only else release.kinds
-    if args.no_gui and (sys.platform != "linux" or args.assemble_only or "edge" not in targets):
-        parser.error("--no-gui 仅用于编译 Linux edge")
+    if args.no_gui and (sys.platform != "linux" or "edge" not in targets):
+        parser.error("--no-gui 仅用于 Linux edge")
     admin_token = os.environ.get("COGLINK_ADMIN_TOKEN") or None
     binaries: dict[str, Path] = {}
+    windows_edge = "edge" in targets and sys.platform == "win32"
 
-    # 编 edge 前先确认 Qt 在环境里：缺了会静默编出「没有页面」的二进制，
+    if "edge" in targets and not args.assemble_only and not os.environ.get("EDGE_ENROLL"):
+        print("[build] EDGE_ENROLL is required to build Edge", file=sys.stderr)
+        return 2
+
+    # 编 Windows GUI 前先确认 Qt 在环境里：缺了会静默编出「没有页面」的二进制，
     # 现场启动才崩（R15 在 Windows 上实际踩到）。
-    if "edge" in targets and not args.assemble_only and not args.no_gui:
+    if windows_edge and not args.assemble_only:
         import importlib.util
 
         if importlib.util.find_spec("PySide6") is None:
             print(
-                "[build] 编 edge 需要 PySide6（GUI 首启向导）。"
-                "请先 `uv sync` 或 `pip install PySide6`；"
-                "构建 Linux 无界面版请加 --no-gui。",
+                "[build] 编 Windows edge 需要 PySide6（GUI 首启向导）。"
+                "请先 `uv sync --extra edge`。",
                 file=sys.stderr,
             )
             return 2
 
-    windows_edge = "edge" in targets and sys.platform == "win32"
     build_targets = (*targets, "edge-console") if windows_edge else targets
     for target in build_targets:
         if target not in BINARY_NAMES:
@@ -509,20 +556,27 @@ def main(argv: list[str] | None = None) -> int:
             continue
         console = target == "edge-console"
         kind = "edge" if console else target
+        headless = kind == "edge" and (console or not windows_edge)
         version = v2_release.group_version(kind) if v2_release else legacy_version
         path = (
             DIST / f"{BINARY_NAMES[target]}{EXE_SUFFIX}"
             if args.assemble_only
             else build_one(
                 kind,
-                edge_config=args.edge_config,
+                edge_center_info=args.edge_center_info,
+                edge_center_version=args.edge_center_version,
+                edge_example=args.edge_example,
+                edge_name=args.edge_name,
+                putty_dir=args.putty_dir,
                 console=console,
-                no_gui=args.no_gui and target == "edge",
+                no_gui=headless,
                 version=version,
             )
         )
         if not path.is_file():
             raise SystemExit(f"找不到已有产物：{path}（先跑一次完整构建）")
+        if headless:
+            _verify_no_qt(path)
         if v2_release is not None and version is not None:
             _verify_onefile_version(path, version, windowed=windows_edge and target == "edge")
         binaries[target] = path

@@ -130,6 +130,8 @@ jobs:
           python-version: "3.12"
       - name: Validate site template
         env:
+          ARCH: ${{ inputs.arch }}
+          CENTER_VERSION: ${{ inputs.center_version }}
           CONFIG: ${{ secrets.CONFIG }}
           CA_CRT: ${{ secrets.CA_CRT }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
@@ -141,9 +143,21 @@ jobs:
           umask 077
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
+          template_version="$VERSION"
+          if [[ "$ARCH" == admin && -n "$CENTER_VERSION" ]]; then
+            template_version="$CENTER_VERSION"
+          fi
           uv run --frozen python tools/prepare_release_center_info.py --from-env "$tmp/center-info.yaml" \
-            --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID" \
+            --ca-sha256 "$CA_SHA256" --version "$template_version" --center-id "$CENTER_ID" \
             --public-url "$PUBLIC_URL"
+          if [[ "$ARCH" == admin ]]; then
+            uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
+              --center-info "$tmp/center-info.yaml" --center-version "$template_version" \
+              --version "$VERSION" --out "$tmp/packages"
+            uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
+              --packages "$tmp/packages" --expect-center-id "$CENTER_ID"
+            echo 'Admin ZIP token scan passed: only the all-zero placeholder in admin.yaml.'
+          fi
 
   release-center:
     if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch != 'admin'
@@ -493,7 +507,6 @@ jobs:
       - name: Export admin
         env:
           CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
-          ADMIN_TOKEN: ${{ inputs.ca_sha256 == '' && secrets.ADMIN_TOKEN || '' }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
           CENTER_ID: ${{ inputs.center_id }}
         run: |
@@ -504,42 +517,26 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
           printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
-          if [[ -n "${CA_SHA256:-}" ]]; then
-            uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
-              --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID"
-          fi
-          admin_args=()
-          if [[ -z "$CA_SHA256" ]]; then
-            [[ -n "$ADMIN_TOKEN" ]] || { echo 'ADMIN_TOKEN missing' >&2; exit 1; }
-            printf '%s\n' "$ADMIN_TOKEN" > "$tmp/admin.token"
-            admin_args+=(--admin-token-file "$tmp/admin.token")
-          fi
-          unset CENTER_INFO_PUBLIC_B64 ADMIN_TOKEN
+          unset CENTER_INFO_PUBLIC_B64
+          uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
+            --ca-sha256 "$CA_SHA256" --version "$CENTER_VERSION" --center-id "$CENTER_ID"
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
-            --center-info "$tmp/center-info.yaml" "${admin_args[@]}" \
+            --center-info "$tmp/center-info.yaml" \
             --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
-          if [[ -n "${CA_SHA256:-}" ]]; then
-            uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
-              --packages packages --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
-          fi
+          uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
+            --packages packages --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
       - name: Upload admin ZIP to draft release
         id: admin
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE: packages/CogLink-Admin-${{ inputs.version }}.zip
-          CA_SHA256: ${{ inputs.ca_sha256 }}
         run: |
           set -euo pipefail
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft,body --jq 'select(.isDraft) | .body')" == "$notes" ]]
           test -f "$PACKAGE"
           for attempt in 1 2 3; do
-            if [[ -z "${CA_SHA256:-}" ]] && { ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-              --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; }; then
-              echo 'Could not confirm the repository is private. Upload stopped.' >&2
-              exit 1
-            fi
             if gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber; then
               digest=$(sha256sum -- "$PACKAGE" | cut -d' ' -f1)
               name=$(basename -- "$PACKAGE")
@@ -593,13 +590,8 @@ jobs:
             echo 'Expected exactly 1 admin ZIP asset' >&2
             exit 1
           fi
-          verify_args=()
-          if [[ -n "${CA_SHA256:-}" ]]; then
-            verify_args+=(--expect-ca-sha256 "$CA_SHA256")
-          fi
-          uv run --frozen --no-sync python tools/verify_v2_packages.py "${verify_args[@]}" \
-            --entry admin \
-            --packages "$release_dir" --expect-center-id "$CENTER_ID"
+          uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
+            --packages "$release_dir" --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
 
           (
             cd "$release_dir"
@@ -632,9 +624,4 @@ jobs:
             --dir "$release_dir/metadata"
           cmp "$release_dir/SHA256SUMS" "$release_dir/metadata/SHA256SUMS"
           cmp "$release_dir/BUILD-REPORT.md" "$release_dir/metadata/BUILD-REPORT.md"
-          if [[ -z "${CA_SHA256:-}" ]] && { ! private=$(gh api "repos/$GITHUB_REPOSITORY" \
-            --jq '.private == true and .visibility == "private"') || [[ "$private" != true ]]; }; then
-            echo 'Could not confirm the repository is private. Publication stopped.' >&2
-            exit 1
-          fi
           gh release edit "$RELEASE_TAG" --draft=false

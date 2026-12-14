@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify v2 delivery packages against `release.yaml`.
 
-Checks each component archive without unpacking it to disk:
+Checks each component archive against its delivery format:
 
 * one top-level directory equal to the zip stem;
 * `manifest.json` identity, component/platform/version, center binding;
@@ -19,10 +19,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import shutil
 import ssl
 import stat
 import sys
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +33,8 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 import yaml
+
+from coglink.common.config import ADMIN_TOKEN_PLACEHOLDER
 
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
 RELEASE_SCHEMA: Final = "coglink.release/v2"
@@ -48,6 +53,7 @@ from tools.build_center_package import (  # noqa: E402
     EXPECTED_PAYLOAD,
     SCRIPT_FILES,
 )
+from tools.export_edge_v2 import ExportError, read_embedded_config  # noqa: E402
 from tools.version_bump import GROUPS, SEMVER  # noqa: E402
 
 _CHUNK_SIZE: Final = 1024 * 1024
@@ -74,7 +80,7 @@ _SECRETS: Final = {
     "center": frozenset({(False, "none")}),
     "client-mcp": frozenset({(True, "edit-yaml"), (False, "enrollment")}),
     "client-skill": frozenset({(False, "none")}),
-    "admin": frozenset({(True, "edit-yaml"), (False, "edit-yaml")}),
+    "admin": frozenset({(False, "edit-yaml")}),
     "edge": frozenset({(True, "rebuild"), (False, "edit-yaml")}),
 }
 
@@ -368,7 +374,9 @@ def _check_skill_file(relative: str, *, component: str) -> None:
         raise VerifyError(f"Skill 内含二进制/密钥文件：{relative}")
 
 
-def _check_edge_payload(bundle: zipfile.ZipFile, files: dict[str, zipfile.ZipInfo]) -> None:
+def _check_edge_payload(
+    bundle: zipfile.ZipFile, files: dict[str, zipfile.ZipInfo], ca_sha256: str | None
+) -> None:
     """2.1.0（CORE-59）：edge 包零内嵌令牌，配置只含占位符，脚本自带启动命令。"""
     for relative, info in sorted(files.items()):
         if relative in _EDGE_CONFIG_FILES or relative in {
@@ -400,6 +408,11 @@ def _check_edge_payload(bundle: zipfile.ZipFile, files: dict[str, zipfile.ZipInf
                 raise VerifyError("edge.yaml 缺少 tokens 段")
             if tokens.get("edge_token") != _EDGE_TOKEN_PLACEHOLDER:
                 raise VerifyError("edge.yaml 的 tokens.edge_token 必须是占位符")
+            if ca_sha256 is not None:
+                center = _require_mapping(document.get("center"), "edge.yaml.center")
+                _validate_pinned_ca(
+                    center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "edge.yaml.center"
+                )
             continue
         if "run --config" not in text:
             raise VerifyError(f"{relative} 缺少启动命令 run --config")
@@ -581,17 +594,20 @@ def _validate_center_url(value: object, label: str) -> str:
         url = value.strip()
         try:
             parsed = urlsplit(url)
+            hostname = parsed.hostname
+            port = parsed.port
             if (
                 parsed.scheme == "https"
-                and parsed.hostname
-                and parsed.port
+                and hostname
+                and port
                 and parsed.username is None
                 and parsed.path in {"", "/"}
                 and "?" not in url
                 and "#" not in url
                 and not any(char.isspace() or not char.isprintable() for char in url)
             ):
-                return url.removesuffix("/")
+                host = f"[{hostname.lower()}]" if ":" in hostname else hostname.lower()
+                return f"https://{host}:{port}"
         except ValueError:
             pass
     raise VerifyError(f"{label} 必须是 https://host:port，且不含凭据、路径、查询参数或片段")
@@ -603,16 +619,6 @@ def _check_center_url(value: object, label: str, expected: str) -> None:
     actual = _validate_center_url(value, label)
     if actual != expected:
         raise VerifyError(f"{label} 不匹配：expected={expected} actual={actual}")
-
-
-def _verify_center_info(path: Path, expected: str) -> None:
-    try:
-        loaded = yaml.safe_load(_read_text(path.expanduser(), "center-info"))
-    except (UnicodeError, yaml.YAMLError):
-        raise VerifyError("center-info 无法解析") from None
-    data = _require_mapping(loaded, "center-info")
-    server = _require_mapping(data.get("server"), "center-info.server")
-    _check_center_url(server.get("public_url"), "center-info.server.public_url", expected)
 
 
 def _validate_manifest_files(
@@ -714,6 +720,18 @@ def _validate_center_info(data: bytes, version: str) -> dict[str, Any]:
     return info
 
 
+def _validate_pinned_ca(pem_value: object, verify: object, expected: str, label: str) -> None:
+    pem = _require_text(pem_value, f"{label}.ca_pem")
+    if verify is not True or pem.count("-----BEGIN CERTIFICATE-----") != 1:
+        raise VerifyError(f"{label} 必须启用验证并包含一张 CA 证书")
+    try:
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+    except ValueError:
+        raise VerifyError(f"{label}.ca_pem 不是有效的 PEM 证书") from None
+    if fingerprint != expected:
+        raise VerifyError(f"{label}.ca_pem 的 SHA256 指纹不符")
+
+
 def _validate_release_payload(
     bundle: zipfile.ZipFile,
     files: dict[str, zipfile.ZipInfo],
@@ -722,34 +740,88 @@ def _validate_release_payload(
     ca_sha256: str,
 ) -> None:
     tls = _require_mapping(info.get("tls"), "center-info.tls")
-    pem = _require_text(tls.get("ca_pem"), "center-info.tls.ca_pem")
-    if tls.get("verify") is not True or pem.count("-----BEGIN CERTIFICATE-----") != 1:
-        raise VerifyError("center-info.tls 必须启用验证并包含一张 CA 证书")
-    try:
-        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
-    except ValueError:
-        raise VerifyError("center-info.tls.ca_pem 不是有效的 PEM 证书") from None
-    if fingerprint != ca_sha256:
-        raise VerifyError("center-info.tls.ca_pem 的 SHA256 指纹不符")
+    _validate_pinned_ca(tls.get("ca_pem"), tls.get("verify"), ca_sha256, "center-info.tls")
 
     if spec.component == "edge" and not files.keys() >= _EDGE_CONFIG_FILES:
         raise VerifyError("edge 包缺少配置或启动脚本")
-    if spec.component in {"client-mcp", "client-skill", "admin"}:
+    if spec.component in {"client-mcp", "client-skill"}:
         for relative, entry in files.items():
             if relative == _CENTER_INFO_PATH:
                 continue
             data = _read_entry(bundle, entry)
             if b"edge_enroll-" in data or _RELEASE_TOKEN_RE.search(data.decode("latin-1")):
                 raise VerifyError(f"包内含令牌标记：{relative}")
-    if spec.component == "admin":
-        try:
-            config = yaml.safe_load(_read_entry(bundle, files["admin.yaml"]))
-        except (UnicodeError, yaml.YAMLError):
-            raise VerifyError("admin.yaml 必须是有效的 YAML") from None
-        admin = _require_mapping(config, "admin.yaml")
-        credentials = _require_mapping(admin.get("credentials"), "admin.yaml.credentials")
-        if credentials != {"admin_token": TOKEN_TEMPLATE["admin_token"]}:
-            raise VerifyError("admin.yaml 必须使用 Admin 令牌占位符")
+
+
+def _validate_admin_payload(
+    bundle: zipfile.ZipFile,
+    files: dict[str, zipfile.ZipInfo],
+    ca_sha256: str | None,
+) -> None:
+    for relative, entry in files.items():
+        if relative == _CENTER_INFO_PATH:
+            continue
+        data = _read_entry(bundle, entry)
+        expected = [ADMIN_TOKEN_PLACEHOLDER] if relative == "admin.yaml" else []
+        if b"edge_enroll-" in data or _RELEASE_TOKEN_RE.findall(data.decode("latin-1")) != expected:
+            raise VerifyError(f"包内令牌标记不符合占位符契约：{relative}")
+
+    try:
+        text = _read_entry(bundle, files["admin.yaml"]).decode("utf-8")
+        config = yaml.safe_load(text)
+        matches = [
+            match
+            for token in yaml.scan(text)
+            if isinstance(token, yaml.ScalarToken)
+            for match in _RELEASE_TOKEN_RE.findall(token.value)
+        ]
+    except (UnicodeError, yaml.YAMLError):
+        raise VerifyError("admin.yaml 必须是有效的 UTF-8 YAML") from None
+    admin = _require_mapping(config, "admin.yaml")
+    credentials = _require_mapping(admin.get("credentials"), "admin.yaml.credentials")
+    if matches != [ADMIN_TOKEN_PLACEHOLDER] or credentials != {
+        "admin_token": ADMIN_TOKEN_PLACEHOLDER
+    }:
+        raise VerifyError("admin.yaml 必须使用 Admin 令牌占位符")
+    if ca_sha256 is not None:
+        center = _require_mapping(admin.get("center"), "admin.yaml.center")
+        _validate_pinned_ca(
+            center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "admin.yaml.center"
+        )
+
+
+def _verify_single_edge(
+    bundle: zipfile.ZipFile, prefix: str, spec: ComponentSpec,
+    expected_center_id: str | None, ca_sha256: str | None,
+) -> str:
+    windows = spec.platform == "windows-x86_64"
+    variant = "console" if spec.key == "edge-windows-console" else "gui" if windows else ""
+    binary = {"console": "coglink-edge-console.exe", "gui": "coglink-edge.exe"}.get(
+        variant, "coglink-edge"
+    )
+    if len(bundle.infolist()) != 1:
+        raise VerifyError("Edge ZIP 必须恰好包含一个可执行文件")
+    [entry] = bundle.infolist()
+    if (
+        entry.filename != f"{prefix}{binary}" or entry.flag_bits & 1
+        or stat.S_IFMT(entry.external_attr >> 16) != stat.S_IFREG
+        or _zip_mode(entry) != 0o755
+    ):
+        raise VerifyError("Edge ZIP 必须恰好包含一个可执行文件")
+    try:
+        with tempfile.TemporaryDirectory(prefix="coglink-edge-verify-") as directory:
+            path = Path(directory) / binary
+            with bundle.open(entry) as source, path.open("wb") as destination:
+                shutil.copyfileobj(source, destination)
+            center_id, center = read_embedded_config(
+                path, platform=spec.platform, version=spec.version, variant=variant,
+                center_id=expected_center_id, require_putty=windows,
+            )
+    except (OSError, ExportError, zipfile.BadZipFile) as exc:
+        raise VerifyError(str(exc)) from None
+    if ca_sha256 is not None:
+        _validate_pinned_ca(center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "Edge CA")
+    return center_id
 
 
 def verify_package(
@@ -759,6 +831,7 @@ def verify_package(
     expected_center_id: str | None,
     *,
     ca_sha256: str | None = None,
+    edge_single_file: bool = False,
     expected_center_url: str | None = None,
 ) -> str | None:
     artifact = spec.artifact.replace("<version>", spec.version)
@@ -786,6 +859,14 @@ def verify_package(
                 raise VerifyError(f"顶层目录必须唯一为 {stem}/")
         if {name.split("/", 1)[0] for name in names} != {stem}:
             raise VerifyError(f"顶层目录必须唯一为 {stem}/")
+
+        if spec.component == "edge" and (edge_single_file or f"{prefix}manifest.json" not in names):
+            if expected_center_url is not None:
+                raise VerifyError(
+                    "单文件 Edge 包缺少 manifest.center.public_url："
+                    f"expected={expected_center_url} actual=<missing>"
+                )
+            return _verify_single_edge(bundle, prefix, spec, expected_center_id, ca_sha256)
 
         is_center = spec.component == "center"
         template_path = CENTER_TEMPLATE_PATH if is_center else _CENTER_INFO_PATH
@@ -826,8 +907,11 @@ def verify_package(
         )
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
         _check_component_tree(spec, payload - {template_path})
-        if spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES:
-            _check_edge_payload(bundle, files)
+        has_edge_config = spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES
+        if spec.component == "admin":
+            _validate_admin_payload(bundle, files, ca_sha256)
+        if has_edge_config:
+            _check_edge_payload(bundle, files, ca_sha256)
         if template_path in files:
             info = _validate_center_info(
                 _read_entry(bundle, files[template_path]), spec.version
@@ -844,7 +928,9 @@ def verify_package(
                     raise VerifyError("center-info.center_id 与目标站点不符")
                 if ca_sha256 is not None:
                     _validate_release_payload(bundle, files, spec, info, ca_sha256)
-        elif ca_sha256 is not None or (is_center and expected_center_id is not None):
+        elif (ca_sha256 is not None and not has_edge_config and spec.component != "admin") or (
+            is_center and expected_center_id is not None
+        ):
             raise VerifyError("包内缺少 center-info 占位符模板")
 
         try:
@@ -876,36 +962,38 @@ def verify_package(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="校验 CogLink v2 交付包")
     parser.add_argument("--release", type=Path, default=DEFAULT_RELEASE)
-    source = parser.add_mutually_exclusive_group()
-    source.add_argument("--packages", type=Path)
-    source.add_argument("--center-info", type=Path, help="构建前校验 center-info 的公开端点")
+    parser.add_argument("--packages", type=Path)
     parser.add_argument("--component", choices=sorted(set(GROUPS.values())))
     parser.add_argument("--entry", action="append", help="仅校验指定的清单条目，可重复传入")
     parser.add_argument("--check-version", help="断言 --component 的发布版本")
     parser.add_argument("--expect-center-id", default=None)
-    parser.add_argument("--expect-center-url", help="断言绑定 Center 的包的公开 HTTPS 端点")
+    parser.add_argument(
+        "--expect-center-url", nargs="?", default=argparse.SUPPRESS,
+        help="校验绑定 Center 的包的 HTTPS 端点（须带端口）；省略参数值时读取 CENTER_URL",
+    )
     parser.add_argument("--expect-ca-sha256", help="强制检查包内模板及证书的 SHA256 指纹")
+    parser.add_argument("--edge-single-file", action="store_true", help="要求 Edge 单文件交付格式")
     args = parser.parse_args(argv)
-    if args.center_info is not None and args.expect_center_url is None:
-        parser.error("--center-info requires --expect-center-url")
-    if args.expect_center_url is not None and args.packages is None and args.center_info is None:
-        parser.error("--expect-center-url requires --packages or --center-info")
+    check_center_url = hasattr(args, "expect_center_url")
+    if check_center_url and args.packages is None:
+        parser.error("--expect-center-url requires --packages")
     ca_sha256 = None
     if args.expect_ca_sha256 is not None:
         ca_sha256 = args.expect_ca_sha256.replace(":", "").lower()
         if _HEX_RE.fullmatch(ca_sha256) is None:
             parser.error("--expect-ca-sha256 must be a SHA256 fingerprint")
 
+    expected_center_url = None
     try:
-        expected_center_url = (
-            _validate_center_url(args.expect_center_url, "--expect-center-url")
-            if args.expect_center_url is not None
-            else None
-        )
-        if args.center_info is not None and expected_center_url is not None:
-            _verify_center_info(args.center_info, expected_center_url)
-            print("OK   center-info.server.public_url")
-            return 0
+        if check_center_url:
+            if args.expect_center_url is None:
+                expected_center_url = _validate_center_url(
+                    os.environ.get("CENTER_URL"), "CENTER_URL"
+                )
+            else:
+                expected_center_url = _validate_center_url(
+                    args.expect_center_url, "--expect-center-url"
+                )
         release = load_release(args.release)
         if args.check_version is not None:
             if args.component is None:
@@ -917,8 +1005,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{args.component}={expected}")
                 return 0
     except VerifyError as exc:
-        source_label = "center-info" if args.center_info is not None else "release"
-        print(f"FAIL {source_label}: {exc}")
+        print(f"FAIL release: {exc}")
         return 1
 
     expected_center_id = args.expect_center_id
@@ -955,6 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
                     requested_center_id if spec.component == "center" else expected_center_id
                 ),
                 ca_sha256=ca_sha256,
+                edge_single_file=args.edge_single_file,
                 expected_center_url=expected_center_url,
             )
         except VerifyError as exc:

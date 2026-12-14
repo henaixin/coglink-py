@@ -1,4 +1,4 @@
-"""The site template survives the v2 release matrix without embedding credentials."""
+"""Verify site and CA binding for the v2 release matrix."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import ssl
 import zipfile
 from pathlib import Path
 
+import pytest
 import yaml
+from PyInstaller.archive.writers import CArchiveWriter
 from tools import (
     build_center_info,
     build_center_package,
@@ -20,7 +22,9 @@ from tools import (
 CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 
 
-def test_release_workflow_exporters_with_center_info_template(tmp_path: Path) -> None:
+def test_release_workflow_exporters_with_center_info_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     release = verify_v2_packages.load_release(verify_v2_packages.DEFAULT_RELEASE)
     version = release.version
     ca_file = build_center_package.CA_SOURCE
@@ -46,8 +50,6 @@ def test_release_workflow_exporters_with_center_info_template(tmp_path: Path) ->
 
     linux_binary = tmp_path / "binary"
     linux_binary.write_bytes(b"\x7fELFfixture")
-    arm_binary = tmp_path / "binary-arm"
-    arm_binary.write_bytes(b"\x7fELF" + bytes(14) + b"\xb7\x00" + bytes(44))
     windows_binary = tmp_path / "binary.exe"
     windows_binary.write_bytes(b"MZfixture")
     for platform, binary in (("linux-x86_64", linux_binary), ("windows-x86_64", windows_binary)):
@@ -60,16 +62,29 @@ def test_release_workflow_exporters_with_center_info_template(tmp_path: Path) ->
     for name in ("plink.exe", "pscp.exe", "puttygen.exe"):
         (putty / name).write_bytes(windows_binary.read_bytes())
     (putty / "LICENSE.txt").write_text("fixture license", encoding="utf-8")
-    for platform, binary, variant in (
-        ("linux-x86_64", linux_binary, None),
-        ("linux-arm64", arm_binary, None),
-        ("windows-x86_64", windows_binary, "gui"),
-        ("windows-x86_64", windows_binary, "console"),
+    monkeypatch.setenv("EDGE_ENROLL", "edge_enroll-" + "a" * 32)
+    hook = tmp_path / "edge_embedded.py"
+    pkg = tmp_path / "edge.pkg"
+    edge_binary = tmp_path / "edge"
+    for platform, variant in (
+        ("linux-x86_64", None),
+        ("linux-arm64", None),
+        ("windows-x86_64", "gui"),
+        ("windows-x86_64", "console"),
     ):
+        metadata = export_edge_v2.build_constant(
+            template, center_version=version, platform=platform, version=version,
+            variant=variant or "", edge_name="edge",
+        )
+        hook.write_text(f"from coglink.edge import bundled\nbundled.EMBEDDED_CONFIG = {metadata!r}")
+        entries = [("edge_embedded", str(hook), True, "s")]
+        if variant:
+            entries.extend((f"putty/{path.name}", str(path), True, "x") for path in putty.iterdir())
+        CArchiveWriter(str(pkg), entries, "python")
+        edge_binary.write_bytes((b"MZ" if variant else b"\x7fELF") + pkg.read_bytes())
         export_edge_v2.export_edge(
-            center_info=template, version=version, platform=platform, binary=binary,
-            windows_variant=variant, putty_dir=putty if variant else None, out=packages,
-            edge_token_placeholder=True, require_token_free=True,
+            version=version, platform=platform, binary=edge_binary,
+            windows_variant=variant, out=packages, center_id=CENTER_ID,
         )
 
     for step in ("client-skill", "admin"):
@@ -80,8 +95,10 @@ def test_release_workflow_exporters_with_center_info_template(tmp_path: Path) ->
     admin = packages / f"CogLink-Admin-{version}.zip"
     with zipfile.ZipFile(admin) as bundle:
         config = yaml.safe_load(bundle.read(f"{admin.stem}/admin.yaml"))
-        assert config["credentials"] == {"admin_token": "__ADMIN_TOKEN__"}
+        assert config["credentials"] == {"admin_token": "admin-" + "0" * 32}
 
-    verify_args = ["--packages", str(packages), "--expect-center-id", CENTER_ID]
+    verify_args = [
+        "--packages", str(packages), "--expect-center-id", CENTER_ID, "--edge-single-file",
+    ]
     assert verify_v2_packages.main([*verify_args, "--expect-ca-sha256", fingerprint]) == 0
     assert verify_v2_packages.main([*verify_args, "--expect-ca-sha256", "0" * 64]) == 1

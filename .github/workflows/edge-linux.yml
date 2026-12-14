@@ -35,7 +35,7 @@ on:
         required: true
         type: string
       center_version:
-        description: Deployed center version recorded in center-info.yaml
+        description: Deployed center version
         required: true
         type: string
       center_id:
@@ -43,10 +43,10 @@ on:
         required: true
         type: string
       environment:
-        description: Environment containing CENTER_INFO_PUBLIC_B64
+        description: Environment containing CONFIG, CA_CRT and EDGE_ENROLL
         required: true
         type: string
-        default: center-delivery
+        default: site-b
       ca_sha256:
         description: Expected SHA256 fingerprint for a site-bound center-info template
         required: false
@@ -73,11 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-latest
-            headless: false
-          - runner: ubuntu-24.04-arm
-            headless: true
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -87,22 +83,12 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - run: uv run --frozen python tools/check_release_matrix.py
-      - if: ${{ !matrix.headless }}
-        run: uv sync --frozen --extra edge
+      - run: uv sync --frozen
+      - run: uv run --frozen --no-sync python tools/check_release_matrix.py
       - name: Build edge using the example configuration
         env:
-          HEADLESS: ${{ matrix.headless }}
-        run: |
-          set -euo pipefail
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          build_flags=()
-          if [[ "$HEADLESS" == true ]]; then
-            build_flags+=(--no-gui)
-          fi
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge \
-            "${build_flags[@]}"
+          EDGE_ENROLL: edge_enroll-11111111111111111111111111111111
+        run: uv run --frozen --no-sync python tools/build.py --v2 --only edge --no-gui --edge-example
 
   prepare:
     if: github.event_name == 'workflow_dispatch'
@@ -195,15 +181,13 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.12"
-      - name: Sync GUI edge dependencies
-        if: matrix.target == 'linux-x86_64'
-        run: uv sync --frozen --extra edge
       - name: Sync headless edge dependencies
-        if: matrix.target == 'linux-arm64'
         run: uv sync --frozen
       - name: Build and export edge
         env:
-          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
+          CONFIG: ${{ secrets.CONFIG }}
+          CA_CRT: ${{ secrets.CA_CRT }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
           CENTER_ID: ${{ inputs.center_id }}
         run: |
@@ -211,24 +195,21 @@ jobs:
           umask 077
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
+          ca_args=()
           if [[ -n "${CA_SHA256:-}" ]]; then
-            uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
-              --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID"
+            ca_args+=(--ca-sha256 "$CA_SHA256")
           fi
-          unset CENTER_INFO_PUBLIC_B64
+          uv run --frozen --no-sync python tools/prepare_release_center_info.py --from-env \
+            "$tmp/center-info.yaml" --version "$CENTER_VERSION" --center-id "$CENTER_ID" "${ca_args[@]}"
+          unset CONFIG CA_CRT
           mkdir -p packages
-          build_flags=()
-          if [[ "$TARGET" == linux-arm64 ]]; then
-            build_flags+=(--no-gui)
-          fi
-          uv run --frozen --no-sync python tools/build.py --v2 --only edge "${build_flags[@]}"
+          uv run --frozen --no-sync python tools/build.py --v2 --only edge --no-gui \
+            --edge-center-info "$tmp/center-info.yaml" --edge-center-version "$CENTER_VERSION"
+          unset EDGE_ENROLL
           uv run --frozen --no-sync python tools/check_glibc_abi.py --onefile --baseline 2.28 dist/coglink-edge
           test "$(dist/coglink-edge --version)" = "$VERSION"
           uv run --frozen --no-sync python tools/export_edge_v2.py \
-            --edge-token-placeholder --require-token-free \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
+            --center-id "$CENTER_ID" --version "$VERSION" \
             --platform "$TARGET" --binary dist/coglink-edge --out packages
       - name: Install GitHub CLI in the build container
         run: |
@@ -340,7 +321,7 @@ jobs:
           if [[ -n "${CA_SHA256:-}" ]]; then
             verify_args+=(--expect-ca-sha256 "$CA_SHA256")
           fi
-          uv run --frozen --no-sync python tools/verify_v2_packages.py "${verify_args[@]}" \
+          uv run --frozen --no-sync python tools/verify_v2_packages.py --edge-single-file "${verify_args[@]}" \
             --entry edge-linux --entry edge-linux-arm64 \
             --packages "$release_dir" --expect-center-id "$CENTER_ID"
 

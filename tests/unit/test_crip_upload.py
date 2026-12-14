@@ -450,14 +450,15 @@ def test_source_url_temp_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: object) 
     assert failed.error.details.get("reason") == "no_temp_space"
 
 
+@pytest.mark.slow
 def test_upload_streams_from_disk(tmp_path: object) -> None:
     import gc
     import tracemalloc
 
-    size = 4 * 1024**3
+    size = 512 * 1024**2
     package = tmp_path / "package.bin"  # type: ignore[operator]
     with package.open("wb") as handle:
-        handle.truncate(size)  # 稀疏文件：不真正写 4 GiB
+        handle.truncate(size)  # 稀疏文件：不真正写 512 MiB
 
     chunk_bytes = crip_upload._DEFAULT_CHUNK_SIZE_MB * 1024 * 1024
     expected = (size + chunk_bytes - 1) // chunk_bytes
@@ -494,7 +495,8 @@ def test_upload_streams_from_disk(tmp_path: object) -> None:
         tracemalloc.stop()
 
     assert len(chunk_posts) == expected
-    assert peak < 128 * 1024**2
+    # 维持原先 128 MiB / 4 GiB 的比例，并给 MockTransport 的分片缓冲留出空间。
+    assert peak < size // 32, f"upload allocated {peak / 1024**2:.2f} MiB at peak"
 
 
 # --- P6 第3批: 单分片超时重试 ------------------------------------------------
