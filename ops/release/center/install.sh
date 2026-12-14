@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Deprecated on 2026-12-14. Use the v2 center package's ./install.sh for new deployments.
+# Keep this v1 installer for troubleshooting and rollback of existing v1 deployments.
 # CogLink center installer. Works from any directory; no network needed.
 set -eu
 cd "$(dirname "$0")"
