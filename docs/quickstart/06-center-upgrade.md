@@ -86,9 +86,7 @@ fi
   fi
   old_compose ps
   docker inspect "$CONTAINER" --format \
-    '{{range .Mounts}}{{if eq .Destination "'"$CONTAINER_CONFIG"'"}}{{println .Source}}{{end}}{{end}}' \
-    > "$RUN/config-source.txt"
-  sudo test -f "$(cat "$RUN/config-source.txt")"
+    '{{range .Mounts}}{{if eq .Destination "'"$CONTAINER_CONFIG"'"}}{{println .Source}}{{end}}{{end}}'
   read_counts > "$RUN/rows-before.txt"
   cat "$RUN/rows-before.txt"
 )
@@ -175,17 +173,19 @@ fi
 )
 ```
 
-## 3. 搬配置与数据
+## 第 3 步：搬配置与数据
 
-`cp -a "$OLD/data/." "$NEW/data/"` 的点号不能省，隐藏文件也要搬。新包 Compose 挂载 `data/center.yaml`。旧版若仍使用根目录的 `center.yaml`，用该文件作为新实例配置。新目录使用包内的 `compose.yaml` 和镜像。
+`cp -a "$OLD/data/." "$NEW/data/"` 的点号不能省，隐藏文件也要搬。新包 Compose 挂载 `data/center.yaml`。命令优先复制旧目录中的 `data/center.yaml`，缺少时再复制根目录的 `center.yaml`。如果两处都有配置且第 0 步显示实际挂载的是根目录文件，执行后用该文件覆盖新目录的 `data/center.yaml`，权限保持 `0600`。新目录使用包内的 `compose.yaml` 和镜像。
 
 ```bash
 (
   set -eu
   sudo cp -a "$OLD/data/." "$NEW/data/"
-  config_source=$(cat "$RUN/config-source.txt")
-  sudo cp -p "$config_source" "$NEW/data/center.yaml"
-  sudo chmod 600 "$NEW/data/center.yaml"
+  if sudo test -f "$OLD/data/center.yaml"; then
+    sudo install -m 600 "$OLD/data/center.yaml" "$NEW/data/center.yaml"
+  else
+    sudo install -m 600 "$OLD/center.yaml" "$NEW/data/center.yaml"
+  fi
   sudo test -s "$NEW/data/secret_key"
   sudo cmp "$OLD/data/secret_key" "$NEW/data/secret_key"
   test "$(sudo stat -c '%a' "$NEW/data/secret_key")" = 600
