@@ -11,7 +11,6 @@ import pytest
 import yaml
 from PyInstaller.archive.writers import CArchiveWriter
 from tools import (
-    build_center_info,
     build_center_package,
     export_client_mcp_v2,
     export_edge_v2,
@@ -30,16 +29,13 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
     ca_file = build_center_package.CA_SOURCE
     ca_pem = ca_file.read_text(encoding="utf-8")
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest()
-    config = tmp_path / "center.yaml"
-    config.write_text("{}", encoding="utf-8")
-    template = build_center_info.build_center_info(
-        center_yaml=config,
-        public_url="https://center.example.com:8083",
-        ca_file=ca_file,
-        out=tmp_path / build_center_info.TEMPLATE_FILENAME,
-        version=version,
-        center_id=CENTER_ID,
-    )
+    monkeypatch.setenv("CONFIG", yaml.safe_dump({
+        "center_id": CENTER_ID,
+        "server": {"public_url": "https://center.example.com:8083"},
+    }))
+    monkeypatch.setenv("CA_CRT", ca_pem)
+    monkeypatch.setenv("CENTER_ID", CENTER_ID)
+    monkeypatch.setenv("CA_SHA256", fingerprint)
     packages = tmp_path / "packages"
     image_tar = tmp_path / "image.tar"
     image_tar.write_bytes(b"fixture image")
@@ -74,7 +70,7 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
         ("windows-x86_64", "console"),
     ):
         metadata = export_edge_v2.build_constant(
-            template, center_version=version, platform=platform, version=version,
+            None, center_version=version, from_env=True, platform=platform, version=version,
             variant=variant or "", edge_name="edge",
         )
         hook.write_text(f"from coglink.edge import bundled\nbundled.EMBEDDED_CONFIG = {metadata!r}")
@@ -83,10 +79,13 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
             entries.extend((f"putty/{path.name}", str(path), True, "x") for path in putty.iterdir())
         CArchiveWriter(str(pkg), entries, "python")
         edge_binary.write_bytes((b"MZ" if variant else b"\x7fELF") + pkg.read_bytes())
-        export_edge_v2.export_edge(
+        archive = export_edge_v2.export_edge(
             version=version, platform=platform, binary=edge_binary,
             windows_variant=variant, out=packages, center_id=CENTER_ID,
         )
+
+        with zipfile.ZipFile(archive) as bundle:
+            assert all(Path(name).name != "center-info.yaml" for name in bundle.namelist())
 
     for step in ("client-skill", "admin"):
         assert export_skills_v2.main([
@@ -97,6 +96,13 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
     with zipfile.ZipFile(admin) as bundle:
         config = yaml.safe_load(bundle.read(f"{admin.stem}/admin.yaml"))
         assert config["credentials"] == {"admin_token": "admin-" + "0" * 32}
+
+    zips = sorted(packages.glob("*.zip"))
+    (packages / "SHA256SUMS").write_text(
+        "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in zips),
+        encoding="ascii",
+    )
+    assert set(packages.iterdir()) == {*zips, packages / "SHA256SUMS"}
 
     verify_args = [
         "--release", str(verify_v2_packages.DEFAULT_RELEASE),

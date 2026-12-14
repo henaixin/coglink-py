@@ -119,14 +119,11 @@ def test_secret_is_read_from_environment_and_never_echoed() -> None:
 
     for name in ("linux-export", "linux-arm-export", "windows-export"):
         job = _job(workflow, name)
-        [step] = [
-            step for step in _steps(job) if "prepare Edge site metadata" in step.get("name", "")
-        ]
+        [step] = [step for step in _steps(job) if "--edge-center-from-env" in step.get("run", "")]
         assert step["env"]["CONFIG"] == "${{ secrets.CONFIG }}"
         assert step["env"]["CA_CRT"] == "${{ secrets.CA_CRT }}"
-        assert "umask 077" in step["run"]
-        assert "prepare_release_center_info.py --from-env" in step["run"]
-        assert '"$export_dir/edge-site.yaml" --center-id' in step["run"]
+        assert step["env"]["EDGE_ENROLL"] == "${{ secrets.EDGE_ENROLL }}"
+        assert "prepare_release_center_info.py" not in text
 
 
 def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
@@ -139,7 +136,7 @@ def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
     assert "--binary dist/coglink-client" in runs
     assert "--platform linux-x86_64" in runs
     assert '--only edge' in runs
-    assert "--edge-center-info" in runs
+    assert "--edge-center-from-env" in runs
     assert "--edge-config-out" not in runs
     assert '--edge-name "$SITE"' in runs
     assert "tools/export_client_mcp_v2.py" in runs
@@ -176,7 +173,7 @@ def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
     assert "uv run --frozen --no-sync python tools/build.py" in runs
     assert "--only edge" in runs
     # 2.1.0（CORE-59）：同上，配置只进包，不进二进制。
-    assert "--edge-center-info" in runs
+    assert "--edge-center-from-env" in runs
     assert "--edge-config-out" not in runs
     assert '--edge-name "$SITE"' in runs
     assert "dist/coglink-edge.exe" in runs

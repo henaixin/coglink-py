@@ -8,6 +8,7 @@
 
 param(
     [string]$EdgeCenterInfo,
+    [switch]$EdgeCenterFromEnv,
     [string]$EdgeCenterVersion,
     [string]$PuttyDir,
     [switch]$EdgeOnly
@@ -22,10 +23,14 @@ function Fail($msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
 
 Write-Host "== [1/3] Checking inputs" -ForegroundColor Cyan
 
-if (-not $EdgeCenterInfo -or -not (Test-Path -LiteralPath $EdgeCenterInfo -PathType Leaf)) {
-    Fail "-EdgeCenterInfo must point to a site metadata file."
+if ($EdgeCenterFromEnv) {
+    if ($EdgeCenterInfo) { Fail "Choose -EdgeCenterFromEnv or -EdgeCenterInfo." }
+} else {
+    if (-not $EdgeCenterInfo -or -not (Test-Path -LiteralPath $EdgeCenterInfo -PathType Leaf)) {
+        Fail "Use -EdgeCenterFromEnv or pass a site file with -EdgeCenterInfo."
+    }
+    $EdgeCenterInfo = (Resolve-Path -LiteralPath $EdgeCenterInfo).Path
 }
-$EdgeCenterInfo = (Resolve-Path -LiteralPath $EdgeCenterInfo).Path
 if (-not $PuttyDir) { $PuttyDir = Join-Path $Root "build\putty\win64" }
 if (-not (Test-Path -LiteralPath $PuttyDir -PathType Container)) {
     Fail "-PuttyDir must point to the Windows PuTTY build directory."
@@ -47,8 +52,10 @@ if ($LASTEXITCODE -ne 0) { Fail "uv sync failed (exit $LASTEXITCODE)" }
 Write-Host "== [3/3] Building Windows packages" -ForegroundColor Cyan
 $edgeArgs = @(
     "--kind", "edge", "--platform", "windows-x86_64",
-    "--edge-center-info", $EdgeCenterInfo, "--putty-dir", $PuttyDir
+    "--putty-dir", $PuttyDir
 )
+if ($EdgeCenterFromEnv) { $edgeArgs += "--edge-center-from-env" }
+else { $edgeArgs += @("--edge-center-info", $EdgeCenterInfo) }
 if ($EdgeCenterVersion) { $edgeArgs += @("--edge-center-version", $EdgeCenterVersion) }
 & uv run --frozen --no-sync python tools/make_bundle.py @edgeArgs
 if ($LASTEXITCODE -ne 0) { Fail "Edge bundle failed (exit $LASTEXITCODE)" }

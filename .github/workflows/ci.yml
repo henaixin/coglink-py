@@ -354,7 +354,6 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           umask 077
 
-          printf 'version: 1\n' > "$tmp/center.yaml"
           # Exercise the real packaging path with three distinct component versions.
           uv run --frozen --all-extras python tools/version_bump.py --component client --impact patch
           uv run --frozen --all-extras python tools/version_bump.py --component edge --impact patch
@@ -371,19 +370,14 @@ jobs:
           PY
           )
 
-          uv run --frozen --all-extras python tools/build_center_info.py \
-            --center-yaml "$tmp/center.yaml" \
-            --public-url https://center.example.com \
-            --ca-file ops/packaging/certs/coglink-center-ca.crt \
-            --version "$center_version" \
-            --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
-            --out "$tmp/center-info-template.yaml"
           uv run --frozen --all-extras python tools/build.py --v2 --only client
 
           EDGE_ENROLL=edge_enroll-11111111111111111111111111111111 \
+            CENTER_ID=01ARZ3NDEKTSV4RRFFQ69G5FAV \
+            CONFIG='{center_id: 01ARZ3NDEKTSV4RRFFQ69G5FAV, server: {public_url: "https://center.example.com"}}' \
+            CA_CRT="$(cat ops/packaging/certs/coglink-center-ca.crt)" \
             powershell.exe -NoProfile -ExecutionPolicy Bypass \
-              -File "$(cygpath -w ops/windows/build-windows.ps1)" -EdgeOnly \
-              -EdgeCenterInfo "$(cygpath -w "$tmp/center-info-template.yaml")" \
+              -File "$(cygpath -w ops/windows/build-windows.ps1)" -EdgeOnly -EdgeCenterFromEnv \
               -EdgeCenterVersion "$center_version" -PuttyDir "$(cygpath -w build/putty/win64)"
 
           uv run --frozen --no-sync python - <<'PY'

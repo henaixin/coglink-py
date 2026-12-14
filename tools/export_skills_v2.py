@@ -70,7 +70,6 @@ _URL_RE: Final = re.compile(r"https?://", re.IGNORECASE)
 _FORBIDDEN_ENV: Final = ("COGLINK_CENTER", "COGLINK_ADMIN_USER", "COGLINK_ADMIN_PASSWORD")
 _FORBIDDEN_NAMES: Final = frozenset(
     {
-        "center-info.yaml",
         "client.yaml",
         "edge.yaml",
         "credentials.txt",
@@ -94,6 +93,8 @@ _FORBIDDEN_SUFFIXES: Final = (
     ".pem",
     ".key",
     ".crt",
+    ".yaml",
+    ".yml",
     ".log",
     ".jsonl",
 )
@@ -329,7 +330,9 @@ def _assert_no_forbidden(package: Path, *, allow_admin_yaml: bool) -> None:
             continue
         if path.name in _FORBIDDEN_NAMES:
             raise ExportError(f"包内出现禁止文件：{relative.as_posix()}")
-        if path.name == "admin.yaml" and not (allow_admin_yaml and relative == Path("admin.yaml")):
+        if allow_admin_yaml and relative == Path("admin.yaml"):
+            continue
+        if path.name == "admin.yaml":
             raise ExportError(f"包内出现禁止的 admin.yaml：{relative.as_posix()}")
         if path.suffix.lower() in _FORBIDDEN_SUFFIXES:
             raise ExportError(f"包内出现禁止文件类型：{relative.as_posix()}")

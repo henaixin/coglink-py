@@ -274,11 +274,9 @@ def test_edge_release_prepares_site_metadata_from_environment(platform):
     assert step["env"]["CA_CRT"] == "${{ secrets.CA_CRT }}"
     script = step["run"]
     assert "CENTER_INFO_PUBLIC_B64" not in str(step)
-    assert "tools/prepare_release_center_info.py --from-env" in script
-    assert '--version "$CENTER_VERSION" --center-id "$CENTER_ID" "${ca_args[@]}"' in script
-    assert script.index("unset CONFIG CA_CRT") < script.index("tools/build.py")
-    assert script.index("tools/build.py") < script.index("unset EDGE_ENROLL")
-    assert "--edge-center-info" in script
+    assert "center-info" not in script
+    assert '--edge-center-from-env --edge-center-version "$CENTER_VERSION"' in script
+    assert script.index("tools/build.py") < script.index("unset EDGE_ENROLL CONFIG CA_CRT")
     assert "--edge-single-file" in document["jobs"]["publish"]["steps"][-1]["run"]
 
 
@@ -291,7 +289,7 @@ def test_windows_packaging_ci_verifies_the_powershell_entry_point():
     script = step["run"]
     assert 'ops/windows/build-windows.ps1)" -EdgeOnly' in script
     assert '-EdgeCenterVersion "$center_version" -PuttyDir' in script
-    assert script.index("-EdgeCenterInfo") < script.index("--edge-single-file")
+    assert script.index("-EdgeCenterFromEnv") < script.index("--edge-single-file")
     for suffix in ("", "-console"):
         assert f'dist/CogLink-Edge-${{edge_version}}-windows-x86_64{suffix}.zip' in script
 

@@ -195,7 +195,7 @@ curl -sk -o /dev/null -w '%{http_code}\n' \
 | Admin ZIP | 版本、`CA_CRT`、占位域名、清单用 `center_id` 与验收用的 `ca_sha256` | 部署时复制到外置 `admin.yaml`，填入 `center.api_base` 和实际管理令牌 |
 
 选定 GitHub Environment 后，按上表提供公开 CA 和站点输入。`CENTER_INFO_PUBLIC_B64` 已废弃。
-Edge 自用的临时站点 YAML 由 `CONFIG` 和 `CA_CRT` 生成。验收 Edge ZIP 内的可执行文件时，用
+Edge 构建在内存中从 `CONFIG` 和 `CA_CRT` 派生站点配置。验收 Edge ZIP 内的可执行文件时，用
 `coglink-edge enroll` 验证首次登记。Edge 的全体单批次轮换见[交付与部署手册](交付与部署手册.md#53-edge-登记令牌轮换全体单批次)。
 
 组合入口 `export-center-bundles.yml` 已弃用，只保留手动派发。Center、Client、Edge 的发布版本一致时可用该入口。
@@ -317,7 +317,7 @@ coglink-client doctor --config config/client.yaml
 | `EDGE_ENROLL is required to build Edge` | Edge 发布的 Environment 缺少登记令牌 | 在所选 Environment 设置有效的 `EDGE_ENROLL` |
 | `CONFIG and CA_CRT are required` | Edge 发布的 Environment 缺少站点输入 | 确认所选 Environment（默认 `site-b`）已设置 `CONFIG` 和 `CA_CRT` |
 | admin API 返回 401 / 令牌已过 TTL | admin token 过期（默认 90 天） | 重新签发 admin token，更新外置 `admin.yaml` |
-| `center-info center_id does not match` | 派发 `center_id` 与 secret 中的 center-info 不一致 | 从目标 center 的 `data/center-info.yaml` 读取准确 ULID；不要修改 secret 绕过校验 |
+| `CONFIG center_id does not match CENTER_ID` | Edge 派发 `center_id` 与站点 `CONFIG` 不一致 | 核对目标站点的 ULID 和派发选用的 Environment |
 | Client 提示 `center.example.invalid` | 客户端仍使用占位地址 | 编辑 `config/client.yaml` 的两个 Center URL，再执行登记或启动 |
 | CA 不一致 / TLS 校验失败 | 使用了错误的 CA、Nginx 证书轮换，或 GitHub Environment 中的 CA 未更新 | 更新该站点 `CA_CRT`，重建受影响的包；不要长期关闭 TLS 校验 |
 | `server.public_url 与构建期 center-info 不一致` | 实例配置与站点包的 HTTPS 地址不同 | 核对实例地址。站点地址变更时，先更新 Actions 的站点配置并重新构建 |

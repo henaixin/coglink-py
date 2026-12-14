@@ -95,63 +95,34 @@ def test_release_center_workflow_inputs_and_job() -> None:
     assert "--step admin" in str(workflow["jobs"]["build-admin"])
 
 
-@pytest.mark.parametrize("case", ["ok", "missing-config", "missing-ca", "wrong-ca", "wrong-id"])
-def test_prepare_center_release_from_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
-) -> None:
-    from tools.prepare_release_center_info import main
-
+@pytest.mark.parametrize("case", ["ok", "missing-ca", "wrong-ca", "wrong-url"])
+def test_validate_center_dispatch_inputs(tmp_path, case):
+    workflow = _load_workflow()
+    step = _step_named(workflow["jobs"]["validate-site-template"], "Validate release inputs")
     pem = CA_SOURCE.read_text(encoding="utf-8")
-    center_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-    public_url = "https://center.example.com"
-    output = tmp_path / "center-info.yaml"
-    extra = "private-input-sentinel"
-    monkeypatch.setenv(
-        "CONFIG",
-        yaml.safe_dump(
-            {
-                "server": {"public_url": public_url},
-                "center_id": center_id if case != "wrong-id" else "01ARZ3NDEKTSV4RRFFQ69G5FAW",
-                "unrelated": extra,
-            }
-        ),
-    )
-    monkeypatch.setenv("CA_CRT", pem)
-    for problem, variable in [("missing-config", "CONFIG"), ("missing-ca", "CA_CRT")]:
-        if case == problem:
-            monkeypatch.delenv(variable)
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "prepare_release_center_info.py",
-            "--from-env",
-            str(output),
-            "--ca-sha256",
-            fingerprint if case != "wrong-ca" else "0" * 64,
-            "--version",
-            "1.0.0",
-            "--center-id",
-            center_id,
-            "--public-url",
-            public_url,
-        ],
+    result = subprocess.run(
+        ["bash", "-c", 'uv() { "$TEST_PYTHON" "${@:4}"; }\n' + step["run"]],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "ARCH": "amd64",
+            "CA_CRT": "" if case == "missing-ca" else pem,
+            "CA_SHA256": "0" * 64 if case == "wrong-ca" else fingerprint,
+            "PUBLIC_URL": "http://example.com" if case == "wrong-url" else "https://example.com",
+            "TEST_PYTHON": sys.executable,
+            "VERSION": load_release(DEFAULT_RELEASE).group_version("center"),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=20,
     )
-
+    assert (result.returncode == 0) == (case == "ok"), result.stderr
     if case == "ok":
-        main()
-        document = output.read_text()
-        payload = yaml.safe_load(document)
-        assert payload["center_id"] == center_id
-        assert payload["server"]["public_url"] == public_url
-        assert payload["tls"]["ca_pem"].strip() == pem.strip()
-        assert extra not in document
-    else:
-        with pytest.raises(SystemExit, match="required|does not match"):
-            main()
-        assert not output.exists()
-    assert extra not in capsys.readouterr().out
+        assert fingerprint in result.stdout
+    assert "BEGIN CERTIFICATE" not in result.stdout + result.stderr
+    assert not list(tmp_path.iterdir())
 
 
 def test_release_uploads_only_the_new_zip_and_waits_for_both_arches() -> None:

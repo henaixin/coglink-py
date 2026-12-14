@@ -16,7 +16,6 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
-      - 'tools/prepare_release_center_info.py'
   pull_request:
     paths:
       - 'src/coglink/edge/**'
@@ -31,7 +30,6 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
-      - 'tools/prepare_release_center_info.py'
   workflow_dispatch:
     inputs:
       version:
@@ -52,7 +50,7 @@ on:
         type: string
         default: site-b
       ca_sha256:
-        description: Expected SHA256 fingerprint for a site-bound center-info template
+        description: Expected SHA256 fingerprint for the Edge site CA
         required: false
         type: string
       release_tag:
@@ -214,21 +212,11 @@ jobs:
           CENTER_ID: ${{ inputs.center_id }}
         run: |
           set -euo pipefail
-          umask 077
-          tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
-          trap 'rm -rf "$tmp"' EXIT
-          ca_args=()
-          if [[ -n "${CA_SHA256:-}" ]]; then
-            ca_args+=(--ca-sha256 "$CA_SHA256")
-          fi
-          uv run --frozen --no-sync python tools/prepare_release_center_info.py --from-env \
-            "$tmp/center-info.yaml" --version "$CENTER_VERSION" --center-id "$CENTER_ID" "${ca_args[@]}"
-          unset CONFIG CA_CRT
           mkdir -p packages
           uv run --frozen --no-sync python tools/build.py --v2 --only edge \
-            --edge-center-info "$tmp/center-info.yaml" --edge-center-version "$CENTER_VERSION" \
+            --edge-center-from-env --edge-center-version "$CENTER_VERSION" \
             --putty-dir build/putty/win64
-          unset EDGE_ENROLL
+          unset EDGE_ENROLL CONFIG CA_CRT
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --center-id "$CENTER_ID" --version "$VERSION" \
             --platform "$TARGET" --windows-variant gui --binary dist/coglink-edge.exe \

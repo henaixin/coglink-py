@@ -367,17 +367,12 @@ def _one_component(
     return code, output, release, packages
 
 
-@pytest.mark.parametrize("key", ["center-amd64", "client-skill", "edge-linux"])
-def test_package_accepts_center_info_template(
-    verifier: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str
-) -> None:
-    payload = _payload(key)
-    path = verifier.CENTER_TEMPLATE_PATH if key == "center-amd64" else verifier._CENTER_INFO_PATH
-    payload[path] = (CENTER_INFO.encode(), 0o600)
-    if key == "center-amd64":
-        pem = yaml.safe_load(CENTER_INFO)["tls"]["ca_pem"]
-        payload["images/certs/coglink-center-ca.crt"] = (pem.encode(), 0o644)
-    code, output, *_ = _one_component(verifier, tmp_path, capsys, key, payload=payload)
+def test_center_package_accepts_deployment_template(verifier, tmp_path, capsys):
+    payload = _payload("center-amd64")
+    payload[verifier.CENTER_TEMPLATE_PATH] = (CENTER_INFO.encode(), 0o600)
+    pem = yaml.safe_load(CENTER_INFO)["tls"]["ca_pem"]
+    payload[verifier.CENTER_CA_PATH] = (pem.encode(), 0o644)
+    code, output, *_ = _one_component(verifier, tmp_path, capsys, "center-amd64", payload=payload)
     assert code == 0, output
 
 
@@ -396,7 +391,7 @@ def test_center_expect_id_checks_template_without_ca_flag(
     _build_package(packages, key, payload=payload)
     code, output = _run(verifier, release, packages, capsys, expect_center_id=OTHER_CENTER_ID)
     assert code == 1
-    assert ("与目标站点不符" if template else "缺少 center-info") in output
+    assert ("与目标站点不符" if template else "缺少 Center 占位符模板") in output
     if template:
         code, output = _run(verifier, release, packages, capsys, expect_center_id=CENTER_ID)
         assert code == 0, output

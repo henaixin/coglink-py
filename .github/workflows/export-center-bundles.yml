@@ -66,10 +66,8 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen --all-extras
 
-      - name: Validate inputs and prepare Edge site metadata
+      - name: Validate bundle inputs
         env:
-          CONFIG: ${{ secrets.CONFIG }}
-          CA_CRT: ${{ secrets.CA_CRT }}
           CENTER_ID_INPUT: ${{ inputs.center_id }}
         run: |
           set -euo pipefail
@@ -93,9 +91,6 @@ jobs:
           rm -rf "$export_dir"
           mkdir -p "$export_dir/packages"
           chmod 700 "$export_dir"
-          umask 077
-          uv run --frozen --no-sync python tools/prepare_release_center_info.py --from-env \
-            "$export_dir/edge-site.yaml" --center-id "$center_id" --version "$VERSION"
           printf 'EXPORT_DIR=%s\n' "$export_dir" >> "$GITHUB_ENV"
           printf 'CENTER_ID=%s\n' "$center_id" >> "$GITHUB_ENV"
 
@@ -105,10 +100,12 @@ jobs:
       - name: Build Linux edge
         env:
           EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
+          CONFIG: ${{ secrets.CONFIG }}
+          CA_CRT: ${{ secrets.CA_CRT }}
         run: |
           set -euo pipefail
           uv run --frozen --all-extras python tools/build.py \
-            --v2 --only edge --edge-center-info "$EXPORT_DIR/edge-site.yaml" \
+            --v2 --only edge --edge-center-from-env \
             --edge-center-version "$VERSION" --edge-name "$SITE"
 
       - name: Export Linux packages
@@ -251,10 +248,8 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen --extra edge
 
-      - name: Validate inputs and prepare Edge site metadata
+      - name: Validate bundle inputs
         env:
-          CONFIG: ${{ secrets.CONFIG }}
-          CA_CRT: ${{ secrets.CA_CRT }}
           CENTER_ID_INPUT: ${{ inputs.center_id }}
         run: |
           set -euo pipefail
@@ -278,20 +273,19 @@ jobs:
           rm -rf "$export_dir"
           mkdir -p "$export_dir/packages"
           chmod 700 "$export_dir"
-          umask 077
-          uv run --frozen --no-sync python tools/prepare_release_center_info.py --from-env \
-            "$export_dir/edge-site.yaml" --center-id "$center_id" --version "$VERSION"
           printf 'EXPORT_DIR=%s\n' "$export_dir" >> "$GITHUB_ENV"
           printf 'CENTER_ID=%s\n' "$center_id" >> "$GITHUB_ENV"
 
       - name: Build Linux ARM64 edge
         env:
           EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
+          CONFIG: ${{ secrets.CONFIG }}
+          CA_CRT: ${{ secrets.CA_CRT }}
           COGLINK_TARGET_PLATFORM: linux-arm64
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/build.py \
-            --v2 --only edge --no-gui --edge-center-info "$EXPORT_DIR/edge-site.yaml" \
+            --v2 --only edge --no-gui --edge-center-from-env \
             --edge-center-version "$VERSION" --edge-name "$SITE"
 
       - name: Export Linux ARM64 edge package
@@ -433,10 +427,8 @@ jobs:
           fi
           "$py" -c "import PySide6; print('PySide6 available')"
 
-      - name: Validate inputs and prepare Edge site metadata
+      - name: Validate bundle inputs
         env:
-          CONFIG: ${{ secrets.CONFIG }}
-          CA_CRT: ${{ secrets.CA_CRT }}
           CENTER_ID_INPUT: ${{ inputs.center_id }}
         run: |
           set -euo pipefail
@@ -460,9 +452,6 @@ jobs:
           rm -rf "$export_dir"
           mkdir -p "$export_dir/packages"
           chmod 700 "$export_dir"
-          umask 077
-          uv run --frozen --no-sync python tools/prepare_release_center_info.py --from-env \
-            "$export_dir/edge-site.yaml" --center-id "$center_id" --version "$VERSION"
           printf 'EXPORT_DIR=%s\n' "$export_dir" >> "$GITHUB_ENV"
           printf 'CENTER_ID=%s\n' "$center_id" >> "$GITHUB_ENV"
 
@@ -495,10 +484,12 @@ jobs:
       - name: Build Windows edge
         env:
           EDGE_ENROLL: ${{ secrets.EDGE_ENROLL }}
+          CONFIG: ${{ secrets.CONFIG }}
+          CA_CRT: ${{ secrets.CA_CRT }}
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/build.py \
-            --v2 --only edge --edge-center-info "$EXPORT_DIR/edge-site.yaml" \
+            --v2 --only edge --edge-center-from-env \
             --edge-center-version "$VERSION" --edge-name "$SITE" --putty-dir build/putty/win64
 
       - name: Export Windows packages

@@ -223,6 +223,7 @@ def build_one(
     *,
     edge_center_info: Path | None = None,
     edge_center_version: str | None = None,
+    edge_center_from_env: bool = False,
     edge_example: bool = False,
     edge_name: str = "edge",
     putty_dir: Path | None = None,
@@ -257,10 +258,13 @@ def build_one(
         try:
             if not os.environ.get("EDGE_ENROLL"):
                 raise edge_export.ExportError("EDGE_ENROLL is required to build Edge")
-            if edge_center_info is None and not edge_example:
-                raise edge_export.ExportError("Edge build requires --edge-center-info")
+            if edge_center_info is None and not (edge_example or edge_center_from_env):
+                raise edge_export.ExportError(
+                    "Edge build requires --edge-center-from-env or --edge-center-info"
+                )
             edge_constant = edge_export.build_constant(
-                edge_center_info, center_version=edge_center_version, platform=target_platform,
+                edge_center_info, center_version=edge_center_version,
+                from_env=edge_center_from_env, platform=target_platform,
                 version=version or distribution_version("coglink"), variant=variant,
                 edge_name=edge_name,
             )
@@ -345,7 +349,8 @@ def build_one(
                     source = putty_dir.resolve() / filename
                     command.extend(["--add-data", f"{source}{os.pathsep}putty"])
             environment = dict(os.environ) if environment is None else environment
-            environment.pop("EDGE_ENROLL", None)
+            for variable in ("EDGE_ENROLL", "CONFIG", "CA_CRT"):
+                environment.pop(variable, None)
         command.extend(["--log-level", "WARN", str(entry)])
         print(f"[build] {' '.join(command)}", flush=True)
         result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=environment)
@@ -469,6 +474,9 @@ def build_parser(kinds: list[str]) -> argparse.ArgumentParser:
     )
     site = parser.add_mutually_exclusive_group()
     site.add_argument("--edge-center-info", type=Path, help="Edge 构建期站点元数据")
+    site.add_argument(
+        "--edge-center-from-env", action="store_true", help="从环境读取 Edge 站点配置"
+    )
     site.add_argument("--edge-example", action="store_true", help="用示例站点执行 CI 冒烟构建")
     parser.add_argument("--edge-center-version", help="校验已部署 Center 的版本")
     parser.add_argument("--edge-name", default="edge")
@@ -565,6 +573,7 @@ def main(argv: list[str] | None = None) -> int:
                 kind,
                 edge_center_info=args.edge_center_info,
                 edge_center_version=args.edge_center_version,
+                edge_center_from_env=args.edge_center_from_env,
                 edge_example=args.edge_example,
                 edge_name=args.edge_name,
                 putty_dir=args.putty_dir,

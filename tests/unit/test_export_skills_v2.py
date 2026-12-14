@@ -537,7 +537,6 @@ def test_no_install_scripts_binaries_or_forbidden_files(
 ) -> None:
     client, admin = _export(exporter, ca_file, tmp_path / "out")
     forbidden_names = {
-        "center-info.yaml",
         "client.yaml",
         "edge.yaml",
         "install.sh",
@@ -547,7 +546,7 @@ def test_no_install_scripts_binaries_or_forbidden_files(
         "credentials.txt",
     }
     forbidden_dirs = {"openapi", "connect", "prompts", "mcp"}
-    forbidden_suffixes = {".exe", ".bin", ".pem", ".key", ".crt", ".dll", ".so"}
+    forbidden_suffixes = {".exe", ".bin", ".pem", ".key", ".crt", ".dll", ".so", ".yaml", ".yml"}
 
     for archive in (client, admin):
         prefix = f"{archive.stem}/"
@@ -555,7 +554,8 @@ def test_no_install_scripts_binaries_or_forbidden_files(
             relative = Path(name.removeprefix(prefix))
             assert not (set(relative.parts[:-1]) & forbidden_dirs)
             assert relative.name not in forbidden_names
-            assert relative.suffix.lower() not in forbidden_suffixes
+            if not (archive == admin and relative == Path("admin.yaml")):
+                assert relative.suffix.lower() not in forbidden_suffixes
     assert f"{client.stem}/admin.yaml" not in _zip_entries(client)
     assert f"{admin.stem}/admin.yaml" in _zip_entries(admin)
 
