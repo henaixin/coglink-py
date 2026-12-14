@@ -17,27 +17,37 @@
 ## 2. GitHub Environment 配置
 
 1. 打开仓库 **Settings → Environments**，创建或选择 `center-delivery`。工作流派发时
-   的 `environment` 输入必须与这里完全一致。若生产环境的 secret 已保存在
+   的 `environment` 输入必须与这里完全一致。若公开站点元数据已保存在
    `center-site-b`（沿用历史命名），派发时显式传入 `environment=center-site-b`。
 2. 在该 Environment 中新增 **Secret**：
-   - 名称：`CENTER_INFO_B64`
-   - 值：目标 center 的 `center-info.yaml` 全文的 base64 单行内容
+   - 名称：`CENTER_INFO_PUBLIC_B64`
+   - 值：目标 center 的公开 `center-info` 模板（含 URL、CA、center ID 和版本）的 Base64 单行内容
 3. 可按需配置 Required reviewers、wait timer 或 deployment branch 限制。读取 secret 的 job 遵循所选 Environment 的审批策略。
 
-本地写入 Environment secret 的示例（不会把内容写到 stdout）：
+本地写入公开模板的示例（不会把内容写到 stdout）：
 
 ```bash
 umask 077
 tmp="$(mktemp)"
-base64 -w0 /secure/center-info.yaml > "$tmp"   # macOS: base64 < ... | tr -d '\n'
-gh secret set CENTER_INFO_B64 --env center-delivery < "$tmp"
+base64 -w0 /secure/center-info-public.yaml > "$tmp"   # macOS: base64 < ... | tr -d '\n'
+gh secret set CENTER_INFO_PUBLIC_B64 --env center-delivery < "$tmp"
 rm -f "$tmp"
 ```
 
-`CENTER_INFO_B64` 含 URL、CA 与 edge/admin 凭据，可能也保留默认 client 身份字段；
+Client 与独立 Admin 模板使用 `CENTER_INFO_PUBLIC_B64`，该输入不得包含有效令牌。
+部署时通过外置 `admin.yaml` 的 `credentials.admin_token` 提供有效管理令牌。
 **通用 client-mcp 包不会把 client token 写入包内**。不要粘贴 secret 到工单、聊天、
-CI 日志，也不要提交到仓库。工作流只在 job 的临时目录解码一次，文件权限设为
-`0600`，且该文件不会被上传到 artifact 或 Release。
+CI 日志，也不要提交到仓库。工作流在 job 的临时目录解码，该文件不会被上传到
+artifact 或 Release。
+
+`CENTER_INFO_B64` 保存含凭据的完整 `center-info.yaml` 快照，用于旧版 Center 站点交付的维护。
+现行 `release-center.yml` 的 Center 架构构建从 `CONFIG` 与 `CA_CRT` 生成随包交付的站点模板。
+维护仍使用完整快照的站点时，从受控文件更新对应 Environment 中的历史配置：
+
+```bash
+# macOS 可用 base64 < /secure/center-info.yaml | tr -d '\n' 生成单行内容
+base64 -w0 /secure/center-info.yaml | gh secret set CENTER_INFO_B64 --env center-delivery
+```
 
 Edge 工作流从所选 Environment 的 `CONFIG` 读取 `center_id` 与 `server.public_url`，从
 `CA_CRT` 读取 PEM 证书，并从 `EDGE_ENROLL` 读取有效登记令牌。Actions 生成临时站点元数据，
@@ -143,19 +153,20 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 
 ## 6. 轮换与发布纪律
 
-- `CENTER_INFO_B64` 是快照。edge enroll token、admin token、CA、URL 或 center 版本
-  任一变化，都必须先在 Environment 更新 secret，再重新派发；不得复用旧 secret。
+- Admin 令牌轮换后，更新外置 `admin.yaml` 的 `credentials.admin_token`。
+  仅轮换管理令牌时，无需重新出包或重新派发工作流。
+- URL、CA 或 center 版本变化时，先更新 `CENTER_INFO_PUBLIC_B64` 中的站点元数据，再按需发布。
 - 通用 client MCP 包不嵌入固定 client token。轮换某个已登记终端的 token 不需要重发
   client 包；需要重置身份时，由管理员签发新 code，在该终端用 `--force` 重新 `init`。
 - URL、CA 或版本变化仍会使旧 client 包失效，必须重新导出两个平台的通用包。
-- edge 配置嵌入二进制，任何 URL / 令牌 / CA 变化都必须重新构建 edge。admin 可以现场
-  改 `admin.yaml`，但 CI 交付仍应重新导出。通用 client 包的终端专属身份由 `init`
-  写入，后续不要用 CI 包覆盖该终端的 `config/client.yaml`。
-- 轮换后旧 tag 下的包整体失效。建议发布新的 `release_tag`，并删除或明确标记旧
-  Release；不要同时分发新旧两套 per-center 包。
+- Edge 配置嵌入二进制，URL、令牌或 CA 变化时都必须重新构建。轮换登记令牌后，先更新
+  Environment 中的 `EDGE_ENROLL`，再重新派发 Edge 工作流。通用 client 包的终端专属身份由
+  `init` 写入，后续不要用 CI 包覆盖该终端的 `config/client.yaml`。
+- 轮换 Edge 登记令牌后，旧 tag 下的 Edge 包不能用旧令牌登记。建议发布新的
+  `release_tag`，并删除或明确标记旧 Release；不要同时分发新旧两套 Edge 包。
 - `center_id` 变化等同新 center，必须使用新 center 的 center-info 和 tag。
 - Release 继承仓库可见性。`client.yml`、`release-center.yml` 的 Admin 模板发布、`edge-linux.yml` 和 `edge-windows.yml` 均支持 public 或 private，发布不再做可见性检查。私有 Release 的下载权限由仓库访问权限控制。
-- CORE-82 已移除旧版 `export-center-bundles.yml` 的 private 门禁。公开 Release 的资产可匿名下载，包内 Edge 登记令牌可从 Base64 还原。旧入口的 `linux` 和 `all` 还会导出带管理令牌的 Admin ZIP。详见 [CI/CD 交付手册第 5 节](CI-CD-交付手册.md#5-阶段-c按站点导出下游包)。
+- CORE-82 已移除旧版 `export-center-bundles.yml` 的 private 门禁。公开 Release 的资产可匿名下载，包内 Edge 登记令牌可从 Base64 还原。旧入口的 `linux` 和 `all` 仅在私有仓库导出 Admin 模板，模板内的管理令牌字段为占位符。详见 [CI/CD 交付手册第 5 节](CI-CD-交付手册.md#5-阶段-c按站点导出下游包)。
 - 发布前先确认 tag 对应关系。失败时可在原运行中重跑失败作业，覆盖仅限该运行的草稿资产。
   重新派发请使用新 tag。已发布的 tag 拒绝再次上传。
 
@@ -163,7 +174,7 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 
 | 现象 | 处理 |
 |---|---|
-| `CENTER_INFO_B64 missing` | 检查 job 的 `environment` 输入与 Environment secret 名称。 |
+| `CENTER_INFO_PUBLIC_B64 missing` | 检查 job 的 `environment` 输入与 Environment secret 名称。 |
 | center-info `version` / `center_id` 不一致 | 更新 Environment secret，或修正派发输入；不要绕过校验。 |
 | `release_tag is not a valid git tag` | 检查显式提供的 `release_tag` 是否为合法 Git tag。 |
 | Windows 找不到 PySide6 | 检查 `uv sync --frozen --extra edge` 是否成功；工作流会按需安装到 `.venv/Scripts/python.exe`。 |
