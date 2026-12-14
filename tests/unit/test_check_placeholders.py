@@ -152,3 +152,26 @@ def test_unreadable_zip_fails_gate(repo, capsys):
     (repo / "dist" / "CogLink-Client-2.1.0.zip").write_bytes(b"not a zip")
     assert main(["--root", str(repo)]) == 1
     assert "unable to scan package" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("component", "member", "token_char", "expected"),
+    [
+        ("Admin", "admin.yaml", "0", 0),
+        ("Admin", "admin.yaml", "a", 1),
+        ("Admin", "other/admin.yaml", "0", 1),
+        ("Client", "admin.yaml", "0", 1),
+    ],
+)
+def test_admin_token_placeholder_is_specific_to_admin_config(
+    repo, capsys, component, member, token_char, expected
+):
+    output = repo / "dist"
+    output.mkdir()
+    stem = f"CogLink-{component}-2.1.0"
+    with ZipFile(output / f"{stem}.zip", "w") as bundle:
+        bundle.writestr(
+            f"{stem}/{member}", f"credentials:\n  admin_token: admin-{token_char * 32}\n"
+        )
+    assert main(["--root", str(repo)]) == expected
+    assert ("real release token" in capsys.readouterr().out) == bool(expected)

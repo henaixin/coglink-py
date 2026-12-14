@@ -74,6 +74,10 @@ TOKEN_FIELD = re.compile(
 RELEASE_TOKEN = re.compile(
     r"\b(?:edge_enroll|admin|client(?:_enroll)?)-[0-9a-f]{32}\b", re.IGNORECASE
 )
+# Match the exporter/verifier contract in common/config.py without project dependencies.
+ADMIN_TOKEN_PLACEHOLDER = re.compile(
+    r"\s*admin_token:\s*(?:admin-0{32}|'admin-0{32}'|\"admin-0{32}\")\s*"
+)
 # V1 source mappings come from release-v1.yaml. V2 skill and CA inputs are
 # copied by export_skills_v2.py and build_center_package.py.
 SHIPPED_INPUTS = tuple(
@@ -133,7 +137,7 @@ def _tracked_files(root: Path) -> Iterator[PurePosixPath]:
             yield path
 
 
-def _scan_text(filename: str, text: str, *, edge: bool = False) -> int:
+def _scan_text(filename: str, text: str, *, edge: bool = False, admin_config: bool = False) -> int:
     problems = 0
     for lineno, line in enumerate(text.splitlines(), 1):
         for match in IPV4.finditer(line):
@@ -155,6 +159,8 @@ def _scan_text(filename: str, text: str, *, edge: bool = False) -> int:
             if not _allowed_host(host):
                 print(f"{filename}:{lineno}: real host {host}")
                 problems += 1
+        if admin_config and ADMIN_TOKEN_PLACEHOLDER.fullmatch(line):
+            continue
         if RELEASE_TOKEN.search(line) or TOKEN_FIELD.search(line):
             print(f"{filename}:{lineno}: real release token")
             problems += 1
@@ -178,6 +184,7 @@ def _packages(directory: Path) -> Iterator[Path]:
 
 def _scan_package(path: Path) -> int:
     edge = path.name.startswith("CogLink-Edge-")
+    admin = path.name.startswith("CogLink-Admin-")
     print(f"Scanning package: {path}")
     problems = 0
     try:
@@ -185,17 +192,28 @@ def _scan_package(path: Path) -> int:
             for member in sorted(path.rglob("*")):
                 if member.is_file() and member.suffix.lower() in TEXT_SUFFIXES:
                     problems += _scan_text(
-                        str(member), member.read_text(encoding="utf-8"), edge=edge
+                        str(member),
+                        member.read_text(encoding="utf-8"),
+                        edge=edge,
+                        admin_config=admin
+                        and member.parent == path
+                        and member.name == "admin.yaml",
                     )
         else:
             with zipfile.ZipFile(path) as bundle:
                 for entry in bundle.infolist():
-                    suffix = PurePosixPath(entry.filename).suffix.lower()
-                    if not entry.is_dir() and suffix in TEXT_SUFFIXES:
+                    member = PurePosixPath(entry.filename)
+                    if not entry.is_dir() and member.suffix.lower() in TEXT_SUFFIXES:
                         problems += _scan_text(
                             f"{path}!{entry.filename}",
                             bundle.read(entry).decode("utf-8"),
                             edge=edge,
+                            admin_config=admin
+                            and member.parts
+                            in {
+                                ("admin.yaml",),
+                                (path.stem, "admin.yaml"),
+                            },
                         )
     except (OSError, UnicodeError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
         print(f"{path}: unable to scan package ({type(exc).__name__})")
