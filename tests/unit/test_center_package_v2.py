@@ -121,7 +121,7 @@ def test_naming_and_compose_selection(
             assert (mode & 0o777) == 0o755
     install = (package / "install.sh").read_text(encoding="utf-8")
     assert "@VERSION@" not in install
-    assert "CENTER_INFO_TEMPLATE=" in install
+    assert "center-info" not in install
     assert "gen-center-info.sh" not in install
 
 
@@ -249,7 +249,7 @@ def test_sha256sums_cover_every_file_except_itself(
     assert "images" in {Path(path).parts[0] for path in listed}
 
 
-def test_custom_ca_and_public_url_are_packaged_and_hashed(
+def test_custom_ca_packaged_and_validated_url_not_packaged(
     builder: ModuleType, tmp_path: Path, image_tar: Path
 ) -> None:
     ca_file = tmp_path / "custom-ca.crt"
@@ -270,7 +270,7 @@ def test_custom_ca_and_public_url_are_packaged_and_hashed(
     ) == CUSTOM_CA_PEM
     assert not (package / "center.yaml").exists()
     example = yaml.safe_load((package / "center.yaml.example").read_text(encoding="utf-8"))
-    assert example["server"]["public_url"] == PUBLIC_URL
+    assert example["server"]["public_url"] == "https://center.example.invalid"
 
     manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
     listed = {entry["path"]: entry for entry in manifest["files"]}
@@ -379,7 +379,7 @@ def test_cli_accepts_ca_file_and_public_url(
         encoding="utf-8"
     ) == CUSTOM_CA_PEM
     example = yaml.safe_load((package / "center.yaml.example").read_text(encoding="utf-8"))
-    assert example["server"]["public_url"] == PUBLIC_URL
+    assert example["server"]["public_url"] == "https://center.example.invalid"
 
 
 @pytest.mark.parametrize(

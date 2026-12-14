@@ -31,20 +31,19 @@ chk "bash -n install.sh"          "bash -n install.sh"
 chk "bash -n gen-secrets.sh"      "bash -n gen-secrets.sh"
 
 echo "== install.sh 关键逻辑 =="
-chk "含 compose 探测（docker compose / docker-compose）" "grep -q 'docker compose' install.sh && grep -q 'docker-compose' install.sh"
+nochk "安装器不拒绝 Compose v1"                      "grep -qE 'version v1|docker-compose 是 v1' install.sh"
 chk "含路径规范化（/var/lib/coglink → /data）"          "grep -q 'var/lib/coglink' install.sh"
 chk "检查未替换的凭据"                                "grep -q -- '--check' install.sh"
 nochk "安装器不签发或注入凭据"                         "grep -qE 'create-admin|gen-secrets.sh|ADMIN_TOKEN_FILE' install.sh"
 chk "含端口解析 compose_host_port"                      "grep -q 'compose_host_port' install.sh"
 chk "含 chmod 600"                                     "grep -q 'chmod 600' install.sh"
 chk "超时会 exit 1（非假成功）"                        "grep -qE 'exit 1' install.sh"
-chk "拒绝 compose v1"                                  "grep -q 'version v1' install.sh"
 chk "compose 以数组+函数封装（不受 alias 影响）"      "grep -q 'COMPOSE=(' install.sh && grep -q 'dc()' install.sh"
 nochk "安装器无现场模板生成器依赖"                   "grep -qE 'CENTER_INFO_GEN|--refresh-version' install.sh"
-chk "安装器使用构建期 center-info"                   "grep -q 'CENTER_INFO_TEMPLATE=' install.sh"
+nochk "安装器不管理站点元数据或会话签名密钥"         "grep -qE 'center-info|secret_key' install.sh"
 chk "Compose 挂载 data/center.yaml"                  "grep -qF './data/center.yaml:' compose-amd64.yaml && grep -qF './data/center.yaml:' compose-arm64.yaml"
 chk "包内 CA 路径可用作兜底"                        "grep -qF 'images/certs/coglink-center-ca.crt' install.sh"
-chk "先校验 SHA256SUMS 再 docker load"                "awk '/sha256sum -c SHA256SUMS/{s=NR} /docker load/{l=NR} END{exit !(s && l && s<l)}' install.sh"
+chk "先校验镜像再 docker load"                       "awk '/image_hash=/{s=NR} /docker load/ && !l{l=NR} END{exit !(s && l && s<l)}' install.sh"
 chk "manifest 校验在 docker load 前"                  "awk '/manifest.json schema/{m=NR} /docker load/{l=NR} END{exit !(m && l && m<l)}' install.sh"
 nochk "install.sh 不打印 client token"                "grep -qE 'client[_]token[[:space:]]*:' install.sh"
 nochk "install.sh 不打印 edge_token"                  "grep -qE 'edge_token[[:space:]]*:' install.sh"
@@ -63,7 +62,7 @@ if [ "$#" -eq 2 ]; then
     fi
   fi
 fi
-chk "uninstall 兼容 docker compose / docker-compose" "grep -q 'docker compose' uninstall.sh && grep -q 'docker-compose' uninstall.sh"
+nochk "卸载器不拒绝 Compose v1"                      "grep -qE 'version v1|docker-compose 是 v1' uninstall.sh"
 
 echo "== center.yaml.example 路径 =="
 nochk "无 /var/lib/coglink 裸机路径"  "grep -q '/var/lib/coglink' center.yaml.example"

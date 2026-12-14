@@ -90,8 +90,7 @@ CogLink-Center-<version>-linux-<arch>/
 ├── images/
 │   ├── coglink-center-<version>-linux-<arch>.tar
 │   └── certs/
-│       ├── coglink-center-ca.crt
-│       └── center-info.yaml (站点正式包)
+│       └── coglink-center-ca.crt
 ├── install.sh
 ├── manifest.json
 ├── SHA256SUMS
@@ -103,11 +102,11 @@ CogLink-Center-<version>-linux-<arch>/
 约束：
 
 - `install.sh` 载入包内镜像并启动 Compose。安装过程不需要拉取镜像。
-- 站点正式包的 `images/certs/center-info.yaml` 由 Actions 从 `CONFIG` 和 `CA_CRT` 生成。安装器验证文件校验和与实例 HTTPS 地址，成功后将模板复制到 `data/center-info.yaml`。通用包可省略站点模板。通用包升级会校验已有清单，发现不一致时保留原文件并提示处理。
+- 发布校验要求 `center.yaml.example` 的 `server.public_url` 为 `https://center.example.invalid`，全文不得含 IPv4 字面量。实例地址由现场配置。
+- 安装器核对所选镜像的 SHA-256，并把公开 CA 安装到 `data/coglink-center-ca.crt`。Center ZIP 的文件清单和 Release 校验和仍覆盖对应的完整资产。
 - `compose.yaml` 必须使用 `image:`，不得包含 `build:`，也不得引用包外源码。
 - 包内不得出现 `Dockerfile`、`src/`、`migrations/`、`pyproject.toml`、`uv.lock` 或任何构建上下文。
-- `uninstall.sh` 默认只停服务；清理数据必须显式传 `--purge`，且 `data/` 与
-  `data/secret_key` 的备份提示必须保留。
+- `uninstall.sh` 默认只停服务；清理数据必须显式传 `--purge`。
 - arm64 包与 amd64 包目录树完全相同，仅镜像 tar 名、镜像架构和 `manifest.platform` 不同。
 
 ### 3.2 Edge
@@ -224,8 +223,7 @@ CogLink-Admin-<version>/
 | 分发 | Center ZIP 仅含构建期占位符模板；运行态站点文件留在部署目录 |
 | 身份 | `center_id` 在 center 生命周期内稳定；恢复备份不得改变 |
 
-正式 Center 包在构建时从 `CONFIG` 和 `CA_CRT` 生成 `images/certs/center-info.yaml`。安装器复制经校验的模板。
-站点模板只含已批准的元数据和令牌占位符。`server.public_url` 必须为 `https://`。
+旧版下游导出流程按需单独准备 `center-info.yaml`。此文件由使用该文件的流程管理，独立于 Center ZIP。`server.public_url` 必须为 `https://`。
 维护者应在同一站点的 `CONFIG` 中保留原 `center_id`，以便升级与恢复使用同一身份。
 以下示例描述下游工具仍支持的历史站点清单格式。
 
@@ -570,8 +568,6 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 
 - `center_id` 变更等同于新 center：所有下游包必须重新导出，不得混用旧包。
 - client 或 edge 更新时原样保留 `center-info.yaml`。center 升级成功后，将该文件更新为实际部署的 center 版本，保留 `center_id`。若 CA、URL 或 API 版本变化，必须重新导出。
-- 升级时若 `server.public_url` 退回 HTTP，安装会失败并要求先移走旧 center-info，避免
-  继续使用声明 HTTPS 的旧导出信息。
 - client/admin 的 YAML 可现场编辑，重启进程即可生效；不得通过改包内二进制绕过。
 - edge 没有外部 YAML 升级路径；任何配置变更都必须重新构建 onefile。
 

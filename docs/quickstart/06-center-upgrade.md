@@ -134,14 +134,7 @@ cd "$NEW"
 COGLINK_CENTER_HOST_PORT=18080 bash install.sh
 ```
 
-它做的是：
-
-1. 检查 Docker / compose v2
-2. 校验新包
-3. 载入 2.2.0 镜像（旧镜像仍在，回滚要用，**先别 `docker image prune`**）
-4. 复用 `data/secret_key`（已存在就不重建）
-5. `docker compose up -d` 并等 `/admin/login` 返回 200
-6. 站点包安装构建期清单。通用包校验已有 `data/center-info.yaml` 后，在服务就绪时刷新版本并保留站点身份
+安装行为见[交付与部署手册 §6.1](../deployment/交付与部署手册.md#61-包与解压布局)。旧镜像用于回滚，升级完成前请保留。
 
 数据库 schema 的加法迁移在**容器启动时**执行；日志里能看到 migration 记录。
 迁移失败时容器不会进入就绪状态，`install.sh` 会因等待超时报错——这时直接走第 6 步回滚。
@@ -198,10 +191,9 @@ PY
 
 ```bash
 docker inspect coglink-center --format '{{.Config.Image}}'
-grep -n "version" "$NEW/data/center-info.yaml"
 ```
 
-镜像 tag 应是 `coglink-center:2.2.0`，`center-info` 的 `version` 与包版本一致。
+镜像 tag 应是 `coglink-center:2.2.0`。仍使用 `data/center-info.yaml` 做下游导出的站点应单独更新其版本。
 
 ## 第 6 步：回滚（可执行）
 

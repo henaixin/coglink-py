@@ -152,39 +152,7 @@ center 的 `SHA256SUMS` 覆盖该 tag 下全部 center zip 和 `BUILD-REPORT.md`
 
 ### 4.2 配置并安装
 
-```bash
-cd "release-$tag"
-unzip -q "CogLink-Center-2.0.0-linux-amd64.zip"
-cd "CogLink-Center-2.0.0-linux-amd64"
-
-mkdir -p data
-(umask 077; cp -n center.yaml.example data/center.yaml)
-chmod 600 data/center.yaml
-```
-
-确认 `data/center.yaml` 的 `server.public_url` 与构建时配置的 HTTPS 站点公网地址一致：
-
-```yaml
-server:
-  public_url: "https://center.example.com"
-```
-
-按 `center.yaml.example` 的说明在部署主机填好 `tokens.edge_enroll`、`tokens.admin`
-和管理员密码，保持 `data/center.yaml` 权限为 `0600`。然后运行 `./install.sh`。运行配置和密码保存在部署主机。
-
-安装成功后检查：
-
-```bash
-curl -sk -o /dev/null -w '%{http_code}\n' \
-  https://center.example.com/admin/login
-# 期望：200
-
-```
-
-随 Center 包分发的 `center-info.yaml` 已废弃。旧包升级时，安装器仍兼容已存在的文件。
-升级前备份整个 `data/`。旧安装若把实例配置
-保存在包根 `center.yaml`，请复制到新版包的 `data/center.yaml` 并限制为 `0600`。
-站点地址或 CA 变更时，更新 GitHub Environment 中的站点输入后重新构建。
+按[交付与部署手册 §6.1](交付与部署手册.md#61-包与解压布局)填写实例 HTTPS 地址、准备凭据并运行安装。Release 的 `BUILD-REPORT.md` 记录真实站点地址，Center ZIP 仅含占位域名。升级前备份整个 `data/`。
 
 ## 5. 阶段 C：按站点导出下游包
 
@@ -343,7 +311,6 @@ gh api repos/<owner>/<repo>/environments/site-b/secrets --jq '.secrets[].name'
 | `CONFIG center_id does not match CENTER_ID` | Edge 派发 `center_id` 与站点 `CONFIG` 不一致 | 核对目标站点的 ULID 和派发选用的 Environment |
 | Client 提示 `center.example.invalid` | 客户端仍使用占位地址 | 编辑 `config/client.yaml` 的两个 Center URL，再执行登记或启动 |
 | CA 不一致 / TLS 校验失败 | 使用了错误的 CA、Nginx 证书轮换，或 GitHub Environment 中的 CA 未更新 | 更新该站点 `CA_CRT`，重建受影响的包；不要长期关闭 TLS 校验 |
-| `server.public_url 与构建期 center-info 不一致` | 实例配置与站点包的 HTTPS 地址不同 | 核对实例地址。站点地址变更时，先更新 Actions 的站点配置并重新构建 |
 | Windows 构建失败或找不到 PySide6 | `uv sync` 失败、Windows runner 环境异常 | 查看 `build-client-windows` 或 `build-edge-windows` job，按需重跑对应工作流 |
 | `CA_SHA256 is required to pin the bundled CA` | 派发时未提供 `ca_sha256` | 从站点公开 CA 证书计算 SHA-256 后重试；该输入与仓库可见性无关 |
 | Release 404 / 下载失败 | private 仓库未认证，或 tag 拼写错误、Release 未创建 | 执行 `gh auth login`（public 仓库可跳过），检查 `gh release list` 与 release tag |

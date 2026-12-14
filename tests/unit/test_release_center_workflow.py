@@ -7,6 +7,7 @@ import os
 import ssl
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -481,17 +482,23 @@ def test_publish_verifies_both_downloaded_center_arches(tmp_path: Path, scenario
     image.write_bytes(b"fixture image")
     for arch in ("amd64", "arm64"):
         is_second = arch == "arm64"
-        url = "https://other.example.com" if scenario == "mixed-url" and is_second else (
-            "https://center.example.com"
-        )
-        build_center_package(
+        archive = build_center_package(
             arch=arch,
             version=version,
             out=assets,
             image_tar=image,
             ca_file=alternate_ca if scenario == "mixed-ca" and is_second else CA_SOURCE,
-            public_url=url,
+            public_url="https://center.example.com",
         )
+        if scenario == "mixed-url" and is_second:
+            altered_archive = tmp_path / archive.name
+            with zipfile.ZipFile(archive) as original, zipfile.ZipFile(altered_archive, "w") as new:
+                for entry in original.infolist():
+                    data = original.read(entry)
+                    if entry.filename.endswith("/center.yaml.example"):
+                        data = data.replace(b"center.example.invalid", b"other.example.com")
+                    new.writestr(entry, data)
+            altered_archive.replace(archive)
     report = assets / "BUILD-REPORT.md"
     report.write_text("fixture report\n", encoding="utf-8")
     files = sorted(assets.iterdir(), key=lambda file: file.name)
