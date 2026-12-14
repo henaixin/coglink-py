@@ -88,7 +88,7 @@ _BINARY_PATHS: Final = {
     ("client-mcp", "windows-x86_64"): "bin/coglink-client.exe",
 }
 
-#: 2.1.0（CORE-59）：edge 包**必须**自带含占位符的配置与两个平台的启动脚本。
+#: 2.1.0（CORE-59）的可选配置三件套，仅在 --legacy-edge-config 模式下允许。
 _EDGE_CONFIG_FILES: Final = {"edge.yaml", "start-edge.sh", "start-edge.cmd"}
 
 #: 包内 `edge.yaml` 的令牌必须是占位符，真令牌只存在于 center 侧。
@@ -839,6 +839,7 @@ def verify_package(
     *,
     ca_sha256: str | None = None,
     edge_single_file: bool = False,
+    legacy_edge_config: bool = False,
     expected_center_url: str | None = None,
 ) -> str | None:
     artifact = spec.artifact.replace("<version>", spec.version)
@@ -867,7 +868,16 @@ def verify_package(
         if {name.split("/", 1)[0] for name in names} != {stem}:
             raise VerifyError(f"顶层目录必须唯一为 {stem}/")
 
-        if spec.component == "edge" and (edge_single_file or f"{prefix}manifest.json" not in names):
+        if spec.component == "edge" and (
+            edge_single_file or not legacy_edge_config or f"{prefix}manifest.json" not in names
+        ):
+            legacy_files = sorted(_EDGE_CONFIG_FILES & {name[len(prefix) :] for name in names})
+            if legacy_files:
+                raise VerifyError(
+                    "Edge ZIP 必须恰好包含一个可执行文件；"
+                    f"发现历史配置文件或启动脚本 {legacy_files}，"
+                    "复验历史包请显式使用 --legacy-edge-config"
+                )
             if expected_center_url is not None:
                 raise VerifyError(
                     "单文件 Edge 包缺少 manifest.center.public_url："
@@ -989,7 +999,13 @@ def main(argv: list[str] | None = None) -> int:
         help="校验绑定 Center 的包的 HTTPS 端点（须带端口）；省略参数值时读取 CENTER_URL",
     )
     parser.add_argument("--expect-ca-sha256", help="强制检查包内模板及证书的 SHA256 指纹")
-    parser.add_argument("--edge-single-file", action="store_true", help="要求 Edge 单文件交付格式")
+    edge_layout = parser.add_mutually_exclusive_group()
+    edge_layout.add_argument(
+        "--edge-single-file", action="store_true", help="要求 Edge 单文件交付格式（默认，可省略）"
+    )
+    edge_layout.add_argument(
+        "--legacy-edge-config", action="store_true", help="允许带 manifest 的历史 Edge 包布局"
+    )
     args = parser.parse_args(argv)
     check_center_url = hasattr(args, "expect_center_url")
     if check_center_url and args.packages is None:
@@ -1061,6 +1077,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 ca_sha256=ca_sha256,
                 edge_single_file=args.edge_single_file,
+                legacy_edge_config=args.legacy_edge_config,
                 expected_center_url=expected_center_url,
             )
         except VerifyError as exc:
