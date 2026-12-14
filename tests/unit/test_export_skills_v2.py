@@ -17,7 +17,11 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import yaml
 
+from coglink.center.admin.audit import AdminAudit
+from coglink.center.admin.auth import AdminPrincipal, AdminRole
+from coglink.center.admin.tokens import AdminTokenService
 from coglink.common.config import ADMIN_TOKEN_PLACEHOLDER
+from coglink.common.db import Database, SingleWriter, default_migrations_dir
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "9.9.9"
@@ -458,22 +462,30 @@ def test_admin_exact_zip_tree_and_yaml(
         } == {f"{prefix}admin.yaml": [ADMIN_TOKEN_PLACEHOLDER.encode()]}
 
 
-@pytest.mark.parametrize("placeholder", [False, True])
-def test_packaged_admin_rejects_missing_or_placeholder_config(
+@pytest.mark.parametrize(("token", "message"), [
+    (None, "缺少 Admin 配置"),
+    (ADMIN_TOKEN_PLACEHOLDER, "占位符"),
+    ("invalid-token", "无法识别"),
+])
+def test_packaged_admin_rejects_missing_or_invalid_credentials(
     exporter,
     center_info,
     tmp_path,
     monkeypatch,
-    placeholder,
+    token,
+    message,
 ) -> None:
     _, archive = _export(exporter, center_info, tmp_path / "out")
     with zipfile.ZipFile(archive) as bundle:
         bundle.extractall(tmp_path)
     package = tmp_path / archive.stem
     external = tmp_path / "external" / "admin.yaml"
-    if placeholder:
+    if token is not None:
         external.parent.mkdir()
-        external.write_bytes((package / "admin.yaml").read_bytes())
+        config = yaml.safe_load((package / "admin.yaml").read_bytes())
+        if token != ADMIN_TOKEN_PLACEHOLDER:
+            config["credentials"]["admin_token"] = token
+        external.write_text(yaml.safe_dump(config), encoding="utf-8")
     monkeypatch.setenv("COGLINK_ADMIN_CONFIG", str(external))
     result = subprocess.run(
         [
@@ -490,11 +502,14 @@ def test_packaged_admin_rejects_missing_or_placeholder_config(
     )
     assert result.returncode == 1
     assert str(external) in result.stderr
-    assert ("占位符" if placeholder else "缺少 Admin 配置") in result.stderr
+    assert message in result.stderr
     assert "Traceback" not in result.stderr
 
 
-def test_packaged_admin_uses_external_config(exporter, center_info, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("issued", [False, True], ids=["bootstrap", "center-issued"])
+async def test_packaged_admin_uses_external_config(
+    exporter, center_info, tmp_path, monkeypatch, capsys, issued,
+):
     from tools.build_center_package import CA_SOURCE
 
     _, archive = _export(exporter, center_info, tmp_path / "out")
@@ -503,7 +518,22 @@ def test_packaged_admin_uses_external_config(exporter, center_info, tmp_path, mo
     package = tmp_path / archive.stem
     external = tmp_path / "admin.yaml"
     config = yaml.safe_load((package / "admin.yaml").read_bytes())
-    config["credentials"]["admin_token"] = ADMIN_TOKEN
+    token = ADMIN_TOKEN
+    if issued:
+        db = Database(tmp_path / "admin.db", default_migrations_dir("center_admin"))
+        db.migrate()
+        writer = SingleWriter(db)
+        await writer.start()
+        try:
+            service = AdminTokenService(writer, audit=AdminAudit(writer), default_ttl_days=90)
+            result = await service.create(
+                name="admin-package-test", role="admin", ttl_days=None,
+                actor=AdminPrincipal(CENTER_ID, AdminRole.ADMIN), request_id=CENTER_ID, ip=None,
+            )
+            token = result["token"]
+        finally:
+            await writer.close()
+    config["credentials"]["admin_token"] = token
     config["center"]["ca_pem"] = CA_SOURCE.read_text(encoding="utf-8")
     external.write_text(yaml.safe_dump(config), encoding="utf-8")
 
@@ -514,7 +544,7 @@ def test_packaged_admin_uses_external_config(exporter, center_info, tmp_path, mo
 
         def request(self, method, path, *, body, headers):
             assert (method, path, body) == ("GET", "/api/v1/admin/overview", None)
-            assert headers == {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+            assert headers == {"Authorization": f"Bearer {token}"}
 
         def getresponse(self):
             return SimpleNamespace(status=200, read=lambda: b'{"ok":true}')

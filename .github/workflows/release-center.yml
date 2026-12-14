@@ -130,6 +130,8 @@ jobs:
           python-version: "3.12"
       - name: Validate site template
         env:
+          ARCH: ${{ inputs.arch }}
+          CENTER_VERSION: ${{ inputs.center_version }}
           CONFIG: ${{ secrets.CONFIG }}
           CA_CRT: ${{ secrets.CA_CRT }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
@@ -141,9 +143,21 @@ jobs:
           umask 077
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
+          template_version="$VERSION"
+          if [[ "$ARCH" == admin && -n "$CENTER_VERSION" ]]; then
+            template_version="$CENTER_VERSION"
+          fi
           uv run --frozen python tools/prepare_release_center_info.py --from-env "$tmp/center-info.yaml" \
-            --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID" \
+            --ca-sha256 "$CA_SHA256" --version "$template_version" --center-id "$CENTER_ID" \
             --public-url "$PUBLIC_URL"
+          if [[ "$ARCH" == admin ]]; then
+            uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
+              --center-info "$tmp/center-info.yaml" --center-version "$template_version" \
+              --version "$VERSION" --out "$tmp/packages"
+            uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
+              --packages "$tmp/packages" --expect-center-id "$CENTER_ID"
+            echo 'Admin ZIP token scan passed: only the all-zero placeholder in admin.yaml.'
+          fi
 
   release-center:
     if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch != 'admin'

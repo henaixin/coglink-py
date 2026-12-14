@@ -314,7 +314,7 @@ coglink-client doctor --config config/client.yaml
 | 产物边界 | 通用 client MCP 含 center 地址/CA，终端登记后才取得 client token；Edge 在可执行文件中以 Base64 携带配置及登记令牌；Admin 模板使用令牌占位符。各入口的可见性见第 5 节。 |
 | 站点边界 | 不共享 center、`center_id`、token、CA、Release 或 per-center 包 |
 | 轮换边界 | Edge 令牌轮换后更新 `EDGE_ENROLL` 并重新构建；Admin 轮换更新外置 `admin.yaml`；CA、URL 或版本变化刷新元数据；终端重置使用新 code |
-| admin TTL | admin token 默认 90 天；记录签发/过期时间，在到期前重新签发并重新导出 |
+| admin TTL | admin token 默认 90 天；记录签发和过期时间，在到期前重新签发并更新外置 `admin.yaml` |
 | 仓库边界 | 不提交 `center-info.yaml`、真实 `client.yaml`、`admin.yaml`、`credentials.txt` 或任何私钥 |
 
 ## 8. 故障排查
@@ -375,7 +375,7 @@ coglink-client doctor --config config/client.yaml
 
 - CI 构建无法覆盖真实 `/admin/login`、WebSocket 和业务链路；
   交付时必须由部署主机与站点 owner 完成现场验收。
-- admin token 默认 90 天到期，轮换依赖人工重新签发、更新 secret 和重新导出。
+- admin token 默认 90 天到期。重新签发后只需更新外置 `admin.yaml`。
 - center zip 与 per-center zip 的文件名不包含站点；下载时按 release tag 和 `center_id` 确认归属。
 - 三个工作流均为 `workflow_dispatch`，发布由人工派发；tag 唯一性、站点归属和旧包
   撤销需要发布人按本清单确认。

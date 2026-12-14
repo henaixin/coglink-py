@@ -44,12 +44,15 @@ def main() -> int:
         parser.exit(1, f"无法读取 Admin 配置：{config_path}\n")
     try:
         token = config["credentials"]["admin_token"]
-        if not isinstance(token, str) or not re.fullmatch(r"admin-[0-9a-f]{32}", token):
-            raise ValueError
-    except (KeyError, TypeError, ValueError):
-        parser.exit(1, f"请在 {config_path} 的 credentials.admin_token 中填入有效管理令牌。\n")
+    except (KeyError, TypeError):
+        parser.exit(1, f"缺少 {config_path} 的 credentials.admin_token。请填入管理令牌。\n")
     if token == ADMIN_TOKEN_PLACEHOLDER:
         parser.exit(1, f"Admin 令牌仍是占位符。请修改 {config_path} 的 credentials.admin_token。\n")
+    # Center accepts both its configured bootstrap token and its issued Bearer tokens.
+    if not isinstance(token, str) or not re.fullmatch(
+        r"admin-[0-9a-f]{32}|[A-Za-z0-9_-]{43}", token
+    ):
+        parser.exit(1, f"无法识别 {config_path} 中 credentials.admin_token 的格式。\n")
 
     try:
         center = config["center"]
