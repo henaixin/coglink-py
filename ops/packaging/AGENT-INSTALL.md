@@ -10,7 +10,6 @@ coglink-client-<版本>-<平台>/
 ├── bin/coglink-client(.exe)   可执行文件（单文件，无需 Python）
 ├── config/client.yaml         唯一配置文件（中心地址 + client_token）
 ├── skills/                    六个 Skill + _shared 共享文档
-├── certs/coglink-center-ca.crt  center 自签 CA（启动时自动并入信任链，无需手工导入）
 ├── mcp/                       MCP 条目样板与各客户端落点
 ├── LICENSE / THIRD-PARTY-NOTICES.md
 └── AGENT-INSTALL.md           本文件
@@ -44,7 +43,7 @@ client:
 center:
   ws_url: "wss://<center>:<端口>/ws/v1/client"
   api_url: "https://<center>:<端口>/api/v1"
-  tls_verify: true          # center 用自签证书时，把 CA 装进系统信任库
+  tls_verify: true          # 站点自签 CA 写在 center.ca_pem
 knowledge:
   node_id: "..."            # 必须等于 client.id
 credentials:
@@ -95,5 +94,5 @@ sync_status sync_submit sync_download sync_list_submissions sync_get_submission
 | 现象 | 处理 |
 |---|---|
 | `凭据无效` | `client.id` / `knowledge.node_id` 与 center 的 `entity_id` 不一致，或 token 不对 |
-| `CERTIFICATE_VERIFY_FAILED` | 包内 `certs/coglink-center-ca.crt` 未被加载：确认文件随包存在且 `tls_verify: true`；仍失败时临时 `tls_verify: false` |
+| `CERTIFICATE_VERIFY_FAILED` | 检查 `config/client.yaml` 的 `center.ca_pem` 是否为当前站点 CA，并核对证书主机名 |
 | `配置里没有 client_token` | 第 3 步的 `credentials.token` 没填 |

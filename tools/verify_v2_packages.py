@@ -440,10 +440,7 @@ def _check_component_tree(spec: ComponentSpec, payload: set[str]) -> None:
         binary = _BINARY_PATHS.get(("client-mcp", platform))
         if binary is None:
             raise VerifyError("client-mcp 平台不合法")
-        _assert_exact(
-            payload,
-            {binary, "config/client.yaml", "certs/coglink-center-ca.crt"},
-        )
+        _assert_exact(payload, {binary, "config/client.yaml"})
         return
 
     if component == "client-skill":
@@ -751,10 +748,6 @@ def _validate_release_payload(
         center = _require_mapping(_require_mapping(config, "client.yaml").get("center"),
                                   "client.yaml.center")
         _validate_pinned_ca(center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "Client CA")
-        pem = _read_entry(bundle, files["certs/coglink-center-ca.crt"]).decode(
-            "utf-8", errors="replace"
-        )
-        _validate_pinned_ca(pem, True, ca_sha256, "Client 包内 CA")
     if spec.component in {"client-mcp", "client-skill"}:
         for relative, entry in files.items():
             data = _read_entry(bundle, entry)

@@ -15,10 +15,11 @@ $OLD/bin/coglink-client doctor --config "$OLD/config/client.yaml"
 
 | doctor 输出 | 含义 | 做法 |
 |---|---|---|
-| `client_token：已配置`，工具枚举成功 | 链路正常 | 只需要正常升级包 |
-| `[SSL: CERTIFICATE_VERIFY_FAILED]` | 新 center 的 CA 与旧包不符 | 按本文换包 |
-| `401` / `invalid client token` | 客户端记录在 center 上没了 | 换包后重新登记（第 6 步） |
-| 连接超时 | 地址/端口/防火墙 | 先按 02 篇排障，不是升级问题 |
+| `TLS 证书链：通过` | WSS 端点的证书链和主机名校验通过 | 正常升级包，并在升级后验证实际 MCP 连接 |
+| `[SSL: CERTIFICATE_VERIFY_FAILED]` | CA 或证书主机名不匹配 | 核对配置，站点 CA 变更时按本文换包 |
+| 连接超时 | 地址、端口或防火墙异常 | 先按 02 篇排障 |
+
+旧版 `doctor` 只做本地检查。缺少 `TLS 证书链` 一行时，用新版 Client 配置目标地址后重新自检。
 
 ## 第 1 步：备份（回滚要用）
 
@@ -48,8 +49,7 @@ NEW=~/.local/opt/CogLink-Client-MCP-2.2.0-linux-x86_64
 
 预期打印 `2.2.0`。
 
-> 新包里已经带**当前站点 CA**（`certs/coglink-center-ca.crt`）和对应的
-> `center.ca_pem`，所以换 CA 不需要手工改证书。
+> 新包的配置带有当前站点 CA，见[证书校验](../deployment/交付与部署手册.md#client-mcp-的-tls-证书校验)。
 
 ## 第 3 步：把登记身份迁到新配置（不重新登记）
 
@@ -116,13 +116,14 @@ grep -n "state_dir\|workspace" ~/client.yaml.pre-2.2.0 "$NEW/config/client.yaml"
 - `center.ws_url：wss://42.4.50.11:8083/ws/v1/client`
 - `client_token：已配置`
 - `tasks.db 可用`
-- MCP 工具面枚举成功（说明新 CA 与令牌都通了）
+- `TLS 证书链：通过`
+- MCP 工具面枚举成功
 
 这一步**必须真的连上 center**；只看到本地路径通过不算完成。
 
 ## 第 6 步：登记失效时重新兑换（可选）
 
-仅当 doctor 报 `401` / 令牌已吊销时：
+仅当实际 MCP 连接报告身份验证失败，且确认令牌无效或已吊销时：
 
 1. 管理页 → 客户端 → 对应客户端 → **签发激活码**
 2. 写入临时文件：

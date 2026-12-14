@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import httpx
 from pydantic import SecretStr, ValidationError
 
+from coglink.common.certs import inline_ca_context
 from coglink.protocol.enroll import ClientEnrollResponse
 from coglink.protocol.routes import CLIENT_ENROLL_PATH
 
@@ -41,10 +42,8 @@ def _verify_for_ca(ca_pem: str | None) -> ssl.SSLContext | bool:
     if ca_pem is None or not ca_pem.strip():
         return True
     try:
-        context = ssl.create_default_context(cadata=ca_pem)
-        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
-        return context
-    except (ssl.SSLError, ValueError):
+        return inline_ca_context(ca_pem, include_default_roots=False)
+    except ValueError:
         raise EnrollmentError(
             "center.ca_pem 不是可用的 CA 证书；请从目标 center 重新获取通用 client 包"
         ) from None

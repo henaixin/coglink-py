@@ -158,7 +158,6 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
         return {
             binary: (magic, 0o755),
             "config/client.yaml": (b"version: 1\n", 0o600),
-            "certs/coglink-center-ca.crt": (b"fake-ca\n", 0o644),
         }
     if component == "client-skill":
         return {
@@ -556,7 +555,6 @@ def test_client_checks_ca_without_site_template(verifier, tmp_path, capsys, vali
         yaml.safe_dump({"center": {"ca_pem": pem, "tls_verify": True}}).encode(),
         0o600,
     )
-    payload["certs/coglink-center-ca.crt"] = (pem.encode(), 0o644)
     packages = tmp_path / "packages"
     _build_package(packages, key, payload=payload)
     release = _write_release(tmp_path, [key])
@@ -568,6 +566,21 @@ def test_client_checks_ca_without_site_template(verifier, tmp_path, capsys, vali
     assert result == (0 if valid_pin else 1)
     if not valid_pin:
         assert "SHA256 指纹不符" in capsys.readouterr().out
+
+
+def test_client_rejects_standalone_ca(verifier, tmp_path, capsys):
+    key = "client-mcp-linux"
+    payload = _payload(key)
+    payload["certs/coglink-center-ca.crt"] = (b"extra-ca\n", 0o644)
+    packages = tmp_path / "packages"
+    _build_package(packages, key, payload=payload)
+    release = _write_release(tmp_path, [key])
+
+    code, output = _run(verifier, release, packages, capsys)
+
+    assert code == 1
+    assert "包文件集不符" in output
+    assert "certs/coglink-center-ca.crt" in output
 
 
 def test_missing_artifact_fails(

@@ -136,8 +136,6 @@ CogLink-Client-MCP-<version>-linux-x86_64/
 │   └── coglink-client
 ├── config/
 │   └── client.yaml
-├── certs/
-│   └── coglink-center-ca.crt
 ├── manifest.json
 └── SHA256SUMS
 ```
@@ -148,8 +146,6 @@ CogLink-Client-MCP-<version>-windows-x86_64/
 │   └── coglink-client.exe
 ├── config/
 │   └── client.yaml
-├── certs/
-│   └── coglink-center-ca.crt
 ├── manifest.json
 └── SHA256SUMS
 ```
@@ -157,7 +153,7 @@ CogLink-Client-MCP-<version>-windows-x86_64/
 约束：
 
 - Linux 包内 `coglink-client` 权限 `0755`；Windows 包内 `bin/coglink-client.exe` 的
-  manifest `mode` 记为 `0755`；两种包的 `client.yaml` 权限 `0600`，CA 权限 `0644`。
+  manifest `mode` 记为 `0755`；两种包的 `client.yaml` 权限 `0600`。
 - MCP 只读 `config/client.yaml`。包内不得出现 `.json`/`.toml` 形式的 MCP 配置、
   `mcpServers` 模板、环境变量配置或第二份 `client.yaml`。
 - 不得包含 Skill、`skills/`、安装器、源码或额外的令牌文件；Windows client MCP 包
@@ -400,7 +396,7 @@ Actions Environment，再重新构建和导出 Edge。
 | 消费方 | CA 形态 |
 |---|---|
 | center 包 | `images/certs/coglink-center-ca.crt` |
-| client MCP | `client.yaml` 的 `center.ca_pem` + 包内 `certs/coglink-center-ca.crt` |
+| client MCP | [Client MCP 的 TLS 证书校验](../deployment/交付与部署手册.md#client-mcp-的-tls-证书校验) |
 | admin | `admin.yaml` 的 `center.ca_pem` |
 | edge | 二进制内嵌配置的 `center.ca_pem`；无外部 CA 文件 |
 
