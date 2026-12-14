@@ -210,7 +210,7 @@ def test_downstream_linux_build_and_publishing(workflow):
     assert f"dist/coglink-{workflow.split('-')[0]} --version" in script
     if workflow == "client":
         inputs = document["on"]["workflow_dispatch"]["inputs"]
-        assert inputs["environment"]["default"] == "center-delivery"
+        assert inputs["environment"]["default"] == "site-b"
         assert linux["container"] == "quay.io/pypa/manylinux_2_28_x86_64"
         assert '--ca-file "$tmp/ca.crt"' in script
         assert "--center-info" not in script
@@ -596,3 +596,57 @@ git() { command git -C "$TEST_REPO" "$@"; }
             for token in re.findall(rb"admin-[0-9a-f]{32}", archive.read(name))
         ]
     assert matches == [(f"{stem}/admin.yaml", b"admin-" + b"0" * 32)]
+
+
+def test_dispatch_environment_defaults_point_at_a_provisioned_environment():
+    client_inputs = load_yaml(ROOT / ".github/workflows/client.yml")["on"]["workflow_dispatch"][
+        "inputs"
+    ]
+    assert client_inputs["environment"]["default"] == "site-b"
+    center_jobs = load_yaml(ROOT / ".github/workflows/release-center.yml")["jobs"]
+    assert center_jobs["build-admin"]["environment"] == "${{ inputs.environment || 'site-b' }}"
+
+
+@pytest.mark.parametrize(
+    ("workflow", "prepare_job", "secrets"),
+    [
+        ("client", "prepare", ["CA_CRT"]),
+        ("edge-linux", "prepare", ["CA_CRT", "CONFIG", "EDGE_ENROLL"]),
+        ("edge-windows", "prepare", ["CA_CRT", "CONFIG", "EDGE_ENROLL"]),
+        ("release-center", "prepare-admin", ["CA_CRT"]),
+    ],
+)
+def test_dispatch_preflight_checks_environment_secrets(workflow, prepare_job, secrets):
+    jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
+    preflight = jobs["preflight"]
+    # Only a job attached to an environment can read that environment's secrets.
+    assert preflight["environment"]
+    step = preflight["steps"][0]
+    check = step["run"]
+    for name in secrets:
+        assert f"${{{name}:-}}" in check
+        assert f'${{{name}:-}}" ]] || missing+=({name})' in check
+    assert "gh secret set" in check
+    # The check names the missing secrets and never prints their values.
+    for name in ("CA_CRT", "CONFIG", "EDGE_ENROLL"):
+        assert f'"${name}"' not in check.replace(f"${{{name}:-}}", "")
+    assert jobs[prepare_job]["needs"] == "preflight"
+
+
+@pytest.mark.parametrize("workflow", ["client", "edge-linux", "edge-windows", "release-center"])
+def test_prepare_replaces_the_stale_draft_of_an_earlier_dispatch(workflow):
+    jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
+    # "Re-run failed jobs" skips prepare, so a failure-time cleanup would break the retry.
+    assert "cleanup-draft" not in jobs
+    prepare = jobs["prepare"] if "prepare" in jobs else jobs["prepare-admin"]
+    script = next(
+        step["run"] for step in prepare["steps"] if step.get("name") == "Prepare draft release"
+    )
+    assert 'gh release view "$RELEASE_TAG" --json isDraft,body,databaseId' in script
+    # The draft of another run is replaced, so a retry never hits "tag is already in use".
+    assert 'if [[ "$body" != "$notes" ]]; then' in script
+    assert 'gh release delete "$RELEASE_TAG" --yes' in script
+    assert "left behind by an earlier run" in script
+    # A published release holding the tag is reported with a copyable command instead.
+    assert "already used by the published release" in script
+    assert "gh api -X DELETE repos/%s/releases/%s" in script

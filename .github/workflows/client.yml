@@ -46,7 +46,7 @@ on:
         description: Environment containing the CA_CRT public CA in PEM format
         required: true
         type: string
-        default: center-delivery
+        default: site-b
       ca_sha256:
         description: Expected SHA256 fingerprint for the bundled CA
         required: false
@@ -88,7 +88,31 @@ jobs:
       - run: uv run --frozen python tools/check_release_matrix.py
       - run: uv run --frozen --extra client python tools/build.py --v2 --only client
 
+  preflight:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Check environment secrets
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          CA_CRT: ${{ secrets.CA_CRT }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "${CA_CRT:-}" ]] || missing+=(CA_CRT)
+          if (( ${#missing[@]} )); then
+            printf '::error title=Missing environment secrets::Environment %s is missing: %s\n' \
+              "$ENVIRONMENT" "${missing[*]}" >&2
+            printf 'Add them with: gh secret set <NAME> --env %s --repo %s\n' \
+              "$ENVIRONMENT" "$GITHUB_REPOSITORY" >&2
+            exit 1
+          fi
+          printf 'Environment %s provides the required secrets: CA_CRT\n' "$ENVIRONMENT"
+
   prepare:
+    needs: preflight
     if: github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
@@ -128,17 +152,32 @@ jobs:
         run: |
           set -euo pipefail
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          if release=$(gh release view "$RELEASE_TAG" --json isDraft,body \
-            --jq 'select(.isDraft) | .body' 2>&1); then
-            [[ "$release" == "$notes" ]] || {
-              echo 'Release tag is already in use. Rerun the original failed jobs or choose a new tag.' >&2
-              exit 1
-            }
-          elif [[ "$release" == 'release not found' ]]; then
+          create() {
             gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
               --title "CogLink Client v$VERSION — site-b — $CENTER_ID" --notes "$notes"
+          }
+          if details=$(gh release view "$RELEASE_TAG" --json isDraft,body,databaseId 2>&1); then
+            is_draft=$(printf '%s' "$details" | jq -r '.isDraft')
+            body=$(printf '%s' "$details" | jq -r '.body')
+            id=$(printf '%s' "$details" | jq -r '.databaseId')
+            if [[ "$is_draft" != true ]]; then
+              printf 'Release tag %s is already used by the published release %s.\n' \
+                "$RELEASE_TAG" "$id" >&2
+              printf 'Delete that release and dispatch again:\n  gh api -X DELETE repos/%s/releases/%s\n' \
+                "$GITHUB_REPOSITORY" "$id" >&2
+              exit 1
+            fi
+            if [[ "$body" != "$notes" ]]; then
+              # A draft left behind by an earlier dispatch would block every retry, so replace it.
+              printf 'Replacing draft release %s (%s), which was left behind by an earlier run.\n' \
+                "$RELEASE_TAG" "$id" >&2
+              gh release delete "$RELEASE_TAG" --yes
+              create
+            fi
+          elif [[ "$details" == *'release not found'* ]]; then
+            create
           else
-            printf '%s\n' "$release" >&2
+            printf '%s\n' "$details" >&2
             exit 1
           fi
 
@@ -416,3 +455,4 @@ jobs:
           cmp "$release_dir/SHA256SUMS" "$release_dir/metadata/SHA256SUMS"
           cmp "$release_dir/BUILD-REPORT.md" "$release_dir/metadata/BUILD-REPORT.md"
           gh release edit "$RELEASE_TAG" --draft=false
+

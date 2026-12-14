@@ -25,10 +25,15 @@
 | center 当前目录（2.0.0） | `/home/corerain/naixin/coglink-center-2.0.0/` |
 | center 2.2.0 目标目录 | `/home/corerain/naixin/coglink-center-2.2.0/` |
 | 站点 CA | `~/coglink-secrets/site-b-center-ca.crt` |
-| CA SHA-256 指纹 | `7B:58:DA:ED:DB:50:8A:1D:6C:D4:AB:C1:0D:27:16:59:42:28:78:D0:B0:A2:8C:FE:A7:36:CB:19:A0:C6:B2:CE` |
+| CA SHA-256 指纹 | `B2:4A:DE:B2:37:87:FF:28:11:96:34:58:3A:75:12:55:B3:AD:58:43:2D:B0:16:BC:D3:05:20:6D:E9:3F:3F:75` |
 
 浏览器第一次打开 `8083` 会提示「证书不受信任」——这是自签证书的正常现象。
 点开证书详情，确认上面的指纹一致后再继续；不一致就停下来查原因，不要点「继续访问」。
+
+**指纹从哪来。** 上表的值取自 GitHub Environment `site-b` 的 `CA_CRT`，不是从浏览器证书页抄来的。
+需要复核或换站点时，用 `validate_template_only=true` 派发一次 `release-center.yml`（`arch` 任选，
+不用填 `public_url`），日志里的 `Release CA SHA-256: <64 位十六进制>` 就是权威值。
+文档里的指纹必须与它逐字符一致（比较时忽略冒号与大小写）。
 
 ## 三件必须先知道的事
 
