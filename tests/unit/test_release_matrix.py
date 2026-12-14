@@ -1,14 +1,19 @@
 """Static release contracts and regression tests for their shared checker."""
 
+import base64
 import hashlib
 import os
+import re
 import shutil
+import ssl
 import subprocess
 import sys
 from fnmatch import fnmatchcase
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
+import yaml
+from tools.build_center_package import CA_SOURCE
 from tools.check_release_matrix import MAP, ROOT, WORKFLOWS, check, load_yaml, render
 
 
@@ -247,16 +252,6 @@ def test_downstream_linux_build_and_publishing(workflow):
         uploads = []
         for step in job["steps"]:
             command = step.get("run", "")
-            if job_name == "build-admin" and step.get("name") == "Export admin":
-                assert step["env"] == {
-                    "CENTER_INFO_PUBLIC_B64": "${{ secrets.CENTER_INFO_PUBLIC_B64 }}",
-                    "ADMIN_TOKEN": "${{ secrets.ADMIN_TOKEN }}",
-                }
-                assert '--admin-token-file "$tmp/admin.token"' in command
-                assert 'unset CENTER_INFO_PUBLIC_B64 ADMIN_TOKEN' in command
-                assert "umask 077" in command
-                assert "trap 'rm -rf \"$tmp\"' EXIT" in command
-                assert "set -x" not in command
             if 'gh release upload "$RELEASE_TAG" "$PACKAGE" --clobber' in command:
                 uploads.append(step["env"]["PACKAGE"])
                 assert "for attempt in 1 2 3" in command
@@ -375,6 +370,7 @@ uv() {
         ["bash", "-c", fake_commands + script],
         env={
             **os.environ,
+            "CA_SHA256": "a" * 64,
             "ASSETS": str(assets),
             "CENTER_ID": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "GITHUB_SERVER_URL": "https://github.com",
@@ -541,3 +537,70 @@ def test_release_preflight_with_public_repository(tmp_path, workflow):
     if workflow != "release-center":
         expected.append(f"center_id={center_id}")
     assert output.read_text(encoding="utf-8").splitlines() == expected
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
+@pytest.mark.parametrize("deployed_version", [None, "2.0.0"])
+def test_public_admin_release_build(tmp_path, deployed_version):
+    version = load_yaml(ROOT / "release.yaml")["version"]
+    center_id = "01M8BRG6CXZ1GEE5CCFVXZQ3V8"
+    ca_pem = CA_SOURCE.read_text(encoding="utf-8")
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest()
+    metadata = yaml.safe_dump({
+        "center_id": center_id,
+        "server": {"public_url": "https://center.example.com:18080"},
+        "tls": {"ca_pem": ca_pem},
+    })
+    workflow = load_yaml(ROOT / ".github/workflows/release-center.yml")
+    jobs = workflow["jobs"]
+    prepare = next(step for step in jobs["prepare-admin"]["steps"] if step.get("id") == "inputs")
+    steps = jobs["build-admin"]["steps"]
+    build = next(step for step in steps if step.get("name") == "Export admin")
+    upload = next(step for step in steps if step.get("id") == "admin")
+    assert steps.index(build) < steps.index(upload)
+    for job_name in ("prepare-admin", "build-admin", "publish-admin"):
+        assert "github.event.repository.private" not in str(jobs[job_name])
+        assert "secrets.ADMIN_TOKEN" not in str(jobs[job_name])
+    publish = jobs["publish-admin"]["steps"][-1]["run"]
+    assert publish.index("tools/verify_v2_packages.py") < publish.index("gh release edit")
+
+    (tmp_path / "tools").symlink_to(ROOT / "tools", target_is_directory=True)
+    shell = """
+uv() {
+  shift 2
+  if [[ "$1" == --no-sync ]]; then shift; fi
+  shift
+  "$TEST_PYTHON" "$@"
+}
+git() { command git -C "$TEST_REPO" "$@"; }
+"""
+    for step in (prepare, build):
+        result = subprocess.run(
+            ["bash", "-c", shell + step["run"]],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "CA_SHA256": fingerprint,
+                "CENTER_ID": center_id,
+                "CENTER_INFO_PUBLIC_B64": base64.b64encode(metadata.encode()).decode(),
+                "CENTER_VERSION": deployed_version or version,
+                "GITHUB_OUTPUT": str(tmp_path / "github-output"),
+                "PRIVATE_REPO": "false",
+                "RELEASE_TAG": "",
+                "RUNNER_TEMP": str(tmp_path),
+                "TEST_PYTHON": sys.executable,
+                "TEST_REPO": str(ROOT),
+                "VERSION": version,
+            },
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    stem = f"CogLink-Admin-{version}"
+    with ZipFile(tmp_path / "packages" / f"{stem}.zip") as archive:
+        matches = [
+            (name, token)
+            for name in archive.namelist()
+            for token in re.findall(rb"admin-[0-9a-f]{32}", archive.read(name))
+        ]
+    assert matches == [(f"{stem}/admin.yaml", b"admin-" + b"0" * 32)]

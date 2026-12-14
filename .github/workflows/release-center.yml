@@ -493,7 +493,6 @@ jobs:
       - name: Export admin
         env:
           CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
-          ADMIN_TOKEN: ${{ inputs.ca_sha256 == '' && secrets.ADMIN_TOKEN || '' }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
           CENTER_ID: ${{ inputs.center_id }}
         run: |
@@ -504,25 +503,15 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
           printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
-          if [[ -n "${CA_SHA256:-}" ]]; then
-            uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
-              --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID"
-          fi
-          admin_args=()
-          if [[ -z "$CA_SHA256" ]]; then
-            [[ -n "$ADMIN_TOKEN" ]] || { echo 'ADMIN_TOKEN missing' >&2; exit 1; }
-            printf '%s\n' "$ADMIN_TOKEN" > "$tmp/admin.token"
-            admin_args+=(--admin-token-file "$tmp/admin.token")
-          fi
-          unset CENTER_INFO_PUBLIC_B64 ADMIN_TOKEN
+          unset CENTER_INFO_PUBLIC_B64
+          uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
+            --ca-sha256 "$CA_SHA256" --version "$CENTER_VERSION" --center-id "$CENTER_ID"
           mkdir -p packages
           uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
-            --center-info "$tmp/center-info.yaml" "${admin_args[@]}" \
+            --center-info "$tmp/center-info.yaml" \
             --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
-          if [[ -n "${CA_SHA256:-}" ]]; then
-            uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
-              --packages packages --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
-          fi
+          uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
+            --packages packages --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
       - name: Upload admin ZIP to draft release
         id: admin
         env:
@@ -587,13 +576,8 @@ jobs:
             echo 'Expected exactly 1 admin ZIP asset' >&2
             exit 1
           fi
-          verify_args=()
-          if [[ -n "${CA_SHA256:-}" ]]; then
-            verify_args+=(--expect-ca-sha256 "$CA_SHA256")
-          fi
-          uv run --frozen --no-sync python tools/verify_v2_packages.py "${verify_args[@]}" \
-            --entry admin \
-            --packages "$release_dir" --expect-center-id "$CENTER_ID"
+          uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
+            --packages "$release_dir" --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
 
           (
             cd "$release_dir"

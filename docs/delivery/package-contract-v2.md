@@ -207,7 +207,7 @@ CogLink-Admin-<version>/
 
 约束：
 
-- `admin.yaml` 位于包根，权限 `0600`；skill 文档按 `../../admin.yaml` 引用它。
+- `admin.yaml` 模板位于包根，权限 `0600`。运行前将它复制到包外并填入有效令牌。
 - 不得有 MCP 二进制、`mcp/`、`mcpServers`、独立 `install.sh`。
 - 不得有顶层 `connect/`、`openapi/`、`prompts/`；必要的参考文档或辅助脚本只能放进
   `skills/coglink-admin/` 内。
@@ -268,8 +268,7 @@ tokens:
 | `tokens.client_id` | 否 | 旧版兼容字段；v2 已不再由它推导 `client.yaml.client.id` 或 `knowledge.node_id` |
 | `tokens` | 按导出类型 | client 与 client-skill 可整块省略；Admin 与 Edge 的输入要求见 §6.2 |
 
-`CENTER_INFO_PUBLIC_B64` 保存元数据的 Base64 形式。Admin 独立工作流用 `ADMIN_TOKEN` 生成
-受限的令牌文件，详细切换顺序见 [CI/CD 交付手册](../deployment/CI-CD-交付手册.md#5-阶段-c按站点导出下游包)。
+`CENTER_INFO_PUBLIC_B64` 保存元数据的 Base64 形式。发布流程见 [CI/CD 交付手册](../deployment/CI-CD-交付手册.md#5-阶段-c按站点导出下游包)。
 
 ## 5. 配置 schema
 
@@ -341,11 +340,12 @@ center:
     <CA PEM>
     -----END CERTIFICATE-----
 credentials:
-  admin_token: "<由 --admin-token-file 读取>"
+  admin_token: "<admin- 后接 32 个 0>"
 ```
 
 不变量：`admin_token` 是 `Authorization: Bearer` 管理凭据，不得与 `client_token`
-或 edge enroll token 混用；`admin.yaml` 权限 `0600`。
+或 edge enroll token 混用。`scripts/admin.py` 按 `--config`、`COGLINK_ADMIN_CONFIG`、
+`~/.config/coglink/admin.yaml` 的优先级读取外置文件。文件缺失或令牌仍为占位符时退出。
 
 ### 5.3 Edge 内嵌配置
 
@@ -419,7 +419,7 @@ Actions Environment，再重新构建和导出 Edge。
 
 Client 使用 `tools/export_client_mcp_v2.py --require-token-free`，
 client-skill 使用 `tools/export_skills_v2.py --step client-skill --require-token-free`。
-Admin 使用同一技能导出器的 `--step admin --admin-token-file <path>`。
+Admin 使用同一技能导出器的 `--step admin`。
 Client 与 Admin 导出器通过 `--center-info <path>` 获取站点元数据，`--center-version` 为已部署版本。
 
 Edge 正式工作流默认读取 GitHub Environment `site-b` 的 `CONFIG`、`CA_CRT` 和 `EDGE_ENROLL`。
@@ -445,15 +445,14 @@ Windows 使用 [Windows 构建入口](../../ops/windows/BUILD-WINDOWS.md)，添�
 `tokens` 整块省略，或仅保留旧版 `client_id`；CI（`.github/workflows/client.yml`）里
 client-skill 步骤复用同一份 `CENTER_INFO_PUBLIC_B64`，即使未传 `--ca-sha256`、
 未重新生成站点模板，也必须能导出成功。显式提供的 `tokens` 必须是映射。
-Admin 使用 `--admin-token-file` 时，`tokens` 必须只包含非空的 `client_id`，令牌由文件提供。
-未传该参数时，Admin 从 `tokens.admin_token` 读取。Edge 的无令牌导出需要占位符模板或 `client_id`。
+Admin 导出始终写全零占位符。Edge 的无令牌导出需要占位符模板或 `client_id`。
 
 导出步骤：
 
 | # | 动作 | 结果 |
 |---|---|---|
-| 1 | 校验 center-info schema、版本、URL、`center_id`；Admin 单独校验令牌文件 | 不合格直接失败 |
-| 2 | 渲染 `client.yaml`、`admin.yaml`、edge 内嵌配置 | 使用站点地址和 CA；Admin 使用独立管理令牌，Edge 构建使用 `EDGE_ENROLL` |
+| 1 | 校验 center-info schema、版本、URL、`center_id` | 不合格直接失败 |
+| 2 | 渲染 `client.yaml`、`admin.yaml`、edge 内嵌配置 | 使用站点地址和 CA；Admin 写入令牌占位符，Edge 构建使用 `EDGE_ENROLL` |
 | 3 | 复制 client Skill 源文件 | `client-skill` 包，无秘密 |
 | 4 | 用 client MCP 二进制模板 + 渲染后的 `client.yaml` 装配；按目标平台选择 `coglink-client` 或 `coglink-client.exe` | `client-mcp` 包 |
 | 5 | 用 admin Skill 模板 + 渲染后的 `admin.yaml` 装配 | `admin` 包 |

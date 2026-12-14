@@ -110,7 +110,7 @@ SECRETS = {
     "center": (False, "none"),
     "client-mcp": (True, "edit-yaml"),
     "client-skill": (False, "none"),
-    "admin": (True, "edit-yaml"),
+    "admin": (False, "edit-yaml"),
     "edge": (True, "rebuild"),
 }
 
@@ -165,7 +165,10 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
         }
     if component == "admin":
         return {
-            "admin.yaml": (b"version: 1\n", 0o600),
+            "admin.yaml": (
+                b"version: 1\ncredentials:\n  admin_token: admin-" + b"0" * 32 + b"\n",
+                0o600,
+            ),
             "skills/coglink-admin/SKILL.md": (b"# admin\n", 0o644),
             "skills/coglink-admin/scripts/helper.sh": (b"#!/bin/sh\n", 0o755),
         }
@@ -716,6 +719,17 @@ def test_bad_checksum_fails(
 
     assert code == 1
     assert "SHA256SUMS 校验失败" in output
+
+
+@pytest.mark.parametrize("relative", ["admin.yaml", "skills/coglink-admin/SKILL.md"])
+def test_admin_archive_rejects_real_token_without_ca_pin(verifier, tmp_path, capsys, relative):
+    payload = _payload("admin")
+    data, mode = payload[relative]
+    payload[relative] = (data + b"\n# " + ADMIN_TOKEN.encode() + b"\n", mode)
+    code, output, _, _ = _one_component(verifier, tmp_path, capsys, "admin", payload=payload)
+    assert code == 1
+    assert relative in output
+    assert ADMIN_TOKEN not in output
 
 
 def test_admin_yaml_mode_mismatch_fails(

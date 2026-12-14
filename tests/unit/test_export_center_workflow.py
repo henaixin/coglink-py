@@ -74,10 +74,7 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
     assert inputs["platforms"]["default"] == "all"
     assert inputs["platforms"]["options"] == ["all", "linux", "windows"]
     assert inputs["environment"] == {
-        "description": (
-            "GitHub Environment with CENTER_INFO_PUBLIC_B64 and ADMIN_TOKEN "
-            "(private Linux Admin export only)"
-        ),
+        "description": "GitHub Environment with CENTER_INFO_PUBLIC_B64",
         "required": True,
         "default": "center-delivery",
         "type": "string",
@@ -119,7 +116,7 @@ def test_secret_is_read_from_environment_and_never_echoed() -> None:
     assert text.count("${{ secrets.CENTER_INFO_PUBLIC_B64 }}") == 3
     assert "CENTER_INFO_PUBLIC_B64 missing" in text
     assert "CENTER_INFO_B64" not in text
-    assert text.count("${{ secrets.ADMIN_TOKEN }}") == 1
+    assert "secrets.ADMIN_TOKEN" not in text
     assert "0o600" in text
     assert "chmod 600" in text
 
@@ -163,9 +160,8 @@ def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
     )
     assert linux["env"]["INCLUDE_ADMIN"] == "${{ github.event.repository.private }}"
     assert admin_step["if"] == "${{ env.INCLUDE_ADMIN == 'true' }}"
-    assert admin_step["env"] == {"ADMIN_TOKEN": "${{ secrets.ADMIN_TOKEN }}"}
-    assert '--admin-token-file "$token_file"' in admin_step["run"]
-    assert "umask 077" in admin_step["run"]
+    assert "env" not in admin_step
+    assert "--step admin" in admin_step["run"]
     assert "tools/verify_v2_packages.py" in runs
     assert '--expect-center-id "$CENTER_ID"' in runs
     assert 'keep = ("client-mcp-linux", "client-skill", "edge-linux")' in runs

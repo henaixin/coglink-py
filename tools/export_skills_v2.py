@@ -40,6 +40,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from coglink.common.config import ADMIN_TOKEN_PLACEHOLDER
 from coglink.common.time import utc_now_rfc3339
 
 ROOT: Final = Path(__file__).resolve().parents[1]
@@ -120,7 +121,6 @@ class CenterInfo:
     template: str | None
     public_url: str
     ca_pem: str
-    admin_token: str
     token_values: tuple[str, ...]
 
 
@@ -188,7 +188,6 @@ def _load_center_info(
     *,
     require_admin: bool = True,
     require_token_free: bool = False,
-    admin_token_file: Path | None = None,
 ) -> CenterInfo:
     text = _read_text(path.expanduser(), "center-info.yaml")
     try:
@@ -217,14 +216,8 @@ def _load_center_info(
         tls = _require_mapping(data.get("tls"), "center-info.tls")
         ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))
 
-    tokens_default = None if require_admin else {}
-    tokens = _require_mapping(data.get("tokens", tokens_default), "center-info.tokens")
-    if template is None and (require_token_free or admin_token_file is not None):
-        if admin_token_file is not None and tokens.keys() != {"client_id"}:
-            raise ExportError(
-                "center-info.tokens 必须只包含 client_id；"
-                "请改用 CENTER_INFO_PUBLIC_B64（client）与 EDGE_ENROLL_B64（edge）"
-            )
+    tokens = _require_mapping(data.get("tokens", {}), "center-info.tokens")
+    if template is None and require_token_free:
         if tokens.keys() - {"client_id"}:
             raise ExportError(
                 "center-info.tokens 只允许可选的 client_id；"
@@ -232,22 +225,7 @@ def _load_center_info(
             )
         if "client_id" in tokens:
             _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
-    admin_token = ""
     token_values: list[str] = []
-    if admin_token_file is not None:
-        if template is not None:
-            raise ExportError("占位符模板的 Admin 包不得注入真实令牌")
-        lines = _read_text(admin_token_file.expanduser(), "Admin 令牌文件").strip().splitlines()
-        if (
-            len(lines) != 1
-            or re.fullmatch(r"admin-[0-9a-f]{32}", lines[0]) is None
-            or lines[0] == "admin-" + "0" * 32
-        ):
-            raise ExportError("Admin 令牌文件必须包含一行有效的 Admin 令牌")
-        admin_token = lines[0]
-        token_values.append(admin_token)
-    elif require_admin:
-        admin_token = _require_text(tokens.get("admin_token"), "center-info.tokens.admin_token")
     for key in ("client_token", "edge_enroll_token", "admin_token"):
         raw = tokens.get(key)
         if isinstance(raw, str) and len(raw.strip()) >= 8:
@@ -259,7 +237,6 @@ def _load_center_info(
         template=template,
         public_url=public_url,
         ca_pem=ca_pem,
-        admin_token=admin_token,
         token_values=tuple(token_values),
     )
 
@@ -573,13 +550,19 @@ def _build_admin(
             "tls_verify": True,
             "ca_pem": info.ca_pem,
         },
-        "credentials": {"admin_token": info.admin_token},
+        "credentials": {"admin_token": ADMIN_TOKEN_PLACEHOLDER},
     }
     _write_private(
         package / "admin.yaml",
         yaml.safe_dump(admin_payload, allow_unicode=True, sort_keys=False),
     )
     (package / "admin.yaml").chmod(0o600)
+    for path in _files_under(package):
+        text = _read_skill_text(path)
+        if path == package / "admin.yaml":
+            text = text.replace(ADMIN_TOKEN_PLACEHOLDER, "", 1)
+        if re.search(r"(?:admin|edge_enroll|client(?:_enroll)?)-[0-9a-f]{32}", text, re.IGNORECASE):
+            raise ExportError(f"包内不得包含令牌：{path.relative_to(package)}")
 
     _assert_no_forbidden(package, allow_admin_yaml=True)
     _assert_safe_text(
@@ -595,7 +578,7 @@ def _build_admin(
         template_paths.add(TEMPLATE_FILENAME)
     _write_manifest(
         package, component="admin", info=info, version=version,
-        embedded=info.template is None, rotation="edit-yaml",
+        embedded=False, rotation="edit-yaml",
     )
     _write_checksums(package)
     expected = {"admin.yaml", "manifest.json", "SHA256SUMS", *template_paths}
@@ -679,11 +662,8 @@ def _export_selected(
     force: bool = False,
     steps: tuple[str, ...],
     require_token_free: bool = False,
-    admin_token_file: Path | None = None,
 ) -> dict[str, Path]:
     """Build the selected skill archives before replacing any existing ZIPs."""
-    if admin_token_file is not None and steps != ("admin",):
-        raise ExportError("--admin-token-file 仅支持 --step admin")
     require_admin = "admin" in steps
     if require_token_free and require_admin:
         raise ExportError("--require-token-free 仅支持 --step client-skill")
@@ -693,7 +673,6 @@ def _export_selected(
         version if center_version is None else _validate_version(center_version),
         require_admin=require_admin,
         require_token_free=require_token_free,
-        admin_token_file=admin_token_file,
     )
 
     sources = {
@@ -748,7 +727,6 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=DEFAULT_ADMIN_SKILL_SOURCE,
     )
-    parser.add_argument("--admin-token-file", type=Path, help="独立的单行 Admin 令牌文件")
     parser.add_argument("--step", choices=("client-skill", "admin"))
     parser.add_argument("--require-token-free", action="store_true", help="仅接受无令牌的元数据")
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出目录")
@@ -765,7 +743,6 @@ def main(argv: list[str] | None = None) -> int:
             force=args.force,
             steps=(args.step,) if args.step else ("client-skill", "admin"),
             require_token_free=args.require_token_free,
-            admin_token_file=args.admin_token_file,
         )
     except (ExportError, CenterInfoError) as exc:
         print(f"xx {exc}", file=sys.stderr)

@@ -116,7 +116,7 @@ def test_skill_documents_required_token_and_page_contracts() -> None:
         "DELETE /admin/tokens/{token_id}",
         "/admin/edge/enroll-tokens",
         "只出现一次",
-        "timeout=30",
-        "urllib.error.HTTPError",
+        "scripts/admin.py",
+        "COGLINK_ADMIN_CONFIG",
     ):
         assert required in content
