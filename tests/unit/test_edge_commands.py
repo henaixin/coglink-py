@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 
@@ -18,8 +19,7 @@ import pytest
 import yaml
 
 from coglink.common.config import EdgeConfig
-from coglink.edge import __main__ as edge_entry
-from coglink.edge import commands, putty_resolve, ssh_resolve
+from coglink.edge import bundled, commands, putty_resolve, ssh_resolve
 from coglink.edge.__main__ import build_registry, capabilities
 from coglink.edge.__main__ import main as edge_main
 from coglink.edge.state import write_runtime
@@ -30,11 +30,10 @@ DEVICE_ID = "dev-0123456789abcdef0123456789abcdef"
 
 
 @pytest.fixture(autouse=True)
-def _embedded_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`status` 会读内嵌配置指纹；用临时文件替代 clean clone 里不存在的构建期配置。"""
-    embedded = tmp_path / "embedded-edge.yaml"
-    embedded.write_text("version: 1\n", encoding="utf-8")
-    monkeypatch.setattr(edge_entry, "embedded_config_path", lambda: embedded)
+def _embedded_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`status` 读取构建期内嵌配置的指纹。"""
+    encoded = base64.b64encode(b"version: 1\n").decode()
+    monkeypatch.setattr(bundled, "EMBEDDED_CONFIG", ("", "", "", "", encoded))
     monkeypatch.setattr(ssh_resolve, "candidates", lambda **kwargs: [])
 
 

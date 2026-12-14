@@ -1,46 +1,24 @@
-"""R14 E-1：edge 默认配置来自内嵌 `edge.yaml`，不再读外部同名文件。"""
+"""源码入口在没有内嵌配置时需要显式提供路径。"""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 from coglink.edge import __main__ as edge_main
+from coglink.edge import bundled
 
 
-def test_default_is_embedded(tmp_path: Path, monkeypatch) -> None:
-    embedded = tmp_path / "edge.yaml"
-    embedded.write_text("version: 1\n", encoding="utf-8")
-    monkeypatch.delenv("COGLINK_CONFIG", raising=False)
-    monkeypatch.setattr(edge_main, "embedded_config_path", lambda: embedded)
+def test_source_without_explicit_config_fails_fast(tmp_path: Path, monkeypatch, capsys) -> None:
+    config = tmp_path / "edge.yaml"
+    config.write_text("tokens: [", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("COGLINK_EDGE_CONFIG", raising=False)
+    monkeypatch.setenv("COGLINK_CONFIG", str(config))
+    monkeypatch.setattr(bundled, "EMBEDDED_CONFIG", None)
+    monkeypatch.setattr(edge_main, "install_bundled_ca", lambda: None)
 
-    assert edge_main.resolve_default_config_path() == embedded
-
-
-def test_external_same_name_is_ignored(tmp_path: Path, monkeypatch) -> None:
-    embedded = tmp_path / "embed" / "edge.yaml"
-    embedded.parent.mkdir()
-    embedded.write_text("version: 1\n", encoding="utf-8")
-    external_dir = tmp_path / "external"
-    external_dir.mkdir()
-    (external_dir / "edge.yaml").write_text("version: 1\n", encoding="utf-8")
-    monkeypatch.chdir(external_dir)
-    monkeypatch.delenv("COGLINK_CONFIG", raising=False)
-    monkeypatch.setattr(edge_main, "embedded_config_path", lambda: embedded)
-
-    assert edge_main.resolve_default_config_path() == embedded
-    assert edge_main.resolve_default_config_path() != external_dir / "edge.yaml"
-
-
-def test_explicit_and_env_still_override(tmp_path: Path, monkeypatch) -> None:
-    embedded = tmp_path / "edge.yaml"
-    embedded.write_text("version: 1\n", encoding="utf-8")
-    monkeypatch.setattr(edge_main, "embedded_config_path", lambda: embedded)
-
-    env_path = tmp_path / "env.yaml"
-    monkeypatch.setenv("COGLINK_CONFIG", str(env_path))
-    assert edge_main.resolve_config_path(None, edge_main.resolve_default_config_path) == env_path
-
-    explicit = tmp_path / "explicit.yaml"
-    assert (
-        edge_main.resolve_config_path(explicit, edge_main.resolve_default_config_path) == explicit
-    )
+    assert edge_main.main(["run"]) == 2
+    error = capsys.readouterr().err
+    assert "缺少内嵌配置" in error
+    assert "--config" in error and "$COGLINK_EDGE_CONFIG" in error
+    assert str(config) not in error

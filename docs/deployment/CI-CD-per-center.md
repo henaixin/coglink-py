@@ -2,6 +2,7 @@
 
 `client.yml`、`edge-linux.yml`、`edge-windows.yml` 与 `release-center.yml` 的 admin 模式分别发布生产环境的下游包。各入口的仓库可见性要求见第 6 节。
 `client-mcp` 使用一次性登记码初始化，通用包仅绑定目标 center 的地址和 CA。
+Edge 运行配置见[交付与部署手册](交付与部署手册.md#442-edge-单文件的构建与配置)。
 
 ## 1. 输入
 
@@ -159,9 +160,9 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 - 通用 client MCP 包不嵌入固定 client token。轮换某个已登记终端的 token 不需要重发
   client 包；需要重置身份时，由管理员签发新 code，在该终端用 `--force` 重新 `init`。
 - URL、CA 或版本变化仍会使旧 client 包失效，必须重新导出两个平台的通用包。
-- Edge 配置嵌入二进制，URL、令牌或 CA 变化时都必须重新构建。轮换登记令牌后，先更新
-  Environment 中的 `EDGE_ENROLL`，再重新派发 Edge 工作流。通用 client 包的终端专属身份由
-  `init` 写入，后续不要用 CI 包覆盖该终端的 `config/client.yaml`。
+- 发布新 Edge 包时，更新对应 Environment 中的站点设置。轮换登记令牌后，更新
+  `EDGE_ENROLL` 再派发 Edge 工作流。通用 client 包的终端专属身份由 `init` 写入，后续不要用
+  CI 包覆盖该终端的 `config/client.yaml`。
 - 轮换 Edge 登记令牌后，旧 tag 下的 Edge 包不能用旧令牌登记。建议发布新的
   `release_tag`，并删除或明确标记旧 Release；不要同时分发新旧两套 Edge 包。
 - `center_id` 变化等同新 center，必须使用新 center 的 center-info 和 tag。

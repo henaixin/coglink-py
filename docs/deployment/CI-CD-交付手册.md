@@ -3,6 +3,8 @@
 > 适用范围：center 基础包发布、center 部署、按 center 导出通用 client MCP /
 > client skill / admin / edge，以及生产环境的交付与排障。
 >
+> Edge 运行配置见[交付与部署手册](交付与部署手册.md#442-edge-单文件的构建与配置)。
+>
 > 事实来源：`.github/workflows/release-center.yml`、
 > `.github/workflows/client.yml`、`.github/workflows/edge-linux.yml`、`.github/workflows/edge-windows.yml`、`ops/docker/center/install.sh`、
 > `tools/prepare_release_center_info.py`、`docs/delivery/package-contract-v2.md`。
@@ -211,7 +213,7 @@ Admin 仍只由私有仓库中运行的 Linux 组合出包作业导出。
 
 派发参数参见 [Per-center v2 出包手册](CI-CD-per-center.md)，凭据输入以本节为准。
 
-> **风险声明（已接受）**：Edge 在可执行文件内以 Base64 携带配置与登记令牌，取得二进制即可还原令牌。冻结版从内存加载该配置，外部 `edge.yaml` 不参与加载。登记令牌需要保密的站点应通过私有 Release 向获授权的部署人员分发，并控制二进制的访问。通过公开 Release 分发时，包内信息应视为已公开。
+> **风险声明（已接受）**：Edge 在可执行文件内以 Base64 携带配置与登记令牌，取得二进制即可还原令牌。登记令牌需要保密的站点应通过私有 Release 向获授权的部署人员分发，并控制二进制的访问。通过公开 Release 分发时，包内信息应视为已公开。
 
 ## 6. 下载与校验
 
