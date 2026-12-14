@@ -11,7 +11,7 @@
 | 在一台 Linux 机器上装 center（管理平台） | [01-center-deploy.md](01-center-deploy.md) | 10 分钟 |
 | 给某台电脑装 client（连上 center 干活） | [02-client-install.md](02-client-install.md) | 5 分钟 |
 | 给现场机器装 edge / 换 edge 令牌 | [03-edge-token-and-rebuild.md](03-edge-token-and-rebuild.md) | 5 分钟 |
-| 把已有 center 升级到 2.1.0 | [06-center-upgrade.md](06-center-upgrade.md) | 10 分钟 |
+| 把已有 center 升级到 2.2.0 | [06-center-upgrade.md](06-center-upgrade.md) | 10 分钟 |
 | 把已有 client 换到新 center / 新 CA | [07-client-upgrade.md](07-client-upgrade.md) | 5 分钟 |
 
 ## 当前站点只有一个：site-b
@@ -23,7 +23,7 @@
 | center 宿主机端口 | `18080` |
 | center 容器内端口 | `8080` |
 | center 当前目录（2.0.0） | `/home/corerain/naixin/coglink-center-2.0.0/` |
-| center 2.1.0 目标目录 | `/home/corerain/naixin/coglink-center-2.1.0/` |
+| center 2.2.0 目标目录 | `/home/corerain/naixin/coglink-center-2.2.0/` |
 | 站点 CA | `~/coglink-secrets/site-b-center-ca.crt` |
 | CA SHA-256 指纹 | `7B:58:DA:ED:DB:50:8A:1D:6C:D4:AB:C1:0D:27:16:59:42:28:78:D0:B0:A2:8C:FE:A7:36:CB:19:A0:C6:B2:CE` |
 
@@ -56,8 +56,8 @@
 ## 版本与产物在哪
 
 产物在 GitHub Releases：`client-v<版本>`、`edge-linux-v<版本>`、`edge-windows-v<版本>`、
-`center-v<版本>`。2.1.0 对应 `client-v2.1.0`、`edge-linux-v2.1.0`、
-`edge-windows-v2.1.0`、`center-v2.1.0`。
+`center-v<版本>`。2.2.0 对应 `client-v2.2.0`、`edge-linux-v2.2.0`、
+`edge-windows-v2.2.0`、`center-v2.2.0`。
 
 每个 release 都带 `SHA256SUMS` 和 `BUILD-REPORT.md`；**先校验再解压**，
 校验命令在各篇第一步。

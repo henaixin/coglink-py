@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Bundle version (for example 2.1.0), as declared in release.yaml"
+        description: "Bundle version (for example 2.2.0), as declared in release.yaml"
         required: true
         type: string
       center_id:
