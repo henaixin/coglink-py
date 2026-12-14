@@ -52,7 +52,7 @@ on:
           - arm64
           - admin
       public_url:
-        description: "Public center URL: https://host[:port], with no path/query/fragment"
+        description: "Public center URL: https://host[:port], no path/query/fragment (required for Center releases, optional for validate_template_only)"
         required: false
         type: string
       center_version:
@@ -154,8 +154,11 @@ jobs:
           admin = os.environ["ARCH"] == "admin"
           if admin:
               validate_center_id(os.environ["CENTER_ID"])
-          else:
+          elif os.environ["PUBLIC_URL"].strip():
               _validate_public_url(os.environ["PUBLIC_URL"])
+          else:
+              print("public_url not provided: skipping URL validation, which only "
+                    "applies to Center releases")
           release = load_release(DEFAULT_RELEASE)
           if os.environ["VERSION"] != release.group_version("client" if admin else "center"):
               raise SystemExit("Version does not match release.yaml")
@@ -163,6 +166,7 @@ jobs:
           PY
 
   release-center:
+    needs: preflight
     if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch != 'admin'
     permissions:
       contents: write
@@ -268,6 +272,10 @@ jobs:
               exit 0
             fi
             echo "::error::$name already exists with a different or unavailable digest (expected sha256:$local_digest; got $existing_digest)." >&2
+            id=$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId 2>/dev/null) \
+              || id="<release-id>"
+            printf 'If that draft holds no artifact you still need, delete it and dispatch again:\n' >&2
+            printf '  gh api -X DELETE repos/%s/releases/%s\n' "$GITHUB_REPOSITORY" "$id" >&2
             exit 1
           fi
           if [[ $(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft) != true ]]; then
@@ -400,7 +408,31 @@ jobs:
           )
           gh release edit "$RELEASE_TAG" --draft=false
 
+  preflight:
+    if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ inputs.environment || 'site-b' }}
+    steps:
+      - name: Check environment secrets
+        env:
+          ENVIRONMENT: ${{ inputs.environment || 'site-b' }}
+          CA_CRT: ${{ secrets.CA_CRT }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "${CA_CRT:-}" ]] || missing+=(CA_CRT)
+          if (( ${#missing[@]} )); then
+            printf '::error title=Missing environment secrets::Environment %s is missing: %s\n' \
+              "$ENVIRONMENT" "${missing[*]}" >&2
+            printf 'Add them with: gh secret set <NAME> --env %s --repo %s\n' \
+              "$ENVIRONMENT" "$GITHUB_REPOSITORY" >&2
+            exit 1
+          fi
+          printf 'Environment %s provides the required secrets: CA_CRT\n' "$ENVIRONMENT"
+
   prepare-admin:
+    needs: preflight
     if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch == 'admin'
     permissions:
       contents: write
@@ -445,17 +477,32 @@ jobs:
         run: |
           set -euo pipefail
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          if release=$(gh release view "$RELEASE_TAG" --json isDraft,body \
-            --jq 'select(.isDraft) | .body' 2>&1); then
-            [[ "$release" == "$notes" ]] || {
-              echo 'Release tag is already in use. Rerun the original failed jobs or choose a new tag.' >&2
-              exit 1
-            }
-          elif [[ "$release" == 'release not found' ]]; then
+          create() {
             gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
               --title "CogLink Admin v$VERSION — site-b — $CENTER_ID" --notes "$notes"
+          }
+          if details=$(gh release view "$RELEASE_TAG" --json isDraft,body,databaseId 2>&1); then
+            is_draft=$(printf '%s' "$details" | jq -r '.isDraft')
+            body=$(printf '%s' "$details" | jq -r '.body')
+            id=$(printf '%s' "$details" | jq -r '.databaseId')
+            if [[ "$is_draft" != true ]]; then
+              printf 'Release tag %s is already used by the published release %s.\n' \
+                "$RELEASE_TAG" "$id" >&2
+              printf 'Delete that release and dispatch again:\n  gh api -X DELETE repos/%s/releases/%s\n' \
+                "$GITHUB_REPOSITORY" "$id" >&2
+              exit 1
+            fi
+            if [[ "$body" != "$notes" ]]; then
+              # A draft left behind by an earlier dispatch would block every retry, so replace it.
+              printf 'Replacing draft release %s (%s), which was left behind by an earlier run.\n' \
+                "$RELEASE_TAG" "$id" >&2
+              gh release delete "$RELEASE_TAG" --yes
+              create
+            fi
+          elif [[ "$details" == *'release not found'* ]]; then
+            create
           else
-            printf '%s\n' "$release" >&2
+            printf '%s\n' "$details" >&2
             exit 1
           fi
 
@@ -464,7 +511,7 @@ jobs:
     needs: prepare-admin
     permissions:
       contents: write
-    environment: ${{ inputs.environment || 'center-delivery' }}
+    environment: ${{ inputs.environment || 'site-b' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     defaults:
@@ -599,3 +646,4 @@ jobs:
           cmp "$release_dir/SHA256SUMS" "$release_dir/metadata/SHA256SUMS"
           cmp "$release_dir/BUILD-REPORT.md" "$release_dir/metadata/BUILD-REPORT.md"
           gh release edit "$RELEASE_TAG" --draft=false
+

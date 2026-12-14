@@ -311,10 +311,31 @@ coglink-client doctor --config config/client.yaml
 | admin TTL | admin token 默认 90 天；记录签发和过期时间，在到期前重新签发并更新外置 `admin.yaml` |
 | 仓库边界 | 不提交 `center-info.yaml`、真实 `client.yaml`、`admin.yaml`、`credentials.txt` 或任何私钥 |
 
+### 7.1 发版环境与 secret 矩阵
+
+| Environment | 必须提供 | 谁在用 |
+|---|---|---|
+| `site-b` | `CA_CRT`、`CONFIG`、`EDGE_ENROLL` | `release-center.yml`（center 与 `arch=admin`）、`client.yml`、`edge-linux.yml`、`edge-windows.yml` 的默认环境 |
+| `edge` | `EDGE_ENROLL` | 历史环境，缺 `CONFIG`/`CA_CRT`，不能用于 Edge 发版 |
+| `center-delivery` | — | 已弃用：没有任何 secret，也不再是任何工作流的默认值 |
+
+核对某个环境实际有哪些 secret（只列出名字，不显示值）：
+
+```bash
+gh api repos/<owner>/<repo>/environments/site-b/secrets --jq '.secrets[].name'
+```
+
+四个发版工作流在派发时先跑 `preflight`：所选 Environment 缺任何一项时，30 秒内以
+`Missing environment secrets` 失败并打印补法（`gh secret set <NAME> --env <env>`），不再等到构建阶段
+才报 `EDGE_ENROLL is required to build Edge` 或 `CA_CRT is required`。
+
 ## 8. 故障排查
 
 | 现象 | 常见原因 | 处理 |
 |---|---|---|
+| `Missing environment secrets` | 派发所选的 Environment 缺 secret（`preflight` 作业） | 按错误信息里的 `gh secret set <NAME> --env <env>` 补齐后重派 |
+| `Replacing draft release … left behind by an earlier run` | 上一次派发失败留下了同名 draft（tag 被占住） | 正常提示：`prepare` 会自动替换陈旧 draft 并继续，无需手工清理；「Re-run failed jobs」也不会被它卡住 |
+| `Release tag … is already used by the published release …` | 同名 release 已经正式发布，不能自动覆盖 | 按错误输出的 `gh api -X DELETE repos/<owner>/<repo>/releases/<id>` 确认后删除，或换一个 tag |
 | `CA_CRT is required` | 所选 Environment 缺少 CA | 在对应 Environment 设置站点公开 CA 的 PEM |
 | `EDGE_ENROLL is required to build Edge` | Edge 发布的 Environment 缺少登记令牌 | 在所选 Environment 设置有效的 `EDGE_ENROLL` |
 | `CONFIG and CA_CRT are required` | Edge 发布的 Environment 缺少站点输入 | 确认所选 Environment（默认 `site-b`）已设置 `CONFIG` 和 `CA_CRT` |

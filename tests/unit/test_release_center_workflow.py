@@ -95,7 +95,7 @@ def test_release_center_workflow_inputs_and_job() -> None:
     assert "--step admin" in str(workflow["jobs"]["build-admin"])
 
 
-@pytest.mark.parametrize("case", ["ok", "missing-ca", "wrong-ca", "wrong-url"])
+@pytest.mark.parametrize("case", ["ok", "missing-ca", "wrong-ca", "wrong-url", "no-url"])
 def test_validate_center_dispatch_inputs(tmp_path, case):
     workflow = _load_workflow()
     step = _step_named(workflow["jobs"]["validate-site-template"], "Validate release inputs")
@@ -109,7 +109,11 @@ def test_validate_center_dispatch_inputs(tmp_path, case):
             "ARCH": "amd64",
             "CA_CRT": "" if case == "missing-ca" else pem,
             "CA_SHA256": "0" * 64 if case == "wrong-ca" else fingerprint,
-            "PUBLIC_URL": "http://example.com" if case == "wrong-url" else "https://example.com",
+            "PUBLIC_URL": (
+                "http://example.com"
+                if case == "wrong-url"
+                else "" if case == "no-url" else "https://example.com"
+            ),
             "TEST_PYTHON": sys.executable,
             "VERSION": load_release(DEFAULT_RELEASE).group_version("center"),
         },
@@ -118,9 +122,11 @@ def test_validate_center_dispatch_inputs(tmp_path, case):
         check=False,
         timeout=20,
     )
-    assert (result.returncode == 0) == (case == "ok"), result.stderr
-    if case == "ok":
+    assert (result.returncode == 0) == (case in {"ok", "no-url"}), result.stderr
+    if case in {"ok", "no-url"}:
         assert fingerprint in result.stdout
+    if case == "no-url":
+        assert "skipping URL validation" in result.stdout
     assert "BEGIN CERTIFICATE" not in result.stdout + result.stderr
     assert not list(tmp_path.iterdir())
 
