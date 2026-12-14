@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import ssl
@@ -29,6 +30,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -540,6 +542,7 @@ def _validate_manifest_identity(
     spec: ComponentSpec,
     release: ReleaseSpec,
     expected_center_id: str | None,
+    expected_center_url: str | None = None,
 ) -> str | None:
     checks = {
         "schema": PACKAGE_SCHEMA,
@@ -579,7 +582,43 @@ def _validate_manifest_identity(
         raise VerifyError("manifest.center_id 必须是非空 ULID")
     if expected_center_id is not None and center_id.upper() != expected_center_id.upper():
         raise VerifyError("manifest.center_id 与其他包或 --expect-center-id 不一致")
+    if expected_center_url is not None:
+        center = manifest.get("center")
+        public_url = center.get("public_url") if isinstance(center, dict) else None
+        _check_center_url(public_url, "manifest.center.public_url", expected_center_url)
     return center_id
+
+
+def _validate_center_url(value: object, label: str) -> str:
+    if isinstance(value, str):
+        url = value.strip()
+        try:
+            parsed = urlsplit(url)
+            hostname = parsed.hostname
+            port = parsed.port
+            if (
+                parsed.scheme == "https"
+                and hostname
+                and port
+                and parsed.username is None
+                and parsed.path in {"", "/"}
+                and "?" not in url
+                and "#" not in url
+                and not any(char.isspace() or not char.isprintable() for char in url)
+            ):
+                host = f"[{hostname.lower()}]" if ":" in hostname else hostname.lower()
+                return f"https://{host}:{port}"
+        except ValueError:
+            pass
+    raise VerifyError(f"{label} 必须是 https://host:port，且不含凭据、路径、查询参数或片段")
+
+
+def _check_center_url(value: object, label: str, expected: str) -> None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise VerifyError(f"{label} 缺失或为空：expected={expected} actual=<missing>")
+    actual = _validate_center_url(value, label)
+    if actual != expected:
+        raise VerifyError(f"{label} 不匹配：expected={expected} actual={actual}")
 
 
 def _validate_manifest_files(
@@ -793,6 +832,7 @@ def verify_package(
     *,
     ca_sha256: str | None = None,
     edge_single_file: bool = False,
+    expected_center_url: str | None = None,
 ) -> str | None:
     artifact = spec.artifact.replace("<version>", spec.version)
     archive = packages_dir / artifact
@@ -821,6 +861,11 @@ def verify_package(
             raise VerifyError(f"顶层目录必须唯一为 {stem}/")
 
         if spec.component == "edge" and (edge_single_file or f"{prefix}manifest.json" not in names):
+            if expected_center_url is not None:
+                raise VerifyError(
+                    "单文件 Edge 包缺少 manifest.center.public_url："
+                    f"expected={expected_center_url} actual=<missing>"
+                )
             return _verify_single_edge(bundle, prefix, spec, expected_center_id, ca_sha256)
 
         is_center = spec.component == "center"
@@ -857,7 +902,9 @@ def verify_package(
         if is_center and CLIENT_TOKEN_BYTES.search(manifest_bytes):
             raise VerifyError("Center 包内含客户端令牌：manifest.json")
         manifest = _parse_manifest(manifest_bytes)
-        center_id = _validate_manifest_identity(manifest, spec, release, expected_center_id)
+        center_id = _validate_manifest_identity(
+            manifest, spec, release, expected_center_id, expected_center_url
+        )
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
         _check_component_tree(spec, payload - {template_path})
         has_edge_config = spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES
@@ -920,16 +967,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--entry", action="append", help="仅校验指定的清单条目，可重复传入")
     parser.add_argument("--check-version", help="断言 --component 的发布版本")
     parser.add_argument("--expect-center-id", default=None)
+    parser.add_argument(
+        "--expect-center-url", nargs="?", default=argparse.SUPPRESS,
+        help="校验绑定 Center 的包的 HTTPS 端点（须带端口）；省略参数值时读取 CENTER_URL",
+    )
     parser.add_argument("--expect-ca-sha256", help="强制检查包内模板及证书的 SHA256 指纹")
     parser.add_argument("--edge-single-file", action="store_true", help="要求 Edge 单文件交付格式")
     args = parser.parse_args(argv)
+    check_center_url = hasattr(args, "expect_center_url")
+    if check_center_url and args.packages is None:
+        parser.error("--expect-center-url requires --packages")
     ca_sha256 = None
     if args.expect_ca_sha256 is not None:
         ca_sha256 = args.expect_ca_sha256.replace(":", "").lower()
         if _HEX_RE.fullmatch(ca_sha256) is None:
             parser.error("--expect-ca-sha256 must be a SHA256 fingerprint")
 
+    expected_center_url = None
     try:
+        if check_center_url:
+            if args.expect_center_url is None:
+                expected_center_url = _validate_center_url(
+                    os.environ.get("CENTER_URL"), "CENTER_URL"
+                )
+            else:
+                expected_center_url = _validate_center_url(
+                    args.expect_center_url, "--expect-center-url"
+                )
         release = load_release(args.release)
         if args.check_version is not None:
             if args.component is None:
@@ -979,6 +1043,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 ca_sha256=ca_sha256,
                 edge_single_file=args.edge_single_file,
+                expected_center_url=expected_center_url,
             )
         except VerifyError as exc:
             print(f"FAIL {artifact}: {exc}")
