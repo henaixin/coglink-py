@@ -60,7 +60,9 @@ from coglink.edge.state import (
     DEVICE_FILENAME,
     PENDING_DEVICE_FILENAME,
     DeviceIdentity,
+    EnrollmentInProgress,
     StateError,
+    enrollment_in_progress,
     read_device,
     read_runtime,
     write_runtime,
@@ -546,6 +548,14 @@ async def run_forever(config: EdgeConfig) -> int:
                 if isinstance(exc, EdgeConnectionError)
                 else mask_center_url_in_text(redact_text(str(exc)), *center_urls)
             )
+            if (
+                not connected
+                and isinstance(exc, EdgeConnectionError)
+                and exc.error.code == ErrorCode.E_AUTH_UNAUTHORIZED
+            ):
+                reason += "。" + _device_recovery(
+                    config, "中心拒绝了 device.json 中的设备凭据。"
+                )
             _record_runtime(config, connection="disconnected", last_error=reason)
             logger.warning(
                 "edge 连接结束，准备重连" if connected else "edge 首次连接失败", detail=reason
@@ -624,18 +634,22 @@ def _enroll_guidance(config: EdgeConfig, *, replace: bool = False) -> str:
     )
 
 
+def _device_recovery(config: EdgeConfig, reason: str) -> str:
+    return reason + "请先将 device.json 重命名为 .bak 备份。" + _enroll_guidance(config)
+
+
 def _startup_device(config: EdgeConfig) -> DeviceIdentity:
     state_dir = Path(config.agent.state_dir)
     if os.path.lexists(state_dir / PENDING_DEVICE_FILENAME):
         raise StateError("存在待提交的设备身份。" + _enroll_guidance(config, replace=True))
+    if not _has_device(state_dir) and enrollment_in_progress(state_dir):
+        raise EnrollmentInProgress("另一个实例正在自动登记，请等待其完成后再启动。")
     try:
         return read_device(state_dir)
     except StateError as exc:
         if _has_device(state_dir):
             raise StateError(
-                "无法读取现有 device.json，文件可能已损坏或无法解密。"
-                "请先将该文件重命名为 .bak 备份。"
-                + _enroll_guidance(config)
+                _device_recovery(config, "无法读取现有 device.json，文件可能已损坏。")
             ) from exc
         raise StateError(
             "缺少 device.json，请恢复原状态目录中的身份文件，或人工重新登记。"
@@ -833,6 +847,8 @@ def main(argv: list[str] | None = None) -> int:
             enrolled = auto_enroll(enrollment_config, state_dir)
         except ConfigError:
             startup_error = StateError("缺少可用的内嵌登记配置。" + _enroll_guidance(config))
+        except EnrollmentInProgress as exc:
+            startup_error = exc
         except StateError as exc:
             startup_error = StateError(f"{exc}。" + _enroll_guidance(config))
     try:

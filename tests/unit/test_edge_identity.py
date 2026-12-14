@@ -117,6 +117,62 @@ def test_alias_function_removed() -> None:
     assert not hasattr(edge_main, "agent_secret")
 
 
+@pytest.mark.parametrize("corruption", ["json", "missing-secret", "changed-secret", "directory"])
+def test_run_reports_identity_corruption_without_enrollment(
+    corruption: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path, config = write_edge_config(tmp_path)
+    state_dir = Path(config.agent.state_dir)
+    state_dir.mkdir()
+    identity = state_dir / "device.json"
+    if corruption == "directory":
+        identity.mkdir()
+    elif corruption == "json":
+        identity.write_text("{not json", encoding="utf-8")
+    elif corruption == "missing-secret":
+        identity.write_text('{"device_id":"dev-x"}', encoding="utf-8")
+    else:
+        write_device(state_dir)
+        device = json.loads(identity.read_text(encoding="utf-8"))
+        device["device_secret"] = "changed-fixture"
+        identity.write_text(json.dumps(device), encoding="utf-8")
+
+    class RejectCredentials:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            pass
+
+        async def send(self, frame: str) -> None:
+            assert json.loads(frame)["secret"] == "changed-fixture"
+
+        async def recv(self) -> str:
+            error = ErrorObject(
+                code=ErrorCode.E_AUTH_UNAUTHORIZED, source=ErrorSource.CENTER,
+                message="denied", retryable=False, request_id="test-auth",
+            )
+            return json.dumps({"type": "registered", "ok": False, "error": error.model_dump()})
+
+    def connect(*args: object, **kwargs: object) -> RejectCredentials:
+        assert corruption == "changed-secret"
+        return RejectCredentials()
+
+    def unexpected_enroll(*args: object, **kwargs: object) -> None:
+        pytest.fail("已有状态目录时不得自动登记")
+
+    monkeypatch.setattr(edge_main.websockets, "connect", connect)
+    monkeypatch.setattr(httpx.Client, "post", unexpected_enroll)
+    assert edge_main.main(["run", "--config", str(config_path)]) != 0
+    error = capsys.readouterr().err
+    assert "device.json" in error and ".bak" in error
+    assert 'coglink-edge enroll --token <code> --state-dir "<当前状态目录>"' in error
+    assert "Traceback" not in error
+    if corruption == "changed-secret":
+        assert "E_AUTH_UNAUTHORIZED" in error
+
+
 def test_missing_identity_hint_names_packaged_executable(tmp_path: Path) -> None:
     _, config = write_edge_config(tmp_path)
 
@@ -603,6 +659,47 @@ def test_concurrent_replace_exits_before_contacting_center(
     monkeypatch.setattr(httpx.Client, "post", post)
     assert edge_main.main(args) == 0
     assert read_device(state_dir).device_id == "new-id"
+
+
+def test_concurrent_first_run_reports_enrollment_under_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path, config = write_edge_config(tmp_path)
+    token = "edge_enroll-" + "12" * 16
+    settings = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    settings["tokens"] = {"edge_token": token}
+    embedded = yaml.safe_dump(settings).encode()
+    state_dir = Path(config.agent.state_dir)
+    requests: list[str] = []
+
+    def post(client: httpx.Client, url: str, *, json: dict[str, object]) -> httpx.Response:
+        requests.append(url)
+        assert not (state_dir / "device.json").exists()
+        concurrent = subprocess.run(
+            [sys.executable, "-m", "coglink.edge", "run", "--config", str(config_path)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        assert concurrent.returncode == 3
+        assert "另一个实例正在自动登记" in concurrent.stderr
+        assert "缺少 device.json" not in concurrent.stderr
+        assert "Traceback" not in concurrent.stderr
+        return httpx.Response(201, json={
+            "device_id": "test-first-device", "device_code": "TEST-EDGE-CODE",
+            "device_secret": "fixture-device-credential",
+        })
+
+    async def serve(effective: EdgeConfig, *, on_connected: Callable[[], None]) -> None:
+        assert read_device(Path(effective.agent.state_dir)).device_id == "test-first-device"
+        on_connected()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(edge_main, "_embedded_config_bytes", lambda: embedded)
+    monkeypatch.setattr(httpx.Client, "post", post)
+    monkeypatch.setattr(edge_main, "serve_once", serve)
+    monkeypatch.delenv("COGLINK_EDGE_CONFIG", raising=False)
+    assert edge_main.main(["run", "--no-gui"]) == 0
+    assert requests == [config.center.enroll_url]
+    assert token not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("identity_appears_during_lock", [False, True])

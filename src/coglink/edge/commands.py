@@ -45,6 +45,7 @@ from coglink.edge.state import (
     RUNTIME_FILENAME,
     STATE_DIR_MODE,
     DeviceIdentity,
+    EnrollmentInProgress,
     StateError,
     backup_device,
     file_mode,
@@ -116,12 +117,15 @@ def auto_enroll(config: EdgeConfig, state_dir: Path) -> bool:
     try:
         state_dir.mkdir(mode=STATE_DIR_MODE, parents=True)
     except FileExistsError:
+        if state_dir.is_dir() and not os.path.lexists(state_dir / DEVICE_FILENAME):
+            raise EnrollmentInProgress("另一个实例正在自动登记，请等待其完成后再启动。") from None
         return False
     except OSError:
         raise StateError("无法创建状态目录，请检查路径和权限") from None
 
     try:
-        with lock_enrollment(state_dir):
+        # 探测进程可能短暂占有锁。只有创建目录的实例等待并继续登记。
+        with lock_enrollment(state_dir, wait=True):
             result = _enroll_locked(
                 config,
                 state_dir,
@@ -131,6 +135,8 @@ def auto_enroll(config: EdgeConfig, state_dir: Path) -> bool:
                 quiet=True,
                 replace=False,
             )
+    except EnrollmentInProgress:
+        raise EnrollmentInProgress("另一个实例正在自动登记，请等待其完成后再启动。") from None
     except (OSError, StateError):
         raise StateError("自动登记失败，请检查状态目录和内嵌 TLS 配置") from None
     if result != 0:

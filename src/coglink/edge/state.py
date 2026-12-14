@@ -64,27 +64,52 @@ PENDING_DEVICE_FILENAME = "device.json.pending"
 STATE_FILE_MODE = 0o600
 #: state_dir 本身收窄到 0700（新建时生效；既有目录不改权）。
 STATE_DIR_MODE = 0o700
+ENROLLMENT_LOCK_FILENAME = ".enroll.lock"
 
 
 class StateError(Exception):
     """本地身份文件缺失、不可读或结构不对。启动期错误，不套统一错误对象。"""
 
 
+class EnrollmentInProgress(StateError):
+    """另一进程正在初始化身份。"""
+
+
 @contextlib.contextmanager
-def lock_enrollment(state_dir: Path) -> Iterator[None]:
+def lock_enrollment(state_dir: Path, *, wait: bool = False) -> Iterator[None]:
     """同一状态目录只有一个登记者；进程退出时操作系统释放锁。"""
     state_dir.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
     # 保留锁文件，避免删除后另一个进程锁上不同的 inode。
-    fd = os.open(state_dir / ".enroll.lock", os.O_RDWR | os.O_CREAT, STATE_FILE_MODE)
+    with _lock_enrollment_file(state_dir, create=True, wait=wait):
+        yield
+
+
+def enrollment_in_progress(state_dir: Path) -> bool:
+    """探测已有锁，不为缺失的身份创建目录或锁文件。"""
+    try:
+        with _lock_enrollment_file(state_dir, create=False):
+            return False
+    except EnrollmentInProgress:
+        return True
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def _lock_enrollment_file(state_dir: Path, *, create: bool, wait: bool = False) -> Iterator[None]:
+    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDWR
+    fd = os.open(state_dir / ENROLLMENT_LOCK_FILENAME, flags, STATE_FILE_MODE)
     try:
         try:
             if sys.platform == "win32":
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
             else:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EAGAIN):
-                raise StateError("该状态目录已有登记操作，请等待其完成后查看 status") from exc
+                raise EnrollmentInProgress(
+                    "该状态目录已有登记操作，请等待其完成后查看 status"
+                ) from exc
             raise
         yield
     finally:
