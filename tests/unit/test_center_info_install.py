@@ -510,13 +510,15 @@ def test_center_info_tls_with_intermediate_ca(
             server.result(timeout=5).close()
 
 
-@pytest.mark.parametrize("valid_ca", [True, False])
+@pytest.mark.parametrize(
+    "scenario", ["valid", "wrong-ca", "pending", "blank-token", "invalid-env-ca"]
+)
 async def test_client_doctor_checks_tls_using_only_configured_site_ca(
     tmp_path: Path,
     tls_certificates: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    valid_ca: bool,
+    scenario: str,
 ) -> None:
     site_ca = (tls_certificates / "site.crt").read_text(encoding="utf-8")
     chain = tmp_path / "server-chain.crt"
@@ -529,11 +531,23 @@ async def test_client_doctor_checks_tls_using_only_configured_site_ca(
 
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.setattr(sys, "argv", [str(tmp_path / "bin/coglink-client")])
-    if not valid_ca:
+    if scenario == "wrong-ca":
         # A legacy directory CA would make this handshake succeed with the wrong inline CA.
         (tmp_path / "certs").mkdir()
         (tmp_path / "certs/coglink-center-ca.crt").write_text(site_ca, encoding="utf-8")
         site_ca = (tls_certificates / "package.crt").read_text(encoding="utf-8")
+    if scenario == "invalid-env-ca":
+        monkeypatch.setenv("COGLINK__CENTER__CA_PEM", "invalid")
+
+    tls_handshakes = 0
+
+    def record_handshake(
+        _socket: ssl.SSLSocket, _name: str | None, _context: ssl.SSLContext
+    ) -> None:
+        nonlocal tls_handshakes
+        tls_handshakes += 1
+
+    context.set_servername_callback(record_handshake)
 
     def close_after_handshake(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         writer.close()
@@ -556,18 +570,34 @@ async def test_client_doctor_checks_tls_using_only_configured_site_ca(
             "knowledge": {"node_id": "client-ca", "state_dir": str(tmp_path / "state")},
             "logging": {"file": str(tmp_path / "logs/client.log")},
         }
+        if scenario == "pending":
+            payload["client"] = {"id": "__enroll__", "name": "__enroll__"}
+            payload["knowledge"]["node_id"] = "__enroll__"
+        if scenario in {"pending", "blank-token"}:
+            payload["credentials"]["token"] = ""
         config.write_text(yaml.safe_dump(payload), encoding="utf-8")
         result = await asyncio.to_thread(client_main, ["doctor", "--config", str(config)])
 
-    output = capsys.readouterr().out
+    output = capsys.readouterr()
     assert "SSL_CERT_FILE" not in os.environ
-    if valid_ca:
-        assert result == 0, output
-        assert "TLS 证书链：通过" in output
+    if scenario == "valid":
+        assert result == 0, output.out
+        assert "TLS 证书链：通过" in output.out
+        assert tls_handshakes == 1
+    elif scenario == "wrong-ca":
+        assert result == 1, output.out
+        assert "TLS 证书链：失败" in output.out
+        assert "CERTIFICATE_VERIFY_FAILED" in output.out
+        assert tls_handshakes == 1
+    elif scenario in {"pending", "blank-token"}:
+        assert result == 1
+        assert "待登记" in output.err
+        assert "client_token：已配置" not in output.out
+        assert tls_handshakes == 0
     else:
-        assert result == 1, output
-        assert "TLS 证书链：失败" in output
-        assert "CERTIFICATE_VERIFY_FAILED" in output
+        assert result == 2
+        assert "center.ca_pem" in output.err
+        assert tls_handshakes == 0
 
 
 def test_generates_token_free_contract_v1(tmp_path: Path) -> None:

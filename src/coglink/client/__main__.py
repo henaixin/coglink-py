@@ -269,8 +269,19 @@ async def _doctor(config: ClientConfig, *, config_path: Path, origin: str) -> in
     """按 `08` §5 的清单做能做的部分，逐项打印结论。"""
     from coglink.client.tasks import LocalTaskStore
 
-    failures = 0
     print(f"配置文件：{config_path}（来源：{origin}）")  # noqa: T201 - doctor 的输出就是给人看的
+    token = config.credentials.token
+    if ENROLL_PLACEHOLDER in (config.client.id, config.knowledge.node_id) or (
+        config.credentials.token_store == "inline"
+        and (token is None or not token.get_secret_value().strip())
+    ):
+        print(  # noqa: T201
+            "客户端待登记，请先运行 coglink-client init --enrollment-code-file <路径>。",
+            file=sys.stderr,
+        )
+        return 1
+
+    failures = 0
     print(f"配置：{config.client.id}")  # noqa: T201
     state_dir = Path(config.knowledge.state_dir).expanduser()
     try:
@@ -291,7 +302,7 @@ async def _doctor(config: ClientConfig, *, config_path: Path, origin: str) -> in
         failures += 1
         print(f"  tasks.db 不可用：{exc}")  # noqa: T201
 
-    if config.credentials.token is None:
+    if token is None:
         failures += 1
         print("  client_token：缺失（credentials.token 未设置）")  # noqa: T201
     else:
