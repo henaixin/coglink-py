@@ -6,7 +6,6 @@ import base64
 import hashlib
 import ssl
 import stat
-import sys
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -16,7 +15,6 @@ import yaml
 from PyInstaller.archive.writers import CArchiveWriter
 from tools import export_edge_v2 as exporter
 from tools import verify_v2_packages as verifier
-from tools.prepare_release_center_info import main as prepare_site_metadata
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "9.9.9"
@@ -48,21 +46,55 @@ adS+YV5AjwoQMwwaOWF2fievIhFADC7bhRFRJr/BU2jQxQr5dR17AYrHMEvk8x2k
 """
 
 @pytest.fixture
-def site(tmp_path, monkeypatch):
-    path = tmp_path / "center-info.yaml"
+def site(monkeypatch):
     monkeypatch.setenv("CONFIG", yaml.safe_dump({
         "center_id": CENTER_ID,
         "server": {"public_url": PUBLIC_URL},
         "tokens": {"edge_enroll": "non-build-token-sentinel"},
+        "version": "2.0.0",
     }))
-    monkeypatch.setenv("CA_CRT", CA_PEM)
-    monkeypatch.setattr(sys, "argv", [
-        "prepare_release_center_info.py", "--from-env", str(path),
-        "--version", VERSION, "--center-id", CENTER_ID,
-    ])
-    prepare_site_metadata()
-    assert "non-build-token-sentinel" not in path.read_text(encoding="utf-8")
-    return path
+    monkeypatch.setenv("CENTER_ID", CENTER_ID)
+    monkeypatch.setenv("CA_CRT", "  \r\n" + CA_PEM.replace("\n", "\r\n") + "\r\n ")
+    monkeypatch.delenv("CA_SHA256", raising=False)
+
+
+@pytest.mark.parametrize(("key", "value", "error"), [
+    ("CONFIG", "", "CONFIG and CA_CRT"),
+    ("CONFIG", "[broken", "CONFIG must be valid YAML"),
+    ("CA_CRT", "", "CONFIG and CA_CRT"),
+    ("CA_CRT", "broken", "single PEM certificate"),
+    ("CA_CRT", "prefix\n" + CA_PEM, "single PEM certificate"),
+    ("CA_SHA256", "0" * 64, "fingerprint does not match"),
+    ("CENTER_ID", "01ARZ3NDEKTSV4RRFFQ69G5FAW", "does not match CENTER_ID"),
+])
+def test_environment_input_validation(site, monkeypatch, key, value, error):
+    monkeypatch.setenv(key, value)
+    with pytest.raises(exporter.ExportError, match=error):
+        exporter.load_site_from_env(VERSION)
+
+
+@pytest.mark.parametrize(("platform", "variant"), [
+    ("linux-x86_64", ""),
+    ("linux-arm64", ""),
+    ("windows-x86_64", "gui"),
+    ("windows-x86_64", "console"),
+])
+def test_embedded_base64_matches_previous_build(site, monkeypatch, platform, variant):
+    monkeypatch.setenv("EDGE_ENROLL", EDGE_TOKEN)
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(CA_PEM)).hexdigest()
+    monkeypatch.setenv("CA_SHA256", bytes.fromhex(fingerprint).hex(":").upper())
+    metadata = exporter.build_constant(
+        None, center_version=VERSION, from_env=True, platform=platform,
+        version="9.9.10", variant=variant, edge_name="现场 Edge",
+    )
+    # SHA-256 of the exact ASCII base64 produced by the old workflow with these inputs.
+    expected = (
+        "9a6f4b9dc2b65725631bcb907d711197e1f9e3a40295d9699ec962a414543da7"
+        if platform == "windows-x86_64"
+        else "cfff7fbd3a48ba52b45f856e0c55a6fec03ca9993c5cae5fba5a7bdd467a0cc0"
+    )
+    assert metadata[:4] == (CENTER_ID, platform, "9.9.10", variant)
+    assert hashlib.sha256(metadata[-1].encode("ascii")).hexdigest() == expected
 
 
 @pytest.mark.parametrize("value", [None, "", "wrong-prefix", "edge_enroll-" + "0" * 32])
@@ -73,7 +105,7 @@ def test_build_constant_rejects_missing_and_invalid_enrollment(site, monkeypatch
         monkeypatch.setenv("EDGE_ENROLL", value)
     with pytest.raises(exporter.ExportError, match="EDGE_ENROLL") as result:
         exporter.build_constant(
-            site, center_version=VERSION, platform="linux-x86_64",
+            None, center_version=VERSION, from_env=True, platform="linux-x86_64",
             version="9.9.10", variant="", edge_name="edge",
         )
     assert "wrong-prefix" not in str(result.value)
@@ -82,7 +114,7 @@ def test_build_constant_rejects_missing_and_invalid_enrollment(site, monkeypatch
 def test_build_constant_renders_complete_yaml_in_memory(site, monkeypatch):
     monkeypatch.setenv("EDGE_ENROLL", EDGE_TOKEN)
     metadata = exporter.build_constant(
-        site, center_version=VERSION, platform="linux-x86_64",
+        None, center_version=VERSION, from_env=True, platform="linux-x86_64",
         version="9.9.10", variant="", edge_name="现场 Edge",
     )
     assert metadata[:4] == (CENTER_ID, "linux-x86_64", "9.9.10", "")
@@ -92,13 +124,10 @@ def test_build_constant_renders_complete_yaml_in_memory(site, monkeypatch):
     assert config["agent"]["name"] == "现场 Edge"
     assert config["center"]["ws_url"] == EDGE_WS_URL
     assert config["center"]["enroll_url"] == EDGE_ENROLL_URL
-    assert config["center"]["ca_pem"].strip() == CA_PEM.strip()
-    assert not list(site.parent.glob("edge*.yaml"))
-    with pytest.raises(exporter.ExportError, match="version"):
-        exporter.build_constant(
-            site, center_version="9.9.10", platform="linux-x86_64",
-            version="9.9.10", variant="", edge_name="edge",
-        )
+    assert config["center"]["ca_pem"] == CA_PEM
+    for invalid_version in (None, "9..9"):
+        with pytest.raises(exporter.ExportError, match="version|版本号"):
+            exporter.load_site_from_env(invalid_version)
 
 
 def _onefile(tmp_path, metadata, *, putty=True, plaintext=False):
@@ -131,7 +160,7 @@ def test_export_and_verify_single_executable(site, monkeypatch, tmp_path, key, v
     spec = replace(next(item for item in release.components if item.key == key), version="9.9.10")
     monkeypatch.setenv("EDGE_ENROLL", EDGE_TOKEN)
     metadata = exporter.build_constant(
-        site, center_version=VERSION, platform=spec.platform,
+        None, center_version=VERSION, from_env=True, platform=spec.platform,
         version=spec.version, variant=variant or "", edge_name="edge",
     )
     binary = _onefile(tmp_path, metadata)
@@ -140,6 +169,7 @@ def test_export_and_verify_single_executable(site, monkeypatch, tmp_path, key, v
     archive = exporter.export_edge(**args)
     assert archive.name == spec.artifact.replace("<version>", spec.version)
     with zipfile.ZipFile(archive) as bundle:
+        assert all(Path(member).name != "center-info.yaml" for member in bundle.namelist())
         [entry] = bundle.infolist()
         assert entry.filename == f"{archive.stem}/{name}"
         assert stat.S_IMODE(entry.external_attr >> 16) == 0o755
@@ -164,7 +194,7 @@ def test_export_rejects_wrong_site_plaintext_and_missing_putty(site, monkeypatch
     monkeypatch.setenv("EDGE_ENROLL", EDGE_TOKEN)
     platform = "windows-x86_64"
     metadata = exporter.build_constant(
-        site, center_version=VERSION, platform=platform, version=VERSION,
+        None, center_version=VERSION, from_env=True, platform=platform, version=VERSION,
         variant="gui", edge_name="edge",
     )
     for message, options, center_id in [

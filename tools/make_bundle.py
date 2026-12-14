@@ -286,7 +286,8 @@ def _clean_pipeline_outputs(kind: str, keep: Path | None = None) -> None:
 
 def _build_edge_bundle(args: argparse.Namespace, platform: str) -> int:
     env = dict(os.environ)
-    enrollment = env.pop("EDGE_ENROLL", "")
+    site_keys = ("EDGE_ENROLL", "CONFIG", "CA_CRT")
+    edge_env = {key: env.pop(key) for key in site_keys if key in env}
     version_command = [
         *_runner(), "-c",
         "from tools.verify_v2_packages import DEFAULT_RELEASE, load_release; "
@@ -295,7 +296,10 @@ def _build_edge_bundle(args: argparse.Namespace, platform: str) -> int:
     version = subprocess.check_output(version_command, cwd=ROOT, env=env, text=True).strip()
     windows = platform == "windows-x86_64"
     if not args.skip_build:
-        options = ["--edge-center-info", str(args.edge_center_info.resolve())]
+        options = (
+            ["--edge-center-from-env"] if args.edge_center_from_env
+            else ["--edge-center-info", str(args.edge_center_info.resolve())]
+        )
         if args.edge_center_version:
             options.extend(["--edge-center-version", args.edge_center_version])
         if windows:
@@ -304,7 +308,7 @@ def _build_edge_bundle(args: argparse.Namespace, platform: str) -> int:
             options.append("--no-gui")
         _run(
             "build", [*_runner(), "tools/build.py", "--v2", "--only", "edge", *options],
-            {**env, "EDGE_ENROLL": enrollment},
+            {**env, **edge_env},
         )
     variants = [("coglink-edge", [])]
     if windows:
@@ -331,7 +335,9 @@ def main(argv: list[str] | None = None) -> int:
         default="auto",
         help="auto（默认）| windows-x86_64 | linux-x86_64 | linux-arm64",
     )
-    parser.add_argument("--edge-center-info", type=Path)
+    site = parser.add_mutually_exclusive_group()
+    site.add_argument("--edge-center-info", type=Path)
+    site.add_argument("--edge-center-from-env", action="store_true")
     parser.add_argument("--edge-center-version")
     parser.add_argument("--no-gui", action="store_true")
     parser.add_argument("--putty-dir", type=Path, default=ROOT / "build/putty/win64")
@@ -340,8 +346,8 @@ def main(argv: list[str] | None = None) -> int:
     kind: str = args.kind
     platform = _resolve_platform(args.platform)
     if kind == "edge":
-        if not args.skip_build and args.edge_center_info is None:
-            parser.error("Edge 构建需要 --edge-center-info")
+        if not args.skip_build and not (args.edge_center_from_env or args.edge_center_info):
+            parser.error("Edge 构建需要 --edge-center-from-env 或 --edge-center-info")
         return _build_edge_bundle(args, platform)
     if platform == "linux-arm64":
         parser.error("Client 开发包暂不支持 linux-arm64")

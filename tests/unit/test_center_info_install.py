@@ -25,7 +25,6 @@ import pytest
 import yaml
 from tools.build_center_info import TEMPLATE_FILENAME, TOKEN_TEMPLATE, build_center_info
 from tools.build_center_package import build_center_package
-from tools.export_skills_v2 import _load_center_info
 from tools.verify_v2_packages import load_release
 
 from coglink.common.certs import inline_ca_context
@@ -836,13 +835,15 @@ def test_install_configured_admin_token(tmp_path: Path, prebuilt: bool) -> None:
         assert offline.returncode == 0, offline.stderr
         assert token not in offline.stdout + offline.stderr
         assert not (bin_dir / "docker.log").exists()
-        assert _load_center_info(info, version, require_admin=False).center_id == CENTER_ID
+        assert yaml.safe_load(info.read_text())["center_id"] == CENTER_ID
         assert yaml.safe_load(info.read_text())["tokens"] == {"client_id": "config-client"}
         packages = tmp_path / "packages"
         commands = (
-            ["export_skills_v2.py", "--center-info", str(info), "--version", version,
-             "--out", str(packages), "--step", "client-skill", "--require-token-free"],
-            ["export_skills_v2.py", "--center-info", str(info), "--version", version,
+            ["export_skills_v2.py", "--center-id", CENTER_ID, "--ca-file", str(ca),
+             "--version", version,
+             "--out", str(packages), "--step", "client-skill"],
+            ["export_skills_v2.py", "--center-id", CENTER_ID, "--ca-file", str(ca),
+             "--version", version,
              "--out", str(packages), "--step", "admin"],
             ["verify_v2_packages.py", "--packages", str(packages), "--expect-center-id",
              CENTER_ID, "--entry", "client-skill", "--entry", "admin"],

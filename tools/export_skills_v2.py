@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export v2 client-skill and admin packages from a center-info.yaml.
+"""Export v2 client-skill and admin packages.
 
 Contract: `docs/delivery/package-contract-v2.md` §2, §3.4, §3.5, §5.2, §6, §7, §10.
 
@@ -33,10 +33,8 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
-from urllib.parse import urlsplit
+from typing import Final
 
 import yaml
 
@@ -47,29 +45,22 @@ ROOT: Final = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.build_center_info import (  # noqa: E402
-    TEMPLATE_FILENAME,
-    TOKEN_TEMPLATE,
-    CenterInfoError,
-    package_template,
+from tools.build_center_info import TEMPLATE_FILENAME  # noqa: E402
+from tools.export_client_mcp_v2 import (  # noqa: E402
+    CENTER_HOST,
+    DEFAULT_CA_FILE,
+    load_public_ca,
+    validate_center_id,
+)
+from tools.export_client_mcp_v2 import (  # noqa: E402
+    ExportError as ClientExportError,
 )
 
 DEFAULT_CLIENT_SKILLS_SOURCE: Final = ROOT / "ops" / "packaging" / "skills"
 DEFAULT_ADMIN_SKILL_SOURCE: Final = ROOT / "ops" / "packaging" / "admin-skill"
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
-CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 
-_ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
-_PEM_CERT_RE: Final = re.compile(
-    r"-----BEGIN CERTIFICATE-----\s*(?P<body>.+?)\s*-----END CERTIFICATE-----",
-    re.DOTALL,
-)
-_PRIVATE_KEY_MARKERS: Final = (
-    "-----BEGIN PRIVATE KEY-----",
-    "-----BEGIN RSA PRIVATE KEY-----",
-    "-----BEGIN EC PRIVATE KEY-----",
-)
 _SECRET_PATTERN: Final = re.compile(
     rb"edge_enroll-|admin-[0-9a-f]{32}|client(?:_enroll)?-[0-9a-f]{32}|client_token|"
     rb"\btokens(?:[\"']?\s*:|\.[a-zA-Z_])|"
@@ -80,7 +71,7 @@ _URL_RE: Final = re.compile(r"https?://", re.IGNORECASE)
 _FORBIDDEN_ENV: Final = ("COGLINK_CENTER", "COGLINK_ADMIN_USER", "COGLINK_ADMIN_PASSWORD")
 _FORBIDDEN_NAMES: Final = frozenset(
     {
-        "center-info.yaml",
+        TEMPLATE_FILENAME,
         "client.yaml",
         "edge.yaml",
         "credentials.txt",
@@ -113,132 +104,11 @@ class ExportError(RuntimeError):
     """An input or resulting package violates the v2 skills contract."""
 
 
-@dataclass(frozen=True)
-class CenterInfo:
-    center_id: str
-    version: str
-    api_version: str
-    template: str | None
-    public_url: str
-    ca_pem: str
-    token_values: tuple[str, ...]
-
-
-def _read_text(path: Path, label: str) -> str:
-    try:
-        return path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise ExportError(f"缺少{label}：{path}") from None
-    except UnicodeDecodeError:
-        raise ExportError(f"{label}不是 UTF-8 文本：{path}") from None
-    except OSError as exc:
-        raise ExportError(f"无法读取{label}：{path}（{exc.strerror or exc}）") from None
-
-
-def _require_mapping(value: object, label: str) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        raise ExportError(f"{label}必须是映射")
-    return value
-
-
-def _require_text(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ExportError(f"{label}必须是非空字符串")
-    return value.strip()
-
-
 def _validate_version(value: str) -> str:
     version = value.strip()
     if not version or _VERSION_RE.fullmatch(version) is None or ".." in version:
         raise ExportError(f"版本号不合法：{value!r}")
     return version
-
-
-def _validate_https_url(value: str) -> str:
-    url = value.strip()
-    if not url or any(char.isspace() for char in url):
-        raise ExportError("center-info.server.public_url 必须是非空绝对 https URL")
-    try:
-        split = urlsplit(url)
-        _ = split.port
-    except ValueError:
-        raise ExportError("center-info.server.public_url 端口无效") from None
-    if split.scheme != "https" or not split.netloc:
-        raise ExportError("center-info.server.public_url 必须是绝对 https URL")
-    if split.username is not None or split.password is not None:
-        raise ExportError("center-info.server.public_url 不得包含用户名或密码")
-    if split.query or split.fragment:
-        raise ExportError("center-info.server.public_url 不得包含 query 或 fragment")
-    if split.path not in {"", "/"}:
-        raise ExportError("center-info.server.public_url 不得包含路径")
-    return url
-
-
-def _canonical_pem(value: str) -> str:
-    if _PEM_CERT_RE.search(value) is None:
-        raise ExportError("center-info.tls.ca_pem 缺少 PEM CERTIFICATE 块")
-    if any(marker in value for marker in _PRIVATE_KEY_MARKERS):
-        raise ExportError("center-info.tls.ca_pem 不得包含私钥")
-    return value.rstrip("\n") + "\n"
-
-
-def _load_center_info(
-    path: Path,
-    version: str,
-    *,
-    require_admin: bool = True,
-    require_token_free: bool = False,
-) -> CenterInfo:
-    text = _read_text(path.expanduser(), "center-info.yaml")
-    try:
-        loaded = yaml.safe_load(text)
-    except yaml.YAMLError:
-        raise ExportError(f"center-info.yaml 解析失败：{path}") from None
-    data = _require_mapping(loaded, TEMPLATE_FILENAME)
-    template = package_template(data) if data.get("tokens") == TOKEN_TEMPLATE else None
-
-    if data.get("schema") != CENTER_INFO_SCHEMA:
-        raise ExportError(f"center-info.schema 必须是 {CENTER_INFO_SCHEMA}")
-    center_id = _require_text(data.get("center_id"), "center-info.center_id")
-    if _ULID_RE.fullmatch(center_id.upper()) is None:
-        raise ExportError("center-info.center_id 必须是 26 字符 ULID")
-    info_version = _require_text(data.get("version"), "center-info.version")
-    if info_version != version:
-        raise ExportError("center-info.version 与选定的 center 版本不一致")
-    api_version = _require_text(data.get("api_version"), "center-info.api_version")
-
-    public_url = ca_pem = ""
-    if require_admin or not require_token_free:
-        server = _require_mapping(data.get("server"), "center-info.server")
-        public_url = _validate_https_url(
-            _require_text(server.get("public_url"), "server.public_url")
-        )
-        tls = _require_mapping(data.get("tls"), "center-info.tls")
-        ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))
-
-    tokens = _require_mapping(data.get("tokens", {}), "center-info.tokens")
-    if template is None and require_token_free:
-        if tokens.keys() - {"client_id"}:
-            raise ExportError(
-                "center-info.tokens 只允许可选的 client_id；"
-                "请改用 CENTER_INFO_PUBLIC_B64（client）与 EDGE_ENROLL_B64（edge）"
-            )
-        if "client_id" in tokens:
-            _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
-    token_values: list[str] = []
-    for key in ("client_token", "edge_enroll_token", "admin_token"):
-        raw = tokens.get(key)
-        if isinstance(raw, str) and len(raw.strip()) >= 8:
-            token_values.append(raw.strip())
-    return CenterInfo(
-        center_id=center_id,
-        version=info_version,
-        api_version=api_version,
-        template=template,
-        public_url=public_url,
-        ca_pem=ca_pem,
-        token_values=tuple(token_values),
-    )
 
 
 def _source_files(source: Path) -> list[Path]:
@@ -271,8 +141,6 @@ def _assert_safe_text(
     files: list[Path],
     *,
     root: Path,
-    token_values: tuple[str, ...],
-    allow_certificate: bool,
     forbid_env_and_urls: bool,
 ) -> None:
     for path in files:
@@ -280,11 +148,9 @@ def _assert_safe_text(
         text = _read_skill_text(path)
         if "mcpServers" in text:
             raise ExportError(f"Skill 源文件不得包含 MCP 配置：{relative}")
-        if any(token in text for token in token_values):
-            raise ExportError(f"Skill 源文件包含秘密令牌：{relative}")
-        if any(marker in text for marker in _PRIVATE_KEY_MARKERS):
+        if re.search(r"-----BEGIN [^\r\n]*PRIVATE KEY-----", text):
             raise ExportError(f"Skill 源文件包含私钥：{relative}")
-        if not allow_certificate and "-----BEGIN CERTIFICATE-----" in text:
+        if "-----BEGIN CERTIFICATE-----" in text:
             raise ExportError(f"Skill 源文件不得包含 CA：{relative}")
         if forbid_env_and_urls:
             if any(name in text for name in _FORBIDDEN_ENV):
@@ -295,7 +161,7 @@ def _assert_safe_text(
                 raise ExportError(f"Admin Skill 不得写死 URL/域名：{relative}")
 
 
-def _assert_client_source(source: Path, files: list[Path], token_values: tuple[str, ...]) -> None:
+def _assert_client_source(source: Path, files: list[Path]) -> None:
     for path in files:
         relative = path.relative_to(source).as_posix()
         if path.suffix.lower() not in {".md", ".json"}:
@@ -307,13 +173,11 @@ def _assert_client_source(source: Path, files: list[Path], token_values: tuple[s
     _assert_safe_text(
         files,
         root=source,
-        token_values=token_values,
-        allow_certificate=False,
         forbid_env_and_urls=False,
     )
 
 
-def _assert_admin_source(source: Path, files: list[Path], token_values: tuple[str, ...]) -> None:
+def _assert_admin_source(source: Path, files: list[Path]) -> None:
     if not (source / "SKILL.md").is_file():
         raise ExportError(f"Admin Skill 源缺少 SKILL.md：{source}")
     if not (source / "reference" / "api.md").is_file():
@@ -331,8 +195,6 @@ def _assert_admin_source(source: Path, files: list[Path], token_values: tuple[st
     _assert_safe_text(
         files,
         root=source,
-        token_values=token_values,
-        allow_certificate=False,
         forbid_env_and_urls=True,
     )
 
@@ -392,7 +254,7 @@ def _files_under(root: Path) -> list[Path]:
 
 def _package_mode(relative: str) -> int:
     """Return the contract mode by package path, independent of host chmod semantics."""
-    if relative in {"admin.yaml", TEMPLATE_FILENAME}:
+    if relative == "admin.yaml":
         return 0o600
     if relative in {"manifest.json", "SHA256SUMS"}:
         return 0o644
@@ -426,7 +288,7 @@ def _write_manifest(
     *,
     component: str,
     version: str,
-    info: CenterInfo,
+    center_id: str,
     embedded: bool,
     rotation: str,
 ) -> None:
@@ -434,8 +296,8 @@ def _write_manifest(
         "schema": PACKAGE_SCHEMA,
         "component": component,
         "version": version,
-        "center_id": info.center_id,
-        "api_version": info.api_version,
+        "center_id": center_id,
+        "api_version": "v1",
         "platform": "any",
         "built_at": utc_now_rfc3339(),
         "commit": _commit(),
@@ -487,10 +349,8 @@ def _build_client_skill(
     package: Path,
     source: Path,
     source_files: list[Path],
-    info: CenterInfo,
+    center_id: str,
     version: str,
-    *,
-    require_token_free: bool = False,
 ) -> None:
     skills = package / "skills"
     skills.mkdir(parents=True)
@@ -499,44 +359,38 @@ def _build_client_skill(
     _assert_safe_text(
         _files_under(skills),
         root=package,
-        token_values=info.token_values,
-        allow_certificate=False,
         forbid_env_and_urls=False,
     )
-    if require_token_free:
-        # The public troubleshooting docs refer to credentials without naming the legacy key.
-        for path in skills.rglob("*.md"):
-            text = _read_skill_text(path)
-            if "`client_token`" in text:
-                path.write_text(text.replace("`client_token`", "客户端令牌"), encoding="utf-8")
-    template_paths = set()
-    if info.template is not None and info.version == version:
-        _write_private(package / TEMPLATE_FILENAME, info.template)
-        template_paths.add(TEMPLATE_FILENAME)
+    # Public troubleshooting docs refer to credentials without naming the legacy key.
+    for path in skills.rglob("*.md"):
+        text = _read_skill_text(path)
+        if "`client_token`" in text:
+            path.write_text(text.replace("`client_token`", "客户端令牌"), encoding="utf-8")
     _write_manifest(
         package,
         component="client-skill",
-        info=info,
+        center_id=center_id,
         version=version,
         embedded=False,
         rotation="none",
     )
     _write_checksums(package)
-    expected = {"manifest.json", "SHA256SUMS", *template_paths}
+    expected = {"manifest.json", "SHA256SUMS"}
     expected.update(f"skills/{path.relative_to(source).as_posix()}" for path in source_files)
     _assert_exact_tree(package, expected)
-    if require_token_free:
-        for path in _files_under(package):
-            if path.name != TEMPLATE_FILENAME and _SECRET_PATTERN.search(path.read_bytes()):
-                raise ExportError(f"包内不得包含令牌或私钥：{path.relative_to(package)}")
+    for path in _files_under(package):
+        if _SECRET_PATTERN.search(path.read_bytes()):
+            raise ExportError(f"包内不得包含令牌或私钥：{path.relative_to(package)}")
 
 
 def _build_admin(
     package: Path,
     source: Path,
     source_files: list[Path],
-    info: CenterInfo,
+    center_id: str,
     version: str,
+    *,
+    ca_pem: str,
 ) -> None:
     skill_root = package / "skills" / "coglink-admin"
     skill_root.mkdir(parents=True)
@@ -545,10 +399,10 @@ def _build_admin(
     admin_payload = {
         "version": 1,
         "center": {
-            "api_base": info.public_url,
-            "api_version": info.api_version,
+            "api_base": f"https://{CENTER_HOST}",
+            "api_version": "v1",
             "tls_verify": True,
-            "ca_pem": info.ca_pem,
+            "ca_pem": ca_pem,
         },
         "credentials": {"admin_token": ADMIN_TOKEN_PLACEHOLDER},
     }
@@ -568,20 +422,14 @@ def _build_admin(
     _assert_safe_text(
         _files_under(skill_root),
         root=package,
-        token_values=info.token_values,
-        allow_certificate=False,
         forbid_env_and_urls=True,
     )
-    template_paths = set()
-    if info.template is not None and info.version == version:
-        _write_private(package / TEMPLATE_FILENAME, info.template)
-        template_paths.add(TEMPLATE_FILENAME)
     _write_manifest(
-        package, component="admin", info=info, version=version,
+        package, component="admin", center_id=center_id, version=version,
         embedded=False, rotation="edit-yaml",
     )
     _write_checksums(package)
-    expected = {"admin.yaml", "manifest.json", "SHA256SUMS", *template_paths}
+    expected = {"admin.yaml", "manifest.json", "SHA256SUMS"}
     expected.update(
         f"skills/coglink-admin/{path.relative_to(source).as_posix()}" for path in source_files
     )
@@ -629,9 +477,9 @@ def _zip_package(package: Path, archive: Path) -> Path:
 
 def export_skills(
     *,
-    center_info: Path,
+    center_id: str,
+    ca_file: Path = DEFAULT_CA_FILE,
     version: str,
-    center_version: str | None = None,
     out: Path,
     client_skills_source: Path = DEFAULT_CLIENT_SKILLS_SOURCE,
     admin_skill_source: Path = DEFAULT_ADMIN_SKILL_SOURCE,
@@ -639,9 +487,9 @@ def export_skills(
 ) -> tuple[Path, Path]:
     """Build the client-skill and admin zip archives; return their paths."""
     archives = _export_selected(
-        center_info=center_info,
+        center_id=center_id,
+        ca_file=ca_file,
         version=version,
-        center_version=center_version,
         out=out,
         client_skills_source=client_skills_source,
         admin_skill_source=admin_skill_source,
@@ -653,36 +501,30 @@ def export_skills(
 
 def _export_selected(
     *,
-    center_info: Path,
+    center_id: str,
+    ca_file: Path = DEFAULT_CA_FILE,
     version: str,
-    center_version: str | None = None,
     out: Path,
     client_skills_source: Path = DEFAULT_CLIENT_SKILLS_SOURCE,
     admin_skill_source: Path = DEFAULT_ADMIN_SKILL_SOURCE,
     force: bool = False,
     steps: tuple[str, ...],
-    require_token_free: bool = False,
 ) -> dict[str, Path]:
     """Build the selected skill archives before replacing any existing ZIPs."""
-    require_admin = "admin" in steps
-    if require_token_free and require_admin:
-        raise ExportError("--require-token-free 仅支持 --step client-skill")
     version = _validate_version(version)
-    info = _load_center_info(
-        center_info,
-        version if center_version is None else _validate_version(center_version),
-        require_admin=require_admin,
-        require_token_free=require_token_free,
-    )
+    try:
+        center_id = validate_center_id(center_id)
+        ca_pem = load_public_ca(ca_file) if "admin" in steps else ""
+    except ClientExportError as exc:
+        raise ExportError(str(exc)) from exc
 
     sources = {
         "client-skill": (
             "CogLink-Client-Skill",
             client_skills_source,
             _assert_client_source,
-            _build_client_skill,
         ),
-        "admin": ("CogLink-Admin", admin_skill_source, _assert_admin_source, _build_admin),
+        "admin": ("CogLink-Admin", admin_skill_source, _assert_admin_source),
     }
     destination = out.expanduser()
     destination.mkdir(parents=True, exist_ok=True)
@@ -694,15 +536,15 @@ def _export_selected(
     with tempfile.TemporaryDirectory(prefix=".coglink-skills-", dir=destination) as temporary:
         staging = Path(temporary)
         for step, target in archives.items():
-            _, source, validate, build = sources[step]
+            _, source, validate = sources[step]
             source = source.expanduser()
             files = _source_files(source)
-            validate(source, files, info.token_values)
+            validate(source, files)
             package = staging / target.stem
-            if require_token_free:
-                _build_client_skill(package, source, files, info, version, require_token_free=True)
+            if step == "admin":
+                _build_admin(package, source, files, center_id, version, ca_pem=ca_pem)
             else:
-                build(package, source, files, info, version)
+                _build_client_skill(package, source, files, center_id, version)
             _zip_package(package, staging / target.name)
         for target in archives.values():
             if target.exists() or target.is_symlink():
@@ -713,9 +555,9 @@ def _export_selected(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="导出 v2 client-skill 与 admin 包")
-    parser.add_argument("--center-info", type=Path, required=True)
+    parser.add_argument("--center-id", required=True, help="发布清单的站点 ULID")
+    parser.add_argument("--ca-file", type=Path, default=DEFAULT_CA_FILE)
     parser.add_argument("--version", required=True)
-    parser.add_argument("--center-version", help="选定的已部署 center 版本，默认与 --version 相同")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
         "--client-skills-source",
@@ -728,23 +570,21 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_ADMIN_SKILL_SOURCE,
     )
     parser.add_argument("--step", choices=("client-skill", "admin"))
-    parser.add_argument("--require-token-free", action="store_true", help="仅接受无令牌的元数据")
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出目录")
     args = parser.parse_args(argv)
 
     try:
         archives = _export_selected(
-            center_info=args.center_info,
+            center_id=args.center_id,
+            ca_file=args.ca_file,
             version=args.version,
-            center_version=args.center_version,
             out=args.out,
             client_skills_source=args.client_skills_source,
             admin_skill_source=args.admin_skill_source,
             force=args.force,
             steps=(args.step,) if args.step else ("client-skill", "admin"),
-            require_token_free=args.require_token_free,
         )
-    except (ExportError, CenterInfoError) as exc:
+    except ExportError as exc:
         print(f"xx {exc}", file=sys.stderr)
         return 1
     for step, archive in archives.items():

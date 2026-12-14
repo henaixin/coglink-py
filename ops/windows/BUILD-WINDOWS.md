@@ -19,16 +19,17 @@ powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
 
 ## 二、构建
 
-准备目标站点的元数据文件和含 `plink.exe`、`pscp.exe`、`puttygen.exe`、`LICENSE.txt` 的 PuTTY 构建目录。
+准备含 `plink.exe`、`pscp.exe`、`puttygen.exe`、`LICENSE.txt` 的 PuTTY 构建目录。
 `tools/build_putty.py` 的默认 Windows 产物目录为 `build/putty/win64`。启动前在当前进程环境设置
-`EDGE_ENROLL`。正式 Actions 使用 `site-b` Environment 的同名 secret。
+`EDGE_ENROLL`、`CONFIG`（包含站点 `center_id` 和 `server.public_url` 的 YAML）、`CENTER_ID` 与 `CA_CRT`。
+可选设置 `CA_SHA256` 来核对证书指纹。正式 Actions 使用站点 Environment 的 `CONFIG`、`CA_CRT` 和 `EDGE_ENROLL`。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File ops\windows\build-windows.ps1 `
-  -EdgeCenterInfo $CenterInfo -EdgeCenterVersion $CenterVersion -PuttyDir $PuttyDir
+  -EdgeCenterFromEnv -EdgeCenterVersion $CenterVersion -PuttyDir $PuttyDir
 ```
 
-`-EdgeCenterVersion` 可传入已部署 Center 版本用于校验。省略 `-PuttyDir` 时使用仓库内的默认目录。
+环境模式要求 `-EdgeCenterVersion` 指定已部署 Center 版本。省略 `-PuttyDir` 时使用仓库内的默认目录。
 默认同时构建旧版 Client 开发包和 v2 Edge 包。只需要 Edge 时加 `-EdgeOnly`。
 
 ## 三、预期产物

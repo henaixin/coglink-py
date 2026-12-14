@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import marshal
 import os
 import re
 import shutil
+import ssl
 import stat
 import sys
 import tempfile
@@ -27,9 +29,13 @@ ROOT: Final = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.build_center_info import TEMPLATE_FILENAME  # noqa: E402
+from tools.build_center_info import (  # noqa: E402
+    SCHEMA,
+    CenterInfoError,
+    _derived_server,
+    _parse_public_url,
+)
 
-CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
 PLATFORM_LINUX_ARM: Final = "linux-arm64"
 PLATFORM_WINDOWS: Final = "windows-x86_64"
@@ -41,8 +47,7 @@ _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 _EDGE_ENROLL_TOKEN_RE: Final = re.compile(r"edge_enroll-[0-9a-f]{32}")
 _PEM_CERT_RE: Final = re.compile(
-    r"-----BEGIN CERTIFICATE-----\s*(?P<body>.+?)\s*-----END CERTIFICATE-----",
-    re.DOTALL,
+    r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----",
 )
 _PRIVATE_KEY_MARKERS: Final = (
     "-----BEGIN PRIVATE KEY-----",
@@ -164,33 +169,33 @@ def _validate_ws_url(value: str, label: str) -> str:
 
 
 def _validate_ca_pem(value: str) -> str:
-    """校验内联 PEM CA；返回原值以保持与 center-info 逐字节一致。"""
+    """校验内联 PEM CA；返回原值以保持与站点元数据逐字节一致。"""
     if _PEM_CERT_RE.search(value) is None:
-        raise ExportError("center-info.tls.ca_pem 缺少 PEM CERTIFICATE 块")
+        raise ExportError("站点元数据.tls.ca_pem 缺少 PEM CERTIFICATE 块")
     if any(marker in value for marker in _PRIVATE_KEY_MARKERS):
-        raise ExportError("center-info.tls.ca_pem 不得包含私钥")
+        raise ExportError("站点元数据.tls.ca_pem 不得包含私钥")
     return value
 
 
 def _load_center_info(path: Path, version: str | None) -> CenterInfo:
-    text = _read_text(path.expanduser(), TEMPLATE_FILENAME)
+    text = _read_text(path.expanduser(), "站点元数据")
     try:
         loaded = yaml.safe_load(text)
     except yaml.YAMLError:
         raise ExportError("无法解析站点元数据") from None
-    data = _require_mapping(loaded, TEMPLATE_FILENAME)
+    data = _require_mapping(loaded, "站点元数据")
 
-    if data.get("schema") != CENTER_INFO_SCHEMA:
-        raise ExportError(f"center-info.schema 必须是 {CENTER_INFO_SCHEMA}")
-    center_id = _require_text(data.get("center_id"), "center-info.center_id")
+    if data.get("schema") != SCHEMA:
+        raise ExportError(f"站点元数据.schema 必须是 {SCHEMA}")
+    center_id = _require_text(data.get("center_id"), "站点元数据.center_id")
     if _ULID_RE.fullmatch(center_id.upper()) is None:
-        raise ExportError("center-info.center_id 必须是 26 字符 ULID")
-    info_version = _require_text(data.get("version"), "center-info.version")
+        raise ExportError("站点元数据.center_id 必须是 26 字符 ULID")
+    info_version = _require_text(data.get("version"), "站点元数据.version")
     if version is not None and info_version != _validate_version(version):
-        raise ExportError("center-info.version 与选定的 center 版本不一致")
-    _require_text(data.get("api_version"), "center-info.api_version")
+        raise ExportError("站点元数据.version 与选定的 center 版本不一致")
+    _require_text(data.get("api_version"), "站点元数据.api_version")
 
-    server = _require_mapping(data.get("server"), "center-info.server")
+    server = _require_mapping(data.get("server"), "站点元数据.server")
     _validate_https_url(
         _require_text(server.get("public_url"), "server.public_url"), "server.public_url"
     )
@@ -202,12 +207,12 @@ def _load_center_info(path: Path, version: str | None) -> CenterInfo:
         "server.edge_enroll_url",
     )
 
-    tls = _require_mapping(data.get("tls"), "center-info.tls")
+    tls = _require_mapping(data.get("tls"), "站点元数据.tls")
     if tls.get("verify") is not True:
-        raise ExportError("center-info.tls.verify 必须为 true")
+        raise ExportError("站点元数据.tls.verify 必须为 true")
     raw_ca_pem = tls.get("ca_pem")
     if not isinstance(raw_ca_pem, str) or not raw_ca_pem.strip():
-        raise ExportError("center-info.tls.ca_pem 必须是非空字符串")
+        raise ExportError("站点元数据.tls.ca_pem 必须是非空字符串")
     ca_pem = _validate_ca_pem(raw_ca_pem)
 
     return CenterInfo(
@@ -216,6 +221,46 @@ def _load_center_info(path: Path, version: str | None) -> CenterInfo:
         edge_enroll_url=edge_enroll_url,
         ca_pem=ca_pem,
     )
+
+
+def load_site_from_env(center_version: str | None) -> CenterInfo:
+    """Derive the Edge configuration from the selected release environment."""
+    config = os.environ.get("CONFIG", "")
+    ca_pem = os.environ.get("CA_CRT", "").strip().replace("\r\n", "\n").replace("\r", "\n")
+    if not config.strip() or not ca_pem:
+        raise ExportError("CONFIG and CA_CRT are required")
+    if center_version is None:
+        raise ExportError("--edge-center-version is required with --edge-center-from-env")
+    _validate_version(center_version)
+    center_id = os.environ.get("CENTER_ID", "").upper()
+    if _ULID_RE.fullmatch(center_id) is None:
+        raise ExportError("CENTER_ID must be a valid Center ULID")
+
+    try:
+        data = _require_mapping(yaml.safe_load(config), "CONFIG")
+    except yaml.YAMLError:
+        raise ExportError("CONFIG must be valid YAML") from None
+    site_id = data.get("center_id")
+    if not isinstance(site_id, str) or site_id.upper() != center_id:
+        raise ExportError("CONFIG center_id does not match CENTER_ID")
+    server = _require_mapping(data.get("server"), "CONFIG.server")
+    public_url = _require_text(server.get("public_url"), "CONFIG.server.public_url")
+    try:
+        urls = _derived_server(_parse_public_url(public_url))
+    except CenterInfoError as exc:
+        raise ExportError(str(exc)) from None
+
+    if _PEM_CERT_RE.fullmatch(ca_pem) is None:
+        raise ExportError("CA_CRT must contain a single PEM certificate")
+    ca_pem += "\n"
+    try:
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest()
+    except ValueError:
+        raise ExportError("CA_CRT must be a valid PEM certificate") from None
+    expected_ca = os.environ.get("CA_SHA256", "").replace(":", "").lower()
+    if expected_ca and fingerprint != expected_ca:
+        raise ExportError("Site CA fingerprint does not match the dispatch")
+    return CenterInfo(center_id, urls["edge_ws_url"], urls["edge_enroll_url"], ca_pem)
 
 
 def _validate_binary(binary: Path, platform: str) -> None:
@@ -286,6 +331,7 @@ def build_constant(
     center_info: Path | None,
     *,
     center_version: str | None,
+    from_env: bool = False,
     platform: str,
     version: str,
     variant: str,
@@ -297,7 +343,9 @@ def build_constant(
         raise ExportError("EDGE_ENROLL is required to build Edge")
     if _EDGE_ENROLL_TOKEN_RE.fullmatch(token) is None or token == EDGE_TOKEN_PLACEHOLDER:
         raise ExportError("EDGE_ENROLL must be a valid non-placeholder Edge enrollment token")
-    if center_info is None:
+    if from_env:
+        info = load_site_from_env(center_version)
+    elif center_info is None:
         # Explicit CI-only mode, using the public example address and certificate.
         info = CenterInfo(
             center_id="01ARZ3NDEKTSV4RRFFQ69G5FAV",

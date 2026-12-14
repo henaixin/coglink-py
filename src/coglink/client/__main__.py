@@ -26,6 +26,7 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Final, cast
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import ValidationError
@@ -103,6 +104,24 @@ def _config_origin(explicit: Path | None, path: Path) -> str:
     if bundled is not None and bundled.resolve() == path.expanduser().resolve():
         return "包内 config/client.yaml"
     return "默认用户配置"
+
+
+def _has_placeholder_center(config_path: Path, *urls: object) -> bool:
+    for url in urls:
+        if not isinstance(url, str):
+            continue
+        try:
+            hostname = urlsplit(url).hostname
+        except ValueError:
+            continue  # Let the existing URL validation report malformed configuration.
+        if hostname is not None and hostname.rstrip(".").endswith(".invalid"):
+            print(
+                "请把 `client.yaml` 里的 `center.example.invalid` 改成你的域名"
+                f"（同时更新 center.ws_url 和 center.api_url）。配置文件：{config_path}",
+                file=sys.stderr,
+            )
+            return True
+    return False
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -464,6 +483,8 @@ def _init_with_enrollment(args: argparse.Namespace) -> int:
     if not isinstance(api_url, str) or not api_url.strip():
         print(f"配置缺少 center.api_url：{config_path}", file=sys.stderr)
         return 2
+    if _has_placeholder_center(config_path, center.get("ws_url"), api_url):
+        return 2
     ca_pem = center.get("ca_pem")
     if ca_pem is not None and not isinstance(ca_pem, str):
         print(f"配置中的 center.ca_pem 必须是字符串：{config_path}", file=sys.stderr)
@@ -626,6 +647,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {field}: {reason}", file=sys.stderr)
         return 2
     config = loaded.config
+    if _has_placeholder_center(config_path, config.center.ws_url, config.center.api_url):
+        return 2
 
     configure_logging(
         component="client",

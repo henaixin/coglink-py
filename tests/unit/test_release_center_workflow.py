@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 import yaml
-from tools.build_center_info import build_center_info
 from tools.build_center_package import CA_SOURCE, build_center_package
 from tools.verify_v2_packages import DEFAULT_RELEASE, load_release
 
@@ -59,8 +58,8 @@ def test_release_center_workflow_inputs_and_job() -> None:
         "ca_sha256",
         "validate_template_only",
         "release_tag",
-        "center_version",
         "center_id",
+        "center_version",
         "environment",
     }
     assert inputs["version"]["required"] is True
@@ -80,13 +79,13 @@ def test_release_center_workflow_inputs_and_job() -> None:
     validate = workflow["jobs"]["validate-site-template"]
     for release_job, step_name in [
         (job, "Build center package"),
-        (validate, "Validate site template"),
+        (validate, "Validate release inputs"),
     ]:
         assert release_job["environment"] == "${{ inputs.environment || 'site-b' }}"
         step = _step_named(release_job, step_name)
-        assert step["env"]["CONFIG"] == "${{ secrets.CONFIG }}"
+        assert "CONFIG" not in step["env"]
         assert step["env"]["CA_CRT"] == "${{ secrets.CA_CRT }}"
-        assert "tools/prepare_release_center_info.py --from-env" in step["run"]
+        assert "--center-info" not in step["run"]
 
     assert job["permissions"] == {"contents": "write"}
     text = str(job).lower()
@@ -96,63 +95,34 @@ def test_release_center_workflow_inputs_and_job() -> None:
     assert "--step admin" in str(workflow["jobs"]["build-admin"])
 
 
-@pytest.mark.parametrize("case", ["ok", "missing-config", "missing-ca", "wrong-ca", "wrong-id"])
-def test_prepare_center_release_from_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
-) -> None:
-    from tools.prepare_release_center_info import main
-
+@pytest.mark.parametrize("case", ["ok", "missing-ca", "wrong-ca", "wrong-url"])
+def test_validate_center_dispatch_inputs(tmp_path, case):
+    workflow = _load_workflow()
+    step = _step_named(workflow["jobs"]["validate-site-template"], "Validate release inputs")
     pem = CA_SOURCE.read_text(encoding="utf-8")
-    center_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-    public_url = "https://center.example.com"
-    output = tmp_path / "center-info.yaml"
-    extra = "private-input-sentinel"
-    monkeypatch.setenv(
-        "CONFIG",
-        yaml.safe_dump(
-            {
-                "server": {"public_url": public_url},
-                "center_id": center_id if case != "wrong-id" else "01ARZ3NDEKTSV4RRFFQ69G5FAW",
-                "unrelated": extra,
-            }
-        ),
-    )
-    monkeypatch.setenv("CA_CRT", pem)
-    for problem, variable in [("missing-config", "CONFIG"), ("missing-ca", "CA_CRT")]:
-        if case == problem:
-            monkeypatch.delenv(variable)
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "prepare_release_center_info.py",
-            "--from-env",
-            str(output),
-            "--ca-sha256",
-            fingerprint if case != "wrong-ca" else "0" * 64,
-            "--version",
-            "1.0.0",
-            "--center-id",
-            center_id,
-            "--public-url",
-            public_url,
-        ],
+    result = subprocess.run(
+        ["bash", "-c", 'uv() { "$TEST_PYTHON" "${@:4}"; }\n' + step["run"]],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "ARCH": "amd64",
+            "CA_CRT": "" if case == "missing-ca" else pem,
+            "CA_SHA256": "0" * 64 if case == "wrong-ca" else fingerprint,
+            "PUBLIC_URL": "http://example.com" if case == "wrong-url" else "https://example.com",
+            "TEST_PYTHON": sys.executable,
+            "VERSION": load_release(DEFAULT_RELEASE).group_version("center"),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=20,
     )
-
+    assert (result.returncode == 0) == (case == "ok"), result.stderr
     if case == "ok":
-        main()
-        document = output.read_text()
-        payload = yaml.safe_load(document)
-        assert payload["center_id"] == center_id
-        assert payload["server"]["public_url"] == public_url
-        assert payload["tls"]["ca_pem"].strip() == pem.strip()
-        assert extra not in document
-    else:
-        with pytest.raises(SystemExit, match="required|does not match"):
-            main()
-        assert not output.exists()
-    assert extra not in capsys.readouterr().out
+        assert fingerprint in result.stdout
+    assert "BEGIN CERTIFICATE" not in result.stdout + result.stderr
+    assert not list(tmp_path.iterdir())
 
 
 def test_release_uploads_only_the_new_zip_and_waits_for_both_arches() -> None:
@@ -414,7 +384,7 @@ def test_admin_dispatch_requires_ca_sha256_on_any_repository(tmp_path: Path) -> 
         check=False,
     )
     assert result.returncode != 0
-    assert "CA_SHA256 is required to pin the release template" in result.stderr
+    assert "CA_SHA256 is required to pin the bundled CA" in result.stderr
 
 
 def test_delivery_doc_covers_combined_download_and_verification() -> None:
@@ -489,13 +459,11 @@ gh() {
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux release shell")
 @pytest.mark.parametrize(
-    "scenario", ["matching", "mixed-ca", "mixed-site", "missing-template", "missing-pin"]
+    "scenario", ["matching", "mixed-ca", "mixed-url", "missing-pin"]
 )
 def test_publish_verifies_both_downloaded_center_arches(tmp_path: Path, scenario: str) -> None:
     publish = _step_named(_job(_load_workflow()), "Publish complete center release")["run"]
     version = load_release(DEFAULT_RELEASE).version
-    center_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-    other_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
     # A different DER payload provides a distinct fixture fingerprint without a private key.
     alternate_ca = tmp_path / "other.crt"
     alternate_ca.write_text(
@@ -503,26 +471,20 @@ def test_publish_verifies_both_downloaded_center_arches(tmp_path: Path, scenario
         encoding="utf-8",
     )
     assets = tmp_path / "assets"
-    config = tmp_path / "center.yaml"
-    config.write_text("{}", encoding="utf-8")
     image = tmp_path / "fixture.tar"
     image.write_bytes(b"fixture image")
     for arch in ("amd64", "arm64"):
         is_second = arch == "arm64"
-        template = build_center_info(
-            center_yaml=config,
-            public_url="https://center.example.com:8083",
-            ca_file=alternate_ca if scenario == "mixed-ca" and is_second else CA_SOURCE,
-            out=tmp_path / f"{arch}.yaml",
-            version=version,
-            center_id=other_id if scenario == "mixed-site" and is_second else center_id,
+        url = "https://other.example.com" if scenario == "mixed-url" and is_second else (
+            "https://center.example.com"
         )
         build_center_package(
             arch=arch,
             version=version,
             out=assets,
             image_tar=image,
-            center_info=None if scenario == "missing-template" and is_second else template,
+            ca_file=alternate_ca if scenario == "mixed-ca" and is_second else CA_SOURCE,
+            public_url=url,
         )
     report = assets / "BUILD-REPORT.md"
     report.write_text("fixture report\n", encoding="utf-8")
@@ -556,7 +518,7 @@ uv() { [[ "$1 $2 $3" == 'run --frozen --no-sync' ]] && "$TEST_PYTHON" "${@:5}"; 
             "TEST_PYTHON": sys.executable,
             "RELEASE_TAG": f"center-v{version}",
             "VERSION": version,
-            "CENTER_ID": center_id,
+            "PUBLIC_URL": "https://center.example.com",
             "CA_SHA256": "" if scenario == "missing-pin" else hashlib.sha256(ca_der).hexdigest(),
         },
         text=True,
@@ -577,7 +539,6 @@ uv() { [[ "$1 $2 $3" == 'run --frozen --no-sync' ]] && "$TEST_PYTHON" "${@:5}"; 
             assert f"FAIL CogLink-Center-{version}-linux-arm64.zip" in result.stdout
             expected = {
                 "mixed-ca": "SHA256 指纹不符",
-                "mixed-site": "center_id 与目标站点不符",
-                "missing-template": "包内缺少 center-info 占位符模板",
+                "mixed-url": "center.yaml.example.server.public_url 不匹配",
             }[scenario]
             assert expected in result.stdout

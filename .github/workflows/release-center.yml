@@ -17,7 +17,6 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
-      - 'tools/prepare_release_center_info.py'
   pull_request:
     paths:
       - 'src/coglink/center/**'
@@ -33,11 +32,10 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
-      - 'tools/prepare_release_center_info.py'
   workflow_dispatch:
     inputs:
       validate_template_only:
-        description: Validate site template and print its CA fingerprint without publishing
+        description: Validate build inputs and print the CA fingerprint without publishing
         type: boolean
         default: false
       version:
@@ -58,11 +56,11 @@ on:
         required: false
         type: string
       center_version:
-        description: Deployed center version recorded in center-info.yaml (admin only)
+        description: Deprecated compatibility input
         required: false
         type: string
       center_id:
-        description: Target center ULID for site template validation
+        description: Target Center ULID used in Admin release metadata
         required: false
         type: string
       environment:
@@ -128,11 +126,9 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Validate site template
+      - name: Validate release inputs
         env:
           ARCH: ${{ inputs.arch }}
-          CENTER_VERSION: ${{ inputs.center_version }}
-          CONFIG: ${{ secrets.CONFIG }}
           CA_CRT: ${{ secrets.CA_CRT }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
           VERSION: ${{ inputs.version }}
@@ -140,24 +136,31 @@ jobs:
           PUBLIC_URL: ${{ inputs.public_url }}
         run: |
           set -euo pipefail
-          umask 077
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          template_version="$VERSION"
-          if [[ "$ARCH" == admin && -n "$CENTER_VERSION" ]]; then
-            template_version="$CENTER_VERSION"
-          fi
-          uv run --frozen python tools/prepare_release_center_info.py --from-env "$tmp/center-info.yaml" \
-            --ca-sha256 "$CA_SHA256" --version "$template_version" --center-id "$CENTER_ID" \
-            --public-url "$PUBLIC_URL"
-          if [[ "$ARCH" == admin ]]; then
-            uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
-              --center-info "$tmp/center-info.yaml" --center-version "$template_version" \
-              --version "$VERSION" --out "$tmp/packages"
-            uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
-              --packages "$tmp/packages" --expect-center-id "$CENTER_ID"
-            echo 'Admin ZIP token scan passed: only the all-zero placeholder in admin.yaml.'
-          fi
+          uv run --frozen python - <<'PY'
+          import hashlib
+          import os
+          import ssl
+
+          from tools.build_center_package import _validate_public_url
+          from tools.export_client_mcp_v2 import validate_center_id
+          from tools.verify_v2_packages import DEFAULT_RELEASE, _validate_pinned_ca, load_release
+
+          pem = os.environ["CA_CRT"].strip()
+          if not pem:
+              raise SystemExit("CA_CRT is required")
+          fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+          expected = os.environ["CA_SHA256"].replace(":", "").lower() or fingerprint
+          _validate_pinned_ca(pem, True, expected, "Release CA")
+          admin = os.environ["ARCH"] == "admin"
+          if admin:
+              validate_center_id(os.environ["CENTER_ID"])
+          else:
+              _validate_public_url(os.environ["PUBLIC_URL"])
+          release = load_release(DEFAULT_RELEASE)
+          if os.environ["VERSION"] != release.group_version("client" if admin else "center"):
+              raise SystemExit("Version does not match release.yaml")
+          print("Release CA SHA-256:", fingerprint)
+          PY
 
   release-center:
     if: github.event_name == 'workflow_dispatch' && !inputs.validate_template_only && inputs.arch != 'admin'
@@ -201,11 +204,6 @@ jobs:
               ;;
           esac
           uv run --frozen python tools/verify_v2_packages.py --component center --check-version "$VERSION"
-          template_version=$(uv run --frozen python -c 'from tools.build_center_info import pyproject_version; print(pyproject_version())')
-          if [[ "$template_version" != "$VERSION" ]]; then
-            echo 'center-info.version 默认值（pyproject.toml）必须与 center 包版本一致' >&2
-            exit 1
-          fi
           tag="${INPUT_RELEASE_TAG:-center-v${VERSION}}"
           [[ "$tag" == "center-v$VERSION" || "$tag" == "center-v$VERSION-"?* ]]
           [[ "$tag" != "center-v$VERSION-admin-"* ]]
@@ -214,48 +212,36 @@ jobs:
 
       - name: Build center package
         env:
-          CA_SHA256: ${{ inputs.ca_sha256 }}
-          CONFIG: ${{ secrets.CONFIG }}
           CA_CRT: ${{ secrets.CA_CRT }}
-          CENTER_ID: ${{ inputs.center_id }}
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
           PUBLIC_URL: ${{ inputs.public_url }}
         run: |
           set -euo pipefail
-          test -n "$PUBLIC_URL" || { echo 'public_url is required for center builds' >&2; exit 1; }
-          args=(
-            --arch "$ARCH"
-            --version "$VERSION"
-            --public-url "$PUBLIC_URL"
-            --out "dist/$VERSION"
-          )
-          : "${CA_SHA256:?ca_sha256 is required for Center releases}"
-          : "${CENTER_ID:?center_id is required for Center releases}"
+          : "${PUBLIC_URL:?public_url is required for Center releases}"
+          : "${CA_CRT:?CA_CRT is required for Center releases}"
           umask 077
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          uv run --frozen python tools/prepare_release_center_info.py --from-env "$tmp/center-info.yaml" \
-            --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID" \
-            --public-url "$PUBLIC_URL"
-          args+=(--center-info "$tmp/center-info.yaml")
-          unset CONFIG CA_CRT
+          printf '%s\n' "$CA_CRT" > "$tmp/ca.crt"
+          unset CA_CRT
           umask 022
-          uv run --frozen python tools/build_center_package.py "${args[@]}"
+          uv run --frozen python tools/build_center_package.py \
+            --arch "$ARCH" --version "$VERSION" --public-url "$PUBLIC_URL" \
+            --ca-file "$tmp/ca.crt" --out "dist/$VERSION"
 
       - name: Verify center package
         env:
-          CENTER_ID: ${{ inputs.center_id }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
+          PUBLIC_URL: ${{ inputs.public_url }}
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
         run: |
           set -euo pipefail
-          zip="dist/$VERSION/CogLink-Center-${VERSION}-linux-${ARCH}.zip"
-          test -f "$zip"
+          : "${CA_SHA256:?ca_sha256 is required for Center releases}"
           uv run --frozen python tools/verify_v2_packages.py \
             --component center --entry "center-$ARCH" --packages "dist/$VERSION" \
-            --expect-ca-sha256 "$CA_SHA256" --expect-center-id "$CENTER_ID"
+            --expect-ca-sha256 "$CA_SHA256" --expect-center-url "$PUBLIC_URL"
 
       - name: Upload center ZIP to Release
         env:
@@ -380,12 +366,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release-tag.outputs.tag }}
           VERSION: ${{ inputs.version }}
-          CENTER_ID: ${{ inputs.center_id }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
+          PUBLIC_URL: ${{ inputs.public_url }}
         run: |
           set -euo pipefail
           : "${CA_SHA256:?ca_sha256 is required for Center releases}"
-          : "${CENTER_ID:?center_id is required for Center releases}"
           names=$(gh release view "$RELEASE_TAG" --json assets \
             --jq '.assets[] | select(.state == "uploaded") | .name')
           for arch in amd64 arm64; do
@@ -407,7 +392,7 @@ jobs:
           fi
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
             --component center --packages "$release_dir" \
-            --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
+            --expect-ca-sha256 "$CA_SHA256" --expect-center-url "$PUBLIC_URL"
           (
             cd "$release_dir"
             sha256sum -- CogLink-Center-*.zip BUILD-REPORT.md | LC_ALL=C sort -k2,2 > actual.sums
@@ -436,19 +421,14 @@ jobs:
           CA_SHA256: ${{ inputs.ca_sha256 }}
           VERSION: ${{ inputs.version }}
           CENTER_ID: ${{ inputs.center_id }}
-          CENTER_VERSION: ${{ inputs.center_version }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           if [[ -z "${CA_SHA256:-}" ]]; then
-            echo 'CA_SHA256 is required to pin the release template' >&2
+            echo 'CA_SHA256 is required to pin the bundled CA' >&2
             exit 1
           fi
           uv run --frozen python tools/verify_v2_packages.py --component client --check-version "$VERSION"
-          [[ "$CENTER_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
-            echo 'A three-part center_version is required for the admin export' >&2
-            exit 1
-          }
           center_id="${CENTER_ID^^}"
           [[ "$center_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || { echo 'Invalid center_id ULID' >&2; exit 1; }
           tag="${RELEASE_TAG:-center-v${VERSION}-admin-${center_id}}"
@@ -494,7 +474,6 @@ jobs:
       RELEASE_TAG: ${{ needs.prepare-admin.outputs.tag }}
       PYTHONUTF8: "1"
       VERSION: ${{ inputs.version }}
-      CENTER_VERSION: ${{ inputs.center_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -506,24 +485,19 @@ jobs:
       - run: uv sync --frozen
       - name: Export admin
         env:
-          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          CA_CRT: ${{ secrets.CA_CRT }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
           CENTER_ID: ${{ inputs.center_id }}
         run: |
-          set +x
           set -euo pipefail
+          : "${CA_CRT:?CA_CRT is required for Admin packages}"
           umask 077
-          tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
+          tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
-          unset CENTER_INFO_PUBLIC_B64
-          uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
-            --ca-sha256 "$CA_SHA256" --version "$CENTER_VERSION" --center-id "$CENTER_ID"
-          mkdir -p packages
+          printf '%s\n' "$CA_CRT" > "$tmp/ca.crt"
+          unset CA_CRT
           uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
-            --center-info "$tmp/center-info.yaml" \
-            --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
+            --center-id "$CENTER_ID" --ca-file "$tmp/ca.crt" --version "$VERSION" --out packages
           uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
             --packages packages --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
       - name: Upload admin ZIP to draft release
