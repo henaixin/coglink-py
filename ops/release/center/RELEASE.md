@@ -23,7 +23,7 @@ No network access is required: the container image is inside images/.
 
 Expected: `== OK: http://127.0.0.1:8080/admin/login (HTTP 200)`
 
-Default admin username: `admin`. See the installation package for the default password and change it immediately after the first login.
+Default admin username: `admin`. Contact the person responsible for the original deployment to obtain the administrator password through a private channel. If you sign in with the initial password, change it immediately.
 Session key is stored in data/secret_key (generated on first start).
 
 ## Move / backup
