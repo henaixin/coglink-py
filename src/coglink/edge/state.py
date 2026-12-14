@@ -443,7 +443,10 @@ def _decrypt_device(raw: bytes, *, label: str) -> bytes:
         plaintext = AESGCM(key).decrypt(nonce, blob[nonce_end:], DEVICE_FILE_MAGIC + expected_kcv)
     except InvalidTag:
         if not kcv_matches:
-            raise DeviceKeyMismatch(f"{label} 注册令牌已变更，请删除 state 后重新注册。") from None
+            raise DeviceKeyMismatch(
+                f"{label} 无法解密：设备文件可能已损坏，或内嵌注册令牌可能已变更。"
+                "请先备份状态目录，再核对原交付包及其内嵌注册令牌。"
+            ) from None
         raise DeviceFileDamaged(damage_message) from None
     if not kcv_matches:
         raise DeviceFileDamaged(damage_message)

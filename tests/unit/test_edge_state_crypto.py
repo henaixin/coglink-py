@@ -107,7 +107,7 @@ def test_automatic_enrollment_encrypts_and_uses_embedded_key(
     assert TOKEN not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("change", ["ciphertext", "kcv", "token", "malformed"])
+@pytest.mark.parametrize("change", ["ciphertext", "kcv", "kcv_nonce", "token", "malformed"])
 def test_invalid_encrypted_state_fails_closed(
     change: str,
     tmp_path: Path,
@@ -122,6 +122,13 @@ def test_invalid_encrypted_state_fails_closed(
         )
         blob[20 if change == "ciphertext" else 0] ^= 1
         path.write_bytes(state.DEVICE_FILE_MAGIC + base64.urlsafe_b64encode(blob))
+    if change == "kcv_nonce":
+        encoded = bytearray(path.read_bytes()[len(state.DEVICE_FILE_MAGIC) :])
+        alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        # This Base64 character spans the final KCV byte and the first nonce byte.
+        boundary = 10
+        encoded[boundary] = alphabet[alphabet.index(encoded[boundary]) ^ 0b000101]
+        path.write_bytes(state.DEVICE_FILE_MAGIC + encoded)
     if change == "malformed":
         path.write_bytes(state.DEVICE_FILE_MAGIC + b"!")
     token = OTHER_TOKEN if change == "token" else TOKEN
@@ -135,11 +142,13 @@ def test_invalid_encrypted_state_fails_closed(
     monkeypatch.setattr(httpx.Client, "post", unexpected)
     monkeypatch.setattr(edge, "serve_once", unexpected)
     assert edge.main(["run", "--no-gui"]) == 3
-    error = (
-        "注册令牌已变更，请删除 state 后重新注册" if change == "token" else "设备文件损坏，无法解密"
-    )
     stderr = capsys.readouterr().err
-    assert error in stderr
+    if change in {"token", "kcv_nonce"}:
+        assert "设备文件可能已损坏，或内嵌注册令牌可能已变更" in stderr
+        assert "备份状态目录，再核对原交付包" in stderr
+        assert "删除 state" not in stderr
+    else:
+        assert "设备文件损坏，无法解密" in stderr
     assert all(value not in stderr for value in (TOKEN, OTHER_TOKEN, DEVICE_SECRET, "Traceback"))
     assert path.read_bytes() == original
 
