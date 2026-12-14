@@ -35,6 +35,21 @@ def _track(repo: Path, name: str, text: str) -> None:
         'help="https://host[:port]，不带路径"',
         'user_agent = "Chrome/123.0.0.0 Safari/537.36"',
         "PUBLIC_URL=${PUBLIC_URL}",
+        "https://docs.astral.sh/uv/",
+        "https://pypi.org/simple/",
+        "https://dashscope.aliyuncs.com/api/",
+        "https://dashscope-intl.aliyuncs.com/api/",
+        "http://localhost:8080/health",
+        "bind: 0.0.0.0",
+        "http://127.0.0.1:{port}",
+        "http://127.0.0.1:${HOST_PORT}/health",
+        "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/",
+        "https://<center>:<端口>/health",
+        'authority="${actual_url#https://}"',
+        '[[ "$actual_url" == https://?* ]]',
+        'url="wss://$authority/ws/v1/client"',
+        "`host:port`",
+        "`user@host:C:/data/a.log`",
     ],
 )
 def test_accepts_placeholders(repo, capsys, line):
@@ -46,16 +61,24 @@ def test_accepts_placeholders(repo, capsys, line):
 @pytest.mark.parametrize(
     ("path", "line", "expected"),
     [
-        ("ops/examples/edge.yaml", 'host: "10.0.0.20"', "real IPv4 10.0.0.20"),
-        ("src/demo.py", 'hint = "192.168.11.88"', "real IPv4 192.168.11.88"),
-        ("tools/demo.py", 'base = "172.19.11.152"', "real IPv4 172.19.11.152"),
-        ("ops/README.md", "invalid address 1.2.3.400", "real IPv4 1.2.3.400"),
-        ("ops/README.md", "bind to 0.0.0.0", "real IPv4 0.0.0.0"),
-        ("ops/packaging/demo.md", "https://example.com.internal", "real URL host"),
-        ("ops/packaging/demo.md", "https://example.test", "real URL host"),
-        ("ops/packaging/demo.md", "wss://site.internal/socket", "real URL host site.internal"),
-        ("ops/packaging/demo.md", "https://example.com@site.internal", "real URL host"),
-        ("ops/packaging/demo.md", "https://site.internal?contact=@example.org", "real URL host"),
+        ("ops/packaging/client.yaml", 'host: "10.0.0.20"', "real IPv4 10.0.0.20"),
+        ("ops/packaging/admin/README.md", "invalid 1.2.3.400", "real IPv4 1.2.3.400"),
+        ("ops/packaging/skills/demo.md", "https://pypi.org.site.internal", "real URL host"),
+        ("ops/packaging/skills/demo.md", "https://{WorkspaceId}.site.internal", "real URL host"),
+        ("ops/packaging/skills/demo.md", "https://site.internal:{port}", "real URL host"),
+        ("ops/packaging/skills/demo.md", "https://example.com.internal", "real URL host"),
+        ("ops/packaging/skills/demo.md", "https://example.test", "real URL host"),
+        (
+            "ops/packaging/skills/demo.md",
+            "wss://site.internal/socket",
+            "real URL host site.internal",
+        ),
+        ("ops/packaging/skills/demo.md", "https://example.com@site.internal", "real URL host"),
+        (
+            "ops/packaging/skills/demo.md",
+            "https://site.internal?contact=@example.org",
+            "real URL host",
+        ),
     ],
 )
 def test_rejects_real_endpoints(repo, capsys, path, line, expected):
@@ -65,9 +88,18 @@ def test_rejects_real_endpoints(repo, capsys, path, line, expected):
 
 
 def test_ignores_untracked_and_out_of_scope_paths(repo, capsys):
-    _track(repo, "docs/delivery/report.md", "真机 172.19.11.152\n")
+    for directory in (
+        "src",
+        "tools",
+        "tests",
+        "docs/delivery",
+        "ops/examples",
+        "ops/packaging/center-skill",
+    ):
+        _track(repo, f"{directory}/demo.py", 'endpoint = "http://172.19.11.152:8081"\n')
     _track(repo, "ops/packaging/notes.bin", "\x00\x01binary")
-    (repo / "ops/untracked.md").write_text("172.19.11.152\n", encoding="utf-8")
+    (repo / "ops/packaging/admin").mkdir()
+    (repo / "ops/packaging/admin/untracked.md").write_text("172.19.11.152\n", encoding="utf-8")
     assert main(["--root", str(repo)]) == 0
     assert "0 violations" in capsys.readouterr().out
 

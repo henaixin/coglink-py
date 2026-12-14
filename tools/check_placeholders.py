@@ -1,10 +1,10 @@
 """Reject real endpoints in tracked release inputs and CogLink release packages.
 
-Check git-tracked text files in ops/ and Python files in src/ and tools/.
-Also check text in CogLink ZIPs and unpacked packages under dist/ and packages/,
+Check git-tracked packaging inputs copied by the release exporters.
+Check text in CogLink ZIPs and unpacked packages under dist/ and packages/,
 or in the build output selected by --packages. Edge packages may contain site
 hostnames and tokens. IPv4 literals in all packages must be documentation or
-loopback addresses.
+loopback addresses, with 0.0.0.0 reserved for bind configuration.
 """
 
 from __future__ import annotations
@@ -45,13 +45,25 @@ DOCUMENTATION_NETWORKS = tuple(
     ipaddress.IPv4Network(cidr) for cidr in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
 )
 DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*example\.(?:com|net|org)")
-TEMPLATE_HOST = re.compile(r"<[A-Z_][A-Z0-9_]*>|\$\{[A-Z_][A-Z0-9_]*\}|%s|host\[:port\]")
+# Exact provider hosts used to install dependencies and connect to DashScope.
+PUBLIC_HOSTS = {
+    "docs.astral.sh": "uv installation documentation",
+    "pypi.org": "Python Package Index",
+    "dashscope.aliyuncs.com": "DashScope API (China)",
+    "dashscope-intl.aliyuncs.com": "DashScope API (international)",
+}
+# Angle brackets, variable references and format specifiers are template syntax.
+TEMPLATE_HOST = re.compile(r"<[\w-]+>|\$\{[A-Za-z_]\w*\}|\$[A-Za-z_]\w*|%s|host\[:port\]")
+TEMPLATE_PORT = re.compile(r":(?:[0-9]+|\$?\{[A-Za-z_]\w*\}|<[\w-]+>)$")
+WORKSPACE_HOST = "{WorkspaceId}.cn-beijing.maas.aliyuncs.com"  # Unbound DashScope workspace.
+# Shell scheme globs and prefix removal do not specify an endpoint.
+SHELL_SCHEME = re.compile(r"\$\{[A-Za-z_]\w*##?https?://\}|https?://\?\*(?=\s|$)")
 # User-agent versions are not IPv4 literals.
 IPV4 = re.compile(r"(?<!Chrome/)(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\d)")
 URL_HOST = re.compile(r"\b(?:https?|wss?)://([^/\"'`\s),;|，）：。]+)", re.IGNORECASE)
 HOST_FIELD = re.compile(
-    r"(?<![\w-])[\"']?(?:host|hostname|server_name|domain)[\"']?\s*[:=]\s*"
-    r"[\"']?(\$\{[A-Z_][A-Z0-9_]*\}|[\w.<%][^\"'`\s,;}，）：。]*)",
+    r"(?:^\s*|[{,]\s*)(?:[\"'](?:host|hostname|server_name|domain)[\"']|"
+    r"(?:host|hostname|server_name|domain))\s*[:=]\s*[\"']?((?:\$?\{[A-Za-z_]\w*\}|[^\"'`\s,}])+)",
     re.IGNORECASE,
 )
 TOKEN_FIELD = re.compile(
@@ -62,6 +74,23 @@ TOKEN_FIELD = re.compile(
 RELEASE_TOKEN = re.compile(
     r"\b(?:edge_enroll|admin|client(?:_enroll)?)-[0-9a-f]{32}\b", re.IGNORECASE
 )
+# V1 source mappings come from release-v1.yaml. V2 skill and CA inputs are
+# copied by export_skills_v2.py and build_center_package.py.
+SHIPPED_INPUTS = tuple(
+    PurePosixPath("ops/packaging") / name
+    for name in (
+        "AGENT-INSTALL.md",
+        "client.yaml",
+        "certs",
+        "mcp",
+        "skills",
+        "install.sh",
+        "start.sh",
+        "start.cmd",
+        "admin",
+        "admin-skill",
+    )
+)
 PACKAGE_PREFIXES = ("CogLink-Center-", "CogLink-Client-", "CogLink-Admin-", "CogLink-Edge-")
 
 
@@ -70,18 +99,24 @@ def _allowed_ip(value: str) -> bool:
         address = ipaddress.IPv4Address(value)
     except ipaddress.AddressValueError:
         return False
-    return address.is_loopback or any(address in network for network in DOCUMENTATION_NETWORKS)
+    return (
+        address.is_unspecified
+        or address.is_loopback
+        or any(address in network for network in DOCUMENTATION_NETWORKS)
+    )
 
 
 def _allowed_host(authority: str) -> bool:
-    name = authority
-    port = re.search(r":\d+$", name)
-    if port:
-        name = name[: port.start()]
-    if TEMPLATE_HOST.fullmatch(name):
-        return True
+    name = authority if authority == "host[:port]" else TEMPLATE_PORT.sub("", authority)
     name = name.removesuffix(".")
-    return bool(DOMAIN.fullmatch(name.lower())) or _allowed_ip(name)
+    return (
+        name.lower() in PUBLIC_HOSTS
+        or name.lower() == "localhost"  # Local loopback hostname.
+        or name == WORKSPACE_HOST
+        or bool(TEMPLATE_HOST.fullmatch(name))
+        or bool(DOMAIN.fullmatch(name.lower()))
+        or _allowed_ip(name)
+    )
 
 
 def _tracked_files(root: Path) -> Iterator[PurePosixPath]:
@@ -92,14 +127,13 @@ def _tracked_files(root: Path) -> Iterator[PurePosixPath]:
         if not name:
             continue
         path = PurePosixPath(name)
-        directory, suffix = path.parts[0], path.suffix.lower()
-        if (directory == "ops" and suffix in TEXT_SUFFIXES) or (
-            directory in {"src", "tools"} and suffix == ".py"
+        if path.suffix.lower() in TEXT_SUFFIXES and any(
+            path.is_relative_to(source) for source in SHIPPED_INPUTS
         ):
             yield path
 
 
-def _scan_text(filename: str, text: str, *, edge: bool = False, package: bool = False) -> int:
+def _scan_text(filename: str, text: str, *, edge: bool = False) -> int:
     problems = 0
     for lineno, line in enumerate(text.splitlines(), 1):
         for match in IPV4.finditer(line):
@@ -108,20 +142,20 @@ def _scan_text(filename: str, text: str, *, edge: bool = False, package: bool = 
                 problems += 1
         if edge:
             continue
-        for match in URL_HOST.finditer(line):
+        for match in URL_HOST.finditer(SHELL_SCHEME.sub("", line)):
             # Userinfo or a query can carry credentials.
             host = re.split(r"[?#]", match[1], maxsplit=1)[0].rsplit("@", 1)[-1]
-            if not host.startswith("<"):
+            if not host.startswith("<") and not re.search(r":<[\w-]+>$", host):
                 host = host.removesuffix(">")
             if not _allowed_host(host):
                 print(f"{filename}:{lineno}: real URL host {host}")
                 problems += 1
-        if package:
-            for match in HOST_FIELD.finditer(line):
-                if not _allowed_host(match[1]):
-                    print(f"{filename}:{lineno}: real host {match[1]}")
-                    problems += 1
-        if package and (RELEASE_TOKEN.search(line) or TOKEN_FIELD.search(line)):
+        for match in HOST_FIELD.finditer(line):
+            host = match[1]
+            if not _allowed_host(host):
+                print(f"{filename}:{lineno}: real host {host}")
+                problems += 1
+        if RELEASE_TOKEN.search(line) or TOKEN_FIELD.search(line):
             print(f"{filename}:{lineno}: real release token")
             problems += 1
     return problems
@@ -151,7 +185,7 @@ def _scan_package(path: Path) -> int:
             for member in sorted(path.rglob("*")):
                 if member.is_file() and member.suffix.lower() in TEXT_SUFFIXES:
                     problems += _scan_text(
-                        str(member), member.read_text(encoding="utf-8"), edge=edge, package=True
+                        str(member), member.read_text(encoding="utf-8"), edge=edge
                     )
         else:
             with zipfile.ZipFile(path) as bundle:
@@ -162,7 +196,6 @@ def _scan_package(path: Path) -> int:
                             f"{path}!{entry.filename}",
                             bundle.read(entry).decode("utf-8"),
                             edge=edge,
-                            package=True,
                         )
     except (OSError, UnicodeError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
         print(f"{path}: unable to scan package ({type(exc).__name__})")
