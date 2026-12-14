@@ -12,6 +12,7 @@ import sys
 import zipfile
 from pathlib import Path
 from types import ModuleType
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -341,6 +342,8 @@ def test_cli_exports_without_client_token_or_enrollment_flag(
     )
     assert config["client"]["id"] == config["knowledge"]["node_id"] == "__enroll__"
     assert config["credentials"]["token"] == ""
+    for key in ("ws_url", "api_url"):
+        assert (urlsplit(config["center"][key]).hostname or "").endswith(".invalid")
     with zipfile.ZipFile(archive) as bundle:
         for name in bundle.namelist():
             assert not re.search(

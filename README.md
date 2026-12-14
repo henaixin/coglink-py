@@ -137,7 +137,8 @@ sudo systemctl restart coglink-edge.service
 状态目录，再重跑原 `--replace` 命令。若 `device.json.pending` 已落盘，重试直接提交该文件。
 待提交文件尚未落盘时，重试仍使用原 `install_id` 向中心请求换码。
 
-`--config` 默认 `/etc/coglink-agent/config.yaml`。断线后按 `center.reconnect_min_ms` /
+配置优先级为子命令的 `--config`、`COGLINK_EDGE_CONFIG`、构建期内嵌配置。源码运行须显式指定配置路径。
+断线后按 `center.reconnect_min_ms` /
 `center.reconnect_max_ms` 做指数退避重连（`08` §六）。**不补传**：断线期间的任务不缓存（`outbox` 属 P5）。
 
 ### 3. local-client（MCP）

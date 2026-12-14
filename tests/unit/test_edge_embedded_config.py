@@ -23,8 +23,8 @@ agent:
   name: "edge-01"
   state_dir: "/tmp/coglink-edge"
 center:
-  ws_url: "wss://example.test/ws/v1/edge"
-  enroll_url: "https://example.test/api/v1/edge/enroll"
+  ws_url: "wss://edge.example.invalid/ws/v1/edge"
+  enroll_url: "https://edge.example.invalid/api/v1/edge/enroll"
 logging:
   level: "info"
   dir: "/tmp/log"
@@ -52,6 +52,7 @@ def frozen_edge(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
     monkeypatch.setattr(sys, "_MEIPASS", str(embedded.parent), raising=False)
     _set_embedded(monkeypatch, CONFIG.encode())
     monkeypatch.delenv("COGLINK_CONFIG", raising=False)
+    monkeypatch.delenv("COGLINK_EDGE_CONFIG", raising=False)
     monkeypatch.setattr(entry, "install_bundled_ca", lambda: None)
     return executable, embedded
 
@@ -61,12 +62,13 @@ def _set_embedded(monkeypatch, data: bytes) -> None:
     monkeypatch.setattr(bundled, "EMBEDDED_CONFIG", ("", "", "", "", encoded))
 
 
-def test_version_reports_only_embedded_hash(frozen_edge, capsys) -> None:
+def test_version_reports_only_embedded_hash(frozen_edge, monkeypatch, capsys) -> None:
     executable, embedded = frozen_edge
     digest = hashlib.sha256(embedded.read_bytes()).hexdigest()[:12]
     for external in (False, True):
         if external:
-            _write(executable.with_name("edge.yaml"), "invalid config")
+            override = _write(executable.with_name("edge.yaml"), "invalid config")
+            monkeypatch.setenv("COGLINK_EDGE_CONFIG", str(override))
         with pytest.raises(SystemExit) as result:
             entry.main(["--version"])
         assert result.value.code == 0
@@ -139,7 +141,57 @@ def test_missing_constant_does_not_fall_back_to_disk(frozen_edge, monkeypatch, c
     assert "缺少内嵌配置" in capsys.readouterr().err
 
 
-def test_frozen_parser_rejects_explicit_config_path(frozen_edge, capsys):
-    with pytest.raises(SystemExit, match="2"):
-        entry.main(["run", "--config", "edge.yaml"])
-    assert "unrecognized arguments: --config edge.yaml" in capsys.readouterr().err
+@pytest.fixture
+def started_configs(monkeypatch):
+    received = []
+
+    def run_headless(config):
+        received.append(config)
+        return 0
+
+    monkeypatch.setattr(entry, "configure_logging", lambda **kwargs: None)
+    monkeypatch.setattr(entry, "_run_headless", run_headless)
+    return received
+
+
+def test_run_starts_with_embedded_config_next_to_invalid_yaml(frozen_edge, started_configs):
+    executable, _ = frozen_edge
+    _write(executable.with_name("edge.yaml"), "tokens: [")
+    assert entry.main(["run"]) == 0
+    assert [config.agent.name for config in started_configs] == ["edge-01"]
+
+
+def test_run_does_not_report_implicit_yaml_path(frozen_edge, started_configs, capsys):
+    executable, _ = frozen_edge
+    external = _write(executable.with_name("edge.yaml"), "tokens: [")
+    assert entry.main(["run"]) == 0
+    assert str(external) not in capsys.readouterr().err
+
+
+def test_explicit_config_replaces_embedded_config(frozen_edge, started_configs):
+    executable, _ = frozen_edge
+    override = _write(executable.with_name("override.yaml"), CONFIG.split("tokens:")[0])
+    assert entry.main(["run", "--config", str(override)]) == 0
+    (config,) = started_configs
+    assert config.tokens is None
+
+
+def test_edge_config_env_works_without_embedded_config_and_yields_to_cli(
+    frozen_edge, started_configs, monkeypatch,
+):
+    executable, _ = frozen_edge
+    monkeypatch.setattr(bundled, "EMBEDDED_CONFIG", None)
+    override = _write(executable.with_name("env.yaml"), CONFIG.replace("edge-01", "from-env"))
+    explicit = _write(executable.with_name("cli.yaml"), CONFIG.replace("edge-01", "from-cli"))
+    monkeypatch.setenv("COGLINK_EDGE_CONFIG", str(override))
+    assert entry.main(["run"]) == 0
+    assert entry.main(["run", "--config", str(explicit)]) == 0
+    assert [config.agent.name for config in started_configs] == ["from-env", "from-cli"]
+
+
+def test_invalid_explicit_config_fails_without_using_embedded(frozen_edge, started_configs, capsys):
+    executable, _ = frozen_edge
+    override = _write(executable.with_name("override.yaml"), "tokens: [")
+    assert entry.main(["run", "--config", str(override)]) == 2
+    assert str(override) in capsys.readouterr().err
+    assert not started_configs

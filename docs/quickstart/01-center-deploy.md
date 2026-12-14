@@ -103,7 +103,7 @@ sed -i 's|^  public_url:.*|  public_url: "https://42.4.50.11:8083"|' data/center
 ```
 
 > `tokens.edge_enroll` 就是 edge 的注册令牌。**edge 没有「激活码」**，
-> 部署时把这个值原样填进 edge 包的 `edge.yaml` 即可（见 03 篇）。
+> 将该值设为构建环境的 `EDGE_ENROLL`，再重新出包（见 03 篇）。
 > 这三个值不要提交到仓库，也不要贴群聊。
 
 ## 第 4 步：正式安装
@@ -172,7 +172,7 @@ sed -n '1,25p' data/center-info.yaml
 - `tokens.admin_passwd: coglink`
 - `version` 与包版本一致，`tls.ca_pem` 是站点 CA
 
-真令牌只存在于 `data/center.yaml`（`0600`）和 edge 现场的 `edge.yaml`。
+实例真令牌保存在 `data/center.yaml`（`0600`）。Edge 构建从发布环境取得登记令牌并编入单文件。
 **不要把 `data/center.yaml` 的内容复制进 `center-info` 或发布包。**
 
 ## 常用运维命令

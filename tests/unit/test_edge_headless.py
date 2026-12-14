@@ -106,7 +106,8 @@ def test_startup_dispatches_by_stdout(
 ) -> None:
     calls: list[str] = []
     monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
-    monkeypatch.setattr(edge, "load_edge_config", lambda path: config)
+    monkeypatch.setattr(edge, "_embedded_config_bytes", lambda: b"")
+    monkeypatch.setattr(edge, "load_embedded_edge_config", lambda payload, executable: config)
     monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
     monkeypatch.setattr(gui, "has_display", lambda: True)
     monkeypatch.setattr(edge, "_qt_available", lambda: True)
@@ -151,7 +152,7 @@ def test_run_falls_back_before_starting_worker(
     monkeypatch.setattr(sys, "stdout", None)
     monkeypatch.setenv("DISPLAY", ":0")
     monkeypatch.delenv(gui.NO_GUI_ENV, raising=False)
-    args = ["run"]
+    args = ["run", "--config", "edge.yaml"]
     if mode == "qt-import":
         monkeypatch.setattr(edge, "_qt_available", lambda: False)
         monkeypatch.setattr(edge, "_run_gui", unexpected)

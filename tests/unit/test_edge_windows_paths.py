@@ -151,6 +151,7 @@ def portable_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[P
     monkeypatch.setattr(sys, "executable", str(executable))
     encoded = base64.b64encode(config_path.read_bytes()).decode()
     monkeypatch.setattr(edge.bundled, "EMBEDDED_CONFIG", ("", "", "", "", encoded))
+    monkeypatch.delenv("COGLINK_EDGE_CONFIG", raising=False)
     monkeypatch.delenv("COGLINK__AGENT__STATE_DIR", raising=False)
     monkeypatch.delenv("COGLINK__LOGGING__DIR", raising=False)
     return config_path, program
@@ -276,7 +277,7 @@ def test_portable_defaults_respect_each_environment_override(
 def test_edge_entry_points_share_portable_paths(
     entry: str, portable_install: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config_path, program = portable_install
+    _, program = portable_install
     received: list[cfg.EdgeConfig] = []
     log_dirs: list[str] = []
 
@@ -293,7 +294,6 @@ def test_edge_entry_points_share_portable_paths(
     monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
     monkeypatch.setattr(edge, "configure_logging", configure_logging)
     monkeypatch.setattr(gui, "has_display", lambda: True)
-    monkeypatch.setenv("COGLINK_CONFIG", str(config_path))
 
     if entry == "gui":
         # `main()` 会在进窗口前探测 Qt；本用例只验证路径一致性，直接放行探测。

@@ -41,7 +41,8 @@
      `tokens.admin_token` 是占位符，`admin_passwd: coglink`），不要把真令牌写进包里。
 
 2. **配置优先级（从高到低，第一个命中的生效）：**
-   - edge：冻结版只在内存解码内嵌配置。
+   - edge：`--config <路径>` → `COGLINK_EDGE_CONFIG` → 构建期内嵌配置。
+     放在程序目录的 `edge.yaml` 不会被自动读取。
    - client：`--config <路径>` → 环境变量 `COGLINK_CONFIG` → 包内 `config/client.yaml`
      → `~/.config/coglink/client.yaml`。
    - center：容器固定读 `/etc/coglink/center.yaml`，由 `compose.yaml` 把实例

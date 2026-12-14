@@ -169,7 +169,9 @@ def test_export_and_verify_single_executable(site, monkeypatch, tmp_path, key, v
     archive = exporter.export_edge(**args)
     assert archive.name == spec.artifact.replace("<version>", spec.version)
     with zipfile.ZipFile(archive) as bundle:
-        assert all(Path(member).name != "center-info.yaml" for member in bundle.namelist())
+        assert {Path(member).name for member in bundle.namelist()}.isdisjoint(
+            {"edge.yaml", "center-info.yaml", "client.yaml", "client.json", "client.toml"}
+        )
         [entry] = bundle.infolist()
         assert entry.filename == f"{archive.stem}/{name}"
         assert stat.S_IMODE(entry.external_attr >> 16) == 0o755

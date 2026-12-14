@@ -176,7 +176,7 @@ def test_edge_entry_reads_env_config(
         encoding="utf-8",
     )
     (state_dir / "device.json").chmod(0o600)
-    monkeypatch.setenv("COGLINK_CONFIG", str(config))
+    monkeypatch.setenv("COGLINK_EDGE_CONFIG", str(config))
 
     assert edge_main(["status", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
