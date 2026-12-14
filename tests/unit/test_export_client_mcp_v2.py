@@ -191,18 +191,16 @@ def test_zip_name_and_exact_tree(
     expected = {
         f"{prefix}{config_binary}",
         f"{prefix}config/client.yaml",
-        f"{prefix}certs/coglink-center-ca.crt",
         f"{prefix}manifest.json",
         f"{prefix}SHA256SUMS",
     }
     assert _zip_entries(archive) == expected
     assert _zip_read(archive, f"{prefix}{config_binary}") == binary.read_bytes()
-    assert _zip_read(archive, f"{prefix}certs/coglink-center-ca.crt").decode("utf-8") == CA_PEM
 
     modes = _zip_modes(archive)
     assert modes[f"{prefix}{config_binary}"] == 0o755
     assert modes[f"{prefix}config/client.yaml"] == 0o600
-    for relative in ("certs/coglink-center-ca.crt", "manifest.json", "SHA256SUMS"):
+    for relative in ("manifest.json", "SHA256SUMS"):
         assert modes[f"{prefix}{relative}"] == 0o644
 
 
@@ -465,7 +463,6 @@ def test_manifest_fields_and_checksums(
     payload_files = {
         config_binary: "0755",
         "config/client.yaml": "0600",
-        "certs/coglink-center-ca.crt": "0644",
     }
     listed = {entry["path"]: entry for entry in manifest["files"]}
     assert set(listed) == set(payload_files)

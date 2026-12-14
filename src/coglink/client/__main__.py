@@ -10,7 +10,7 @@
 MCP server 上、把 WS 读循环跑起来。**工具调用与 WS 读循环共用同一个事件循环**——
 结果帧要靠读循环分发，两者分属不同 loop 的话 `TaskWaiter` 的 future 永远等不到。
 
-`doctor` 子命令按 `08` §5 的清单做最小自检：配置、本地库、凭据，以及按 `mcp`
+`doctor` 子命令检查配置、本地库、凭据和 WSS 端点的 TLS 握手，并按 `mcp`
 子命令同一份装配列一次工具面（必须正好 17 个）。
 """
 
@@ -47,7 +47,7 @@ from coglink.client.mcp_install import (
 from coglink.client.mcp_server import LjbTools, build_server
 from coglink.client.runtime import connect
 from coglink.client.sync_tools import SyncTools
-from coglink.common.certs import install_bundled_ca
+from coglink.common.certs import https_verify_for
 from coglink.common.config import (
     CONFIG_PATH_ENV,
     ClientConfig,
@@ -269,8 +269,19 @@ async def _doctor(config: ClientConfig, *, config_path: Path, origin: str) -> in
     """按 `08` §5 的清单做能做的部分，逐项打印结论。"""
     from coglink.client.tasks import LocalTaskStore
 
-    failures = 0
     print(f"配置文件：{config_path}（来源：{origin}）")  # noqa: T201 - doctor 的输出就是给人看的
+    token = config.credentials.token
+    if ENROLL_PLACEHOLDER in (config.client.id, config.knowledge.node_id) or (
+        config.credentials.token_store == "inline"
+        and (token is None or not token.get_secret_value().strip())
+    ):
+        print(  # noqa: T201
+            "客户端待登记，请先运行 coglink-client init --enrollment-code-file <路径>。",
+            file=sys.stderr,
+        )
+        return 1
+
+    failures = 0
     print(f"配置：{config.client.id}")  # noqa: T201
     state_dir = Path(config.knowledge.state_dir).expanduser()
     try:
@@ -291,12 +302,29 @@ async def _doctor(config: ClientConfig, *, config_path: Path, origin: str) -> in
         failures += 1
         print(f"  tasks.db 不可用：{exc}")  # noqa: T201
 
-    if config.credentials.token is None:
+    if token is None:
         failures += 1
         print("  client_token：缺失（credentials.token 未设置）")  # noqa: T201
     else:
         print("  client_token：已配置")  # noqa: T201
     print(f"  center.ws_url：{config.center.ws_url}")  # noqa: T201
+
+    endpoint = urlsplit(config.center.ws_url)
+    if endpoint.scheme == "wss" and config.center.tls_verify:
+        try:
+            context = https_verify_for(True, config.center.ca_pem)
+            port = endpoint.port if endpoint.port is not None else 443
+            async with asyncio.timeout(config.center.connect_timeout_ms / 1000):
+                _, writer = await asyncio.open_connection(endpoint.hostname, port, ssl=context)
+                writer.close()
+        except (OSError, ValueError) as exc:
+            failures += 1
+            detail = str(exc) or type(exc).__name__
+            print(f"  TLS 证书链：失败（{detail}）")  # noqa: T201
+        else:
+            print("  TLS 证书链：通过")  # noqa: T201
+    else:
+        print("  TLS 证书链：跳过（未启用 WSS 证书验证）")  # noqa: T201
 
     expected = {tool.value for tool in ToolName}
     try:
@@ -634,8 +662,6 @@ def main(argv: list[str] | None = None) -> int:
         return _init_with_token(args)
     if args.command == "install-mcp":
         return _install_mcp(args)
-
-    install_bundled_ca()  # 随包 CA 并入信任链（自签 center 免手工导入）
 
     config_path = resolve_config_path(args.config, _default_config_path)
     config_origin = _config_origin(args.config, config_path)

@@ -71,7 +71,6 @@ cd ~/.local/opt/CogLink-Client-MCP-2.2.0-linux-x86_64
 CogLink-Client-MCP-2.2.0-linux-x86_64/
 ├── bin/coglink-client
 ├── config/client.yaml
-├── certs/coglink-center-ca.crt
 ├── manifest.json
 └── SHA256SUMS
 ```
@@ -118,10 +117,10 @@ Windows：把 zip 解压到 `%LOCALAPPDATA%\CogLink\` 之类固定目录，
 - `tasks.db 可用`
 - `client_token：已配置`
 - `center.ws_url：wss://42.4.50.11:8083/ws/v1/client`
+- `TLS 证书链：通过`
 - MCP 工具面枚举成功（缺工具会列出来）
 
-如果这里报证书错误，先确认 `config/client.yaml` 的 `center.ca_pem` 与
-`certs/coglink-center-ca.crt` 是站点当前 CA（见 07 篇）。
+如果这里报证书错误，按[证书校验](../deployment/交付与部署手册.md#client-mcp-的-tls-证书校验)核对配置。
 
 ## 第 8 步：把 client 注册成 MCP 服务
 
@@ -184,7 +183,7 @@ Windows 对应 `%LOCALAPPDATA%\CogLink\`（workspace、state、logs、tasks.db�
 | `配置已有非占位客户端身份` | 已经 init 过 | 确需重来加 `--force`；先备份 `config/client.yaml` |
 | `登记码文件为空` / 无法读取 | 文件没内容或路径错 | 重新写入一行，确认权限 `0600` |
 | 进程起来了但连不上 center | 地址/端口不通或被防火墙挡 | `curl -k https://42.4.50.11:8083/admin/login` 试通 |
-| 证书校验失败 | 自签证书但 CA 不匹配 | 确认 `center.ca_pem` 与 `certs/coglink-center-ca.crt` 是当前 CA |
+| 证书校验失败 | CA 或证书主机名不匹配 | 核对站点 CA 和配置中的域名 |
 | 改了 yaml 不生效 | `COGLINK_CONFIG` 或包内配置盖住了 | `echo $COGLINK_CONFIG`，或用 `--config` 显式指定 |
 | MCP 客户端里看不到 coglink | JSON 写错（反斜杠、逗号） | 用 JSON 校验器过一遍，`command` 必须是绝对路径 |
 | `client_token：缺失` | 没执行 init 或配置指错 | 重新 `init`，确认 `--config` 指向同一份文件 |

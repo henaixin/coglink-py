@@ -133,9 +133,10 @@ ssh 宿主 "cd <repo> && QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest te
 
 完整流程见 `docs/deployment/交付与部署手册.md`；验证见 `docs/delivery/测试流程.md`。
 
+当前 Client 由 [CI/CD 交付流程](../deployment/CI-CD-交付手册.md)出包。
+
 ```bash
 # 出包 → 部署 → 验证
-python3 tools/make_build_kit.py --kind client --version <v>    # 不需要 token
 python3 tools/make_build_kit.py --kind edge   --version <v>    # 不需要 token
 bash tools/deploy_center.sh <v>
 ```

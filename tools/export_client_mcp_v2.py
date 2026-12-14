@@ -10,7 +10,6 @@ It renders `config/client.yaml` with a reserved Center hostname and a public CA 
     └── CogLink-Client-MCP-<version>-<platform>/
         ├── bin/coglink-client[.exe]
         ├── config/client.yaml
-        ├── certs/coglink-center-ca.crt
         ├── manifest.json
         └── SHA256SUMS
 """
@@ -322,10 +321,6 @@ def _build_package(
     config_target.parent.mkdir(parents=True)
     _write_private(config_target, _render_client_yaml(ca_pem, platform=platform))
 
-    cert_target = package / "certs" / "coglink-center-ca.crt"
-    cert_target.parent.mkdir(parents=True)
-    _write_text(cert_target, ca_pem, 0o644)
-
     _write_manifest(package, center_id=center_id, version=version, platform=platform)
     _write_checksums(package)
     _assert_exact_tree(
@@ -333,7 +328,6 @@ def _build_package(
         {
             binary_relative,
             "config/client.yaml",
-            "certs/coglink-center-ca.crt",
             "manifest.json",
             "SHA256SUMS",
         },

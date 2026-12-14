@@ -726,7 +726,7 @@ do_install() {
                 copy_file "$SCRIPT_DIR/$_starter" "$PREFIX/$_starter" 0755
             fi
         done
-        if [ -d "$SCRIPT_DIR/certs" ]; then
+        if [ "$KIND" = "edge" ] && [ -d "$SCRIPT_DIR/certs" ]; then
             mkdir -p "$PREFIX/certs"
             cp -R "$SCRIPT_DIR/certs/." "$PREFIX/certs/"
         fi
