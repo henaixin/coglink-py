@@ -145,6 +145,7 @@ def _fake_install_package(
     public_url: str | None = None,
     standalone_compose: bool = False,
     legacy_compose_images_status: int | None = None,
+    arch: str | None = None,
 ) -> tuple[Path, Path]:
     """构造一个最小发布包，并用 PATH stub 跑通 install.sh（不碰 Docker/网络）。"""
     pkg = tmp_path / "center"
@@ -163,8 +164,11 @@ def _fake_install_package(
     images = pkg / "images"
     images.mkdir()
     machine = platform.machine().lower()
-    arch = "arm64" if machine in {"aarch64", "arm64"} else "amd64"
-    shutil.copy2(INSTALL.with_name(f"compose-{arch}.yaml"), pkg / "compose.yaml")
+    arch = arch or ("arm64" if machine in {"aarch64", "arm64"} else "amd64")
+    compose = INSTALL.with_name(f"compose-{arch}.yaml").read_text(encoding="utf-8")
+    compose = compose.replace("@VERSION@", VERSION)
+    (pkg / "compose.yaml").write_text(compose, encoding="utf-8")
+    image = yaml.safe_load(compose)["services"]["center"]["image"]
     (images / f"coglink-center-{VERSION}-linux-{arch}.tar").write_bytes(b"fake-image")
     certs = images / "certs"
     certs.mkdir()
@@ -189,6 +193,7 @@ def _fake_install_package(
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    _write_exec(bin_dir / "uname", f"#!/bin/bash\nprintf '%s\\n' {arch}\n")
     docker_stub = (
         "#!/usr/bin/env bash\n"
         "set -u\n"
@@ -205,7 +210,7 @@ def _fake_install_package(
         '        if [ -n "${COGLINK_LEGACY_COMPOSE_IMAGES_STATUS:-}" ]; then '
         '          printf "Usage: config [options]\\n" >&2; '
         '          exit "$COGLINK_LEGACY_COMPOSE_IMAGES_STATUS"; fi; '
-        "        printf 'coglink-center:test\\n'; exit 0 ;;\n"
+        f"        printf '%s\\n' '{image}'; exit 0 ;;\n"
         "      exec) exit 23 ;;\n"
         "      ps) exit 0 ;;\n"
         "      up)\n"
@@ -226,8 +231,7 @@ def _fake_install_package(
         "  run)\n"
         '    [ "$2 $3 $4 $5 $6 $7 $8 $9 ${11}" = "--rm -i --network none --pull never '
         '--entrypoint coglink-center check-config" ] || exit 24\n'
-        f'    [[ "${{10}}" = coglink-center:test || "${{10}}" = coglink-center:{VERSION} ]] '
-        '|| exit 24\n'
+        f'    [ "${{10}}" = "{image}" ] || exit 24\n'
         '    shift 10\n'
         '    exec "$COGLINK_TEST_PYTHON" -m coglink.center "$@" ;;\n'
         "  ps|inspect) exit 0 ;;\n"
@@ -778,13 +782,21 @@ def test_install_ignores_non_image_checksums_before_applying_host_port(tmp_path:
 
 
 @pytest.mark.parametrize("images_status", [0, 1], ids=["empty-output", "nonzero-exit"])
-def test_legacy_compose_loads_checks_starts_and_stops(tmp_path: Path, images_status: int) -> None:
-    pkg, bin_dir = _fake_install_package(tmp_path, legacy_compose_images_status=images_status)
+@pytest.mark.parametrize(
+    ("arch", "tag_suffix"), [("amd64", ""), ("arm64", "-arm64")], ids=["amd64", "arm64"],
+)
+def test_legacy_compose_loads_checks_starts_and_stops(
+    tmp_path: Path, images_status: int, arch: str, tag_suffix: str,
+) -> None:
+    pkg, bin_dir = _fake_install_package(
+        tmp_path, legacy_compose_images_status=images_status, arch=arch,
+    )
     result = _run_install(pkg, bin_dir, args=("--check",))
     assert result.returncode == 0, result.stderr
+    assert "Center 配置校验通过" in result.stdout
     assert "compose: docker-compose  (1.29.2)" in result.stdout
     calls = (bin_dir / "docker.log").read_text()
-    assert f"coglink-center:{VERSION} check-config" in calls
+    assert f"coglink-center:{VERSION}{tag_suffix} check-config" in calls
     assert "up -d" not in calls
 
     result = _run_install(pkg, bin_dir, host_port="18080")

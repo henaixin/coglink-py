@@ -70,7 +70,10 @@ check_config() {
     # 按正式包的镜像文件名还原标签。
     tag="${IMAGE_REL##*/coglink-center-}"
     tag="${tag%.tar}"
-    tag="${tag%-linux-$ARCH}"
+    case "$tag" in
+      *-linux-amd64) tag="${tag%-linux-amd64}" ;;
+      *-linux-arm64) tag="${tag%-linux-arm64}-arm64" ;;
+    esac
     [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] \
       || die "无法从镜像包文件名读取 center 镜像标签：$IMAGE_REL"
     image="coglink-center:$tag"
