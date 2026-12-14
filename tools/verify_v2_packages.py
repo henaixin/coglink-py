@@ -46,7 +46,6 @@ if str(ROOT) not in sys.path:
 
 from tools.build_center_info import TEMPLATE_FILENAME  # noqa: E402
 from tools.build_center_package import (  # noqa: E402
-    CENTER_CA_PATH,
     CENTER_DIRECTORIES,
     CLIENT_TOKEN_BYTES,
     EXPECTED_PAYLOAD,
@@ -712,9 +711,6 @@ def _validate_release_payload(
     spec: ComponentSpec,
     ca_sha256: str | None,
 ) -> None:
-    if ca_sha256 is not None and spec.component == "center":
-        pem = _read_entry(bundle, files[CENTER_CA_PATH]).decode("utf-8", errors="replace")
-        _validate_pinned_ca(pem, True, ca_sha256, "Center CA")
     if ca_sha256 is not None and spec.component == "client-mcp":
         try:
             config = yaml.safe_load(_read_entry(bundle, files["config/client.yaml"]))

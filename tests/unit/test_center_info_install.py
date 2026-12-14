@@ -275,7 +275,6 @@ def _run_install(
     wait_seconds: str = "5",
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    env.pop("CENTER_CA_FILE", None)
     env.pop("COGLINK_CENTER_HOST_PORT", None)
     if host_port is not None:
         env["COGLINK_CENTER_HOST_PORT"] = host_port
@@ -824,19 +823,47 @@ def test_rejects_private_key_in_ca_file(tmp_path: Path) -> None:
     assert "私钥" in result.stderr
 
 
-def test_install_installs_public_ca_without_generating_site_metadata_or_key(tmp_path: Path) -> None:
+def test_install_creates_key_once_without_ca_or_site_metadata(tmp_path: Path) -> None:
     pkg, bin_dir = _fake_install_package(tmp_path)
+
+    key = pkg / "data" / "secret_key"
+    check = _run_install(pkg, bin_dir, args=("--check",))
+    assert check.returncode == 0, check.stderr
+    assert "正式安装会生成" in check.stdout
+    assert not key.exists()
 
     result = _run_install(pkg, bin_dir)
 
     assert result.returncode == 0, result.stderr
     assert not (pkg / "data" / "center-info.yaml").exists()
     assert not (pkg / "data" / "credentials.txt").exists()
-    assert not (pkg / "data" / "secret_key").exists()
-    assert (pkg / "data" / "coglink-center-ca.crt").read_text() == CA_PEM
+    generated = key.read_bytes()
+    assert len(generated) == 32
+    assert stat.S_IMODE(key.stat().st_mode) == 0o600
+    assert not (pkg / "data" / "coglink-center-ca.crt").exists()
     assert "安装完成" in result.stdout
     assert "http://127.0.0.1:8080/admin/login" in result.stdout
     assert (bin_dir / "docker.log.compose").read_bytes() == (pkg / "compose.yaml").read_bytes()
+
+    again = _run_install(pkg, bin_dir)
+    assert again.returncode == 0, again.stderr
+    assert key.read_bytes() == generated
+
+
+def test_install_can_retry_after_interrupted_key_write(tmp_path: Path) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path)
+    _write_exec(bin_dir / "head", "#!/bin/bash\nprintf partial-key\nexit 1\n")
+
+    result = _run_install(pkg, bin_dir)
+    assert result.returncode != 0
+    assert not (pkg / "data" / "secret_key").exists()
+    assert not list((pkg / "data").glob(".secret_key.*"))
+    assert "up -d" not in (bin_dir / "docker.log").read_text()
+
+    (bin_dir / "head").unlink()
+    retry = _run_install(pkg, bin_dir)
+    assert retry.returncode == 0, retry.stderr
+    assert (pkg / "data" / "secret_key").stat().st_size == 32
 
 
 def test_install_reuses_host_port_and_preserves_release_checksums(tmp_path: Path) -> None:
@@ -936,7 +963,6 @@ def test_site_template_validates_without_being_packaged_or_installed(tmp_path: P
         arch=arch, version=VERSION, out=tmp_path,
         image_tar=fixture / "images" / f"coglink-center-{VERSION}-linux-{arch}.tar",
         center_info=fixture / "images" / "certs" / TEMPLATE_FILENAME,
-        ca_file=fixture / "images" / "certs" / "coglink-center-ca.crt",
         public_url=PUBLIC_URL,
     )
     with zipfile.ZipFile(archive) as bundle:
@@ -956,7 +982,7 @@ def test_site_template_validates_without_being_packaged_or_installed(tmp_path: P
     assert not (pkg / "images" / "certs" / TEMPLATE_FILENAME).exists()
     assert not (pkg / "data" / TEMPLATE_FILENAME).exists()
     assert PUBLIC_URL not in (pkg / "center.yaml.example").read_text()
-    assert (pkg / "data" / "coglink-center-ca.crt").read_text() == CA_PEM
+    assert not (pkg / "data" / "coglink-center-ca.crt").exists()
     assert {entry.name for entry in pkg.iterdir()} == expected
     assert (pkg / "data" / ".compose.runtime.yaml").is_file()
     center_yaml = yaml.safe_load((pkg / "data" / "center.yaml").read_text(encoding="utf-8"))
@@ -1251,7 +1277,7 @@ def test_upgrade_into_extracted_center_package(tmp_path: Path, at_root: bool) ->
 
     arch = "arm64" if platform.machine().lower() in {"aarch64", "arm64"} else "amd64"
     archive = build_center_package(
-        arch=arch, version=VERSION, out=tmp_path, ca_file=ca,
+        arch=arch, version=VERSION, out=tmp_path,
         image_tar=old / "images" / f"coglink-center-{VERSION}-linux-{arch}.tar",
         public_url=PUBLIC_URL,
     )
@@ -1347,7 +1373,6 @@ def test_install_script_does_not_provision_credentials_or_site_metadata() -> Non
     text = INSTALL.read_text(encoding="utf-8")
     assert "gen-center-info.sh" not in text
     assert "center-info" not in text
-    assert "secret_key" not in text
     assert "create-admin" not in text
     assert "gen-secrets.sh" not in text
     assert "ADMIN_TOKEN_FILE" not in text

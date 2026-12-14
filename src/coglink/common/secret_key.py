@@ -22,10 +22,13 @@ class SecretKeyError(Exception):
     def __init__(self, path: Path, reason: str) -> None:
         self.path = path
         self.reason = reason
+        if path == Path("/data/secret_key") and reason == "文件不存在":
+            hint = "重跑 ./install.sh 会补齐 data/secret_key（已有则保留），或从备份恢复原密钥"
+        else:
+            hint = f"请从备份恢复 {path}，或按安装文档准备密钥"
         super().__init__(
             f"center 启动失败：签名密钥不可用（{path}）：{reason}。"
-            "请从备份恢复 /etc/coglink/secret_key，或按安装文档重新执行 init；"
-            "不会自动生成新密钥"
+            f"{hint}。Center 不会自动生成新密钥"
         )
 
 

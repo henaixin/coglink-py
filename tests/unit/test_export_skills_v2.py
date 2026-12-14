@@ -335,8 +335,6 @@ def test_packaged_admin_rejects_missing_or_invalid_credentials(
 async def test_packaged_admin_uses_external_config(
     exporter, ca_file, tmp_path, monkeypatch, capsys, issued,
 ):
-    from tools.build_center_package import CA_SOURCE
-
     _, archive = _export(exporter, ca_file, tmp_path / "out")
     with zipfile.ZipFile(archive) as bundle:
         bundle.extractall(tmp_path)
@@ -360,7 +358,8 @@ async def test_packaged_admin_uses_external_config(
             await writer.close()
     config["credentials"]["admin_token"] = token
     config["center"]["api_base"] = PUBLIC_URL
-    config["center"]["ca_pem"] = CA_SOURCE.read_text(encoding="utf-8")
+    site_ca = ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
+    config["center"]["ca_pem"] = site_ca.read_text(encoding="utf-8")
     external.write_text(yaml.safe_dump(config), encoding="utf-8")
 
     class Connection:

@@ -11,9 +11,7 @@ The package is one zip per architecture:
         ├── compose.yaml
         ├── data/ (empty)
         ├── images/
-        │   ├── coglink-center-<version>-linux-<arch>.tar
-        │   └── certs/
-        │       └── coglink-center-ca.crt
+        │   └── coglink-center-<version>-linux-<arch>.tar
         ├── install.sh
         ├── manifest.json
         ├── SHA256SUMS
@@ -32,7 +30,6 @@ import json
 import os
 import re
 import shutil
-import ssl
 import stat
 import subprocess
 import sys
@@ -55,7 +52,6 @@ from tools.build_center_info import (  # noqa: E402
 )
 
 CENTER_DIR: Final = ROOT / "ops" / "docker" / "center"
-CA_SOURCE: Final = ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
 COMPOSE_BY_ARCH: Final[dict[str, str]] = {
     "amd64": "compose-amd64.yaml",
     "arm64": "compose-arm64.yaml",
@@ -95,20 +91,10 @@ FORBIDDEN_TEXT: Final[tuple[bytes, ...]] = (
 TEXT_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".crt", ".json", ".md", ".sh", ".txt", ".yaml", ".yml"}
 )
-PEM_CERT_PATTERN: Final = re.compile(
-    r"-----BEGIN CERTIFICATE-----\s*.+?\s*-----END CERTIFICATE-----",
-    re.DOTALL,
-)
-PRIVATE_KEY_MARKERS: Final[tuple[str, ...]] = (
-    "-----BEGIN PRIVATE KEY-----",
-    "-----BEGIN RSA PRIVATE KEY-----",
-    "-----BEGIN EC PRIVATE KEY-----",
-)
-CENTER_CA_PATH: Final = "images/certs/coglink-center-ca.crt"
 PLACEHOLDER_PUBLIC_URL: Final = "https://center.example.invalid"
 CLIENT_TOKEN_BYTES: Final = re.compile(rb"client-[0-9a-f]{32}", re.IGNORECASE)
 
-CENTER_DIRECTORIES: Final = frozenset({"data", "images", "images/certs"})
+CENTER_DIRECTORIES: Final = frozenset({"data", "images"})
 
 SCRIPT_FILES: Final[tuple[str, ...]] = (
     "install.sh",
@@ -118,7 +104,6 @@ EXPECTED_PAYLOAD: Final[tuple[str, ...]] = (
     "compose.yaml",
     *SCRIPT_FILES,
     "center.yaml.example",
-    CENTER_CA_PATH,
 )
 
 
@@ -188,25 +173,6 @@ def _validate_public_url(public_url: str) -> str:
     if port is not None and not 1 <= port <= 65535:
         raise PackageError(f"public_url 端口越界：{public_url!r}")
     return value
-
-
-def _validate_pem_certificate(path: Path) -> None:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise PackageError(f"无法读取 CA 证书：{path}") from exc
-    if any(marker in text for marker in PRIVATE_KEY_MARKERS):
-        raise PackageError(f"CA 证书不得包含私钥：{path}")
-    blocks = PEM_CERT_PATTERN.findall(text)
-    if not blocks:
-        raise PackageError(f"CA 证书不是 PEM 格式：{path}")
-    for block in blocks:
-        try:
-            der = ssl.PEM_cert_to_DER_cert(block)
-        except (ValueError, UnicodeEncodeError) as exc:
-            raise PackageError(f"CA 证书不是有效的 PEM：{path}") from exc
-        if not der:
-            raise PackageError(f"CA 证书为空：{path}")
 
 
 def _render_public_url(example: str, public_url: str) -> str:
@@ -450,7 +416,6 @@ def build_center_package(
     out: Path,
     image_tar: Path | None = None,
     skip_build: bool = False,
-    ca_file: Path | None = None,
     center_info: Path | None = None,
     public_url: str | None = None,
     root: Path = ROOT,
@@ -461,7 +426,6 @@ def build_center_package(
     version = _validate_version(version)
     if public_url is not None:
         public_url = _validate_public_url(public_url)
-    template_ca = None
     if center_info is not None:
         try:
             info = yaml.safe_load(center_info.read_text(encoding="utf-8"))
@@ -475,7 +439,6 @@ def build_center_package(
         template_url = _validate_public_url(info["server"]["public_url"])
         if public_url is not None and public_url != template_url:
             raise PackageError("--public-url 与 center-info 不一致")
-        template_ca = info["tls"]["ca_pem"]
     platform = PLATFORM_BY_ARCH[arch]
     stem = f"CogLink-Center-{version}-linux-{arch}"
     image_name = f"coglink-center-{version}-linux-{arch}.tar"
@@ -484,17 +447,6 @@ def build_center_package(
     install_source = _resolve_source(center_dir / "install.sh", "install.sh")
     uninstall_source = _resolve_source(center_dir / "uninstall.sh", "uninstall.sh")
     example_source = _resolve_source(center_dir / "center.yaml.example", "center.yaml.example")
-
-    if ca_file is None:
-        ca_file = root / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
-        ca_source = _resolve_source(ca_file, "center CA")
-    else:
-        ca_source = _resolve_source(ca_file.expanduser(), "CA 证书")
-        _validate_pem_certificate(ca_source)
-    if template_ca is not None and (
-        ca_source.read_text(encoding="utf-8").strip() != template_ca.strip()
-    ):
-        raise PackageError("包内 CA 与 center-info.tls.ca_pem 不一致，请检查 --ca-file")
 
     if image_tar is not None:
         image_source = _resolve_source(image_tar.expanduser(), "镜像 tar")
@@ -511,7 +463,7 @@ def build_center_package(
         staging = Path(temporary)
         package = staging / stem
         images = package / "images"
-        (images / "certs").mkdir(parents=True)
+        images.mkdir(parents=True)
         (package / "data").mkdir()
 
         destination_tar = images / image_name
@@ -541,15 +493,10 @@ def build_center_package(
         (package / "center.yaml.example").write_text(
             _render_public_url(example_text, PLACEHOLDER_PUBLIC_URL), encoding="utf-8"
         )
-        shutil.copy2(ca_source, package / CENTER_CA_PATH)
 
         for name in SCRIPT_FILES:
             (package / name).chmod(0o755)
-        for relative in (
-            "compose.yaml",
-            "center.yaml.example",
-            CENTER_CA_PATH,
-        ):
+        for relative in ("compose.yaml", "center.yaml.example"):
             (package / relative).chmod(0o644)
 
         compose_text = (package / "compose.yaml").read_text(encoding="utf-8")
@@ -567,12 +514,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--arch", required=True, choices=sorted(COMPOSE_BY_ARCH))
     parser.add_argument("--version", required=True)
     parser.add_argument("--image-tar", type=Path, default=None, help="已有镜像 tar；不跑 docker")
-    parser.add_argument(
-        "--ca-file",
-        type=Path,
-        default=None,
-        help="部署交付时请提供站点 CA 的 PEM；省略时包内仅附本地体验用证书",
-    )
     parser.add_argument(
         "--public-url",
         default=None,
@@ -593,8 +534,6 @@ def main(argv: list[str] | None = None) -> int:
         "--center-info", type=Path, help="站点 center-info 占位符模板，仅校验，不写入包内"
     )
     args = parser.parse_args(argv)
-    if args.ca_file is None:
-        print("警告：包内 CA 仅供本地体验；部署前须指定站点 CA。", file=sys.stderr)
 
     out = args.out if args.out is not None else ROOT / "dist" / args.version
     try:
@@ -604,7 +543,6 @@ def main(argv: list[str] | None = None) -> int:
             out=out,
             image_tar=args.image_tar,
             skip_build=args.skip_build,
-            ca_file=args.ca_file,
             center_info=args.center_info,
             public_url=args.public_url,
         )

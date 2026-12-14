@@ -38,7 +38,7 @@ security:
   max_login_attempts: 5
   # 登录失败计数窗口（秒）
   login_window_seconds: 300
-  # 会话签名密钥文件；不存在时服务拒绝启动（需现场生成）
+  # 会话签名密钥文件；默认路径由安装器补齐，服务启动时必须可读
   secret_key_file: "/data/secret_key"
 
 # 被控端登记配额与淘汰策略
