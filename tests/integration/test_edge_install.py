@@ -571,8 +571,10 @@ def test_agt_010(
         enrolled = json.loads(enroll.stdout)
         device_file = device_file_of(config)
         device_before = device_file.read_bytes()
-        device_id = str(json.loads(device_before)["device_id"])
+        [(device_id,)] = query(forward_db, "SELECT entity_id FROM principal WHERE role = 'edge'")
         assert device_id.startswith("dev-")
+        assert device_before.startswith(b"COGLINK-DEV1:")
+        assert device_id.encode() not in device_before
         assert enrolled["device_code"]
         events = count(forward_db, "SELECT COUNT(*) FROM edge_enroll_event")
         assert events == 1
