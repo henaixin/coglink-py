@@ -333,6 +333,7 @@ client = [
     { name = "mcp" },
 ]
 edge = [
+    { name = "cryptography" },
     { name = "pyside6", version = "6.9.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "pyside6", version = "6.12.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform != 'linux'" },
 ]
@@ -351,6 +352,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "argon2-cffi", specifier = ">=23.1" },
+    { name = "cryptography", marker = "extra == 'edge'", specifier = ">=42" },
     { name = "fastapi", marker = "extra == 'center'", specifier = ">=0.111" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "keyring", specifier = ">=25.0" },
