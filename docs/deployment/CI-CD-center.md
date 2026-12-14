@@ -16,7 +16,7 @@ GitHub → Actions → **Release center** → **Run workflow**。
 |---|---|---|---|
 | `version` | 是 | string | center 版本，例如 `2.0.0`；同时决定包名与输出目录 `dist/<version>`。 |
 | `arch` | 是 | choice：`amd64` / `arm64`，默认 `amd64` | 只构建一个架构；ARM64 在 runner 上通过 QEMU 构建。 |
-| `public_url` | 是 | string | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息。写入包内 `center.yaml.example` 的 `server.public_url`。 |
+| `public_url` | 是 | string | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息。仅用于构建校验，真实值记录在 `BUILD-REPORT.md`。Center ZIP 的地址约定见[交付与部署手册 §6.1](交付与部署手册.md#61-包与解压布局)。 |
 | `center_id` | 是 | string | 与站点配置中的 Center ULID 一致。 |
 | `ca_sha256` | 是 | string | 站点 CA 的 SHA-256 指纹，支持带冒号的格式。 |
 | `environment` | 否 | string，默认 `site-b` | 保存 `CONFIG` 和 `CA_CRT` 的 GitHub Environment。 |
@@ -59,8 +59,7 @@ CogLink-Center-<version>-linux-<arch>/
 ├── images/
 │   ├── coglink-center-<version>-linux-<arch>.tar
 │   └── certs/
-│       ├── coglink-center-ca.crt
-│       └── center-info.yaml (站点正式包)
+│       └── coglink-center-ca.crt
 ├── install.sh
 ├── manifest.json
 ├── SHA256SUMS

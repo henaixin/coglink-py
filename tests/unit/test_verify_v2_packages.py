@@ -22,17 +22,6 @@ ROOT = Path(__file__).resolve().parents[2]
 VERSION = coglink.__version__
 CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 OTHER_CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
-CENTER_INFO = f"""\
-schema: coglink.center-info/v1
-version: "{VERSION}"
-tls:
-  ca_pem: |
-    fixture CA
-tokens:
-  edge_enroll: __EDGE_ENROLL_TOKEN__
-  admin_token: __ADMIN_TOKEN__
-  admin_passwd: coglink
-"""
 EDGE_ENROLL_TOKEN = "edge_enroll-" + "a1" * 16
 EDGE_TOKEN_PLACEHOLDER = "edge_enroll-" + "0" * 32
 EDGE_CONFIG_YAML = (
@@ -147,7 +136,9 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
             "compose.yaml": (b"services: {}\n", 0o644),
             "install.sh": (b"#!/bin/sh\n", 0o755),
             "uninstall.sh": (b"#!/bin/sh\n", 0o755),
-            "center.yaml.example": (b"version: 1\n", 0o644),
+            "center.yaml.example": (
+                b"version: 1\nserver:\n  public_url: https://center.example.invalid\n", 0o644,
+            ),
             "images/certs/coglink-center-ca.crt": (b"fake-ca\n", 0o644),
         }
     if component == "client-mcp":
@@ -372,64 +363,41 @@ def _one_component(
     return code, output, release, packages
 
 
-def test_center_package_accepts_deployment_template(verifier, tmp_path, capsys):
+def test_center_package_rejects_deployment_template(verifier, tmp_path, capsys):
     payload = _payload("center-amd64")
-    payload[verifier.CENTER_TEMPLATE_PATH] = (CENTER_INFO.encode(), 0o600)
-    pem = yaml.safe_load(CENTER_INFO)["tls"]["ca_pem"]
-    payload[verifier.CENTER_CA_PATH] = (pem.encode(), 0o644)
+    payload["images/certs/center-info.yaml"] = (ADMIN_TOKEN.encode(), 0o600)
     code, output, *_ = _one_component(verifier, tmp_path, capsys, "center-amd64", payload=payload)
-    assert code == 0, output
+    assert code == 1
+    assert "images/certs/center-info.yaml" in output
+    assert ADMIN_TOKEN not in output
 
 
-@pytest.mark.parametrize("template", [True, False])
-def test_center_expect_id_checks_template_without_ca_flag(
-    verifier: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], template: bool,
-) -> None:
+def test_center_package_cannot_assert_site_identity(verifier, tmp_path, capsys):
     key = "center-amd64"
-    payload = _payload(key)
-    if template:
-        center_info = f"center_id: {CENTER_ID}\n{CENTER_INFO}"
-        payload[verifier.CENTER_TEMPLATE_PATH] = (center_info.encode(), 0o600)
-        payload[verifier.CENTER_CA_PATH] = (b"fixture CA\n", 0o644)
     release = _write_release(tmp_path, [key])
     packages = tmp_path / "packages"
-    _build_package(packages, key, payload=payload)
+    _build_package(packages, key)
     code, output = _run(verifier, release, packages, capsys, expect_center_id=OTHER_CENTER_ID)
     assert code == 1
-    assert ("与目标站点不符" if template else "缺少 Center 占位符模板") in output
-    if template:
-        code, output = _run(verifier, release, packages, capsys, expect_center_id=CENTER_ID)
-        assert code == 0, output
+    assert "未绑定站点" in output
 
 
 @pytest.mark.parametrize(
-    ("center_info", "error"),
+    ("example", "error"),
     [
-        (CENTER_INFO.replace("__EDGE_ENROLL_TOKEN__", EDGE_ENROLL_TOKEN), "含真令牌"),
-        (f"{CENTER_INFO}# {EDGE_ENROLL_TOKEN}\n", "含真令牌"),
-        (f'{CENTER_INFO}extra: "\\x65{EDGE_ENROLL_TOKEN[1:]}"\n', "含真令牌"),
-        (CENTER_INFO.replace("__ADMIN_TOKEN__", ADMIN_TOKEN), "含真令牌"),
-        (CENTER_INFO.replace("admin_passwd: coglink", "admin_passwd: changed"), "模板值不符"),
-        (f"{CENTER_INFO}  client_id: legacy\n", "模板值不符"),
-        (CENTER_INFO.replace(f'version: "{VERSION}"', 'version: "9.9.9"'), "与包版本"),
-        (f"{CENTER_INFO}extra: [{ADMIN_TOKEN}\n", "有效的 UTF-8 YAML"),
+        (b"server: {public_url: https://site.example}", "public_url 不匹配"),
+        (b"server: {public_url: https://center.example.invalid} # 192.0.2.1", "IPv4 字面量"),
     ],
 )
-def test_package_rejects_invalid_center_info_without_printing_tokens(
-    verifier: ModuleType,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    center_info: str,
-    error: str,
-) -> None:
+def test_center_package_validates_example_without_expect_flag(
+    verifier, tmp_path, capsys, example: bytes, error: str,
+):
     key = "center-amd64"
     payload = _payload(key)
-    payload[verifier.CENTER_TEMPLATE_PATH] = (center_info.encode(), 0o600)
+    payload["center.yaml.example"] = (example, 0o644)
     code, output, *_ = _one_component(verifier, tmp_path, capsys, key, payload=payload)
     assert code == 1
     assert error in output
-    assert EDGE_ENROLL_TOKEN not in output
-    assert ADMIN_TOKEN not in output
 
 
 def test_repo_release_v2_manifest_is_valid(verifier: ModuleType) -> None:

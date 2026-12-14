@@ -1,5 +1,6 @@
 # CogLink center @VERSION@ (linux/amd64) —— 自包含部署。
 # 镜像由 install.sh 从 images/coglink-center-@VERSION@.tar 载入。
+version: "2.4"
 services:
   center:
     image: coglink-center:@VERSION@

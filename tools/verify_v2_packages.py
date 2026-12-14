@@ -44,13 +44,13 @@ DEFAULT_RELEASE: Final = ROOT / "release.yaml"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.build_center_info import TEMPLATE_FILENAME, TOKEN_TEMPLATE  # noqa: E402
+from tools.build_center_info import TEMPLATE_FILENAME  # noqa: E402
 from tools.build_center_package import (  # noqa: E402
     CENTER_CA_PATH,
     CENTER_DIRECTORIES,
-    CENTER_TEMPLATE_PATH,
     CLIENT_TOKEN_BYTES,
     EXPECTED_PAYLOAD,
+    PLACEHOLDER_PUBLIC_URL,
     SCRIPT_FILES,
 )
 from tools.export_edge_v2 import ExportError, read_embedded_config  # noqa: E402
@@ -58,6 +58,7 @@ from tools.version_bump import GROUPS, SEMVER  # noqa: E402
 
 _CHUNK_SIZE: Final = 1024 * 1024
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
+_IPV4_LITERAL_RE: Final = re.compile(rb"\b[0-9]{1,3}(?:\.[0-9]{1,3}){3}\b")
 _HEX_RE: Final = re.compile(r"[0-9a-f]{64}")
 _MODE_RE: Final = re.compile(r"[0-7]{4}")
 _DRIVE_RE: Final = re.compile(r"^[A-Za-z]:")
@@ -324,8 +325,6 @@ def _zip_mode(info: zipfile.ZipInfo) -> int:
 def _expected_mode(component: str, platform: str, relative: str) -> int:
     if relative in {"manifest.json", "SHA256SUMS"}:
         return 0o644
-    if component == "center" and relative == CENTER_TEMPLATE_PATH:
-        return 0o600
     if component == "center":
         if relative in SCRIPT_FILES:
             return 0o755
@@ -695,30 +694,6 @@ def _validate_checksums(
         )
 
 
-def _validate_center_template(data: bytes, version: str) -> dict[str, Any]:
-    try:
-        text = data.decode("utf-8")
-        info = yaml.safe_load(text)
-        if _RELEASE_TOKEN_RE.search(text) or any(
-            isinstance(token, yaml.ScalarToken) and _RELEASE_TOKEN_RE.search(token.value)
-            for token in yaml.scan(text)
-        ):
-            raise VerifyError("Center 模板 含真令牌")
-    except (UnicodeDecodeError, yaml.YAMLError):
-        raise VerifyError("Center 模板 必须是有效的 UTF-8 YAML") from None
-
-    if not isinstance(info, dict):
-        raise VerifyError("Center 模板 必须是 YAML 映射")
-    if info.get("tokens") != TOKEN_TEMPLATE:
-        raise VerifyError(
-            "Center 模板 含真令牌或模板值不符；"
-            "tokens 必须使用 edge_enroll、admin_token 占位符及默认 admin_passwd"
-        )
-    if info.get("version") != version:
-        raise VerifyError(f"Center 模板版本 必须与包版本 {version} 一致")
-    return info
-
-
 def _validate_pinned_ca(pem_value: object, verify: object, expected: str, label: str) -> None:
     pem = _require_text(pem_value, f"{label}.ca_pem")
     if verify is not True or pem.count("-----BEGIN CERTIFICATE-----") != 1:
@@ -915,39 +890,30 @@ def verify_package(
             manifest, spec, release, expected_center_id, expected_center_url
         )
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
-        _check_component_tree(spec, payload - {CENTER_TEMPLATE_PATH} if is_center else payload)
-        if is_center and expected_center_url is not None:
+        _check_component_tree(spec, payload)
+        if is_center:
+            example_bytes = _read_entry(bundle, files["center.yaml.example"])
+            if _IPV4_LITERAL_RE.search(example_bytes):
+                raise VerifyError("center.yaml.example 不得含 IPv4 字面量")
             try:
-                example = yaml.safe_load(_read_entry(bundle, files["center.yaml.example"]))
+                example = yaml.safe_load(example_bytes)
             except yaml.YAMLError:
                 raise VerifyError("center.yaml.example 必须是有效的 YAML") from None
             config = _require_mapping(example, "center.yaml.example")
             server = _require_mapping(config.get("server"), "center.yaml.example.server")
-            _check_center_url(
-                server.get("public_url"), "center.yaml.example.server.public_url",
-                expected_center_url, default_port=443,
-            )
+            public_url = server.get("public_url")
+            label = "center.yaml.example.server.public_url"
+            if public_url != PLACEHOLDER_PUBLIC_URL:
+                raise VerifyError(f"{label} 不匹配：必须为 {PLACEHOLDER_PUBLIC_URL}")
+            if expected_center_url is not None:
+                _check_center_url(public_url, label, expected_center_url, default_port=443)
         has_edge_config = spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES
         if spec.component == "admin":
             _validate_admin_payload(bundle, files, ca_sha256)
         if has_edge_config:
             _check_edge_payload(bundle, files, ca_sha256)
-        if is_center and CENTER_TEMPLATE_PATH in files:
-            template = _validate_center_template(
-                _read_entry(bundle, files[CENTER_TEMPLATE_PATH]), spec.version
-            )
-            tls = _require_mapping(template.get("tls"), "Center 模板.tls")
-            pem = _require_text(tls.get("ca_pem"), "Center 模板.tls.ca_pem")
-            if _read_entry(bundle, files[CENTER_CA_PATH]).strip() != pem.encode().strip():
-                raise VerifyError("Center 包内 CA 与部署模板不一致")
-            if expected_center_id is not None:
-                template_id = _require_text(template.get("center_id"), "Center 模板.center_id")
-                if expected_center_id.upper() != template_id.upper():
-                    raise VerifyError("Center 模板.center_id 与目标站点不符")
-            if ca_sha256 is not None:
-                _validate_pinned_ca(pem, tls.get("verify"), ca_sha256, "Center 模板.tls")
-        elif is_center and expected_center_id is not None:
-            raise VerifyError("包内缺少 Center 占位符模板")
+        if is_center and expected_center_id is not None:
+            raise VerifyError("Center 安装包未绑定站点，不能校验 --expect-center-id")
         if ca_sha256 is not None:
             if spec.component == "edge" and not has_edge_config:
                 raise VerifyError("edge 包缺少配置或启动脚本")

@@ -4,12 +4,12 @@ version: 1
 
 # 服务监听与对外地址
 server:
-  # 监听地址：前置反向代理时保持 127.0.0.1，不要把端口直接暴露到公网
-  host: "0.0.0.0"
+  # 容器内监听地址：空字符串表示监听所有地址。公开访问请经过反向代理。
+  host: ""
   # 监听端口
   port: 8080
   # 对外访问地址：写进设备登记与客户端配置，必须是 http(s) 绝对 URL
-  public_url: "http://127.0.0.1:8080"
+  public_url: "https://center.example.invalid"
   # 是否信任反向代理传来的 X-Forwarded-* 头（部署在 Nginx 后面时设 true）
   trust_proxy: true
   # 请求体上限（MiB），超过返回 413

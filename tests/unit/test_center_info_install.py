@@ -24,8 +24,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-from tools.build_center_info import TEMPLATE_FILENAME, TOKEN_TEMPLATE, build_center_info
-from tools.build_center_package import build_center_package
+from tools.build_center_info import TEMPLATE_FILENAME, build_center_info
+from tools.build_center_package import PLACEHOLDER_PUBLIC_URL, build_center_package
 from tools.verify_v2_packages import load_release
 
 from coglink.client.__main__ import main as client_main
@@ -146,6 +146,8 @@ def _fake_install_package(
     *,
     public_url: str | None = None,
     standalone_compose: bool = False,
+    legacy_compose_images_status: int | None = None,
+    arch: str | None = None,
 ) -> tuple[Path, Path]:
     """构造一个最小发布包，并用 PATH stub 跑通 install.sh（不碰 Docker/网络）。"""
     pkg = tmp_path / "center"
@@ -156,7 +158,7 @@ def _fake_install_package(
         example = pkg / "center.yaml.example"
         text = example.read_text(encoding="utf-8")
         text = text.replace(
-            'public_url: "http://127.0.0.1:8080"',
+            f'public_url: "{PLACEHOLDER_PUBLIC_URL}"',
             f'public_url: "{public_url}"',
             1,
         )
@@ -164,9 +166,12 @@ def _fake_install_package(
     images = pkg / "images"
     images.mkdir()
     machine = platform.machine().lower()
-    arch = "arm64" if machine in {"aarch64", "arm64"} else "amd64"
-    shutil.copy2(INSTALL.with_name(f"compose-{arch}.yaml"), pkg / "compose.yaml")
-    (images / f"coglink-center-{arch}.tar").write_bytes(b"fake-image")
+    arch = arch or ("arm64" if machine in {"aarch64", "arm64"} else "amd64")
+    compose = INSTALL.with_name(f"compose-{arch}.yaml").read_text(encoding="utf-8")
+    compose = compose.replace("@VERSION@", VERSION)
+    (pkg / "compose.yaml").write_text(compose, encoding="utf-8")
+    image = yaml.safe_load(compose)["services"]["center"]["image"]
+    (images / f"coglink-center-{VERSION}-linux-{arch}.tar").write_bytes(b"fake-image")
     certs = images / "certs"
     certs.mkdir()
     (certs / "coglink-center-ca.crt").write_text(CA_PEM, encoding="utf-8")
@@ -190,6 +195,7 @@ def _fake_install_package(
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    _write_exec(bin_dir / "uname", f"#!/bin/bash\nprintf '%s\\n' {arch}\n")
     docker_stub = (
         "#!/usr/bin/env bash\n"
         "set -u\n"
@@ -202,7 +208,11 @@ def _fake_install_package(
         '    case "$1" in\n'
         '      -f) compose_file="$2"; shift 2 ;;\n'
         "      version) printf 'Docker Compose version v2.24.0\\n'; exit 0 ;;\n"
-        "      config) printf 'coglink-center:test\\n'; exit 0 ;;\n"
+        '      config) [ "$2" = "--images" ] || exit 0; '
+        '        if [ -n "${COGLINK_LEGACY_COMPOSE_IMAGES_STATUS:-}" ]; then '
+        '          printf "Usage: config [options]\\n" >&2; '
+        '          exit "$COGLINK_LEGACY_COMPOSE_IMAGES_STATUS"; fi; '
+        f"        printf '%s\\n' '{image}'; exit 0 ;;\n"
         "      exec) exit 23 ;;\n"
         "      ps) exit 0 ;;\n"
         "      up)\n"
@@ -221,20 +231,25 @@ def _fake_install_package(
         'case "${1:-}" in\n'
         "  load) printf 'Loaded image\\n'; exit 0 ;;\n"
         "  run)\n"
-        '    [ "$2 $3 $4 $5 $6 $7 $8 $9 ${10} ${11}" = "--rm -i --network none --pull never '
-        '--entrypoint coglink-center coglink-center:test check-config" ] || exit 24\n'
+        '    [ "$2 $3 $4 $5 $6 $7 $8 $9 ${11}" = "--rm -i --network none --pull never '
+        '--entrypoint coglink-center check-config" ] || exit 24\n'
+        f'    [ "${{10}}" = "{image}" ] || exit 24\n'
         '    shift 10\n'
         '    exec "$COGLINK_TEST_PYTHON" -m coglink.center "$@" ;;\n'
         "  ps|inspect) exit 0 ;;\n"
         "esac\n"
         "exit 0\n"
     )
-    if standalone_compose:
+    if standalone_compose or legacy_compose_images_status is not None:
         _write_exec(bin_dir / "docker-with-compose", docker_stub)
-        _write_exec(
-            bin_dir / "docker-compose",
-            '#!/usr/bin/env bash\nexec "$(dirname "$0")/docker-with-compose" compose "$@"\n',
-        )
+        standalone = '#!/usr/bin/env bash\n'
+        if legacy_compose_images_status is not None:
+            standalone += (
+                'if [ "$1" = version ]; then printf "1.29.2\\n"; exit 0; fi\n'
+                f'export COGLINK_LEGACY_COMPOSE_IMAGES_STATUS={legacy_compose_images_status}\n'
+            )
+        standalone += 'exec "$(dirname "$0")/docker-with-compose" compose "$@"\n'
+        _write_exec(bin_dir / "docker-compose", standalone)
         docker_stub = docker_stub.replace(
             'if [ "${1:-}" = "compose" ]; then\n',
             'if [ "${1:-}" = "compose" ]; then exit 1; fi\nif false; then\n',
@@ -257,6 +272,7 @@ def _run_install(
     host_port: str | None = None,
     trace: bool = False,
     args: tuple[str, ...] = (),
+    wait_seconds: str = "5",
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.pop("CENTER_CA_FILE", None)
@@ -264,7 +280,7 @@ def _run_install(
     if host_port is not None:
         env["COGLINK_CENTER_HOST_PORT"] = host_port
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
-    env["WAIT_SECONDS"] = "5"
+    env["WAIT_SECONDS"] = wait_seconds
     env["COGLINK_DOCKER_LOG"] = str(bin_dir / "docker.log")
     env["COGLINK_TEST_PYTHON"] = sys.executable
     return subprocess.run(
@@ -808,7 +824,7 @@ def test_rejects_private_key_in_ca_file(tmp_path: Path) -> None:
     assert "私钥" in result.stderr
 
 
-def test_http_public_url_skips_center_info_without_failing_install(tmp_path: Path) -> None:
+def test_install_installs_public_ca_without_generating_site_metadata_or_key(tmp_path: Path) -> None:
     pkg, bin_dir = _fake_install_package(tmp_path)
 
     result = _run_install(pkg, bin_dir)
@@ -816,6 +832,8 @@ def test_http_public_url_skips_center_info_without_failing_install(tmp_path: Pat
     assert result.returncode == 0, result.stderr
     assert not (pkg / "data" / "center-info.yaml").exists()
     assert not (pkg / "data" / "credentials.txt").exists()
+    assert not (pkg / "data" / "secret_key").exists()
+    assert (pkg / "data" / "coglink-center-ca.crt").read_text() == CA_PEM
     assert "安装完成" in result.stdout
     assert "http://127.0.0.1:8080/admin/login" in result.stdout
     assert (bin_dir / "docker.log.compose").read_bytes() == (pkg / "compose.yaml").read_bytes()
@@ -843,19 +861,60 @@ def test_install_reuses_host_port_and_preserves_release_checksums(tmp_path: Path
         assert [path.read_bytes() for path in release_files] == original
 
 
-def test_install_rejects_tampered_compose_before_applying_host_port(tmp_path: Path) -> None:
+def test_install_ignores_non_image_checksums_before_applying_host_port(tmp_path: Path) -> None:
     pkg, bin_dir = _fake_install_package(tmp_path)
     compose = pkg / "compose.yaml"
     with compose.open("a", encoding="utf-8") as handle:
         handle.write("# modified after packaging\n")
+    sums = pkg / "SHA256SUMS"
+    image_checksum = next(line for line in sums.read_text().splitlines() if "  images/" in line
+                          and line.endswith(".tar"))
+    sums.write_text(f"{image_checksum}\n")
 
     result = _run_install(pkg, bin_dir, host_port="18080")
 
-    assert result.returncode != 0
-    assert "SHA256SUMS 校验失败" in result.stderr
-    assert not (pkg / "data" / ".compose.runtime.yaml").exists()
-    assert not (pkg / "data" / ".install-state").exists()
-    assert "load " not in (bin_dir / "docker.log").read_text(encoding="utf-8")
+    assert result.returncode == 0, result.stderr
+    assert (pkg / "data" / ".compose.runtime.yaml").exists()
+    assert "load " in (bin_dir / "docker.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("images_status", [0, 1], ids=["empty-output", "nonzero-exit"])
+@pytest.mark.parametrize(
+    ("arch", "tag_suffix"), [("amd64", ""), ("arm64", "-arm64")], ids=["amd64", "arm64"],
+)
+def test_legacy_compose_loads_checks_starts_and_stops(
+    tmp_path: Path, images_status: int, arch: str, tag_suffix: str,
+) -> None:
+    pkg, bin_dir = _fake_install_package(
+        tmp_path, legacy_compose_images_status=images_status, arch=arch,
+    )
+    result = _run_install(pkg, bin_dir, args=("--check",))
+    assert result.returncode == 0, result.stderr
+    assert "Center 配置校验通过" in result.stdout
+    assert "compose: docker-compose  (1.29.2)" in result.stdout
+    calls = (bin_dir / "docker.log").read_text()
+    assert f"coglink-center:{VERSION}{tag_suffix} check-config" in calls
+    assert "up -d" not in calls
+
+    result = _run_install(pkg, bin_dir, host_port="18080")
+    assert result.returncode == 0, result.stderr
+    calls = (bin_dir / "docker.log").read_text()
+    assert ".compose.runtime.yaml up -d" in calls
+    assert ".compose.runtime.yaml ps -q center" in calls
+    assert ".compose.runtime.yaml config -q" in calls
+
+    _write_exec(bin_dir / "curl", "#!/bin/bash\nprintf 503\n")
+    result = _run_install(pkg, bin_dir, wait_seconds="0")
+    assert result.returncode == 1
+    assert ".compose.runtime.yaml logs --tail 60 center" in (bin_dir / "docker.log").read_text()
+
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+           "COGLINK_DOCKER_LOG": str(bin_dir / "docker.log")}
+    result = subprocess.run(["bash", str(pkg / "uninstall.sh")], env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert ".compose.runtime.yaml down" in (bin_dir / "docker.log").read_text()
+    assert (pkg / "data" / "center.yaml").is_file()
 
 
 @pytest.mark.parametrize("port", ["", "0", "65536", "18080:8081"])
@@ -870,13 +929,15 @@ def test_install_rejects_invalid_host_port(tmp_path: Path, port: str) -> None:
     assert "load " not in (bin_dir / "docker.log").read_text(encoding="utf-8")
 
 
-def test_fresh_https_install_copies_build_time_center_info(tmp_path: Path) -> None:
+def test_site_template_validates_without_being_packaged_or_installed(tmp_path: Path) -> None:
     fixture, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
     arch = "arm64" if platform.machine().lower() in {"aarch64", "arm64"} else "amd64"
     archive = build_center_package(
         arch=arch, version=VERSION, out=tmp_path,
-        image_tar=fixture / "images" / f"coglink-center-{arch}.tar",
+        image_tar=fixture / "images" / f"coglink-center-{VERSION}-linux-{arch}.tar",
         center_info=fixture / "images" / "certs" / TEMPLATE_FILENAME,
+        ca_file=fixture / "images" / "certs" / "coglink-center-ca.crt",
+        public_url=PUBLIC_URL,
     )
     with zipfile.ZipFile(archive) as bundle:
         bundle.extractall(tmp_path)
@@ -892,19 +953,16 @@ def test_fresh_https_install_copies_build_time_center_info(tmp_path: Path) -> No
     result = _run_install(pkg, bin_dir, host_port="18080")
 
     assert result.returncode == 0, result.stderr + result.stdout
-    assert "已安装构建期 center-info" in result.stdout
-
-    info = pkg / "data" / "center-info.yaml"
-    assert info.read_bytes() == (pkg / "images" / "certs" / info.name).read_bytes()
+    assert not (pkg / "images" / "certs" / TEMPLATE_FILENAME).exists()
+    assert not (pkg / "data" / TEMPLATE_FILENAME).exists()
+    assert PUBLIC_URL not in (pkg / "center.yaml.example").read_text()
+    assert (pkg / "data" / "coglink-center-ca.crt").read_text() == CA_PEM
     assert {entry.name for entry in pkg.iterdir()} == expected
     assert (pkg / "data" / ".compose.runtime.yaml").is_file()
     center_yaml = yaml.safe_load((pkg / "data" / "center.yaml").read_text(encoding="utf-8"))
-    data = yaml.safe_load(info.read_text(encoding="utf-8"))
     assert "client" not in center_yaml["tokens"]
-    assert data["tokens"] == TOKEN_TEMPLATE
     assert "/admin/clients" in result.stdout
     assert (pkg / "data" / "center.yaml").stat().st_mode & 0o777 == 0o600
-    assert info.stat().st_mode & 0o777 == 0o600
     for secret in (center_yaml["tokens"]["edge_enroll"], ADMIN_TOKEN):
         assert secret not in result.stdout
         assert secret not in result.stderr
@@ -964,21 +1022,20 @@ def test_install_configured_admin_token(tmp_path: Path, prebuilt: bool) -> None:
                         token.encode() not in exported.read(name) for name in exported.namelist()
                     )
 
+    before = info.read_bytes() if prebuilt else None
     for _ in range(2):
         result = _run_install(pkg, bin_dir, trace=True)
         assert result.returncode == 0, result.stderr + result.stdout
         assert token not in result.stdout + result.stderr
-        assert yaml.safe_load(info.read_text())["tokens"] == TOKEN_TEMPLATE
-        assert stat.S_IMODE(info.stat().st_mode) == 0o600
+        assert (info.read_bytes() if info.exists() else None) == before
     assert "exec" not in (bin_dir / "docker.log").read_text(encoding="utf-8")
     assert token not in (pkg / "manifest.json").read_text()
     assert token not in (pkg / "SHA256SUMS").read_text()
 
-    before = info.read_bytes()
     config.write_text(config.read_text().replace(token, "admin-" + "d" * 32))
     rotated = _run_install(pkg, bin_dir)
     assert rotated.returncode == 0, rotated.stderr
-    assert info.read_bytes() == before
+    assert (info.read_bytes() if info.exists() else None) == before
 
 
 def test_install_copies_template_without_injecting_credentials(tmp_path: Path) -> None:
@@ -1070,8 +1127,7 @@ def test_install_accepts_explicitly_empty_client_token(tmp_path: Path, empty_yam
     assert result.returncode == 0, result.stderr
     parsed = CenterConfig.model_validate(yaml.safe_load(config.read_text(encoding="utf-8")))
     assert parsed.tokens is not None and parsed.tokens.client is None
-    info = yaml.safe_load((pkg / "data" / "center-info.yaml").read_text(encoding="utf-8"))
-    assert info["tokens"] == TOKEN_TEMPLATE
+    assert not (pkg / "data" / TEMPLATE_FILENAME).exists()
 
 
 def test_configured_edge_token_is_private_and_reinstall_preserves_it(tmp_path: Path) -> None:
@@ -1082,10 +1138,7 @@ def test_configured_edge_token_is_private_and_reinstall_preserves_it(tmp_path: P
     assert result.returncode == 0, result.stderr
     assert "compose: docker-compose " in result.stdout
     config = pkg / "data" / "center.yaml"
-    info = pkg / "data" / "center-info.yaml"
     assert yaml.safe_load(config.read_text(encoding="utf-8"))["tokens"]["edge_enroll"] == EDGE_TOKEN
-    exported = yaml.safe_load(info.read_text(encoding="utf-8"))
-    assert exported["tokens"] == TOKEN_TEMPLATE
     assert EDGE_TOKEN not in (bin_dir / "docker.log").read_text(encoding="utf-8")
     log = tmp_path / "install.log"
     log.write_text(result.stdout + result.stderr, encoding="utf-8")
@@ -1100,15 +1153,15 @@ def test_configured_edge_token_is_private_and_reinstall_preserves_it(tmp_path: P
     assert verification.returncode == 1
     assert EDGE_TOKEN not in verification.stdout + verification.stderr
 
-    prior = (config.read_bytes(), info.read_bytes())
+    prior = config.read_bytes()
     result = _run_install(pkg, bin_dir)
     assert result.returncode == 0, result.stderr
-    assert (config.read_bytes(), info.read_bytes()) == prior
-    updated = prior[0].replace(EDGE_TOKEN.encode(), ("edge_enroll-" + "d" * 32).encode())
+    assert config.read_bytes() == prior
+    updated = prior.replace(EDGE_TOKEN.encode(), ("edge_enroll-" + "d" * 32).encode())
     config.write_bytes(updated)
     result = _run_install(pkg, bin_dir)
     assert result.returncode == 0, result.stderr
-    assert (config.read_bytes(), info.read_bytes()) == (updated, prior[1])
+    assert config.read_bytes() == updated
 
 
 def test_concurrent_install_rejects_second_writer(
@@ -1139,36 +1192,9 @@ def test_concurrent_install_rejects_second_writer(
 
     assert result.returncode == 0, result.stderr
     config = yaml.safe_load((pkg / "data" / "center.yaml").read_text(encoding="utf-8"))
-    info = yaml.safe_load((pkg / "data" / "center-info.yaml").read_text(encoding="utf-8"))
     assert config["tokens"]["edge_enroll"] == EDGE_TOKEN
-    assert info["tokens"] == TOKEN_TEMPLATE
+    assert not (pkg / "data" / TEMPLATE_FILENAME).exists()
     assert _run_install(pkg, bin_dir).returncode == 0
-
-
-def test_same_version_reinstall_migrates_legacy_metadata(tmp_path: Path) -> None:
-    pkg, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
-    info = pkg / "data" / "center-info.yaml"
-    first = _run_install(pkg, bin_dir)
-    assert first.returncode == 0, first.stderr
-    original = info.read_text()
-    before = yaml.safe_load(original)
-    legacy = original + (
-        f'  client_token: "{CLIENT_TOKEN}"\n'
-        f'  edge_enroll_token: "{EDGE_TOKEN}"\n'
-        f'  admin_token: "{ADMIN_TOKEN}"\n'
-    )
-    info.write_text(legacy)
-    second = _run_install(pkg, bin_dir, trace=True)
-
-    assert second.returncode == 0, second.stderr
-    after = yaml.safe_load(info.read_text())
-    assert {k: v for k, v in after.items() if k != "generated_at"} == {
-        k: v for k, v in before.items() if k != "generated_at"
-    }
-    for secret in (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN):
-        assert secret not in info.read_text() + second.stdout + second.stderr
-    assert stat.S_IMODE(info.stat().st_mode) == 0o600
-    assert "exec" not in (bin_dir / "docker.log").read_text()
 
 
 def test_install_ignores_legacy_credential_environment(
@@ -1189,40 +1215,17 @@ def test_install_ignores_legacy_credential_environment(
     assert "exec" not in (bin_dir / "docker.log").read_text()
 
 
-@pytest.mark.parametrize("change", ["none", "url", "http", "ca", "bad-version", "token", "derived"])
-def test_unbound_package_checks_existing_metadata(tmp_path: Path, change: str) -> None:
+def test_install_leaves_unrecognized_existing_metadata_untouched(tmp_path: Path) -> None:
     pkg, bin_dir = _fake_install_package(tmp_path)
-    info = pkg / "data" / "center-info.yaml"
-    config = pkg / "data" / "center.yaml"
-    ca = pkg / "images" / "certs" / "coglink-center-ca.crt"
-    config.write_text(config.read_text().replace("http://127.0.0.1:8080", PUBLIC_URL))
-    result = _run("--center-yaml", config, "--ca-file", ca,
-                  "--center-id", CENTER_ID, "--version", VERSION, "--out", info)
-    assert result.returncode == 0, result.stderr
-    if change == "http":
-        config.write_text(config.read_text().replace(PUBLIC_URL, "http://127.0.0.1:8080"))
-    text = info.read_text()
-    replacements = {
-        "url": (PUBLIC_URL, "https://old.example"),
-        "bad-version": (VERSION, "1..0"),
-        "ca": (CA_PEM.splitlines()[1], OTHER_CA_PEM.splitlines()[1]),
-        "token": ('  client_id: "config-client"', f'  client_id: "{CLIENT_TOKEN}"'),
-        "derived": ("/ws/v1/client", "/ws/v1/wrong"),
-    }
-    if change in replacements:
-        text = text.replace(*replacements[change])
-        info.write_text(text)
+    info = pkg / "data" / TEMPLATE_FILENAME
+    info.write_text("legacy metadata: [\n")
+    info.chmod(0o640)
+
     result = _run_install(pkg, bin_dir)
-    assert info.read_text() == text
-    if change == "none":
-        assert result.returncode == 0, result.stderr
-        assert "已校验并保留现有 center-info" in result.stdout
-    else:
-        assert result.returncode == 1
-        assert "备份并移走旧清单" in result.stderr
-        assert "站点元数据:" not in result.stdout
-        assert "load " not in (bin_dir / "docker.log").read_text()
-        assert CLIENT_TOKEN not in result.stdout + result.stderr
+
+    assert result.returncode == 0, result.stderr
+    assert info.read_text() == "legacy metadata: [\n"
+    assert stat.S_IMODE(info.stat().st_mode) == 0o640
 
 
 @pytest.mark.parametrize("at_root", [True, False], ids=["root-config", "data-config"])
@@ -1230,7 +1233,7 @@ def test_upgrade_into_extracted_center_package(tmp_path: Path, at_root: bool) ->
     old, bin_dir = _fake_install_package(tmp_path)
     data = old / "data"
     config = data / "center.yaml"
-    config.write_text(config.read_text().replace("http://127.0.0.1:8080", PUBLIC_URL))
+    config.write_text(config.read_text().replace(PLACEHOLDER_PUBLIC_URL, PUBLIC_URL))
     ca = old / "images" / "certs" / "coglink-center-ca.crt"
     info = data / TEMPLATE_FILENAME
     result = _run("--center-yaml", config, "--ca-file", ca,
@@ -1249,7 +1252,8 @@ def test_upgrade_into_extracted_center_package(tmp_path: Path, at_root: bool) ->
     arch = "arm64" if platform.machine().lower() in {"aarch64", "arm64"} else "amd64"
     archive = build_center_package(
         arch=arch, version=VERSION, out=tmp_path, ca_file=ca,
-        image_tar=old / "images" / f"coglink-center-{arch}.tar", public_url=PUBLIC_URL,
+        image_tar=old / "images" / f"coglink-center-{VERSION}-linux-{arch}.tar",
+        public_url=PUBLIC_URL,
     )
     with zipfile.ZipFile(archive) as bundle:
         bundle.extractall(tmp_path)
@@ -1274,8 +1278,7 @@ def test_upgrade_into_extracted_center_package(tmp_path: Path, at_root: bool) ->
     result = _run_install(new, bin_dir)
 
     assert result.returncode == 0, result.stderr
-    assert "已刷新现有 center-info 版本" in result.stdout
-    assert new_info.read_text() == old_info.replace('version: "1.0.0"', f'version: "{VERSION}"')
+    assert new_info.read_text() == old_info
     assert stat.S_IMODE(new_info.stat().st_mode) == 0o600
     assert info.read_text() == old_info
     assert not (new / "data" / "data").exists()
@@ -1287,7 +1290,7 @@ def test_upgrade_into_extracted_center_package(tmp_path: Path, at_root: bool) ->
         assert (new / "data" / name).read_bytes() == contents
     again = _run_install(new, bin_dir)
     assert again.returncode == 0, again.stderr
-    assert "已校验并保留现有 center-info" in again.stdout
+    assert new_info.read_text() == old_info
 
 
 def test_installer_imports_legacy_config_into_data(tmp_path: Path) -> None:
@@ -1304,22 +1307,33 @@ def test_installer_imports_legacy_config_into_data(tmp_path: Path) -> None:
     assert stat.S_IMODE(config.stat().st_mode) == 0o600
 
 
-def test_site_template_rejects_public_url_mismatch_before_docker_load(tmp_path: Path) -> None:
+def test_install_ignores_legacy_package_template_with_different_url(tmp_path: Path) -> None:
     pkg, bin_dir = _fake_install_package(tmp_path, public_url=PUBLIC_URL)
     config = pkg / "data" / "center.yaml"
     config.write_text(config.read_text().replace(PUBLIC_URL, "https://wrong.example"))
 
     result = _run_install(pkg, bin_dir)
 
-    assert result.returncode != 0
-    assert "server.public_url 与构建期 center-info 不一致" in result.stderr
-    assert "load " not in (bin_dir / "docker.log").read_text()
+    assert result.returncode == 0, result.stderr
+    assert "load " in (bin_dir / "docker.log").read_text()
+    assert not (pkg / "data" / TEMPLATE_FILENAME).exists()
 
 
-def test_corrupted_image_is_rejected_before_docker_load(tmp_path: Path) -> None:
+@pytest.mark.parametrize("problem", ["image", "missing-entry", "duplicate-entry"])
+def test_corrupted_image_is_rejected_before_docker_load(tmp_path: Path, problem: str) -> None:
     pkg, bin_dir = _fake_install_package(tmp_path)
     image = next((pkg / "images").glob("*.tar"))
-    image.write_bytes(b"corrupted-image")
+    if problem == "image":
+        image.write_bytes(b"corrupted-image")
+    else:
+        sums = pkg / "SHA256SUMS"
+        lines = sums.read_text().splitlines()
+        matches = [line for line in lines if line.endswith(f"  images/{image.name}")]
+        assert len(matches) == 1
+        lines = lines + matches if problem == "duplicate-entry" else [
+            line for line in lines if line not in matches
+        ]
+        sums.write_text("\n".join(lines) + "\n")
 
     result = _run_install(pkg, bin_dir)
 
@@ -1329,19 +1343,19 @@ def test_corrupted_image_is_rejected_before_docker_load(tmp_path: Path) -> None:
     assert not any(line.startswith("load ") for line in calls), calls
 
 
-def test_install_script_uses_build_time_template_without_printing_tokens() -> None:
+def test_install_script_does_not_provision_credentials_or_site_metadata() -> None:
     text = INSTALL.read_text(encoding="utf-8")
     assert "gen-center-info.sh" not in text
-    assert "CENTER_INFO_TEMPLATE=" in text
+    assert "center-info" not in text
+    assert "secret_key" not in text
     assert "create-admin" not in text
     assert "gen-secrets.sh" not in text
     assert "ADMIN_TOKEN_FILE" not in text
 
 
-def test_install_script_points_v2_exports_at_center_info() -> None:
+def test_install_script_points_v2_exports_at_ci_configuration() -> None:
     text = INSTALL.read_text(encoding="utf-8")
 
     assert "client.yaml" not in text
     assert "edge.yaml" not in text
-    assert '$DATA_DIR/center-info.yaml' in text
     assert "按 CI/CD 交付手册使用构建期站点配置" in text

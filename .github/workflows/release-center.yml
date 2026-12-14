@@ -237,7 +237,6 @@ jobs:
       - name: Verify center package
         env:
           CA_SHA256: ${{ inputs.ca_sha256 }}
-          PUBLIC_URL: ${{ inputs.public_url }}
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
         run: |
@@ -245,7 +244,7 @@ jobs:
           : "${CA_SHA256:?ca_sha256 is required for Center releases}"
           uv run --frozen python tools/verify_v2_packages.py \
             --component center --entry "center-$ARCH" --packages "dist/$VERSION" \
-            --expect-ca-sha256 "$CA_SHA256" --expect-center-url "$PUBLIC_URL"
+            --expect-ca-sha256 "$CA_SHA256" --expect-center-url https://center.example.invalid
 
       - name: Upload center ZIP to Release
         env:
@@ -375,7 +374,6 @@ jobs:
           RELEASE_TAG: ${{ steps.release-tag.outputs.tag }}
           VERSION: ${{ inputs.version }}
           CA_SHA256: ${{ inputs.ca_sha256 }}
-          PUBLIC_URL: ${{ inputs.public_url }}
         run: |
           set -euo pipefail
           : "${CA_SHA256:?ca_sha256 is required for Center releases}"
@@ -400,7 +398,7 @@ jobs:
           fi
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
             --component center --packages "$release_dir" \
-            --expect-ca-sha256 "$CA_SHA256" --expect-center-url "$PUBLIC_URL"
+            --expect-ca-sha256 "$CA_SHA256" --expect-center-url https://center.example.invalid
           (
             cd "$release_dir"
             sha256sum -- CogLink-Center-*.zip BUILD-REPORT.md | LC_ALL=C sort -k2,2 > actual.sums
