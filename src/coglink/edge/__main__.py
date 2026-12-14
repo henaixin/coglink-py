@@ -666,7 +666,7 @@ def _run_gui(config: EdgeConfig) -> int:
     import threading
 
     try:
-        from coglink.edge.gui import run_gui, xcb_available
+        from coglink.edge.gui import run_gui, show_startup_error, xcb_available
 
         platform_available = xcb_available()
     except (ImportError, OSError):
@@ -678,6 +678,7 @@ def _run_gui(config: EdgeConfig) -> int:
         device = _startup_device(config)
     except StateError as exc:
         _report_startup_error(exc)
+        show_startup_error(redact_text(str(exc)))
         return 3
     state = _gui_state(config, device)
     exit_code: int | None = None
@@ -815,6 +816,20 @@ def main(argv: list[str] | None = None) -> int:
                 enrollment_config = load_embedded_edge_config(
                     _embedded_config_bytes(), Path(sys.executable)
                 )
+                embedded_center = enrollment_config.center
+                if (
+                    config.center.ws_url != embedded_center.ws_url
+                    or config.center.enroll_url != embedded_center.enroll_url
+                    or config.center.tls_verify != embedded_center.tls_verify
+                    or config.center.ca_pem != embedded_center.ca_pem
+                ):
+                    _report_startup_error(
+                        StateError(
+                            "外部配置的中心地址或 TLS 设置与内嵌配置不一致。"
+                            "请先创建状态目录，再人工登记。" + _enroll_guidance(config)
+                        )
+                    )
+                    return 3
             enrolled = auto_enroll(enrollment_config, state_dir)
         except ConfigError:
             startup_error = StateError("缺少可用的内嵌登记配置。" + _enroll_guidance(config))

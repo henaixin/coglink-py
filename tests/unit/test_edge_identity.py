@@ -169,6 +169,26 @@ def test_headless_startup_without_stderr(tmp_path: Path, monkeypatch: pytest.Mon
     assert edge_main._run_headless(config, qt_unavailable=True) == 0
 
 
+def test_gui_shows_recovery_before_exiting_on_bad_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, config = write_edge_config(tmp_path)
+    identity = write_device(Path(config.agent.state_dir))
+    identity.write_bytes(b"")
+    dialogs: list[str] = []
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("设备文件不可读时不得启动服务线程")
+
+    monkeypatch.setattr(sys, "stderr", None)
+    monkeypatch.setattr(gui, "xcb_available", lambda: True)
+    monkeypatch.setattr(gui, "show_startup_error", dialogs.append)
+    monkeypatch.setattr(threading.Thread, "start", unexpected)
+    assert edge_main._run_gui(config) == 3
+    (message,) = dialogs
+    assert "device.json" in message and ".bak" in message and "coglink-edge enroll" in message
+
+
 @pytest.mark.parametrize(
     ("tty", "local_password"),
     [(True, f"{42:06d}"), (False, f"{42:06d}"), (True, None), (True, "")],

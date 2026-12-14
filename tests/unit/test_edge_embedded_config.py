@@ -209,10 +209,7 @@ def test_first_run_enrolls_with_embedded_token_and_reuses_device(
     args = ["run", "--no-gui", "--state-dir", str(state_dir)]
     if override:
         settings = CONFIG.replace(TOKEN, EXTERNAL_TOKEN).replace("/tmp/log", str(log_dir))
-        external = _write(
-            executable.with_name("override.yaml"),
-            settings.replace("edge.example.invalid", "override.example.invalid"),
-        )
+        external = _write(executable.with_name("override.yaml"), settings)
         args.extend(["--config", str(external)])
 
     events = []
@@ -227,6 +224,7 @@ def test_first_run_enrolls_with_embedded_token_and_reuses_device(
 
     async def serve(config, **kwargs):
         events.append("connect")
+        assert config.center.ws_url == "wss://edge.example.invalid/ws/v1/edge"
         assert entry.agent_credentials(config) == ("dev-fixture", "fixture")
         raise ConnectionRefusedError("unreachable")
 
@@ -245,6 +243,36 @@ def test_first_run_enrolls_with_embedded_token_and_reuses_device(
     assert output.count("首次启动自动登记成功") == 1
     assert output.count("edge 首次连接失败") == 2
     assert TOKEN not in output and EXTERNAL_TOKEN not in output
+
+
+@pytest.mark.parametrize("source", ["cli", "env"])
+@pytest.mark.parametrize("change", ["ws_url", "enroll_url", "tls_verify"])
+def test_first_run_blocks_mismatched_center(frozen_edge, monkeypatch, capsys, source, change):
+    executable, _ = frozen_edge
+    state_dir = executable.parent / "state"
+    settings = CONFIG.replace("/tmp/log", str(state_dir / "logs"))
+    if change == "ws_url":
+        settings = settings.replace("wss://edge.example.invalid", "wss://other.example.invalid")
+    elif change == "enroll_url":
+        settings = settings.replace("https://edge.example.invalid", "https://other.example.invalid")
+    else:
+        settings = settings.replace("center:\n", "center:\n  tls_verify: false\n")
+    override = _write(executable.with_name("override.yaml"), settings)
+    args = ["run", "--no-gui", "--state-dir", str(state_dir)]
+    if source == "cli":
+        args.extend(["--config", str(override)])
+    else:
+        monkeypatch.setenv("COGLINK_EDGE_CONFIG", str(override))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("配置的中心不一致时不得登记或连接")
+
+    monkeypatch.setattr(httpx.Client, "post", unexpected)
+    monkeypatch.setattr(entry.websockets, "connect", unexpected)
+    assert entry.main(args) == 3
+    assert not state_dir.exists()
+    output = capsys.readouterr().err
+    assert "与内嵌配置不一致" in output and "coglink-edge enroll" in output
 
 
 @pytest.mark.parametrize("contents", [None, b"", b"\xff\x00tampered"], ids=[

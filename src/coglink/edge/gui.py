@@ -300,6 +300,20 @@ def build_window(state: GuiState) -> QMainWindow:
     return window
 
 
+def show_startup_error(message: str) -> None:
+    """窗口版没有控制台，退出前显示人工恢复指引。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMessageBox
+
+    app = _ensure_app()
+    dialog = QMessageBox(app.activeWindow())
+    dialog.setIcon(QMessageBox.Icon.Critical)
+    dialog.setWindowTitle("CogLink Edge 启动失败")
+    dialog.setTextFormat(Qt.TextFormat.PlainText)
+    dialog.setText(message)
+    dialog.exec()
+
+
 def run_gui(
     state: GuiState,
     provider: Callable[[], GuiState] | None = None,
