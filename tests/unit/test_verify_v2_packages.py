@@ -139,7 +139,6 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
             "center.yaml.example": (
                 b"version: 1\nserver:\n  public_url: https://center.example.invalid\n", 0o644,
             ),
-            "images/certs/coglink-center-ca.crt": (b"fake-ca\n", 0o644),
         }
     if component == "client-mcp":
         binary, magic = {
@@ -1074,7 +1073,7 @@ def test_center_missing_data_directory_fails(
     assert "缺少空 data/" in output
 
 
-@pytest.mark.parametrize("missing", ["install.sh", "images/certs/coglink-center-ca.crt"])
+@pytest.mark.parametrize("missing", ["install.sh", "uninstall.sh"])
 def test_center_missing_required_file_fails(
     verifier: ModuleType,
     tmp_path: Path,
@@ -1089,6 +1088,19 @@ def test_center_missing_required_file_fails(
 
     assert code == 1
     assert missing in output
+
+
+def test_center_rejects_bundled_public_ca(
+    verifier: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    ca = "images/certs/coglink-center-ca.crt"
+    payload = _payload("center-amd64")
+    payload[ca] = (b"public CA fixture\n", 0o644)
+    code, output, _, _ = _one_component(
+        verifier, tmp_path, capsys, "center-amd64", payload=payload
+    )
+    assert code == 1
+    assert ca in output
 
 
 def test_center_plaintext_token_in_image_fails_across_read_boundary(

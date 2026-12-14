@@ -11,7 +11,6 @@ from fnmatch import fnmatchcase
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
-from tools.build_center_package import CA_SOURCE
 from tools.check_release_matrix import MAP, ROOT, WORKFLOWS, check, load_yaml, render
 
 
@@ -541,7 +540,8 @@ def test_release_preflight_with_public_repository(tmp_path, workflow):
 def test_public_admin_release_build(tmp_path, deployed_version):
     version = load_yaml(ROOT / "release.yaml")["version"]
     center_id = "01M8BRG6CXZ1GEE5CCFVXZQ3V8"
-    ca_pem = CA_SOURCE.read_text(encoding="utf-8")
+    ca_file = ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
+    ca_pem = ca_file.read_text(encoding="utf-8")
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest()
     workflow = load_yaml(ROOT / ".github/workflows/release-center.yml")
     jobs = workflow["jobs"]

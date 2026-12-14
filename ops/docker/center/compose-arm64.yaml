@@ -11,4 +11,3 @@ services:
     volumes:
       - ./data/center.yaml:/etc/coglink/center.yaml:ro
       - ./data:/data
-      - ./data/center.yaml:/data/center.yaml:ro

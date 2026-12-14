@@ -10,18 +10,17 @@ center 是管理平台，所有令牌都由它签发。装完之后你才需要 
 - 一台 Linux 服务器（`aarch64` 或 `x86_64`），2 核 4 GB 起，磁盘 20 GB 起
 - 已装 Docker 20.10+ 和 Compose，支持 `docker compose` 及独立的 `docker-compose` v1/v2
 - 宿主机 `18080` 端口可回源（site-b 前面有 nginx 监听 `8083`）
-- 站点 CA 已放在 `~/coglink-secrets/site-b-center-ca.crt`
 - **不需要联网**：镜像、依赖、配置模板都在包里
 
 ## 第 1 步：下载并解压
 
-在 Releases 页找到 `center-v2.2.0`，下载全部资产（至少要有对应架构的 zip、
-`SHA256SUMS`、`BUILD-REPORT.md`）：
+在 Releases 页选择包含新版安装器的 `center-v<版本>`，下载该 Release 的全部资产。将命令中的 `VERSION` 换成所选版本。
 
 ```bash
 mkdir -p /home/corerain/naixin
 cd /home/corerain/naixin
-gh release download center-v2.2.0 --repo henaixin/coglink-py
+VERSION="<版本>"
+gh release download "center-v${VERSION}" --repo henaixin/coglink-py
 ```
 
 ```bash
@@ -32,9 +31,9 @@ sha256sum -c SHA256SUMS
 **不要继续**。
 
 ```bash
-unzip -q CogLink-Center-2.2.0-linux-arm64.zip
-mv CogLink-Center-2.2.0-linux-arm64 /home/corerain/naixin/coglink-center-2.2.0
-cd /home/corerain/naixin/coglink-center-2.2.0
+unzip -q "CogLink-Center-${VERSION}-linux-arm64.zip"
+mv "CogLink-Center-${VERSION}-linux-arm64" "/home/corerain/naixin/coglink-center-${VERSION}"
+cd "/home/corerain/naixin/coglink-center-${VERSION}"
 ```
 
 包里应当有：
@@ -45,8 +44,7 @@ install.sh
 uninstall.sh
 center.yaml.example
 data/
-images/certs/coglink-center-ca.crt
-images/coglink-center-2.2.0-linux-arm64.tar
+images/coglink-center-<版本>-linux-arm64.tar
 manifest.json
 SHA256SUMS
 ```
@@ -61,7 +59,7 @@ SHA256SUMS
 bash install.sh --check
 ```
 
-安装器先校验并载入镜像，再在临时容器中运行 `check-config`。全新包的示例令牌和默认密码会被拒绝。完成第 3 步后重跑，预期输出 `Center 配置校验通过`，退出码 0。
+安装器先校验并载入镜像，再在临时容器中运行 `check-config`。全新包的示例令牌和默认密码会被拒绝。完成第 3 步后重跑，预期输出 `Center 配置校验通过`，退出码 0。缺少 `data/secret_key` 时还会提示正式安装会生成。
 
 ## 第 3 步：生成实例配置并填令牌
 
@@ -111,7 +109,7 @@ sed -i 's|^  public_url:.*|  public_url: "https://center.example.org:8083"|' dat
 COGLINK_CENTER_HOST_PORT=18080 bash install.sh
 ```
 
-安装依次检测 Docker 和 Compose、校验所选镜像、准备配置并载入镜像、安装公开 CA、启动服务。日志会显示 `http://127.0.0.1:18080/admin/login -> 200` 与 `安装完成`。等待默认 90 秒，可用 `WAIT_SECONDS` 调整。
+安装依次检测 Docker 和 Compose、校验所选镜像、准备配置并载入镜像、补齐缺失的会话签名密钥、启动服务。已有的 `data/secret_key` 会保留。日志会显示 `http://127.0.0.1:18080/admin/login -> 200` 与 `安装完成`。等待默认 90 秒，可用 `WAIT_SECONDS` 调整。
 
 端口被占用时改端口重跑：
 
@@ -149,12 +147,12 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/admin/login
 
 ## 第 7 步：确认公开 CA 与 Edge 登记令牌
 
-安装后的公开 CA 位于 `data/coglink-center-ca.crt`。Edge 构建从发布环境取得登记令牌并编入单文件。实例真令牌保存在 `data/center.yaml`（`0600`）。
+站点 HTTPS 由 Nginx 终结，公开 CA 由站点 PKI 提供给浏览器和下游组件。Edge 构建从发布环境取得登记令牌并编入单文件。实例真令牌保存在 `data/center.yaml`（`0600`）。
 
 ## 常用运维命令
 
 ```bash
-cd /home/corerain/naixin/coglink-center-2.2.0
+cd "/home/corerain/naixin/coglink-center-${VERSION}"
 bash install.sh --check                          # 只校验配置，不启停服务
 docker compose -f compose.yaml ps                # 看容器状态
 docker compose -f compose.yaml logs -f center    # 看实时日志
@@ -177,7 +175,7 @@ docker exec coglink-center python -m coglink.center backup /data/backups/manual
 | `manifest.json platform 与本机架构不一致` | 下错架构的包 | 换 `linux-amd64` / `linux-arm64` |
 | 等待 `/admin/login` 超时 | 端口没放开、反代没配、内存不足 | 先看日志：`docker compose -f compose.yaml logs --tail 100 center` |
 | 登录页能开但登录失败 | 密码与 `data/center.yaml` 不一致 | 核对 `admin.username` / `admin.password`；忘记密码按运维流程重置 |
-| 容器起不来，日志提示缺 `secret_key_file` | `data/secret_key` 缺失或为空 | 按部署手册提供密钥；旧部署恢复原文件并确认 `data/` 挂载正确 |
+| 容器起不来，日志提示缺 `secret_key_file` | `data/secret_key` 缺失或为空 | 新装缺密钥时重跑 `./install.sh`。旧部署从备份恢复原文件并确认 `data/` 挂载正确 |
 | 浏览器提示证书不受信任 | 自签证书 | 核对 CA 指纹后接受，不要关闭校验 |
 
 ## 安全底线

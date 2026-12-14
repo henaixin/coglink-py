@@ -299,3 +299,12 @@ def test_secret_key_empty_and_unreadable(tmp_path: Path) -> None:
     directory.mkdir()
     with pytest.raises(SecretKeyError, match="无法读取"):
         load_secret_key(directory)
+
+
+def test_missing_container_key_error_points_to_installer() -> None:
+    from coglink.common.secret_key import SecretKeyError
+
+    message = str(SecretKeyError(Path("/data/secret_key"), "文件不存在"))
+    assert "./install.sh" in message
+    assert "已有则保留" in message
+    assert "从备份恢复" in message

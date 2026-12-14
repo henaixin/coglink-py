@@ -4,7 +4,6 @@
 #
 # 可选环境变量：
 #   COGLINK_CENTER_HOST_PORT 宿主机发布端口；省略时复用上次端口或默认 8080
-#   CENTER_CA_FILE        用于安装的本地 CA PEM（可选，默认使用包内 CA）
 #   WAIT_SECONDS             等待 /admin/login 就绪的秒数（默认 90）
 # 令牌与登录密码只由 center 读取 center.yaml。导出清单要求 HTTPS。
 set +x
@@ -36,6 +35,7 @@ COMPOSE_FILE="$HERE/compose.yaml"
 EXAMPLE="$HERE/center.yaml.example"
 DATA_DIR="$HERE/data"
 CONFIG="$DATA_DIR/center.yaml"
+SECRET_KEY="$DATA_DIR/secret_key"
 ROOT_CONFIG="$HERE/center.yaml"
 HOST_PORT_STATE="$DATA_DIR/.install-state"
 log()  { printf '%s\n' "$*"; }
@@ -168,6 +168,9 @@ if [ "$CHECK" -eq 1 ]; then
   [ -f "$check_file" ] || check_file="$EXAMPLE"
   docker load -i "$IMAGE_TAR" | sed 's/^/   /'
   check_config "$check_file" || exit 1
+  if [ ! -e "$SECRET_KEY" ] && [ ! -L "$SECRET_KEY" ]; then
+    log "   缺少 data/secret_key，正式安装会生成"
+  fi
   exit 0
 fi
 
@@ -232,11 +235,18 @@ docker load -i "$IMAGE_TAR" | sed 's/^/   /'
 check_config "$CONFIG" || exit 1
 normalize_config "$CONFIG"
 
-step 4/5 "安装公开 CA"
-CA_SOURCE="${CENTER_CA_FILE:-$HERE/images/certs/coglink-center-ca.crt}"
-CA_TARGET="$DATA_DIR/coglink-center-ca.crt"
-if [ ! "$CA_SOURCE" -ef "$CA_TARGET" ]; then
-  install -m 644 -- "$CA_SOURCE" "$CA_TARGET"
+step 4/5 "准备会话签名密钥"
+if [ ! -e "$SECRET_KEY" ] && [ ! -L "$SECRET_KEY" ]; then
+  # 先写完整密钥，再原子落位。写入失败可以重试，ln 不覆盖已有路径。
+  (
+    umask 077
+    key_tmp="$(mktemp "$DATA_DIR/.secret_key.XXXXXX")"
+    trap 'rm -f -- "$key_tmp"' EXIT
+    head -c 32 /dev/urandom > "$key_tmp"
+    chmod 600 "$key_tmp"
+    ln -T -- "$key_tmp" "$SECRET_KEY"
+  )
+  log "   已生成 data/secret_key"
 fi
 
 step 5/5 "启动 center 并等待就绪"

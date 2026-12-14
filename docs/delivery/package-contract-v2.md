@@ -88,9 +88,7 @@ CogLink-Center-<version>-linux-<arch>/
 ├── compose.yaml
 ├── data/ (空目录)
 ├── images/
-│   ├── coglink-center-<version>-linux-<arch>.tar
-│   └── certs/
-│       └── coglink-center-ca.crt
+│   └── coglink-center-<version>-linux-<arch>.tar
 ├── install.sh
 ├── manifest.json
 ├── SHA256SUMS
@@ -103,7 +101,7 @@ CogLink-Center-<version>-linux-<arch>/
 
 - `install.sh` 载入包内镜像并启动 Compose。安装过程不需要拉取镜像。
 - 发布校验要求 `center.yaml.example` 的 `server.public_url` 为 `https://center.example.invalid`，全文不得含 IPv4 字面量。实例地址由现场配置。
-- 安装器核对所选镜像的 SHA-256，并把公开 CA 安装到 `data/coglink-center-ca.crt`。Center ZIP 的文件清单和 Release 校验和仍覆盖对应的完整资产。
+- 安装器核对所选镜像的 SHA-256，首次安装时生成 `data/secret_key`，升级和重装保留已有密钥。Center ZIP 的文件清单和 Release 校验和仍覆盖对应的完整资产。
 - `compose.yaml` 必须使用 `image:`，不得包含 `build:`，也不得引用包外源码。
 - 包内不得出现 `Dockerfile`、`src/`、`migrations/`、`pyproject.toml`、`uv.lock` 或任何构建上下文。
 - `uninstall.sh` 默认只停服务；清理数据必须显式传 `--purge`。
@@ -258,7 +256,7 @@ tokens:
 | `version` | 是 | 已部署 center 的版本；下游导出用 `--center-version` 校验 |
 | `api_version` | 是 | 固定 `v1` |
 | `server.*` | 是 | 均为绝对 URL；client/edge 的 WS 与 enroll 路径必须与 center 一致 |
-| `tls.ca_pem` | 是 | 完整 PEM；必须与 center 实际服务的证书链和包内 CA 一致 |
+| `tls.ca_pem` | 是 | 完整 PEM；必须与站点 HTTPS 证书链及下游包使用的 CA 一致 |
 | `tokens.client_id` | 否 | 旧版兼容字段；v2 已不再由它推导 `client.yaml.client.id` 或 `knowledge.node_id` |
 | `tokens` | 按导出类型 | client 与 client-skill 可整块省略；Admin 与 Edge 的输入要求见 §6.2 |
 
@@ -393,7 +391,7 @@ Actions Environment，再重新构建和导出 Edge。
 
 | 消费方 | CA 形态 |
 |---|---|
-| center 包 | `images/certs/coglink-center-ca.crt` |
+| Center 站点 | TLS 由 Nginx 终结，站点 CA 由 PKI 分发 |
 | client MCP | [Client MCP 的 TLS 证书校验](../deployment/交付与部署手册.md#client-mcp-的-tls-证书校验) |
 | admin | `admin.yaml` 的 `center.ca_pem` |
 | edge | 二进制内嵌配置的 `center.ca_pem`；无外部 CA 文件 |
@@ -574,13 +572,13 @@ Windows client MCP 与 edge 的 `platform` 固定为 `windows-x86_64`；`files[]
 3. 停止旧 center 服务，使用新包的 `./install.sh` 切换。按现场的 compose 配置和部署手册保留原数据路径及 `center_id`，验证 center 正常后更新 `center-info.yaml` 以及发布环境中的副本。随后按平台切换 client 和 edge，沿用已登记的 edge 状态目录，并安装新版 client-skill/admin。用各端 `--version` 和一条实际业务请求确认版本、绑定和连通性。
 4. 回滚时先停止新 client/edge 与新 center。恢复旧 center 的镜像、compose 和升级前的数据及配置快照，再启动旧 center。恢复匹配的旧 center-info、发布环境副本和下游配置，最后用旧 ZIP 切回 client/edge 和 Skill。数据回滚会丢弃升级后写入，恢复前按现场流程保留新状态快照。
 
-回滚自检命令（在对应的旧安装目录执行，用现场地址替换示例）：
+回滚自检命令（在对应的旧安装目录执行，将 `SITE_CA` 设为站点 CA 路径，并用现场地址替换示例）：
 
 ```bash
 sha256sum -c SHA256SUMS
 docker compose ps
 docker compose exec -T center python -m coglink.center --version
-curl --fail --cacert images/certs/coglink-center-ca.crt https://center.example.com/admin/login
+curl --fail --cacert "$SITE_CA" https://center.example.com/admin/login
 ./bin/coglink-client --version
 ./coglink-edge --version
 ```
@@ -637,7 +635,7 @@ v1 四包流水线改读 `release-v1.yaml`，两份清单互不覆盖。v1 工�
 | `coglink-client`（二进制 + `client.yaml` + CA + MCP + skills + 安装说明） | 拆为 `client-mcp` 与 `client-skill` |
 | `coglink-edge`（二进制 + `install.sh`/`start.sh` + certs） | 收敛为单可执行文件包；安装/启动脚本与 certs 删除 |
 | `coglink-admin`（`install.sh` + `connect/` + `openapi/` + `prompts/` + skills） | 收敛为 `admin.yaml` + `skills/coglink-admin/`；其余内容按需移入 skill 目录或删除 |
-| `coglink-center`（Dockerfile + 源码 + 构建上下文） | 改为每架构镜像 tar + compose + install/uninstall + example + CA；禁止源码树 |
+| `coglink-center`（Dockerfile + 源码 + 构建上下文） | 改为每架构镜像 tar + compose + install/uninstall + example；禁止源码树 |
 | `center-source` tar.gz | 从交付目录移除；源码只保留在 git/内部构建缓存 |
 | `CogLink-Client-Build-*`、`CogLink-Edge-Build-*` 编译包 | 从对外交付移除；如需内部构建缓存，不得列入 release 产物 |
 | `install.json` / `checksums.txt` / MD5 清单 | 由 `manifest.json` / `SHA256SUMS` 取代 |

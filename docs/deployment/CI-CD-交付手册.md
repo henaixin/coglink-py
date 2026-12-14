@@ -44,7 +44,7 @@ center，直接执行阶段 C。
 - admin password
 - CA private key
 
-站点管理员配置运行态令牌。Center 构建读取 `public_url` 和公开 `CA_CRT`。Edge 构建另用 `EDGE_ENROLL`。
+站点管理员配置运行态令牌。Center 构建读取 `public_url`。Edge 构建另用 `EDGE_ENROLL`。
 
 **Client MCP 是通用包。** `center.ws_url` 与 `center.api_url` 使用 `center.example.invalid`，包内
 `config/client.yaml` 的身份是 `__enroll__`、token 为空；同一个 center 的终端共用
@@ -76,11 +76,10 @@ tag 构建 `amd64` 和 `arm64`，工作流会聚合两个包的校验和与构�
 | `version` | 是 | `2.0.0` | center 版本；决定包名与输出目录 `dist/<version>` |
 | `arch` | 是 | `amd64` | choice：`amd64` / `arm64` |
 | `public_url` | 是 | `https://center.example.com` | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息 |
-| `ca_sha256` | 是 | `<SHA-256 指纹>` | 公开 CA 证书的指纹 |
 | `environment` | 否 | `site-b` | 默认 `site-b`，存放构建期输入的 GitHub Environment |
 | `release_tag` | 否 | `center-v2.0.0` | 默认 `center-v<version>` |
 
-在 GitHub Environment 配置 `CA_CRT`，内容为单张公开 CA 的 PEM 原文。
+`CA_CRT` 和 `ca_sha256` 仅适用于同一工作流的 Admin 构建与发布。
 
 ### 3.2 明确不是构建输入
 
@@ -94,19 +93,17 @@ tag 构建 `amd64` 和 `arm64`，工作流会聚合两个包的校验和与构�
 
 ### 3.3 派发命令
 
-生产环境使用独立公开证书。将示例中的地址和证书路径替换为实际值。
+将示例中的地址替换为生产环境地址。
 
 ```bash
 ARCH=arm64  # 再用 amd64 运行一次以补齐两套资产
 PUBLIC_URL='https://<生产环境主机>:<端口>'
-CA_SHA256="$(openssl x509 -in /secure/deployment/coglink-center-ca.crt -noout -fingerprint -sha256 | cut -d= -f2)"
 
 gh workflow run release-center.yml \
   --ref master \
   -f version=2.0.0 \
   -f arch="$ARCH" \
   -f public_url="$PUBLIC_URL" \
-  -f ca_sha256="$CA_SHA256" \
   -f release_tag=center-v2.0.0
 ```
 
@@ -120,12 +117,12 @@ gh workflow run release-center.yml \
    会同步 `pyproject.toml`、`uv.lock`、`release.yaml`（顶层 + 10 个组件）。手改 `release.yaml`
    会被两道断言挡住：`tests/unit/test_version.py` 的「三处版本同源」与
    `tests/unit/test_verify_v2_packages.py:407` 的仓库清单版本断言；后者是硬编码的，必须随 bump 一起改。
-2. **`ca_sha256` 拿不到时，先从工作流要**。部署机上没有 CA 文件时，不要凭记忆填指纹：
+2. **Admin 发布需要 `ca_sha256`**。部署机上没有 CA 文件时，不要凭记忆填指纹：
 
    ```bash
    gh workflow run release-center.yml --ref master \
-     -f version=<version> -f arch=amd64 \
-     -f public_url=https://center.example.invalid \
+     -f version=<client-version> -f arch=admin \
+     -f center_id=<center-id> \
      -f validate_template_only=true
    gh run view <run-id> --log | grep 'Release CA SHA-256'
    ```
@@ -187,7 +184,7 @@ center 的 `SHA256SUMS` 覆盖该 tag 下全部 center zip 和 `BUILD-REPORT.md`
 
 | 产物 | 构建输入 | 凭据来源 |
 |---|---|---|
-| Center 安装 ZIP | 版本、架构、`CA_CRT` 和 `public_url` | 部署机 `data/center.yaml` |
+| Center 安装 ZIP | 版本、架构、`public_url` | 部署机 `data/center.yaml` |
 | Client MCP | 版本、`CA_CRT`、占位域名、清单用 `center_id` | 编辑地址后首次激活，兑换终端令牌 |
 | Client Skill | 版本、清单用 `center_id` | 无凭据 |
 | Edge | 版本，`CONFIG` 中的站点 URL 和 `center_id`，`CA_CRT` 与 `EDGE_ENROLL` | 登记令牌随配置编入可执行文件 |

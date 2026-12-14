@@ -26,7 +26,7 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
 ) -> None:
     release = verify_v2_packages.load_release(verify_v2_packages.DEFAULT_RELEASE)
     version = release.version
-    ca_file = build_center_package.CA_SOURCE
+    ca_file = Path(__file__).resolve().parents[2] / "ops/packaging/certs/coglink-center-ca.crt"
     ca_pem = ca_file.read_text(encoding="utf-8")
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest()
     monkeypatch.setenv("CONFIG", yaml.safe_dump({
@@ -41,7 +41,7 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
     image_tar.write_bytes(b"fixture image")
     for arch in ("amd64", "arm64"):
         build_center_package.build_center_package(
-            arch=arch, version=version, out=packages, image_tar=image_tar, ca_file=ca_file,
+            arch=arch, version=version, out=packages, image_tar=image_tar,
             public_url="https://center.example.com:8083",
         )
 

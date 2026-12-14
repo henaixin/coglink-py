@@ -17,14 +17,10 @@ GitHub → Actions → **Release center** → **Run workflow**。
 | `version` | 是 | string | center 版本，例如 `2.0.0`；同时决定包名与输出目录 `dist/<version>`。 |
 | `arch` | 是 | choice：`amd64` / `arm64`，默认 `amd64` | 只构建一个架构；ARM64 在 runner 上通过 QEMU 构建。 |
 | `public_url` | 是 | string | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息。仅用于构建校验，真实值记录在 `BUILD-REPORT.md`。Center ZIP 的地址约定见[交付与部署手册 §6.1](交付与部署手册.md#61-包与解压布局)。 |
-| `center_id` | 是 | string | 与站点配置中的 Center ULID 一致。 |
-| `ca_sha256` | 是 | string | 站点 CA 的 SHA-256 指纹，支持带冒号的格式。 |
-| `environment` | 否 | string，默认 `site-b` | 保存 `CONFIG` 和 `CA_CRT` 的 GitHub Environment。 |
+| `environment` | 否 | string，默认 `site-b` | GitHub Environment，用于站点发布审批。 |
 | `release_tag` | 否 | string | GitHub Release 的 tag。默认 `center-v<version>`，可指定带后缀的 `center-v<version>-<suffix>`。 |
 
-发布前，在所选 GitHub Environment 中配置两个 secrets。`CONFIG` 为 YAML，包含 `center_id`
-和 `server.public_url`。`CA_CRT` 为单张公开 CA 的 PEM 文本。构建步骤校验派发的站点 ID、
-URL 和 CA 指纹，在临时目录生成发布模板。日志与构建报告省略证书内容和令牌。
+`center_id`、`CA_CRT` 和 `ca_sha256` 用于同一工作流的 `arch=admin` 分支。
 
 ## 产物
 
@@ -45,7 +41,7 @@ BUILD-REPORT.md
 全部 `CogLink-Center-*.zip`，重新生成聚合 `SHA256SUMS` 与 `BUILD-REPORT.md`，
 并通过 `gh release upload --clobber` 只替换这两个清单文件。因此先跑 amd64、
 再跑 arm64（顺序反过来也可以）后，最终清单覆盖两个 zip；只跑一个架构时也仍然
-生成可用的单包清单。聚合清单按文件名排序，报告包含版本、release tag、public URL、
+生成可用的单包清单。第二个架构上传并通过校验后，工作流正式发布 Release。聚合清单按文件名排序，报告包含版本、release tag、public URL、
 commit、全部 platform 以及每个 zip 的 SHA-256，不包含 CA 或 token 内容。
 
 zip 内另有 center 包自己的 `manifest.json` 和 `SHA256SUMS`，并保持
@@ -57,16 +53,14 @@ CogLink-Center-<version>-linux-<arch>/
 ├── compose.yaml
 ├── data/ (空目录)
 ├── images/
-│   ├── coglink-center-<version>-linux-<arch>.tar
-│   └── certs/
-│       └── coglink-center-ca.crt
+│   └── coglink-center-<version>-linux-<arch>.tar
 ├── install.sh
 ├── manifest.json
 ├── SHA256SUMS
 └── uninstall.sh
 ```
 
-解压和安装后的顶层均为上述 8 项。ZIP 含空的 `data/`，安装后实例配置和端口覆盖文件写入该目录。
+解压和安装后的顶层均为上述 8 项。ZIP 含空的 `data/`，安装后实例配置、会话签名密钥和端口覆盖文件写入该目录。
 
 工作流发布前会调用 `tools/verify_v2_packages.py`，校验 zip 内的 manifest schema、
 文件白名单、权限、manifest 哈希与 `SHA256SUMS`。

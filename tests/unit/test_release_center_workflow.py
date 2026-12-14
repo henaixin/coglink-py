@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import ssl
 import subprocess
 import sys
 import zipfile
@@ -13,7 +12,7 @@ from typing import Any
 
 import pytest
 import yaml
-from tools.build_center_package import CA_SOURCE, build_center_package
+from tools.build_center_package import build_center_package
 from tools.verify_v2_packages import DEFAULT_RELEASE, load_release
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -85,9 +84,13 @@ def test_release_center_workflow_inputs_and_job() -> None:
         assert release_job["environment"] == "${{ inputs.environment || 'site-b' }}"
         step = _step_named(release_job, step_name)
         assert "CONFIG" not in step["env"]
-        assert step["env"]["CA_CRT"] == "${{ secrets.CA_CRT }}"
         assert "--center-info" not in step["run"]
 
+    assert "needs" not in job
+    assert "CA_CRT" not in str(job)
+    assert "CA_SHA256" not in str(job)
+    assert "--expect-ca-sha256" not in str(job)
+    assert "inputs.arch == 'admin'" in workflow["jobs"]["preflight"]["if"]
     assert job["permissions"] == {"contents": "write"}
     text = str(job).lower()
     assert "tools/build_center_package.py" in text
@@ -96,20 +99,18 @@ def test_release_center_workflow_inputs_and_job() -> None:
     assert "--step admin" in str(workflow["jobs"]["build-admin"])
 
 
-@pytest.mark.parametrize("case", ["ok", "missing-ca", "wrong-ca", "wrong-url", "no-url"])
+@pytest.mark.parametrize("case", ["ok", "wrong-url", "no-url"])
 def test_validate_center_dispatch_inputs(tmp_path, case):
     workflow = _load_workflow()
     step = _step_named(workflow["jobs"]["validate-site-template"], "Validate release inputs")
-    pem = CA_SOURCE.read_text(encoding="utf-8")
-    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
     result = subprocess.run(
         ["bash", "-c", 'uv() { "$TEST_PYTHON" "${@:4}"; }\n' + step["run"]],
         cwd=ROOT,
         env={
             **os.environ,
             "ARCH": "amd64",
-            "CA_CRT": "" if case == "missing-ca" else pem,
-            "CA_SHA256": "0" * 64 if case == "wrong-ca" else fingerprint,
+            "CA_CRT": "",
+            "CA_SHA256": "",
             "PUBLIC_URL": (
                 "http://example.com"
                 if case == "wrong-url"
@@ -124,8 +125,6 @@ def test_validate_center_dispatch_inputs(tmp_path, case):
         timeout=20,
     )
     assert (result.returncode == 0) == (case in {"ok", "no-url"}), result.stderr
-    if case in {"ok", "no-url"}:
-        assert fingerprint in result.stdout
     if case == "no-url":
         assert "skipping URL validation" in result.stdout
     assert "BEGIN CERTIFICATE" not in result.stdout + result.stderr
@@ -466,17 +465,11 @@ gh() {
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux release shell")
 @pytest.mark.parametrize(
-    "scenario", ["matching", "mixed-ca", "mixed-url", "missing-pin"]
+    "scenario", ["matching", "legacy-ca", "mixed-url"]
 )
 def test_publish_verifies_both_downloaded_center_arches(tmp_path: Path, scenario: str) -> None:
     publish = _step_named(_job(_load_workflow()), "Publish complete center release")["run"]
     version = load_release(DEFAULT_RELEASE).version
-    # A different DER payload provides a distinct fixture fingerprint without a private key.
-    alternate_ca = tmp_path / "other.crt"
-    alternate_ca.write_text(
-        "-----BEGIN CERTIFICATE-----\nMIIBczCCAVk=\n-----END CERTIFICATE-----\n",
-        encoding="utf-8",
-    )
     assets = tmp_path / "assets"
     image = tmp_path / "fixture.tar"
     image.write_bytes(b"fixture image")
@@ -487,9 +480,11 @@ def test_publish_verifies_both_downloaded_center_arches(tmp_path: Path, scenario
             version=version,
             out=assets,
             image_tar=image,
-            ca_file=alternate_ca if scenario == "mixed-ca" and is_second else CA_SOURCE,
             public_url="https://center.example.com",
         )
+        if scenario == "legacy-ca" and is_second:
+            with zipfile.ZipFile(archive, "a") as bundle:
+                bundle.writestr(f"{archive.stem}/images/certs/coglink-center-ca.crt", "fixture CA")
         if scenario == "mixed-url" and is_second:
             altered_archive = tmp_path / archive.name
             with zipfile.ZipFile(archive) as original, zipfile.ZipFile(altered_archive, "w") as new:
@@ -520,7 +515,6 @@ gh() {
 uv() { [[ "$1 $2 $3" == 'run --frozen --no-sync' ]] && "$TEST_PYTHON" "${@:5}"; }
 '''
     published = tmp_path / "published"
-    ca_der = ssl.PEM_cert_to_DER_cert(CA_SOURCE.read_text(encoding="utf-8"))
     result = subprocess.run(
         ["bash", "-c", fake_commands + publish],
         cwd=ROOT,
@@ -532,7 +526,6 @@ uv() { [[ "$1 $2 $3" == 'run --frozen --no-sync' ]] && "$TEST_PYTHON" "${@:5}"; 
             "RELEASE_TAG": f"center-v{version}",
             "VERSION": version,
             "PUBLIC_URL": "https://center.example.com",
-            "CA_SHA256": "" if scenario == "missing-pin" else hashlib.sha256(ca_der).hexdigest(),
         },
         text=True,
         capture_output=True,
@@ -545,13 +538,10 @@ uv() { [[ "$1 $2 $3" == 'run --frozen --no-sync' ]] && "$TEST_PYTHON" "${@:5}"; 
     else:
         assert result.returncode != 0
         assert not published.exists()
-        if scenario == "missing-pin":
-            assert "ca_sha256 is required" in result.stderr
-        else:
-            assert f"OK   CogLink-Center-{version}-linux-amd64.zip" in result.stdout
-            assert f"FAIL CogLink-Center-{version}-linux-arm64.zip" in result.stdout
-            expected = {
-                "mixed-ca": "SHA256 指纹不符",
-                "mixed-url": "center.yaml.example.server.public_url 不匹配",
-            }[scenario]
-            assert expected in result.stdout
+        assert f"OK   CogLink-Center-{version}-linux-amd64.zip" in result.stdout
+        assert f"FAIL CogLink-Center-{version}-linux-arm64.zip" in result.stdout
+        expected = {
+            "legacy-ca": "images/certs/coglink-center-ca.crt",
+            "mixed-url": "center.yaml.example.server.public_url 不匹配",
+        }[scenario]
+        assert expected in result.stdout
