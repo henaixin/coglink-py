@@ -428,3 +428,23 @@ jobs:
             --entry edge-windows --entry edge-windows-console \
             --packages "$tmp/packages" \
             --expect-center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV
+
+  placeholder-gate:
+    name: Reject real endpoints in shipped artifacts
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - name: Test the placeholder gate
+        run: uv run --frozen --extra center pytest -q tests/unit/test_check_placeholders.py
+      - name: Build release-template packages
+        run: |
+          uv run --frozen --extra center pytest -q \
+            --basetemp "$RUNNER_TEMP/placeholder-packages" \
+            tests/unit/test_release_template_packages.py
+      - name: Scan tracked inputs and generated packages
+        run: python3 tools/check_placeholders.py --root . --packages "$RUNNER_TEMP/placeholder-packages"
