@@ -13,7 +13,7 @@
 | center 全新部署 | [01-center-deploy.md](docs/quickstart/01-center-deploy.md) |
 | client 安装并连上 center | [02-client-install.md](docs/quickstart/02-client-install.md) |
 | edge 安装、换令牌、升级 | [03-edge-token-and-rebuild.md](docs/quickstart/03-edge-token-and-rebuild.md) |
-| center 升级到 2.2.0 | [06-center-upgrade.md](docs/quickstart/06-center-upgrade.md) |
+| center 升级到 2.3.0 | [06-center-upgrade.md](docs/quickstart/06-center-upgrade.md) |
 | client 换新 center / 新 CA | [07-client-upgrade.md](docs/quickstart/07-client-upgrade.md) |
 
 设计与验收判据见 [`docs/refactor/08-部署与升级.md`](docs/refactor/08-部署与升级.md)。
