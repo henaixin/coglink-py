@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import socket
@@ -28,8 +29,11 @@ import yaml
 from coglink.center.__main__ import main as center_main
 from coglink.center.app import create_app
 from coglink.common.config import CenterConfig, EdgeConfig
+from coglink.edge import __main__ as edge_entry
+from coglink.edge import bundled
 from coglink.edge.__main__ import main as edge_main
 from coglink.edge.__main__ import serve_once
+from coglink.edge.state import DEVICE_FILE_MAGIC
 
 CENTER_TIMEOUT_S = 15.0
 DISPLAY_NAME = "现场显示名-不是身份"
@@ -207,8 +211,12 @@ def test_enroll_uses_token_from_config(
         assert token not in captured.out + captured.err
 
 
+@pytest.mark.parametrize("migrate_legacy", [False, True])
 def test_enroll_then_run_registers_with_device_id(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    migrate_legacy: bool,
 ) -> None:
     center_path, center_config = write_center_config(tmp_path)
     assert (
@@ -269,11 +277,27 @@ def test_enroll_then_run_registers_with_device_id(
         assert install_id_file.is_file()
         assert (install_id_file.stat().st_mode & 0o777) == 0o600
 
-        asyncio.run(
-            serve_until_registered(
-                edge_config, Path(center_config.storage.forward_db), device["device_id"]
+        def headless(config: EdgeConfig) -> int:
+            asyncio.run(
+                serve_until_registered(
+                    config, Path(center_config.storage.forward_db), device["device_id"]
+                )
             )
-        )
+            return 0
+
+        if migrate_legacy:
+            settings = yaml.safe_load(edge_path.read_text(encoding="utf-8"))
+            settings["tokens"] = {"edge_token": token}
+            encoded = base64.b64encode(yaml.safe_dump(settings).encode()).decode()
+            monkeypatch.setattr(bundled, "EMBEDDED_CONFIG", ("", "", "", "", encoded))
+        monkeypatch.setattr(edge_entry, "_run_headless", headless)
+        assert edge_main(["run", "--no-gui", "--config", str(edge_path)]) == 0
+        if migrate_legacy:
+            raw = device_file.read_bytes()
+            assert raw.startswith(DEVICE_FILE_MAGIC)
+            assert device["device_id"].encode() not in raw
+            assert (device_file.stat().st_mode & 0o777) == 0o600
+            assert "device_file_encrypted" in (tmp_path / "edge-log" / "edge.log").read_text()
 
     rows = query(
         Path(center_config.storage.forward_db),
