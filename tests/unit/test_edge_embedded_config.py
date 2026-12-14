@@ -149,6 +149,7 @@ def started_configs(monkeypatch):
         received.append(config)
         return 0
 
+    monkeypatch.setattr(entry.os.path, "lexists", lambda path: True)
     monkeypatch.setattr(entry, "configure_logging", lambda **kwargs: None)
     monkeypatch.setattr(entry, "_run_headless", run_headless)
     return received
@@ -195,3 +196,99 @@ def test_invalid_explicit_config_fails_without_using_embedded(frozen_edge, start
     assert entry.main(["run", "--config", str(override)]) == 2
     assert str(override) in capsys.readouterr().err
     assert not started_configs
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_first_run_enrolls_with_embedded_token_and_reuses_device(
+    frozen_edge, monkeypatch, capsys, override,
+):
+    executable, _ = frozen_edge
+    _write(executable.with_name("edge.yaml"), "invalid implicit configuration")
+    state_dir = executable.parent / "custom-state"
+    log_dir = state_dir / "logs"
+    args = ["run", "--no-gui", "--state-dir", str(state_dir)]
+    if override:
+        settings = CONFIG.replace(TOKEN, EXTERNAL_TOKEN).replace("/tmp/log", str(log_dir))
+        external = _write(
+            executable.with_name("override.yaml"),
+            settings.replace("edge.example.invalid", "override.example.invalid"),
+        )
+        args.extend(["--config", str(external)])
+
+    events = []
+
+    def post(self, url, *, json):
+        events.append("enroll")
+        assert url == "https://edge.example.invalid/api/v1/edge/enroll"
+        assert json["edge_token"] == TOKEN
+        return httpx.Response(201, json={
+            "device_id": "dev-fixture", "device_code": "TEST-CODE", "device_secret": "fixture",
+        })
+
+    async def serve(config, **kwargs):
+        events.append("connect")
+        assert entry.agent_credentials(config) == ("dev-fixture", "fixture")
+        raise ConnectionRefusedError("unreachable")
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    monkeypatch.setattr(entry, "serve_once", serve)
+    assert not state_dir.exists()
+    assert entry.main(args) == 1
+    device_file = state_dir / "device.json"
+    assert device_file.stat().st_mode & 0o777 == 0o600
+    identity = device_file.read_bytes()
+    assert entry.main(args) == 1
+    assert device_file.read_bytes() == identity
+    assert events == ["enroll", "connect", "connect"]
+    log = (log_dir if override else executable.parent / "logs") / "edge.log"
+    output = log.read_text(encoding="utf-8") + capsys.readouterr().err
+    assert output.count("首次启动自动登记成功") == 1
+    assert output.count("edge 首次连接失败") == 2
+    assert TOKEN not in output and EXTERNAL_TOKEN not in output
+
+
+@pytest.mark.parametrize("contents", [None, b"", b"\xff\x00tampered"], ids=[
+    "missing", "empty", "tampered",
+])
+def test_run_reports_bad_state_without_enrolling(frozen_edge, monkeypatch, capsys, contents):
+    executable, _ = frozen_edge
+    state_dir = executable.parent / "state"
+    state_dir.mkdir()
+    if contents is not None:
+        (state_dir / "device.json").write_bytes(contents)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("已有状态目录时不得登记或尝试连接")
+
+    monkeypatch.setattr(httpx.Client, "post", unexpected)
+    monkeypatch.setattr(entry.websockets, "connect", unexpected)
+    assert entry.main(["run"]) == 3
+    output = capsys.readouterr().err
+    assert "device.json" in output and "coglink-edge enroll" in output
+    assert "Traceback" not in output
+
+
+def test_failed_auto_enrollment_is_attempted_once_and_keeps_state(
+    frozen_edge, monkeypatch, capsys,
+):
+    executable, _ = frozen_edge
+    attempts = []
+
+    def post(self, url, *, json):
+        attempts.append(url)
+        return httpx.Response(401, json={"error": {"message": TOKEN, "code": TOKEN}})
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    args = ["run", "--no-gui"]
+    assert entry.main(args) == 3
+    state_dir = executable.parent / "state"
+    assert state_dir.is_dir() and not (state_dir / "device.json").exists()
+    assert entry.main(args) == 3
+    assert len(attempts) == 1
+    output = capsys.readouterr().err + (executable.parent / "logs" / "edge.log").read_text()
+    assert "自动登记失败" in output and "缺少 device.json" in output
+    assert TOKEN not in output
+
+    assert entry.main(["enroll", "--json"]) == 1
+    assert TOKEN not in capsys.readouterr().out
+    assert len(attempts) == 2

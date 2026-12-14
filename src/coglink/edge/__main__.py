@@ -47,6 +47,7 @@ from coglink.common.licenses import print_licenses
 from coglink.common.log import configure_logging, get_logger
 from coglink.common.redact import mask_center_url, mask_center_url_in_text, redact_text
 from coglink.edge import bundled, ssh_resolve
+from coglink.edge.commands import auto_enroll
 from coglink.edge.commands import doctor as doctor_command
 from coglink.edge.commands import enroll as enroll_command
 from coglink.edge.commands import status as status_command
@@ -358,7 +359,12 @@ def _expected_local_password(state_dir: Path | None) -> str | None:
     return None if device.local_password is None else device.local_password.reveal()
 
 
-async def serve_once(config: EdgeConfig, *, stop: asyncio.Event | None = None) -> None:
+async def serve_once(
+    config: EdgeConfig,
+    *,
+    stop: asyncio.Event | None = None,
+    on_connected: Callable[[], None] | None = None,
+) -> None:
     """连一次、跑到断开（或 `stop` 被置位）为止。重连由 `run_forever` 决定。"""
     # 身份必须在连之前取好：`entity_id` 只能来自 device.json（`05` L163），
     # 不是 `agent.name`——那是页面上的显示名，center 侧 `principal.entity_id` 不认它。
@@ -409,8 +415,10 @@ async def serve_once(config: EdgeConfig, *, stop: asyncio.Event | None = None) -
                 capabilities=capabilities(),
                 client_version=CLIENT_VERSION,
             )
+            if on_connected is not None:
+                on_connected()
             logger.info(
-                "edge 已注册", entity_id=entity_id, ws_url=mask_center_url(config.center.ws_url)
+                "edge 已连接", entity_id=entity_id, ws_url=mask_center_url(config.center.ws_url)
             )
             _record_runtime(config, connection="connected", last_error=None)
             _console_message("[edge] 已连接")
@@ -486,13 +494,13 @@ def capabilities() -> list[str]:
     ]
 
 
-async def run_forever(config: EdgeConfig) -> None:
+async def run_forever(config: EdgeConfig) -> int:
     """按 `08` §六 的指数退避重连，直到进程被终止。"""
     try:
         device = _startup_device(config)
     except StateError as exc:
-        _console_message(f"[edge] {exc}")
-        raise SystemExit(3) from None
+        _report_startup_error(exc)
+        return 3
     center_url = device.center_url or config.center.enroll_url
     center_urls = (center_url, config.center.enroll_url, config.center.ws_url)
     _console_message(
@@ -503,10 +511,16 @@ async def run_forever(config: EdgeConfig) -> None:
     if sys.stderr is not None and sys.stderr.isatty():
         password = None if device.local_password is None else device.local_password.reveal()
         _console_message(f"[edge] 本地口令：{password or '（未设置）'}")
+    connected = False
+
+    def mark_connected() -> None:
+        nonlocal connected
+        connected = True
+
     delay_ms = config.center.reconnect_min_ms
     while True:
         try:
-            await serve_once(config)
+            await serve_once(config, on_connected=mark_connected)
             _record_runtime(config, connection="disconnected", last_error=None)
             _console_message("[edge] 连接失败：连接已关闭")
         except asyncio.CancelledError:
@@ -526,31 +540,28 @@ async def run_forever(config: EdgeConfig) -> None:
                 _record_runtime(config, connection="stopped", last_error=stop_reason)
                 logger.warning(stop_reason)
                 _console_message(f"[edge] {stop_reason}")
-                return
-            reason = str(exc)
+                return 1
+            reason = (
+                f"连接认证或协议错误（{exc.error.code.value}）"
+                if isinstance(exc, EdgeConnectionError)
+                else mask_center_url_in_text(redact_text(str(exc)), *center_urls)
+            )
             _record_runtime(config, connection="disconnected", last_error=reason)
-            reason = mask_center_url_in_text(reason, *center_urls)
-            logger.warning("edge 连接结束，准备重连", detail=reason)
-            if isinstance(exc, EdgeConnectionError):
-                reason = f"注册或协议错误（{exc.error.code.value}）"
+            logger.warning(
+                "edge 连接结束，准备重连" if connected else "edge 首次连接失败", detail=reason
+            )
             _console_message(f"[edge] 连接失败：{reason or type(exc).__name__}")
-        except Exception:  # noqa: BLE001 - 任何异常都不该让 agent 直接退出
+        except Exception:  # noqa: BLE001 - 运行期异常统一记录
             _record_runtime(config, connection="disconnected", last_error="运行期异常")
             logger.error(
-                "edge 运行期异常，准备重连",
-                error=mask_center_url_in_text(traceback.format_exc(), *center_urls),
+                "edge 运行期异常",
+                error=mask_center_url_in_text(redact_text(traceback.format_exc()), *center_urls),
             )
             _console_message("[edge] 连接失败：运行期异常")
+        if not connected:
+            return 1
         await asyncio.sleep(delay_ms / 1000)
         delay_ms = min(delay_ms * 2, config.center.reconnect_max_ms)
-
-
-def _serve_blocking(config: EdgeConfig) -> None:
-    """后台线程里跑常驻服务；窗口关闭不影响它。"""
-    try:
-        asyncio.run(run_forever(config))
-    except KeyboardInterrupt:
-        return
 
 
 def _gui_state(config: EdgeConfig, device: DeviceIdentity | None = None) -> GuiState:
@@ -621,21 +632,29 @@ def _startup_device(config: EdgeConfig) -> DeviceIdentity:
         return read_device(state_dir)
     except StateError as exc:
         if _has_device(state_dir):
-            raise StateError("无法读取现有 device.json，请先备份后重新登记") from exc
+            raise StateError(
+                "无法读取现有 device.json，文件可能已损坏或无法解密。"
+                "请先将该文件重命名为 .bak 备份。"
+                + _enroll_guidance(config)
+            ) from exc
         raise StateError(
-            "未找到设备身份：缺少 device.json，请一并拷贝 state/ 目录，或创建状态目录后使用新令牌。"
+            "缺少 device.json，请恢复原状态目录中的身份文件，或人工重新登记。"
             + _enroll_guidance(config)
         ) from exc
+
+
+def _report_startup_error(exc: StateError) -> None:
+    logger.error("edge 启动失败", detail=str(exc))
+    _console_message(f"[edge] {exc}")
 
 
 def _run_headless(config: EdgeConfig, *, qt_unavailable: bool = False) -> int:
     if qt_unavailable:
         _console_message("[edge] Qt 或其系统依赖不可用，转为无界面模式运行。")
     try:
-        asyncio.run(run_forever(config))
+        return asyncio.run(run_forever(config))
     except KeyboardInterrupt:
         return 0
-    return 0
 
 
 def _run_gui(config: EdgeConfig) -> int:
@@ -647,7 +666,7 @@ def _run_gui(config: EdgeConfig) -> int:
     import threading
 
     try:
-        from coglink.edge.gui import GuiState, run_gui, xcb_available
+        from coglink.edge.gui import run_gui, xcb_available
 
         platform_available = xcb_available()
     except (ImportError, OSError):
@@ -658,18 +677,22 @@ def _run_gui(config: EdgeConfig) -> int:
     try:
         device = _startup_device(config)
     except StateError as exc:
-        _console_message(f"[edge] {exc}")
-        run_gui(
-            GuiState("", "", config.center.enroll_url, False, "", str(exc), stopped=True),
-            provider=lambda: _gui_state(config),
-        )
+        _report_startup_error(exc)
         return 3
     state = _gui_state(config, device)
-    worker = threading.Thread(
-        target=_serve_blocking, args=(config,), daemon=True, name="edge-service"
-    )
+    exit_code: int | None = None
+
+    def serve() -> None:
+        nonlocal exit_code
+        try:
+            exit_code = asyncio.run(run_forever(config))
+        except KeyboardInterrupt:
+            exit_code = 0
+
+    worker = threading.Thread(target=serve, daemon=True, name="edge-service")
     worker.start()
-    return run_gui(state, provider=lambda: _gui_state(config))
+    result = run_gui(state, provider=lambda: _gui_state(config), exit_status=lambda: exit_code)
+    return exit_code or result
 
 
 def _state_dir_argument(value: str) -> Path:
@@ -716,9 +739,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     status.add_argument("--show-center-url", action="store_true", help="在 JSON 中显示中心地址真值")
     for command in (run, enroll, doctor, status):
+        state_help = "使用指定的状态目录" if command is run else "使用指定的现有设备状态目录"
         command.add_argument("--config", type=Path, default=None, help=CONFIG_HELP)
         command.add_argument(
-            "--state-dir", type=_state_dir_argument, help="使用指定的现有设备状态目录"
+            "--state-dir", type=_state_dir_argument, help=state_help
         )
 
     licenses = sub.add_parser("licenses", help="列出内置第三方依赖及许可证（离线，读已安装元数据）")
@@ -759,7 +783,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     state_dir = args.state_dir
-    if state_dir is not None and not (state_dir.is_dir() and os.access(state_dir, os.W_OK)):
+    if state_dir is not None and args.command != "run" and not (
+        state_dir.is_dir() and os.access(state_dir, os.W_OK)
+    ):
         print(f"状态目录不存在或不可写：{state_dir}", file=sys.stderr)
         return 3
     config = apply_portable_defaults(
@@ -778,7 +804,34 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "status":
         return status_command(config, as_json=args.as_json, show_center_url=args.show_center_url)
-    configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
+    # 日志目录可以位于状态目录内，因此要先抢占新状态目录，再初始化文件日志。
+    enrolled = False
+    startup_error: StateError | None = None
+    state_dir = Path(config.agent.state_dir)
+    if not os.path.lexists(state_dir):
+        try:
+            enrollment_config = config
+            if config_path is not None:
+                enrollment_config = load_embedded_edge_config(
+                    _embedded_config_bytes(), Path(sys.executable)
+                )
+            enrolled = auto_enroll(enrollment_config, state_dir)
+        except ConfigError:
+            startup_error = StateError("缺少可用的内嵌登记配置。" + _enroll_guidance(config))
+        except StateError as exc:
+            startup_error = StateError(f"{exc}。" + _enroll_guidance(config))
+    try:
+        configure_logging(component="edge", level=config.logging.level, log_dir=config.logging.dir)
+    except OSError:
+        if startup_error is None:
+            startup_error = StateError(
+                "无法启动，请检查日志路径及 device.json。" + _enroll_guidance(config)
+            )
+    if startup_error is not None:
+        _report_startup_error(startup_error)
+        return 3
+    if enrolled:
+        logger.info("edge 首次启动自动登记成功")
     if args.command == "run" and sys.stdout is None:
         from coglink.edge.gui import has_display
 

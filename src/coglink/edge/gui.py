@@ -300,7 +300,12 @@ def build_window(state: GuiState) -> QMainWindow:
     return window
 
 
-def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> int:
+def run_gui(
+    state: GuiState,
+    provider: Callable[[], GuiState] | None = None,
+    *,
+    exit_status: Callable[[], int | None] | None = None,
+) -> int:
     """构造窗口并进入事件循环；**关窗即退出**（普通桌面软件直觉，R15 现场确认）。
 
     `provider` 给出时每 2 秒重读一次运行状态并刷新界面——否则窗口永远停在启动那一刻的
@@ -339,5 +344,15 @@ def run_gui(state: GuiState, provider: Callable[[], GuiState] | None = None) -> 
         timer = QTimer(window)
         timer.timeout.connect(_refresh)
         timer.start(2000)
+
+    if exit_status is not None:
+        def _exit_if_service_stopped() -> None:
+            code = exit_status()
+            if code is not None:
+                app.exit(code)
+
+        service_timer = QTimer(window)
+        service_timer.timeout.connect(_exit_if_service_stopped)
+        service_timer.start(250)
 
     return int(app.exec())

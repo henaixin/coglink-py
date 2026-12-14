@@ -93,9 +93,7 @@ def test_run_after_enroll_failure_does_not_connect(
 
     monkeypatch.setattr(edge_main.websockets, "connect", forbidden_connect)
 
-    with pytest.raises(SystemExit) as excinfo:
-        edge_main.main(["run", "--no-gui", "--config", str(config_path)])
-    assert excinfo.value.code not in (0, None)
+    assert edge_main.main(["run", "--no-gui", "--config", str(config_path)]) != 0
     assert connects == []
 
 
@@ -111,9 +109,7 @@ def test_env_cannot_supply_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(edge_main.websockets, "connect", forbidden_connect)
 
-    with pytest.raises(SystemExit) as excinfo:
-        edge_main.main(["run", "--no-gui", "--config", str(config_path)])
-    assert excinfo.value.code not in (0, None)
+    assert edge_main.main(["run", "--no-gui", "--config", str(config_path)]) != 0
     assert connects == []
 
 
@@ -138,12 +134,12 @@ def test_run_reads_and_prints_startup_information_each_time(
     _, config = write_edge_config(tmp_path)
     state_dir = Path(config.agent.state_dir)
 
-    async def stop_service(_config: EdgeConfig) -> None:
+    async def stop_service(_config: EdgeConfig, **_kwargs: object) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(edge_main, "serve_once", stop_service)
     monkeypatch.setattr(gui, "xcb_available", lambda: True)
-    monkeypatch.setattr(gui, "run_gui", lambda state, *, provider: 0)
+    monkeypatch.setattr(gui, "run_gui", lambda state, **kwargs: 0)
     monkeypatch.setattr(threading.Thread, "start", threading.Thread.run)
     run = edge_main._run_gui if mode == "gui" else edge_main._run_headless
 
@@ -164,7 +160,7 @@ def test_headless_startup_without_stderr(tmp_path: Path, monkeypatch: pytest.Mon
     _, config = write_edge_config(tmp_path)
     write_device(Path(config.agent.state_dir))
 
-    async def stop_service(_config: EdgeConfig) -> None:
+    async def stop_service(_config: EdgeConfig, **_kwargs: object) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(edge_main, "serve_once", stop_service)
@@ -189,7 +185,7 @@ async def test_startup_password_only_goes_to_terminal_stderr(
     _, config = write_edge_config(tmp_path)
     write_device(Path(config.agent.state_dir), local_password=local_password)
 
-    async def stop_service(_config: EdgeConfig) -> None:
+    async def stop_service(_config: EdgeConfig, **_kwargs: object) -> None:
         edge_main.logger.debug("测试服务已启动")
         raise asyncio.CancelledError
 
@@ -240,7 +236,7 @@ async def test_connection_retries_and_recovery_are_printed(
         update={"center": config.center.model_copy(update={"reconnect_min_ms": 1})}
     )
     write_device(Path(config.agent.state_dir))
-    failures = iter([OSError("中心不可达"), OSError("连接超时")])
+    failures = iter([None, OSError("中心不可达"), OSError("连接超时")])
 
     class Socket:
         async def send(self, message: str) -> None:
@@ -258,8 +254,14 @@ async def test_connection_retries_and_recovery_are_printed(
         async def __aexit__(self, *_exc: object) -> None:
             pass
 
+    sessions = 0
+
     async def stop_after_registration(*args: object) -> None:
-        raise asyncio.CancelledError
+        nonlocal sessions
+        sessions += 1
+        if sessions == 2:
+            raise asyncio.CancelledError
+        raise OSError("连接断开")
 
     monkeypatch.setattr(edge_main.websockets, "connect", lambda *args, **kwargs: Socket())
     monkeypatch.setattr(edge_main, "_run_until", stop_after_registration)
@@ -268,6 +270,8 @@ async def test_connection_retries_and_recovery_are_printed(
         await edge_main.run_forever(config)
 
     assert capsys.readouterr().err.splitlines()[1:] == [
+        "[edge] 已连接",
+        "[edge] 连接失败：连接断开",
         "[edge] 连接失败：中心不可达",
         "[edge] 连接失败：连接超时",
         "[edge] 已连接",
@@ -296,7 +300,7 @@ def test_device_state_rejection_stops_after_one_ws_attempt(
     original = identity.read_bytes()
     attempts = []
 
-    async def reject(config: EdgeConfig) -> None:
+    async def reject(config: EdgeConfig, **_kwargs: object) -> None:
         if attempts:
             pytest.fail("终态错误后不得再次尝试连接")
         attempts.append(config)
@@ -313,7 +317,13 @@ def test_device_state_rejection_stops_after_one_ws_attempt(
     def unexpected_enroll(*args: object, **kwargs: object) -> None:
         pytest.fail("reset must never enroll automatically")
 
-    def show_reset(state: gui.GuiState, *, provider: Callable[[], gui.GuiState]) -> int:
+    def show_reset(
+        state: gui.GuiState,
+        *,
+        provider: Callable[[], gui.GuiState],
+        exit_status: Callable[[], int | None],
+    ) -> int:
+        assert exit_status() == 1
         latest = provider()
         assert latest.stopped and not latest.online
         assert reason in latest.last_error
@@ -325,7 +335,7 @@ def test_device_state_rejection_stops_after_one_ws_attempt(
     monkeypatch.setattr(gui, "run_gui", show_reset)
     monkeypatch.setattr(threading.Thread, "start", threading.Thread.run)
     run = edge_main._run_gui if mode == "gui" else edge_main._run_headless
-    assert run(config) == 0
+    assert run(config) == 1
     assert attempts == [config]
     err = capsys.readouterr().err
     assert reason in err
