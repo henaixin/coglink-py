@@ -88,7 +88,7 @@ tokens:
 
 admin:
   username: "admin"
-  password: "至少 8 位，不要用 coglink"
+  password: '<your-admin-password>' # 至少 8 位，不要用 coglink
 ```
 
 生成两个令牌（不要手敲）：
@@ -98,9 +98,11 @@ EDGE_ENROLL="edge_enroll-$(openssl rand -hex 16)"
 ADMIN_TOKEN="admin-$(openssl rand -hex 16)"
 sed -i "s|^  edge_enroll:.*|  edge_enroll: \"$EDGE_ENROLL\"|" data/center.yaml
 sed -i "s|^  admin:.*|  admin: \"$ADMIN_TOKEN\"|" data/center.yaml
-sed -i 's|^  password:.*|  password: "ChangeMe-2.2.0"|' data/center.yaml
+sed -i "s|^  password:.*|  password: '<your-admin-password>'|" data/center.yaml
 sed -i 's|^  public_url:.*|  public_url: "https://42.4.50.11:8083"|' data/center.yaml
 ```
+
+部署前请在 `data/center.yaml` 中用自设初始口令替换 `<your-admin-password>`。首次登录后必须按第 6 步修改初始口令。
 
 > `tokens.edge_enroll` 就是 edge 的注册令牌。**edge 没有「激活码」**，
 > 将该值设为构建环境的 `EDGE_ENROLL`，再重新出包（见 03 篇）。
