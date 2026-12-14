@@ -589,13 +589,13 @@ def _validate_manifest_identity(
     return center_id
 
 
-def _validate_center_url(value: object, label: str) -> str:
+def _validate_center_url(value: object, label: str, *, default_port: int | None = None) -> str:
     if isinstance(value, str):
         url = value.strip()
         try:
             parsed = urlsplit(url)
             hostname = parsed.hostname
-            port = parsed.port
+            port = parsed.port if parsed.port is not None else default_port
             if (
                 parsed.scheme == "https"
                 and hostname
@@ -610,13 +610,16 @@ def _validate_center_url(value: object, label: str) -> str:
                 return f"https://{host}:{port}"
         except ValueError:
             pass
-    raise VerifyError(f"{label} 必须是 https://host:port，且不含凭据、路径、查询参数或片段")
+    authority = "host:port" if default_port is None else "host[:port]"
+    raise VerifyError(f"{label} 必须是 https://{authority}，且不含凭据、路径、查询参数或片段")
 
 
-def _check_center_url(value: object, label: str, expected: str) -> None:
+def _check_center_url(
+    value: object, label: str, expected: str, *, default_port: int | None = None
+) -> None:
     if value is None or (isinstance(value, str) and not value.strip()):
         raise VerifyError(f"{label} 缺失或为空：expected={expected} actual=<missing>")
-    actual = _validate_center_url(value, label)
+    actual = _validate_center_url(value, label, default_port=default_port)
     if actual != expected:
         raise VerifyError(f"{label} 不匹配：expected={expected} actual={actual}")
 
@@ -736,14 +739,23 @@ def _validate_release_payload(
     bundle: zipfile.ZipFile,
     files: dict[str, zipfile.ZipInfo],
     spec: ComponentSpec,
-    info: dict[str, Any],
-    ca_sha256: str,
+    ca_sha256: str | None,
 ) -> None:
-    tls = _require_mapping(info.get("tls"), "center-info.tls")
-    _validate_pinned_ca(tls.get("ca_pem"), tls.get("verify"), ca_sha256, "center-info.tls")
-
-    if spec.component == "edge" and not files.keys() >= _EDGE_CONFIG_FILES:
-        raise VerifyError("edge 包缺少配置或启动脚本")
+    if ca_sha256 is not None and spec.component == "center":
+        pem = _read_entry(bundle, files[CENTER_CA_PATH]).decode("utf-8", errors="replace")
+        _validate_pinned_ca(pem, True, ca_sha256, "Center CA")
+    if ca_sha256 is not None and spec.component == "client-mcp":
+        try:
+            config = yaml.safe_load(_read_entry(bundle, files["config/client.yaml"]))
+        except yaml.YAMLError:
+            raise VerifyError("client.yaml 必须是有效的 YAML") from None
+        center = _require_mapping(_require_mapping(config, "client.yaml").get("center"),
+                                  "client.yaml.center")
+        _validate_pinned_ca(center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "Client CA")
+        pem = _read_entry(bundle, files["certs/coglink-center-ca.crt"]).decode(
+            "utf-8", errors="replace"
+        )
+        _validate_pinned_ca(pem, True, ca_sha256, "Client 包内 CA")
     if spec.component in {"client-mcp", "client-skill"}:
         for relative, entry in files.items():
             if relative == _CENTER_INFO_PATH:
@@ -907,6 +919,17 @@ def verify_package(
         )
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
         _check_component_tree(spec, payload - {template_path})
+        if is_center and expected_center_url is not None:
+            try:
+                example = yaml.safe_load(_read_entry(bundle, files["center.yaml.example"]))
+            except yaml.YAMLError:
+                raise VerifyError("center.yaml.example 必须是有效的 YAML") from None
+            config = _require_mapping(example, "center.yaml.example")
+            server = _require_mapping(config.get("server"), "center.yaml.example.server")
+            _check_center_url(
+                server.get("public_url"), "center.yaml.example.server.public_url",
+                expected_center_url, default_port=443,
+            )
         has_edge_config = spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES
         if spec.component == "admin":
             _validate_admin_payload(bundle, files, ca_sha256)
@@ -927,11 +950,16 @@ def verify_package(
                 if target_id is not None and target_id.upper() != info_id.upper():
                     raise VerifyError("center-info.center_id 与目标站点不符")
                 if ca_sha256 is not None:
-                    _validate_release_payload(bundle, files, spec, info, ca_sha256)
-        elif (ca_sha256 is not None and not has_edge_config and spec.component != "admin") or (
-            is_center and expected_center_id is not None
-        ):
+                    tls = _require_mapping(info.get("tls"), "center-info.tls")
+                    _validate_pinned_ca(
+                        tls.get("ca_pem"), tls.get("verify"), ca_sha256, "center-info.tls"
+                    )
+        elif is_center and expected_center_id is not None:
             raise VerifyError("包内缺少 center-info 占位符模板")
+        if ca_sha256 is not None:
+            if spec.component == "edge" and not has_edge_config:
+                raise VerifyError("edge 包缺少配置或启动脚本")
+            _validate_release_payload(bundle, files, spec, ca_sha256)
 
         try:
             sums_text = _read_entry(bundle, files["SHA256SUMS"]).decode("utf-8")
@@ -986,13 +1014,14 @@ def main(argv: list[str] | None = None) -> int:
     expected_center_url = None
     try:
         if check_center_url:
+            default_port = 443 if args.component == "center" else None
             if args.expect_center_url is None:
                 expected_center_url = _validate_center_url(
-                    os.environ.get("CENTER_URL"), "CENTER_URL"
+                    os.environ.get("CENTER_URL"), "CENTER_URL", default_port=default_port
                 )
             else:
                 expected_center_url = _validate_center_url(
-                    args.expect_center_url, "--expect-center-url"
+                    args.expect_center_url, "--expect-center-url", default_port=default_port
                 )
         release = load_release(args.release)
         if args.check_version is not None:

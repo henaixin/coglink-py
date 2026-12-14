@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Bundle version (for example 1.4.0); must match center-info.yaml"
+        description: "Bundle version (for example 2.1.0), as declared in release.yaml"
         required: true
         type: string
       center_id:
@@ -26,7 +26,7 @@ on:
           - linux
           - windows
       environment:
-        description: "GitHub Environment with CENTER_INFO_PUBLIC_B64"
+        description: "GitHub Environment with CONFIG, CA_CRT and EDGE_ENROLL"
         required: true
         default: center-delivery
         type: string
@@ -66,17 +66,13 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen --all-extras
 
-      - name: Validate inputs and decode center info
+      - name: Validate inputs and prepare Edge site metadata
         env:
-          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          CONFIG: ${{ secrets.CONFIG }}
+          CA_CRT: ${{ secrets.CA_CRT }}
           CENTER_ID_INPUT: ${{ inputs.center_id }}
-          ENVIRONMENT_NAME: ${{ inputs.environment }}
         run: |
           set -euo pipefail
-          if [[ -z "${CENTER_INFO_PUBLIC_B64:-}" ]]; then
-            echo "::error title=CENTER_INFO_PUBLIC_B64 missing::GitHub Environment '${ENVIRONMENT_NAME}' does not provide the CENTER_INFO_PUBLIC_B64 secret." >&2
-            exit 1
-          fi
           if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$VERSION" == *..* ]]; then
             echo "::error title=Invalid version::version must match [A-Za-z0-9][A-Za-z0-9._+-]* and must not contain '..'." >&2
             exit 1
@@ -97,50 +93,9 @@ jobs:
           rm -rf "$export_dir"
           mkdir -p "$export_dir/packages"
           chmod 700 "$export_dir"
-          info="$export_dir/center-info.yaml"
           umask 077
-          uv run --frozen --no-sync python - "$info" "$center_id" "$VERSION" <<'PY'
-          import base64
-          import os
-          import sys
-          from pathlib import Path
-
-          import yaml
-
-          raw = os.environ.get("CENTER_INFO_PUBLIC_B64", "")
-          compact = "".join(raw.split())
-          if not compact:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 is empty")
-          try:
-              payload = base64.b64decode(compact, validate=True)
-          except Exception:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 is not valid base64") from None
-          if not payload:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 decoded to an empty file")
-
-          try:
-              data = yaml.safe_load(payload.decode("utf-8"))
-          except Exception:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 does not decode to UTF-8 YAML") from None
-          if not isinstance(data, dict):
-              raise SystemExit("center-info.yaml must be a YAML mapping")
-          expected_center_id = sys.argv[2].upper()
-          center_id = data.get("center_id")
-          if not isinstance(center_id, str) or center_id.upper() != expected_center_id:
-              raise SystemExit("center-info center_id does not match the center_id input")
-          if data.get("version") != sys.argv[3]:
-              raise SystemExit("center-info version does not match the version input")
-          tokens = data.get("tokens")
-          if not isinstance(tokens, dict) or tokens.keys() != {"client_id"}:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 tokens must contain only client_id")
-
-          target = Path(sys.argv[1])
-          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, "wb") as handle:
-              handle.write(payload)
-          PY
-          chmod 600 "$info"
-          test -s "$info"
+          uv run --frozen --no-sync python tools/prepare_release_center_info.py --from-env \
+            "$export_dir/edge-site.yaml" --center-id "$center_id" --version "$VERSION"
           printf 'EXPORT_DIR=%s\n' "$export_dir" >> "$GITHUB_ENV"
           printf 'CENTER_ID=%s\n' "$center_id" >> "$GITHUB_ENV"
 
@@ -153,23 +108,28 @@ jobs:
         run: |
           set -euo pipefail
           uv run --frozen --all-extras python tools/build.py \
-            --v2 --only edge --edge-center-info "$EXPORT_DIR/center-info.yaml" \
+            --v2 --only edge --edge-center-info "$EXPORT_DIR/edge-site.yaml" \
             --edge-center-version "$VERSION" --edge-name "$SITE"
 
       - name: Export Linux packages
+        env:
+          CA_CRT: ${{ secrets.CA_CRT }}
         run: |
           set -euo pipefail
+          : "${CA_CRT:?CA_CRT is required for Client MCP packages}"
+          umask 077
+          printf '%s\n' "$CA_CRT" > "$EXPORT_DIR/client-ca.crt"
+          unset CA_CRT
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
-            --center-info "$EXPORT_DIR/center-info.yaml" \
+            --center-id "$CENTER_ID" --ca-file "$EXPORT_DIR/client-ca.crt" \
             --version "$VERSION" \
             --platform linux-x86_64 \
             --binary dist/coglink-client \
-            --out "$EXPORT_DIR/packages" \
-            --enrollment-template --require-token-free
+            --out "$EXPORT_DIR/packages"
           uv run --frozen --all-extras python tools/export_skills_v2.py \
-            --center-info "$EXPORT_DIR/center-info.yaml" \
+            --center-id "$CENTER_ID" \
             --version "$VERSION" \
-            --out "$EXPORT_DIR/packages" --step client-skill --require-token-free
+            --out "$EXPORT_DIR/packages" --step client-skill
           uv run --frozen --all-extras python tools/export_edge_v2.py \
             --center-id "$CENTER_ID" --version "$VERSION" \
             --platform linux-x86_64 \
@@ -181,7 +141,7 @@ jobs:
         run: |
           set -euo pipefail
           uv run --frozen --all-extras python tools/export_skills_v2.py --step admin \
-            --center-info "$EXPORT_DIR/center-info.yaml" \
+            --center-id "$CENTER_ID" --ca-file "$EXPORT_DIR/client-ca.crt" \
             --version "$VERSION" --out "$EXPORT_DIR/packages"
 
       - name: Verify Linux package subset
@@ -291,17 +251,13 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen --extra edge
 
-      - name: Validate inputs and decode center info
+      - name: Validate inputs and prepare Edge site metadata
         env:
-          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          CONFIG: ${{ secrets.CONFIG }}
+          CA_CRT: ${{ secrets.CA_CRT }}
           CENTER_ID_INPUT: ${{ inputs.center_id }}
-          ENVIRONMENT_NAME: ${{ inputs.environment }}
         run: |
           set -euo pipefail
-          if [[ -z "${CENTER_INFO_PUBLIC_B64:-}" ]]; then
-            echo "::error title=CENTER_INFO_PUBLIC_B64 missing::GitHub Environment '${ENVIRONMENT_NAME}' does not provide the CENTER_INFO_PUBLIC_B64 secret." >&2
-            exit 1
-          fi
           if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$VERSION" == *..* ]]; then
             echo "::error title=Invalid version::version must match [A-Za-z0-9][A-Za-z0-9._+-]* and must not contain '..'." >&2
             exit 1
@@ -322,50 +278,9 @@ jobs:
           rm -rf "$export_dir"
           mkdir -p "$export_dir/packages"
           chmod 700 "$export_dir"
-          info="$export_dir/center-info.yaml"
           umask 077
-          uv run --frozen --no-sync python - "$info" "$center_id" "$VERSION" <<'PY'
-          import base64
-          import os
-          import sys
-          from pathlib import Path
-
-          import yaml
-
-          raw = os.environ.get("CENTER_INFO_PUBLIC_B64", "")
-          compact = "".join(raw.split())
-          if not compact:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 is empty")
-          try:
-              payload = base64.b64decode(compact, validate=True)
-          except Exception:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 is not valid base64") from None
-          if not payload:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 decoded to an empty file")
-
-          try:
-              data = yaml.safe_load(payload.decode("utf-8"))
-          except Exception:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 does not decode to UTF-8 YAML") from None
-          if not isinstance(data, dict):
-              raise SystemExit("center-info.yaml must be a YAML mapping")
-          expected_center_id = sys.argv[2].upper()
-          center_id = data.get("center_id")
-          if not isinstance(center_id, str) or center_id.upper() != expected_center_id:
-              raise SystemExit("center-info center_id does not match the center_id input")
-          if data.get("version") != sys.argv[3]:
-              raise SystemExit("center-info version does not match the version input")
-          tokens = data.get("tokens")
-          if not isinstance(tokens, dict) or tokens.keys() != {"client_id"}:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 tokens must contain only client_id")
-
-          target = Path(sys.argv[1])
-          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, "wb") as handle:
-              handle.write(payload)
-          PY
-          chmod 600 "$info"
-          test -s "$info"
+          uv run --frozen --no-sync python tools/prepare_release_center_info.py --from-env \
+            "$export_dir/edge-site.yaml" --center-id "$center_id" --version "$VERSION"
           printf 'EXPORT_DIR=%s\n' "$export_dir" >> "$GITHUB_ENV"
           printf 'CENTER_ID=%s\n' "$center_id" >> "$GITHUB_ENV"
 
@@ -376,7 +291,7 @@ jobs:
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/build.py \
-            --v2 --only edge --no-gui --edge-center-info "$EXPORT_DIR/center-info.yaml" \
+            --v2 --only edge --no-gui --edge-center-info "$EXPORT_DIR/edge-site.yaml" \
             --edge-center-version "$VERSION" --edge-name "$SITE"
 
       - name: Export Linux ARM64 edge package
@@ -518,17 +433,13 @@ jobs:
           fi
           "$py" -c "import PySide6; print('PySide6 available')"
 
-      - name: Validate inputs and decode center info
+      - name: Validate inputs and prepare Edge site metadata
         env:
-          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
+          CONFIG: ${{ secrets.CONFIG }}
+          CA_CRT: ${{ secrets.CA_CRT }}
           CENTER_ID_INPUT: ${{ inputs.center_id }}
-          ENVIRONMENT_NAME: ${{ inputs.environment }}
         run: |
           set -euo pipefail
-          if [[ -z "${CENTER_INFO_PUBLIC_B64:-}" ]]; then
-            echo "::error title=CENTER_INFO_PUBLIC_B64 missing::GitHub Environment '${ENVIRONMENT_NAME}' does not provide the CENTER_INFO_PUBLIC_B64 secret." >&2
-            exit 1
-          fi
           if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$VERSION" == *..* ]]; then
             echo "::error title=Invalid version::version must match [A-Za-z0-9][A-Za-z0-9._+-]* and must not contain '..'." >&2
             exit 1
@@ -549,50 +460,9 @@ jobs:
           rm -rf "$export_dir"
           mkdir -p "$export_dir/packages"
           chmod 700 "$export_dir"
-          info="$export_dir/center-info.yaml"
           umask 077
-          uv run --frozen --no-sync python - "$info" "$center_id" "$VERSION" <<'PY'
-          import base64
-          import os
-          import sys
-          from pathlib import Path
-
-          import yaml
-
-          raw = os.environ.get("CENTER_INFO_PUBLIC_B64", "")
-          compact = "".join(raw.split())
-          if not compact:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 is empty")
-          try:
-              payload = base64.b64decode(compact, validate=True)
-          except Exception:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 is not valid base64") from None
-          if not payload:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 decoded to an empty file")
-
-          try:
-              data = yaml.safe_load(payload.decode("utf-8"))
-          except Exception:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 does not decode to UTF-8 YAML") from None
-          if not isinstance(data, dict):
-              raise SystemExit("center-info.yaml must be a YAML mapping")
-          expected_center_id = sys.argv[2].upper()
-          center_id = data.get("center_id")
-          if not isinstance(center_id, str) or center_id.upper() != expected_center_id:
-              raise SystemExit("center-info center_id does not match the center_id input")
-          if data.get("version") != sys.argv[3]:
-              raise SystemExit("center-info version does not match the version input")
-          tokens = data.get("tokens")
-          if not isinstance(tokens, dict) or tokens.keys() != {"client_id"}:
-              raise SystemExit("CENTER_INFO_PUBLIC_B64 tokens must contain only client_id")
-
-          target = Path(sys.argv[1])
-          fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, "wb") as handle:
-              handle.write(payload)
-          PY
-          chmod 600 "$info"
-          test -s "$info"
+          uv run --frozen --no-sync python tools/prepare_release_center_info.py --from-env \
+            "$export_dir/edge-site.yaml" --center-id "$center_id" --version "$VERSION"
           printf 'EXPORT_DIR=%s\n' "$export_dir" >> "$GITHUB_ENV"
           printf 'CENTER_ID=%s\n' "$center_id" >> "$GITHUB_ENV"
 
@@ -628,19 +498,24 @@ jobs:
         run: |
           set -euo pipefail
           uv run --frozen --no-sync python tools/build.py \
-            --v2 --only edge --edge-center-info "$EXPORT_DIR/center-info.yaml" \
+            --v2 --only edge --edge-center-info "$EXPORT_DIR/edge-site.yaml" \
             --edge-center-version "$VERSION" --edge-name "$SITE" --putty-dir build/putty/win64
 
       - name: Export Windows packages
+        env:
+          CA_CRT: ${{ secrets.CA_CRT }}
         run: |
           set -euo pipefail
+          : "${CA_CRT:?CA_CRT is required for Client MCP packages}"
+          umask 077
+          printf '%s\n' "$CA_CRT" > "$EXPORT_DIR/client-ca.crt"
+          unset CA_CRT
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
-            --center-info "$EXPORT_DIR/center-info.yaml" \
+            --center-id "$CENTER_ID" --ca-file "$EXPORT_DIR/client-ca.crt" \
             --version "$VERSION" \
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
-            --out "$EXPORT_DIR/packages" \
-            --enrollment-template --require-token-free
+            --out "$EXPORT_DIR/packages"
           uv run --frozen --no-sync python tools/export_edge_v2.py \
             --center-id "$CENTER_ID" --version "$VERSION" \
             --platform windows-x86_64 \

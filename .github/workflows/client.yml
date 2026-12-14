@@ -15,7 +15,6 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
-      - 'tools/prepare_release_center_info.py'
   pull_request:
     paths:
       - 'src/coglink/client/**'
@@ -29,7 +28,6 @@ on:
       - 'tools/release_matrix_map.yaml'
       - 'tools/check_release_matrix.py'
       - 'tools/verify_v2_packages.py'
-      - 'tools/prepare_release_center_info.py'
   workflow_dispatch:
     inputs:
       version:
@@ -37,20 +35,20 @@ on:
         required: true
         type: string
       center_version:
-        description: Deployed center version recorded in center-info.yaml
-        required: true
+        description: Deprecated compatibility input
+        required: false
         type: string
       center_id:
         description: Target center ULID
         required: true
         type: string
       environment:
-        description: Environment containing CENTER_INFO_PUBLIC_B64
+        description: Environment containing the CA_CRT public CA in PEM format
         required: true
         type: string
         default: center-delivery
       ca_sha256:
-        description: Expected SHA256 fingerprint for a site-bound center-info template
+        description: Expected SHA256 fingerprint for the bundled CA
         required: false
         type: string
       release_tag:
@@ -161,7 +159,6 @@ jobs:
       PYTHONUTF8: "1"
       UV_MANAGED_PYTHON: "1"
       VERSION: ${{ inputs.version }}
-      CENTER_VERSION: ${{ inputs.center_version }}
       TARGET: linux-x86_64
     steps:
       - uses: actions/checkout@v4
@@ -179,25 +176,19 @@ jobs:
           test "$(dist/coglink-client --version)" = "$VERSION"
       - name: Export client MCP
         env:
-          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
-          CA_SHA256: ${{ inputs.ca_sha256 }}
           CENTER_ID: ${{ inputs.center_id }}
+          CA_CRT: ${{ secrets.CA_CRT }}
         run: |
           set -euo pipefail
+          : "${CA_CRT:?CA_CRT is required for Client MCP packages}"
           umask 077
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
-          if [[ -n "${CA_SHA256:-}" ]]; then
-            uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
-              --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID"
-          fi
-          unset CENTER_INFO_PUBLIC_B64
-          mkdir -p packages
+          printf '%s\n' "$CA_CRT" > "$tmp/ca.crt"
+          unset CA_CRT
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
-            --platform "$TARGET" --binary dist/coglink-client --out packages --enrollment-template --require-token-free
+            --center-id "$CENTER_ID" --ca-file "$tmp/ca.crt" --version "$VERSION" \
+            --platform "$TARGET" --binary dist/coglink-client --out packages
       - name: Install GitHub CLI in the build container
         run: |
           set -euo pipefail
@@ -275,7 +266,6 @@ jobs:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       PYTHONUTF8: "1"
       VERSION: ${{ inputs.version }}
-      CENTER_VERSION: ${{ inputs.center_version }}
       TARGET: windows-x86_64
     steps:
       - uses: actions/checkout@v4
@@ -291,25 +281,19 @@ jobs:
           uv run --frozen --no-sync python tools/build.py --v2 --only client
       - name: Export client MCP
         env:
-          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
-          CA_SHA256: ${{ inputs.ca_sha256 }}
           CENTER_ID: ${{ inputs.center_id }}
+          CA_CRT: ${{ secrets.CA_CRT }}
         run: |
           set -euo pipefail
+          : "${CA_CRT:?CA_CRT is required for Client MCP packages}"
           umask 077
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
-          if [[ -n "${CA_SHA256:-}" ]]; then
-            uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
-              --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID"
-          fi
-          unset CENTER_INFO_PUBLIC_B64
-          mkdir -p packages
+          printf '%s\n' "$CA_CRT" > "$tmp/ca.crt"
+          unset CA_CRT
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" \
-            --platform "$TARGET" --binary dist/coglink-client.exe --out packages --enrollment-template --require-token-free
+            --center-id "$CENTER_ID" --ca-file "$tmp/ca.crt" --version "$VERSION" \
+            --platform "$TARGET" --binary dist/coglink-client.exe --out packages
       - name: Upload client-mcp ZIP to draft release
         id: client-mcp
         env:
@@ -332,7 +316,6 @@ jobs:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       PYTHONUTF8: "1"
       VERSION: ${{ inputs.version }}
-      CENTER_VERSION: ${{ inputs.center_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -344,24 +327,11 @@ jobs:
       - run: uv sync --frozen
       - name: Export client skill
         env:
-          CENTER_INFO_PUBLIC_B64: ${{ secrets.CENTER_INFO_PUBLIC_B64 }}
-          CA_SHA256: ${{ inputs.ca_sha256 }}
           CENTER_ID: ${{ inputs.center_id }}
         run: |
           set -euo pipefail
-          umask 077
-          tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
-          trap 'rm -rf "$tmp"' EXIT
-          [[ -n "$CENTER_INFO_PUBLIC_B64" ]] || { echo 'CENTER_INFO_PUBLIC_B64 missing' >&2; exit 1; }
-          printf '%s' "$CENTER_INFO_PUBLIC_B64" | base64 --decode > "$tmp/center-info.yaml"
-          if [[ -n "${CA_SHA256:-}" ]]; then
-            uv run --frozen --no-sync python tools/prepare_release_center_info.py "$tmp/center-info.yaml" \
-              --ca-sha256 "$CA_SHA256" --version "$VERSION" --center-id "$CENTER_ID"
-          fi
-          unset CENTER_INFO_PUBLIC_B64
-          mkdir -p packages
-          uv run --frozen --no-sync python tools/export_skills_v2.py --step client-skill --require-token-free \
-            --center-info "$tmp/center-info.yaml" --center-version "$CENTER_VERSION" --version "$VERSION" --out packages
+          uv run --frozen --no-sync python tools/export_skills_v2.py --step client-skill \
+            --center-id "$CENTER_ID" --version "$VERSION" --out packages
       - name: Upload client-skill ZIP to draft release
         id: client-skill
         env:

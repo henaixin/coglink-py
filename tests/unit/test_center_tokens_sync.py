@@ -306,6 +306,40 @@ def test_sync_after_enroll_keeps_used_count(
         assert _enroll_row(forward_db)[:2] == (DEFAULT_MAX_USES, 3)
 
 
+def test_restart_with_rotated_edge_token_rejects_old_token(
+    tmp_path: Path, center_config_model: CenterConfig
+) -> None:
+    path = tmp_path / "center.yaml"
+    payload = center_config_model.model_dump(mode="json")
+    rotated = "edge_enroll-" + "d" * 32
+
+    def start(token: str) -> TestClient:
+        payload["tokens"] = {"edge_enroll": token}
+        path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+        return TestClient(create_app(load_center_config(path)))
+
+    def enroll(center: TestClient, token: str) -> int:
+        return center.post(
+            "/api/v1/edge/enroll",
+            json={
+                "edge_token": token,
+                "install_id": str(uuid.uuid4()),
+                "client_version": "1.0.0",
+            },
+        ).status_code
+
+    forward_db = Path(center_config_model.storage.forward_db)
+    with start(EDGE_TOKEN) as center:
+        assert enroll(center, EDGE_TOKEN) == 201
+        assert _enroll_row(forward_db)[1] == 1
+
+    with start(rotated) as center:
+        assert _enroll_row(forward_db)[1] == 0
+        assert enroll(center, EDGE_TOKEN) == 401
+        assert enroll(center, rotated) == 201
+        assert _enroll_row(forward_db)[1] == 1
+
+
 def test_repeated_restarts_do_not_rewrite_row(tmp_path: Path) -> None:
     """R30：`token_hash` / `max_uses` 未变时，同步不得触发整行 UPDATE。"""
     config = _config(tmp_path, client=None, edge_enroll=EDGE_TOKEN)

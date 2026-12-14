@@ -74,7 +74,7 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
     assert inputs["platforms"]["default"] == "all"
     assert inputs["platforms"]["options"] == ["all", "linux", "windows"]
     assert inputs["environment"] == {
-        "description": "GitHub Environment with CENTER_INFO_PUBLIC_B64",
+        "description": "GitHub Environment with CONFIG, CA_CRT and EDGE_ENROLL",
         "required": True,
         "default": "center-delivery",
         "type": "string",
@@ -113,28 +113,20 @@ def test_build_jobs_use_environment_and_expected_runners() -> None:
 def test_secret_is_read_from_environment_and_never_echoed() -> None:
     workflow = _load_workflow()
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert text.count("${{ secrets.CENTER_INFO_PUBLIC_B64 }}") == 3
-    assert "CENTER_INFO_PUBLIC_B64 missing" in text
-    assert "CENTER_INFO_B64" not in text
+    assert "CENTER_INFO_PUBLIC_B64" not in text
     assert "secrets.ADMIN_TOKEN" not in text
-    assert "0o600" in text
-    assert "chmod 600" in text
-
-    lowered = text.lower()
-    assert "set -x" not in lowered
-    assert 'echo "$center_info_public_b64"' not in lowered
-    assert "printf '%s' \"$center_info_public_b64\"" not in lowered
-    assert "echo ${center_info_public_b64}" not in lowered
+    assert "set -x" not in text
 
     for name in ("linux-export", "linux-arm-export", "windows-export"):
         job = _job(workflow, name)
-        decode_steps = [
-            step for step in _steps(job) if "decode center info" in str(step.get("name", ""))
+        [step] = [
+            step for step in _steps(job) if "prepare Edge site metadata" in step.get("name", "")
         ]
-        assert len(decode_steps) == 1
-        env = decode_steps[0]["env"]
-        assert env["CENTER_INFO_PUBLIC_B64"] == "${{ secrets.CENTER_INFO_PUBLIC_B64 }}"
-        assert env["ENVIRONMENT_NAME"] == "${{ inputs.environment }}"
+        assert step["env"]["CONFIG"] == "${{ secrets.CONFIG }}"
+        assert step["env"]["CA_CRT"] == "${{ secrets.CA_CRT }}"
+        assert "umask 077" in step["run"]
+        assert "prepare_release_center_info.py --from-env" in step["run"]
+        assert '"$export_dir/edge-site.yaml" --center-id' in step["run"]
 
 
 def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
@@ -151,10 +143,11 @@ def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
     assert "--edge-config-out" not in runs
     assert '--edge-name "$SITE"' in runs
     assert "tools/export_client_mcp_v2.py" in runs
-    assert "--enrollment-template --require-token-free" in runs
+    assert '--ca-file "$EXPORT_DIR/client-ca.crt"' in runs
+    assert "--center-info" not in runs
     assert "--edge-token-placeholder" not in runs
     assert '--client-name "$SITE"' not in runs
-    assert "--step client-skill --require-token-free" in runs
+    assert "--step client-skill" in runs
     admin_step = next(
         step for step in _steps(linux) if step["name"] == "Export Linux Admin package"
     )
@@ -188,7 +181,8 @@ def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
     assert '--edge-name "$SITE"' in runs
     assert "dist/coglink-edge.exe" in runs
     assert "tools/export_client_mcp_v2.py" in runs
-    assert "--enrollment-template --require-token-free" in runs
+    assert '--ca-file "$EXPORT_DIR/client-ca.crt"' in runs
+    assert "--center-info" not in runs
     assert "--edge-token-placeholder" not in runs
     assert '--client-name "$SITE"' not in runs
     assert "tools/export_edge_v2.py" in runs

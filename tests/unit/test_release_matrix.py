@@ -1,6 +1,5 @@
 """Static release contracts and regression tests for their shared checker."""
 
-import base64
 import hashlib
 import os
 import re
@@ -12,7 +11,6 @@ from fnmatch import fnmatchcase
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
-import yaml
 from tools.build_center_package import CA_SOURCE
 from tools.check_release_matrix import MAP, ROOT, WORKFLOWS, check, load_yaml, render
 
@@ -214,7 +212,8 @@ def test_downstream_linux_build_and_publishing(workflow):
         inputs = document["on"]["workflow_dispatch"]["inputs"]
         assert inputs["environment"]["default"] == "center-delivery"
         assert linux["container"] == "quay.io/pypa/manylinux_2_28_x86_64"
-        assert "--enrollment-template" in script
+        assert '--ca-file "$tmp/ca.crt"' in script
+        assert "--center-info" not in script
     else:
         assert linux["container"] == "${{ matrix.image }}"
         assert {row["image"] for row in linux["strategy"]["matrix"]["include"]} == {
@@ -546,11 +545,6 @@ def test_public_admin_release_build(tmp_path, deployed_version):
     center_id = "01M8BRG6CXZ1GEE5CCFVXZQ3V8"
     ca_pem = CA_SOURCE.read_text(encoding="utf-8")
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest()
-    metadata = yaml.safe_dump({
-        "center_id": center_id,
-        "server": {"public_url": "https://center.example.com:18080"},
-        "tls": {"ca_pem": ca_pem},
-    })
     workflow = load_yaml(ROOT / ".github/workflows/release-center.yml")
     jobs = workflow["jobs"]
     prepare = next(step for step in jobs["prepare-admin"]["steps"] if step.get("id") == "inputs")
@@ -582,7 +576,7 @@ git() { command git -C "$TEST_REPO" "$@"; }
                 **os.environ,
                 "CA_SHA256": fingerprint,
                 "CENTER_ID": center_id,
-                "CENTER_INFO_PUBLIC_B64": base64.b64encode(metadata.encode()).decode(),
+                "CA_CRT": ca_pem,
                 "CENTER_VERSION": deployed_version or version,
                 "GITHUB_OUTPUT": str(tmp_path / "github-output"),
                 "PRIVATE_REPO": "false",

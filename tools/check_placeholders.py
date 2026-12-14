@@ -116,6 +116,7 @@ def _allowed_host(authority: str) -> bool:
     return (
         name.lower() in PUBLIC_HOSTS
         or name.lower() == "localhost"  # Local loopback hostname.
+        or name.lower() == "center.example.invalid"  # Client and Admin configuration template.
         or name == WORKSPACE_HOST
         or bool(TEMPLATE_HOST.fullmatch(name))
         or bool(DOMAIN.fullmatch(name.lower()))

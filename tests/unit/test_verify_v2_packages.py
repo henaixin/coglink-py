@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import ssl
 import stat
 import sys
 import zipfile
@@ -541,6 +542,31 @@ def test_client_manifest_secret_mode_must_be_documented(
 
     assert code == 1
     assert "manifest.secrets" in output
+
+
+@pytest.mark.parametrize("valid_pin", [True, False])
+def test_client_checks_ca_without_site_template(verifier, tmp_path, capsys, valid_pin):
+    key = "client-mcp-linux"
+    ca_path = ROOT / "ops/packaging/certs/coglink-center-ca.crt"
+    pem = ca_path.read_text(encoding="utf-8")
+    pin = _sha(ssl.PEM_cert_to_DER_cert(pem)) if valid_pin else "0" * 64
+    payload = _payload(key)
+    payload["config/client.yaml"] = (
+        yaml.safe_dump({"center": {"ca_pem": pem, "tls_verify": True}}).encode(),
+        0o600,
+    )
+    payload["certs/coglink-center-ca.crt"] = (pem.encode(), 0o644)
+    packages = tmp_path / "packages"
+    _build_package(packages, key, payload=payload)
+    release = _write_release(tmp_path, [key])
+
+    result = verifier.main([
+        "--release", str(release), "--packages", str(packages), "--expect-ca-sha256", pin,
+        "--expect-center-id", CENTER_ID,
+    ])
+    assert result == (0 if valid_pin else 1)
+    if not valid_pin:
+        assert "SHA256 指纹不符" in capsys.readouterr().out
 
 
 def test_missing_artifact_fails(

@@ -26,6 +26,7 @@ def _track(repo: Path, name: str, text: str) -> None:
         '"url": "https://example.com"',
         '"url": "https://Sub.Example.NET.:443/api"',
         '"url": "wss://edge.example.org/ws"',
+        '"url": "wss://center.example.invalid/ws/v1/client"',
         '"base_url": "http://192.0.2.10:8081"',
         '"base_url": "http://198.51.100.20:8081"',
         '"base_url": "http://203.0.113.30:8081"',

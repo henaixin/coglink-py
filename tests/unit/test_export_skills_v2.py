@@ -91,49 +91,19 @@ def exporter() -> ModuleType:
     return _load_exporter()
 
 
-def _center_info_payload() -> dict[str, object]:
-    return {
-        "schema": "coglink.center-info/v1",
-        "center_id": CENTER_ID,
-        "version": VERSION,
-        "api_version": "v1",
-        "generated_at": "2026-11-24T00:00:00.000Z",
-        "server": {
-            "public_url": PUBLIC_URL,
-            "client_ws_url": "wss://center.example:10083/ws/v1/client",
-            "edge_ws_url": "wss://center.example:10083/ws/v1/edge",
-            "api_url": "https://center.example:10083/api/v1",
-            "edge_enroll_url": "https://center.example:10083/api/v1/edge/enroll",
-        },
-        "tls": {"verify": True, "ca_pem": CA_PEM},
-        "tokens": {
-            "client_id": CLIENT_ID,
-            "client_token": CLIENT_TOKEN,
-            "edge_enroll_token": EDGE_TOKEN,
-            "admin_token": ADMIN_TOKEN,
-        },
-    }
-
-
-def _write_center_info(path: Path, payload: dict[str, object] | None = None) -> Path:
-    path.write_text(
-        yaml.safe_dump(payload if payload is not None else _center_info_payload(), sort_keys=False),
-        encoding="utf-8",
-    )
-    path.chmod(0o600)
+@pytest.fixture()
+def ca_file(tmp_path: Path) -> Path:
+    path = tmp_path / "ca.crt"
+    path.write_text(CA_PEM, encoding="utf-8")
     return path
 
 
-@pytest.fixture()
-def center_info(tmp_path: Path) -> Path:
-    return _write_center_info(tmp_path / "center-info.yaml")
-
-
 def _export(
-    exporter: ModuleType, center_info: Path, out: Path, **overrides: object
+    exporter: ModuleType, ca_file: Path, out: Path, **overrides: object
 ) -> tuple[Path, Path]:
     kwargs: dict[str, object] = {
-        "center_info": center_info,
+        "ca_file": ca_file,
+        "center_id": CENTER_ID,
         "version": VERSION,
         "out": out,
     }
@@ -145,14 +115,13 @@ def _source_files(root: Path) -> set[str]:
     return {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
 
 
-def test_skills_export_at_client_version(exporter: ModuleType, center_info: Path, tmp_path: Path):
-    before = center_info.read_bytes()
+def test_skills_export_at_client_version(exporter: ModuleType, ca_file: Path, tmp_path: Path):
+    before = ca_file.read_bytes()
     archives = _export(
         exporter,
-        center_info,
+        ca_file,
         tmp_path / "out",
         version="2.0.1",
-        center_version=VERSION,
     )
     assert {p.name for p in archives} == {
         "CogLink-Client-Skill-2.0.1.zip",
@@ -160,7 +129,7 @@ def test_skills_export_at_client_version(exporter: ModuleType, center_info: Path
     }
     for archive in archives:
         assert json.loads(_zip_read(archive, f"{archive.stem}/manifest.json"))["version"] == "2.0.1"
-    assert center_info.read_bytes() == before
+    assert ca_file.read_bytes() == before
 
 
 def _zip_entries(archive: Path) -> set[str]:
@@ -198,20 +167,21 @@ def _assert_zip_shape(archive: Path) -> None:
     ("client-skill", "CogLink-Client-Skill", "--admin-skill-source"),
 ])
 def test_step_exports_without_the_other_skill_source(
-    exporter: ModuleType, center_info: Path, tmp_path: Path, step: str, artifact: str, unused: str,
+    exporter: ModuleType, ca_file: Path, tmp_path: Path, step: str, artifact: str, unused: str,
 ) -> None:
     out = tmp_path / "out"
     assert exporter.main([
-        "--center-info", str(center_info), "--version", VERSION, "--out", str(out),
+        "--center-id", CENTER_ID, "--ca-file", str(ca_file),
+        "--version", VERSION, "--out", str(out),
         "--step", step, unused, str(tmp_path / "missing"),
     ]) == 0
     assert {path.name for path in out.iterdir()} == {f"{artifact}-{VERSION}.zip"}
 
 
 def test_client_skill_exact_zip_tree(
-    exporter: ModuleType, center_info: Path, tmp_path: Path
+    exporter: ModuleType, ca_file: Path, tmp_path: Path
 ) -> None:
-    client, admin = _export(exporter, center_info, tmp_path / "out")
+    client, admin = _export(exporter, ca_file, tmp_path / "out")
 
     assert client.name == f"CogLink-Client-Skill-{VERSION}.zip"
     assert admin.name == f"CogLink-Admin-{VERSION}.zip"
@@ -237,9 +207,9 @@ def test_client_skill_exact_zip_tree(
 
 
 def test_client_skill_contains_no_secrets(
-    exporter: ModuleType, center_info: Path, tmp_path: Path
+    exporter: ModuleType, ca_file: Path, tmp_path: Path
 ) -> None:
-    client, _ = _export(exporter, center_info, tmp_path / "out")
+    client, _ = _export(exporter, ca_file, tmp_path / "out")
     prefix = f"{client.stem}/"
     with zipfile.ZipFile(client) as bundle:
         texts = [
@@ -255,181 +225,36 @@ def test_client_skill_contains_no_secrets(
     assert "-----BEGIN CERTIFICATE-----" not in joined
 
 
-@pytest.mark.parametrize("strict", [True, False])
-def test_client_skill_cli_accepts_token_free_metadata(
-    exporter: ModuleType, tmp_path: Path, strict: bool
-) -> None:
-    payload = _center_info_payload()
-    payload["tokens"] = {"client_id": CLIENT_ID}
-    if strict:
-        payload.pop("server")
-        payload.pop("tls")
-    info = _write_center_info(tmp_path / "center-info.yaml", payload)
-    out = tmp_path / "out"
-    args = ["--center-info", str(info), "--version", VERSION, "--out", str(out),
-            "--step", "client-skill"]
-    if strict:
-        args.append("--require-token-free")
-
-    assert exporter.main(args) == 0
-    archive = out / f"CogLink-Client-Skill-{VERSION}.zip"
-    _assert_zip_shape(archive)
-    if strict:
-        with zipfile.ZipFile(archive) as bundle:
-            for name in bundle.namelist():
-                content = bundle.read(name)
-                assert CLIENT_ID.encode("ascii") not in content
-                assert not re.search(
-                    rb"edge_enroll-|admin-[0-9a-f]{32}|client_token|BEGIN .*PRIVATE KEY",
-                    content,
-                ), name
-            docs = bundle.read(f"{archive.stem}/skills/remote/references/actions.md")
-            assert "客户端令牌 无效".encode() in docs
-
-
-@pytest.mark.parametrize("strict", [True, False])
-def test_client_skill_export_accepts_metadata_without_tokens(
-    exporter: ModuleType, tmp_path: Path, strict: bool
-) -> None:
-    """CORE-75: 省略 tokens 的站点元数据也必须能导出 client-skill。
-
-    回归场景：CI 复用同一份 CENTER_INFO_PUBLIC_B64 且未传 --ca-sha256 时，
-    center-info 可能整块没有 tokens，导出不得因必填校验中止整批发布。
-    """
-    payload = _center_info_payload()
-    payload.pop("tokens")
-    info = _write_center_info(tmp_path / "center-info.yaml", payload)
-    out = tmp_path / "out"
-
-    args = [
-        "--center-info", str(info), "--version", VERSION, "--out", str(out),
-        "--step", "client-skill",
-    ]
-    if strict:
-        args.append("--require-token-free")
-    assert exporter.main(args) == 0
-    archive = out / f"CogLink-Client-Skill-{VERSION}.zip"
-    _assert_zip_shape(archive)
+def test_client_skill_cli_does_not_need_ca(exporter, tmp_path):
+    assert exporter.main([
+        "--center-id", CENTER_ID, "--version", VERSION, "--out", str(tmp_path),
+        "--step", "client-skill", "--ca-file", str(tmp_path / "missing.crt"),
+    ]) == 0
+    archive = tmp_path / f"CogLink-Client-Skill-{VERSION}.zip"
     with zipfile.ZipFile(archive) as bundle:
-        for name in bundle.namelist():
-            content = bundle.read(name)
-            assert CLIENT_ID.encode("ascii") not in content, name
-            assert not re.search(
-                rb"edge_enroll-|admin-[0-9a-f]{32}|client(?:_enroll)?-[0-9a-f]{32}",
-                content,
-            ), name
-            if strict:
-                assert b"client_token" not in content, name
-
-
-@pytest.mark.parametrize("tokens", [None, False, [], "", 0])
-def test_client_skill_rejects_explicit_non_mapping_tokens(
-    exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], tokens: object
-) -> None:
-    payload = _center_info_payload()
-    payload["tokens"] = tokens
-    info = _write_center_info(tmp_path / "input.yaml", payload)
-    out = tmp_path / "out"
-
-    assert (
-        exporter.main(
-            [
-                "--center-info",
-                str(info),
-                "--version",
-                VERSION,
-                "--out",
-                str(out),
-                "--step",
-                "client-skill",
-                "--require-token-free",
-            ]
-        )
-        == 1
-    )
-    assert "center-info.tokens必须是映射" in capsys.readouterr().err
-    assert not out.exists()
-
-
-@pytest.mark.parametrize("tokens", [None, {}, {"client_id": CLIENT_ID}])
-def test_admin_export_accepts_public_metadata(exporter, tmp_path, tokens) -> None:
-    payload = _center_info_payload()
-    if tokens is None:
-        payload.pop("tokens")
-    else:
-        payload["tokens"] = tokens
-    info = _write_center_info(tmp_path / "input.yaml", payload)
-    out = tmp_path / "out"
-    assert (
-        exporter.main(
-            [
-                "--center-info",
-                str(info),
-                "--version",
-                VERSION,
-                "--out",
-                str(out),
-                "--step",
-                "admin",
-            ]
-        )
-        == 0
-    )
-    _assert_zip_shape(out / f"CogLink-Admin-{VERSION}.zip")
-
-
-@pytest.mark.parametrize("key", ["client_token", "edge_enroll_token", "admin_token", "extra_key"])
-def test_strict_client_skill_rejects_extra_token_keys(
-    exporter: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str
-) -> None:
-    payload = _center_info_payload()
-    payload["tokens"] = {"client_id": CLIENT_ID, key: None}
-    info = _write_center_info(tmp_path / "center-info.yaml", payload)
-    out = tmp_path / "out"
-    assert (
-        exporter.main(
-            [
-                "--center-info",
-                str(info),
-                "--version",
-                VERSION,
-                "--out",
-                str(out),
-                "--step",
-                "client-skill",
-                "--require-token-free",
-            ]
-        )
-        == 1
-    )
-    assert re.search("CENTER_INFO_PUBLIC_B64.*EDGE_ENROLL_B64", capsys.readouterr().err)
-    assert not list(out.glob("*.zip"))
+        assert all(b"`client_token`" not in bundle.read(name) for name in bundle.namelist())
 
 
 def test_strict_client_skill_rejects_embedded_token(exporter: ModuleType, tmp_path: Path) -> None:
-    payload = _center_info_payload()
-    payload["tokens"] = {"client_id": CLIENT_ID}
-    info = _write_center_info(tmp_path / "center-info.yaml", payload)
     source = tmp_path / "skills"
     source.mkdir()
     (source / "SKILL.md").write_text(f"# Skill\n\n{ADMIN_TOKEN}\n", encoding="utf-8")
     out = tmp_path / "out"
     with pytest.raises(exporter.ExportError, match="包内不得包含令牌或私钥"):
         exporter._export_selected(
-            center_info=info,
+            center_id=CENTER_ID,
             out=out,
             version=VERSION,
             client_skills_source=source,
             steps=("client-skill",),
-            require_token_free=True,
         )
     assert not list(out.glob("*.zip"))
 
 
 def test_admin_exact_zip_tree_and_yaml(
-    exporter: ModuleType, center_info: Path, tmp_path: Path
+    exporter: ModuleType, ca_file: Path, tmp_path: Path
 ) -> None:
-    _, admin = _export(exporter, center_info, tmp_path / "out")
+    _, admin = _export(exporter, ca_file, tmp_path / "out")
     prefix = f"{admin.stem}/"
 
     expected = {f"{prefix}admin.yaml", f"{prefix}manifest.json", f"{prefix}SHA256SUMS"}
@@ -446,7 +271,7 @@ def test_admin_exact_zip_tree_and_yaml(
     assert yaml.safe_load(_zip_read(admin, f"{prefix}admin.yaml")) == {
         "version": 1,
         "center": {
-            "api_base": PUBLIC_URL,
+            "api_base": "https://center.example.invalid",
             "api_version": "v1",
             "tls_verify": True,
             "ca_pem": CA_PEM,
@@ -469,13 +294,13 @@ def test_admin_exact_zip_tree_and_yaml(
 ])
 def test_packaged_admin_rejects_missing_or_invalid_credentials(
     exporter,
-    center_info,
+    ca_file,
     tmp_path,
     monkeypatch,
     token,
     message,
 ) -> None:
-    _, archive = _export(exporter, center_info, tmp_path / "out")
+    _, archive = _export(exporter, ca_file, tmp_path / "out")
     with zipfile.ZipFile(archive) as bundle:
         bundle.extractall(tmp_path)
     package = tmp_path / archive.stem
@@ -508,11 +333,11 @@ def test_packaged_admin_rejects_missing_or_invalid_credentials(
 
 @pytest.mark.parametrize("issued", [False, True], ids=["bootstrap", "center-issued"])
 async def test_packaged_admin_uses_external_config(
-    exporter, center_info, tmp_path, monkeypatch, capsys, issued,
+    exporter, ca_file, tmp_path, monkeypatch, capsys, issued,
 ):
     from tools.build_center_package import CA_SOURCE
 
-    _, archive = _export(exporter, center_info, tmp_path / "out")
+    _, archive = _export(exporter, ca_file, tmp_path / "out")
     with zipfile.ZipFile(archive) as bundle:
         bundle.extractall(tmp_path)
     package = tmp_path / archive.stem
@@ -534,6 +359,7 @@ async def test_packaged_admin_uses_external_config(
         finally:
             await writer.close()
     config["credentials"]["admin_token"] = token
+    config["center"]["api_base"] = PUBLIC_URL
     config["center"]["ca_pem"] = CA_SOURCE.read_text(encoding="utf-8")
     external.write_text(yaml.safe_dump(config), encoding="utf-8")
 
@@ -564,8 +390,8 @@ async def test_packaged_admin_uses_external_config(
     assert capsys.readouterr().out == '{"ok":true}'
 
 
-def test_manifest_fields(exporter: ModuleType, center_info: Path, tmp_path: Path) -> None:
-    client, admin = _export(exporter, center_info, tmp_path / "out")
+def test_manifest_fields(exporter: ModuleType, ca_file: Path, tmp_path: Path) -> None:
+    client, admin = _export(exporter, ca_file, tmp_path / "out")
 
     client_manifest = json.loads(_zip_read(client, f"{client.stem}/manifest.json").decode("utf-8"))
     assert client_manifest["schema"] == "coglink.package/v2"
@@ -586,9 +412,9 @@ def test_manifest_fields(exporter: ModuleType, center_info: Path, tmp_path: Path
 
 @pytest.mark.parametrize("component", ["client", "admin"])
 def test_manifest_files_and_checksums(
-    exporter: ModuleType, center_info: Path, tmp_path: Path, component: str
+    exporter: ModuleType, ca_file: Path, tmp_path: Path, component: str
 ) -> None:
-    client, admin = _export(exporter, center_info, tmp_path / "out")
+    client, admin = _export(exporter, ca_file, tmp_path / "out")
     archive = client if component == "client" else admin
     prefix = f"{archive.stem}/"
 
@@ -629,7 +455,7 @@ def test_manifest_files_and_checksums(
 
 
 def test_zip_modes_are_normalized_from_package_paths(
-    exporter: ModuleType, center_info: Path, tmp_path: Path
+    exporter: ModuleType, ca_file: Path, tmp_path: Path
 ) -> None:
     client_source = tmp_path / "client-skills"
     (client_source / "coglink").mkdir(parents=True)
@@ -657,7 +483,7 @@ def test_zip_modes_are_normalized_from_package_paths(
 
     client, admin = _export(
         exporter,
-        center_info,
+        ca_file,
         tmp_path / "out",
         client_skills_source=client_source,
         admin_skill_source=admin_source,
@@ -707,9 +533,9 @@ def test_admin_skill_source_has_no_hardcoded_center_or_env() -> None:
 
 
 def test_no_install_scripts_binaries_or_forbidden_files(
-    exporter: ModuleType, center_info: Path, tmp_path: Path
+    exporter: ModuleType, ca_file: Path, tmp_path: Path
 ) -> None:
-    client, admin = _export(exporter, center_info, tmp_path / "out")
+    client, admin = _export(exporter, ca_file, tmp_path / "out")
     forbidden_names = {
         "center-info.yaml",
         "client.yaml",
@@ -734,43 +560,15 @@ def test_no_install_scripts_binaries_or_forbidden_files(
     assert f"{admin.stem}/admin.yaml" in _zip_entries(admin)
 
 
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        "schema",
-        "center_id",
-        "version",
-        "public_url",
-        "ca_pem",
-    ],
-)
-def test_bad_center_info_fails(
-    exporter: ModuleType, tmp_path: Path, mutate: str
-) -> None:
-    payload = _center_info_payload()
-    if mutate == "schema":
-        payload["schema"] = "wrong"
-    elif mutate == "center_id":
-        payload["center_id"] = "not-a-ulid"
-    elif mutate == "version":
-        payload["version"] = "1.0.0"
-    elif mutate == "public_url":
-        payload["server"]["public_url"] = "/relative"
-    elif mutate == "ca_pem":
-        payload["tls"]["ca_pem"] = "not a certificate"
-
-    info = _write_center_info(tmp_path / f"bad-{mutate}.yaml", payload)
-    with pytest.raises(exporter.ExportError):
-        _export(exporter, info, tmp_path / "out")
-
-
-def test_missing_center_info_fails(exporter: ModuleType, tmp_path: Path) -> None:
-    with pytest.raises(exporter.ExportError):
-        _export(exporter, tmp_path / "missing.yaml", tmp_path / "out")
+def test_admin_requires_valid_ca(exporter, tmp_path):
+    ca_file = tmp_path / "invalid-ca.crt"
+    ca_file.write_text("not a certificate", encoding="utf-8")
+    with pytest.raises(exporter.ExportError, match="CA 文件"):
+        _export(exporter, ca_file, tmp_path / "out")
 
 
 def test_install_script_in_client_source_is_rejected(
-    exporter: ModuleType, center_info: Path, tmp_path: Path
+    exporter: ModuleType, ca_file: Path, tmp_path: Path
 ) -> None:
     source = tmp_path / "skills"
     (source / "coglink").mkdir(parents=True)
@@ -778,20 +576,22 @@ def test_install_script_in_client_source_is_rejected(
     (source / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
 
     with pytest.raises(exporter.ExportError):
-        _export(exporter, center_info, tmp_path / "out", client_skills_source=source)
+        _export(exporter, ca_file, tmp_path / "out", client_skills_source=source)
 
 
 def test_cli_prints_zip_paths_only_and_does_not_leak_secrets(
     exporter: ModuleType,
-    center_info: Path,
+    ca_file: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     out = tmp_path / "cli-out"
     code = exporter.main(
         [
-            "--center-info",
-            str(center_info),
+            "--center-id",
+            CENTER_ID,
+            "--ca-file",
+            str(ca_file),
             "--version",
             VERSION,
             "--out",

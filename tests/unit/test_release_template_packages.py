@@ -22,7 +22,7 @@ from tools import (
 CENTER_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 
 
-def test_release_workflow_exporters_with_center_info_template(
+def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     release = verify_v2_packages.load_release(verify_v2_packages.DEFAULT_RELEASE)
@@ -45,7 +45,8 @@ def test_release_workflow_exporters_with_center_info_template(
     image_tar.write_bytes(b"fixture image")
     for arch in ("amd64", "arm64"):
         build_center_package.build_center_package(
-            arch=arch, version=version, out=packages, image_tar=image_tar, center_info=template,
+            arch=arch, version=version, out=packages, image_tar=image_tar, ca_file=ca_file,
+            public_url="https://center.example.com:8083",
         )
 
     linux_binary = tmp_path / "binary"
@@ -54,8 +55,8 @@ def test_release_workflow_exporters_with_center_info_template(
     windows_binary.write_bytes(b"MZfixture")
     for platform, binary in (("linux-x86_64", linux_binary), ("windows-x86_64", windows_binary)):
         export_client_mcp_v2.export_client_mcp(
-            center_info=template, version=version, platform=platform, binary=binary,
-            out=packages, enrollment_template=True, require_token_free=True,
+            center_id=CENTER_ID, ca_file=ca_file, version=version, platform=platform, binary=binary,
+            out=packages,
         )
     putty = tmp_path / "putty"
     putty.mkdir()
@@ -88,9 +89,9 @@ def test_release_workflow_exporters_with_center_info_template(
         )
 
     for step in ("client-skill", "admin"):
-        args = ["--center-info", str(template), "--version", version, "--out", str(packages)]
         assert export_skills_v2.main([
-            *args, "--step", step, *(["--require-token-free"] if step == "client-skill" else []),
+            "--center-id", CENTER_ID, "--ca-file", str(ca_file), "--version", version,
+            "--out", str(packages), "--step", step,
         ]) == 0
     admin = packages / f"CogLink-Admin-{version}.zip"
     with zipfile.ZipFile(admin) as bundle:
@@ -98,7 +99,8 @@ def test_release_workflow_exporters_with_center_info_template(
         assert config["credentials"] == {"admin_token": "admin-" + "0" * 32}
 
     verify_args = [
-        "--packages", str(packages), "--expect-center-id", CENTER_ID, "--edge-single-file",
+        "--release", str(verify_v2_packages.DEFAULT_RELEASE),
+        "--packages", str(packages), "--edge-single-file",
     ]
     assert verify_v2_packages.main([*verify_args, "--expect-ca-sha256", fingerprint]) == 0
     assert verify_v2_packages.main([*verify_args, "--expect-ca-sha256", "0" * 64]) == 1
