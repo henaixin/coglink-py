@@ -20,6 +20,7 @@ from coglink.center import __main__ as center_main_module
 from coglink.center.__main__ import main as center_main
 from coglink.client.__main__ import main as client_main
 from coglink.common.config import resolve_config_path
+from coglink.edge import bundled
 from coglink.edge.__main__ import main as edge_main
 
 # ------------------------------------------------------------------ 路径解析
@@ -181,6 +182,28 @@ def test_edge_entry_reads_env_config(
     assert edge_main(["status", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["registered"] is True
+
+
+@pytest.mark.parametrize("source", ["cli", "env"])
+def test_unregistered_edge_status_without_embedded_config(
+    source: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _edge_config(tmp_path)
+    monkeypatch.setattr(bundled, "EMBEDDED_CONFIG", None)
+    monkeypatch.delenv("COGLINK_EDGE_CONFIG", raising=False)
+    args = ["status", "--json"]
+    if source == "cli":
+        args.extend(["--config", str(config)])
+    else:
+        monkeypatch.setenv("COGLINK_EDGE_CONFIG", str(config))
+
+    assert edge_main(args) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["status"] == "blocked"
+    assert payload["registered"] is False
+    assert payload["config_sha256"] == ""
+    assert captured.err == ""
 
 
 def test_center_entry_reads_env_config(

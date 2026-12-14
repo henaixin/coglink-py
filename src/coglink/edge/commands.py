@@ -528,13 +528,10 @@ def doctor(
 
 
 def _config_sha256() -> str:
-    """内嵌 `edge.yaml` 的 sha256 前 12 位（`--version` 保持纯版本号，指纹放这里）。"""
+    """内嵌配置的 SHA-256 前 12 位，缺失时返回空串。"""
     from coglink.edge.__main__ import config_sha256
 
-    try:
-        return config_sha256()[:12]
-    except Exception:  # noqa: BLE001 - 指纹取不到不该让 status 失败
-        return ""
+    return config_sha256()[:12]
 
 
 def _status_center_url(url: str, show_center_url: bool) -> dict[str, object]:

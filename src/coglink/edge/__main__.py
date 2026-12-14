@@ -116,22 +116,15 @@ def _has_device(state_dir: Path) -> bool:
 def apply_portable_defaults(
     config: EdgeConfig, *, state_dir: Path | None = None, external_config: bool = False
 ) -> EdgeConfig:
-    """应用命令行覆盖和冻结产物的目录默认值。"""
-    directory = program_dir() if getattr(sys, "frozen", False) else None
+    """应用命令行状态目录和冻结版内嵌配置的便携目录默认值。"""
+    directory = program_dir() if not external_config and getattr(sys, "frozen", False) else None
     updates: dict[str, object] = {}
     if (
         state_dir is None
         and directory is not None
         and "COGLINK__AGENT__STATE_DIR" not in os.environ
     ):
-        portable_state = directory / "state"
-        if (
-            external_config
-            and not _has_device(portable_state)
-            and _has_device(Path(config.agent.state_dir))
-        ):
-            return config
-        state_dir = portable_state
+        state_dir = directory / "state"
     if state_dir is not None:
         updates["agent"] = config.agent.model_copy(update={"state_dir": str(state_dir.absolute())})
     if directory is not None and "COGLINK__LOGGING__DIR" not in os.environ:
@@ -155,11 +148,11 @@ def _embedded_config_bytes() -> bytes:
 
 
 def config_sha256() -> str:
-    """Hash the configuration bytes used by the packaged executable."""
+    """Return the embedded configuration hash, or an empty string if unavailable."""
     try:
         payload = _embedded_config_bytes()
     except ConfigError:
-        raise SystemExit("内嵌配置不可用") from None
+        return ""
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -178,9 +171,9 @@ class _VersionAction(argparse.Action):
     ) -> None:
         # stdout 保留版本号单行契约，指纹写入 stderr。
         print(__version__)
-        if sys.stderr is not None:
-            with contextlib.suppress(SystemExit):  # 源码环境可能没有构建配置。
-                print(f"config_sha256={config_sha256()[:12]}", file=sys.stderr)
+        fingerprint = config_sha256()[:12]
+        if fingerprint and sys.stderr is not None:
+            print(f"config_sha256={fingerprint}", file=sys.stderr)
         parser.exit()
 
 

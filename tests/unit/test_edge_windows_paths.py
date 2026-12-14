@@ -218,29 +218,48 @@ def test_portable_defaults_handle_inaccessible_legacy_directory(
     assert effective.logging.dir == str(program / "logs")
 
 
-def test_portable_defaults_preserve_legacy_identity_for_explicit_selection(
-    portable_install: tuple[Path, Path],
+@pytest.mark.parametrize("source", ["cli", "env"])
+def test_packaged_run_uses_explicit_site_identity_and_logs(
+    source: str, portable_install: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config_path, program = portable_install
-    config = cfg.load_edge_config(config_path)
-    old_state = Path(config.agent.state_dir)
-    old_state.mkdir()
-    identity = old_state / "device.json"
-    identity.write_text("{}", encoding="utf-8")
-
-    assert edge.apply_portable_defaults(config).agent.state_dir == str(program / "state")
-    assert edge.apply_portable_defaults(config, external_config=True) is config
-    assert edge.apply_portable_defaults(config, state_dir=old_state).agent.state_dir == str(
-        old_state
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace("example.test", "site.example.invalid"),
+        encoding="utf-8",
     )
-    assert identity.read_text(encoding="utf-8") == "{}"
+    site_state = config_path.parent / "configured-state"
+    for state_dir, identity in ((program / "state", "portable"), (site_state, "explicit")):
+        state_dir.mkdir()
+        path = state_dir / "device.json"
+        path.write_text(
+            json.dumps({"device_id": identity, "device_secret": f"test-{identity}"}),
+            encoding="utf-8",
+        )
+        path.chmod(0o600)
 
-    portable_state = program / "state"
-    portable_state.mkdir()
-    (portable_state / "device.json").touch()
-    assert edge.apply_portable_defaults(config, external_config=True).agent.state_dir == str(
-        portable_state
+    connections = []
+
+    async def serve_once(config: cfg.EdgeConfig) -> None:
+        connections.append((config.center.ws_url, edge.agent_credentials(config)))
+        raise KeyboardInterrupt
+
+    log_dirs = []
+    monkeypatch.setattr(edge, "serve_once", serve_once)
+    monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
+    monkeypatch.setattr(
+        edge, "configure_logging", lambda **kwargs: log_dirs.append(kwargs["log_dir"])
     )
+    args = ["run", "--no-gui"]
+    if source == "cli":
+        args.extend(["--config", str(config_path)])
+    else:
+        monkeypatch.setenv("COGLINK_EDGE_CONFIG", str(config_path))
+
+    assert edge.main(args) == 0
+    assert connections == [
+        ("wss://site.example.invalid:10083/ws/v1/edge", ("explicit", "test-explicit"))
+    ]
+    assert log_dirs == [str(config_path.parent / "configured-logs")]
 
 
 @pytest.mark.parametrize(
