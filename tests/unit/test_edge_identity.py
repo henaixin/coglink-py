@@ -661,28 +661,63 @@ def test_concurrent_replace_exits_before_contacting_center(
     assert read_device(state_dir).device_id == "new-id"
 
 
+@pytest.mark.parametrize("pause_at", ["before-mkdir", "after-mkdir", "during-request"])
 def test_concurrent_first_run_reports_enrollment_under_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    pause_at: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     config_path, config = write_edge_config(tmp_path)
     token = "edge_enroll-" + "12" * 16
+    state_dir = Path(config.agent.state_dir)
     settings = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     settings["tokens"] = {"edge_token": token}
+    settings["logging"]["dir"] = str(state_dir / "logs")
     embedded = yaml.safe_dump(settings).encode()
-    state_dir = Path(config.agent.state_dir)
     requests: list[str] = []
+    child_script = """
+import sys
+import httpx
+from pathlib import Path
+from coglink.edge import __main__ as edge
 
-    def post(client: httpx.Client, url: str, *, json: dict[str, object]) -> httpx.Response:
-        requests.append(url)
+def reject_request(*args, **kwargs):
+    print("unexpected enrollment request", file=sys.stderr)
+    raise AssertionError("unexpected enrollment request")
+
+httpx.Client.post = reject_request
+edge._embedded_config_bytes = lambda: Path(sys.argv[1]).read_bytes()
+raise SystemExit(edge.main(["run", "--no-gui"]))
+"""
+    config_path.write_bytes(embedded)
+
+    def start_competitor() -> None:
         assert not (state_dir / "device.json").exists()
         concurrent = subprocess.run(
-            [sys.executable, "-m", "coglink.edge", "run", "--config", str(config_path)],
+            [sys.executable, "-c", child_script, str(config_path)],
             capture_output=True, text=True, timeout=10, check=False,
         )
         assert concurrent.returncode == 3
         assert "另一个实例正在自动登记" in concurrent.stderr
         assert "缺少 device.json" not in concurrent.stderr
         assert "Traceback" not in concurrent.stderr
+        assert "unexpected enrollment request" not in concurrent.stderr
+
+    original_mkdir = Path.mkdir
+
+    def mkdir(path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+        if pause_at == "before-mkdir" and path == state_dir and not exist_ok:
+            start_competitor()
+            assert not state_dir.exists()
+        original_mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+        if pause_at == "after-mkdir" and path == state_dir and not exist_ok:
+            assert not (state_dir / ".enroll.lock").exists()
+            assert requests == []
+            start_competitor()
+
+    def post(client: httpx.Client, url: str, *, json: dict[str, object]) -> httpx.Response:
+        requests.append(url)
+        if pause_at == "during-request":
+            start_competitor()
         return httpx.Response(201, json={
             "device_id": "test-first-device", "device_code": "TEST-EDGE-CODE",
             "device_secret": "fixture-device-credential",
@@ -694,6 +729,7 @@ def test_concurrent_first_run_reports_enrollment_under_lock(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(edge_main, "_embedded_config_bytes", lambda: embedded)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
     monkeypatch.setattr(httpx.Client, "post", post)
     monkeypatch.setattr(edge_main, "serve_once", serve)
     monkeypatch.delenv("COGLINK_EDGE_CONFIG", raising=False)

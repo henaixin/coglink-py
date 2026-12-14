@@ -52,6 +52,7 @@ from coglink.edge.state import (
     generate_local_password,
     load_or_create_install_id,
     lock_enrollment,
+    lock_initialization,
     mask_device_code,
     read_device,
     read_runtime,
@@ -115,29 +116,26 @@ def auto_enroll(config: EdgeConfig, state_dir: Path) -> bool:
     if not token or token == EDGE_TOKEN_PLACEHOLDER:
         raise StateError("内嵌配置缺少有效的注册令牌")
     try:
-        state_dir.mkdir(mode=STATE_DIR_MODE, parents=True)
-    except FileExistsError:
-        if state_dir.is_dir() and not os.path.lexists(state_dir / DEVICE_FILENAME):
-            raise EnrollmentInProgress("另一个实例正在自动登记，请等待其完成后再启动。") from None
-        return False
-    except OSError:
-        raise StateError("无法创建状态目录，请检查路径和权限") from None
-
-    try:
-        # 探测进程可能短暂占有锁。只有创建目录的实例等待并继续登记。
-        with lock_enrollment(state_dir, wait=True):
-            result = _enroll_locked(
-                config,
-                state_dir,
-                token=token,
-                center=None,
-                as_json=False,
-                quiet=True,
-                replace=False,
-            )
+        with lock_initialization(state_dir):
+            try:
+                state_dir.mkdir(mode=STATE_DIR_MODE)
+            except FileExistsError:
+                return False
+            with lock_enrollment(state_dir):
+                result = _enroll_locked(
+                    config,
+                    state_dir,
+                    token=token,
+                    center=None,
+                    as_json=False,
+                    quiet=True,
+                    replace=False,
+                )
     except EnrollmentInProgress:
         raise EnrollmentInProgress("另一个实例正在自动登记，请等待其完成后再启动。") from None
-    except (OSError, StateError):
+    except OSError:
+        raise StateError("无法创建状态目录或初始化锁，请检查路径和权限") from None
+    except StateError:
         raise StateError("自动登记失败，请检查状态目录和内嵌 TLS 配置") from None
     if result != 0:
         raise StateError("自动登记失败，请检查中心连通性和内嵌注册令牌")

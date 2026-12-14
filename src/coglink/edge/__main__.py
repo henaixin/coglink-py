@@ -62,7 +62,7 @@ from coglink.edge.state import (
     DeviceIdentity,
     EnrollmentInProgress,
     StateError,
-    enrollment_in_progress,
+    initialization_in_progress,
     read_device,
     read_runtime,
     write_runtime,
@@ -642,7 +642,7 @@ def _startup_device(config: EdgeConfig) -> DeviceIdentity:
     state_dir = Path(config.agent.state_dir)
     if os.path.lexists(state_dir / PENDING_DEVICE_FILENAME):
         raise StateError("存在待提交的设备身份。" + _enroll_guidance(config, replace=True))
-    if not _has_device(state_dir) and enrollment_in_progress(state_dir):
+    if not _has_device(state_dir) and initialization_in_progress(state_dir):
         raise EnrollmentInProgress("另一个实例正在自动登记，请等待其完成后再启动。")
     try:
         return read_device(state_dir)
@@ -848,7 +848,8 @@ def main(argv: list[str] | None = None) -> int:
         except ConfigError:
             startup_error = StateError("缺少可用的内嵌登记配置。" + _enroll_guidance(config))
         except EnrollmentInProgress as exc:
-            startup_error = exc
+            _report_startup_error(exc)
+            return 3
         except StateError as exc:
             startup_error = StateError(f"{exc}。" + _enroll_guidance(config))
     try:
