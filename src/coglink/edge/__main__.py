@@ -59,12 +59,17 @@ from coglink.edge.ssh_exec import ssh_exec_action
 from coglink.edge.state import (
     DEVICE_FILENAME,
     PENDING_DEVICE_FILENAME,
+    DeviceFileDamaged,
     DeviceIdentity,
+    DeviceKeyMismatch,
     EnrollmentInProgress,
     StateError,
+    derive_device_key,
     initialization_in_progress,
+    migrate_device_file,
     read_device,
     read_runtime,
+    set_device_key,
     write_runtime,
 )
 from coglink.edge.ws import EdgeConnectionError, EdgeWs
@@ -646,6 +651,10 @@ def _startup_device(config: EdgeConfig) -> DeviceIdentity:
         raise EnrollmentInProgress("另一个实例正在自动登记，请等待其完成后再启动。")
     try:
         return read_device(state_dir)
+    except DeviceKeyMismatch:
+        raise
+    except DeviceFileDamaged as exc:
+        raise StateError(_device_recovery(config, str(exc))) from None
     except StateError as exc:
         if _has_device(state_dir):
             raise StateError(
@@ -778,6 +787,7 @@ def main(argv: list[str] | None = None) -> int:
         return print_licenses("edge", as_json=args.as_json)
 
     config_path = None
+    embedded_config = None
     config_override = args.config or os.environ.get(EDGE_CONFIG_PATH_ENV, "").strip()
     try:
         if config_override:
@@ -785,6 +795,12 @@ def main(argv: list[str] | None = None) -> int:
             config = load_edge_config(config_path)
         else:
             config = load_embedded_edge_config(_embedded_config_bytes(), Path(sys.executable))
+            embedded_config = config
+        if config_override:
+            with contextlib.suppress(ConfigError):
+                embedded_config = load_embedded_edge_config(
+                    _embedded_config_bytes(), Path(sys.executable)
+                )
         if config.tokens and config.tokens.edge_token.get_secret_value() == EDGE_TOKEN_PLACEHOLDER:
             raise ConfigError(
                 [("tokens.edge_token", "配置需要有效的注册令牌")],
@@ -809,7 +825,29 @@ def main(argv: list[str] | None = None) -> int:
         external_config=config_path is not None,
     )
 
+    key = None
+    if embedded_config is not None and embedded_config.tokens is not None:
+        token = embedded_config.tokens.edge_token.get_secret_value()
+        if token and token != EDGE_TOKEN_PLACEHOLDER:
+            key = derive_device_key(token)
+    set_device_key(key)
+    try:
+        return _dispatch(args, config, embedded_config, external_config=config_path is not None)
+    finally:
+        set_device_key(None)
+
+
+def _dispatch(
+    args: argparse.Namespace,
+    config: EdgeConfig,
+    embedded_config: EdgeConfig | None,
+    *,
+    external_config: bool,
+) -> int:
+    state_dir = Path(config.agent.state_dir)
     if args.command == "enroll":
+        if migrate_device_file(state_dir):
+            _console_message("[edge] 旧设备身份文件已加密")
         return enroll_command(
             config, token=args.token, center=args.center, as_json=args.as_json, replace=args.replace
         )
@@ -822,14 +860,16 @@ def main(argv: list[str] | None = None) -> int:
     # 日志目录可以位于状态目录内，因此要先抢占新状态目录，再初始化文件日志。
     enrolled = False
     startup_error: StateError | None = None
-    state_dir = Path(config.agent.state_dir)
     if not os.path.lexists(state_dir):
         try:
             enrollment_config = config
-            if config_path is not None:
-                enrollment_config = load_embedded_edge_config(
-                    _embedded_config_bytes(), Path(sys.executable)
-                )
+            if external_config:
+                if embedded_config is None:
+                    _report_startup_error(
+                        StateError("缺少可用的内嵌登记配置。" + _enroll_guidance(config))
+                    )
+                    return 3
+                enrollment_config = embedded_config
                 embedded_center = enrollment_config.center
                 if (
                     config.center.ws_url != embedded_center.ws_url
@@ -845,8 +885,6 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     return 3
             enrolled = auto_enroll(enrollment_config, state_dir)
-        except ConfigError:
-            startup_error = StateError("缺少可用的内嵌登记配置。" + _enroll_guidance(config))
         except EnrollmentInProgress as exc:
             _report_startup_error(exc)
             return 3
@@ -864,6 +902,7 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     if enrolled:
         logger.info("edge 首次启动自动登记成功")
+    migrate_device_file(state_dir)
     if args.command == "run" and sys.stdout is None:
         from coglink.edge.gui import has_display
 
