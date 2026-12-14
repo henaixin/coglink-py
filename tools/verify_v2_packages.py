@@ -44,7 +44,7 @@ DEFAULT_RELEASE: Final = ROOT / "release.yaml"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.build_center_info import TOKEN_TEMPLATE  # noqa: E402
+from tools.build_center_info import TEMPLATE_FILENAME, TOKEN_TEMPLATE  # noqa: E402
 from tools.build_center_package import (  # noqa: E402
     CENTER_CA_PATH,
     CENTER_DIRECTORIES,
@@ -113,6 +113,7 @@ _EDGE_BINARIES: Final = {
 
 _FORBIDDEN_SKILL_NAMES: Final = frozenset(
     {
+        TEMPLATE_FILENAME,
         "client.yaml",
         "edge.yaml",
         "admin.yaml",
@@ -135,8 +136,6 @@ _FORBIDDEN_SKILL_SUFFIXES: Final = (
     ".key",
     ".crt",
     ".pyc",
-    ".yaml",
-    ".yml",
     ".log",
     ".jsonl",
 )

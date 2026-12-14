@@ -45,6 +45,7 @@ ROOT: Final = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.build_center_info import TEMPLATE_FILENAME  # noqa: E402
 from tools.export_client_mcp_v2 import (  # noqa: E402
     CENTER_HOST,
     DEFAULT_CA_FILE,
@@ -70,6 +71,7 @@ _URL_RE: Final = re.compile(r"https?://", re.IGNORECASE)
 _FORBIDDEN_ENV: Final = ("COGLINK_CENTER", "COGLINK_ADMIN_USER", "COGLINK_ADMIN_PASSWORD")
 _FORBIDDEN_NAMES: Final = frozenset(
     {
+        TEMPLATE_FILENAME,
         "client.yaml",
         "edge.yaml",
         "credentials.txt",
@@ -93,8 +95,6 @@ _FORBIDDEN_SUFFIXES: Final = (
     ".pem",
     ".key",
     ".crt",
-    ".yaml",
-    ".yml",
     ".log",
     ".jsonl",
 )
@@ -330,9 +330,7 @@ def _assert_no_forbidden(package: Path, *, allow_admin_yaml: bool) -> None:
             continue
         if path.name in _FORBIDDEN_NAMES:
             raise ExportError(f"包内出现禁止文件：{relative.as_posix()}")
-        if allow_admin_yaml and relative == Path("admin.yaml"):
-            continue
-        if path.name == "admin.yaml":
+        if path.name == "admin.yaml" and not (allow_admin_yaml and relative == Path("admin.yaml")):
             raise ExportError(f"包内出现禁止的 admin.yaml：{relative.as_posix()}")
         if path.suffix.lower() in _FORBIDDEN_SUFFIXES:
             raise ExportError(f"包内出现禁止文件类型：{relative.as_posix()}")
