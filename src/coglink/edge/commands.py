@@ -44,7 +44,9 @@ from coglink.edge.state import (
     PENDING_DEVICE_FILENAME,
     RUNTIME_FILENAME,
     STATE_DIR_MODE,
+    DeviceFileDamaged,
     DeviceIdentity,
+    DeviceKeyMismatch,
     EnrollmentInProgress,
     StateError,
     backup_device,
@@ -153,6 +155,12 @@ def _report_existing_identity(state_dir: Path, *, as_json: bool, quiet: bool) ->
     if os.path.lexists(state_dir / DEVICE_FILENAME):
         try:
             existing = read_device(state_dir)
+        except DeviceKeyMismatch as exc:
+            return fail(str(exc), code=None, next_action=None)
+        except DeviceFileDamaged as exc:
+            return fail(
+                str(exc) + "请先重命名为 .bak 备份，再重新 enroll", code=None, next_action=None
+            )
         except StateError:
             return fail(
                 "无法读取现有 device.json：请先重命名为 .bak 备份，再重新 enroll",
@@ -301,7 +309,7 @@ def _commit_replacement(state_dir: Path, *, as_json: bool, quiet: bool) -> int:
     try:
         if not stat.S_ISREG(pending_file.lstat().st_mode):
             raise StateError("待提交身份必须为普通文件")
-        device = read_device(state_dir, filename=PENDING_DEVICE_FILENAME)
+        device = read_device(state_dir, filename=PENDING_DEVICE_FILENAME, migrate=True)
         (state_dir / RUNTIME_FILENAME).unlink(missing_ok=True)
         pending_file.replace(device_file)
     except (OSError, StateError) as exc:
