@@ -24,7 +24,7 @@
    - 值：目标 center 的公开 `center-info` 模板（含 URL、CA、center ID 和版本）的 Base64 单行内容
 3. 可按需配置 Required reviewers、wait timer 或 deployment branch 限制。读取 secret 的 job 遵循所选 Environment 的审批策略。
 
-本地写入 Environment secret 的示例（不会把内容写到 stdout）：
+本地写入公开模板的示例（不会把内容写到 stdout）：
 
 ```bash
 umask 077
@@ -39,6 +39,15 @@ Client 与独立 Admin 模板使用 `CENTER_INFO_PUBLIC_B64`，该输入不得�
 **通用 client-mcp 包不会把 client token 写入包内**。不要粘贴 secret 到工单、聊天、
 CI 日志，也不要提交到仓库。工作流在 job 的临时目录解码，该文件不会被上传到
 artifact 或 Release。
+
+`CENTER_INFO_B64` 保存含凭据的完整 `center-info.yaml` 快照，用于旧版 Center 站点交付的维护。
+现行 `release-center.yml` 的 Center 架构构建从 `CONFIG` 与 `CA_CRT` 生成随包交付的站点模板。
+维护仍使用完整快照的站点时，从受控文件更新对应 Environment 中的历史配置：
+
+```bash
+# macOS 可用 base64 < /secure/center-info.yaml | tr -d '\n' 生成单行内容
+base64 -w0 /secure/center-info.yaml | gh secret set CENTER_INFO_B64 --env center-delivery
+```
 
 Edge 工作流从所选 Environment 的 `CONFIG` 读取 `center_id` 与 `server.public_url`，从
 `CA_CRT` 读取 PEM 证书，并从 `EDGE_ENROLL` 读取有效登记令牌。Actions 生成临时站点元数据，
