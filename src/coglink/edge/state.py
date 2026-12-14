@@ -278,9 +278,10 @@ def migrate_device_file(state_dir: Path) -> bool:
             if raw is None:
                 return False
             _migrate_plaintext_device(path, raw, key)
-    except (OSError, EnrollmentInProgress):
-        logger.warning("设备身份文件加密迁移失败", event="device_file_migration_failed")
-        return False
+    except EnrollmentInProgress:
+        raise StateError("device.json 加密迁移失败：另一进程正在登记或迁移，请稍后重试。") from None
+    except OSError:
+        raise StateError("device.json 加密迁移失败：请检查状态目录的写权限后重试。") from None
     return True
 
 

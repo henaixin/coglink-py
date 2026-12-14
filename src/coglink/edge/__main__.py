@@ -846,8 +846,6 @@ def _dispatch(
 ) -> int:
     state_dir = Path(config.agent.state_dir)
     if args.command == "enroll":
-        if migrate_device_file(state_dir):
-            _console_message("[edge] 旧设备身份文件已加密")
         return enroll_command(
             config, token=args.token, center=args.center, as_json=args.as_json, replace=args.replace
         )
@@ -902,7 +900,11 @@ def _dispatch(
         return 3
     if enrolled:
         logger.info("edge 首次启动自动登记成功")
-    migrate_device_file(state_dir)
+    try:
+        migrate_device_file(state_dir)
+    except StateError as exc:
+        _report_startup_error(exc)
+        return 3
     if args.command == "run" and sys.stdout is None:
         from coglink.edge.gui import has_display
 

@@ -157,6 +157,67 @@ def test_pending_and_backup_preserve_encryption(tmp_path: Path, encryption_key: 
     assert current.read_bytes() == ciphertext
 
 
+@pytest.mark.parametrize("command", ["run", "enroll"])
+@pytest.mark.parametrize("failure", ["replace", "lock"])
+def test_migration_failure_stops_command_and_preserves_identity_for_retry(
+    command: str,
+    failure: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state_dir = tmp_path / "state"
+    path = write_identity(state_dir)
+    original = path.read_bytes()
+    embed(monkeypatch, embedded_settings(tmp_path, TOKEN))
+    monkeypatch.delenv("COGLINK_EDGE_CONFIG", raising=False)
+    args = [command, "--no-gui" if command == "run" else "--json"]
+    connections = []
+
+    def unexpected_enrollment(*args: object, **kwargs: object) -> None:
+        pytest.fail("An existing identity must not trigger a new enrollment")
+
+    async def serve(config: EdgeConfig, *, on_connected: Callable[[], None]) -> None:
+        connections.append(edge.agent_credentials(config))
+        on_connected()
+        raise KeyboardInterrupt
+
+    def deny_replace(source: Path, destination: Path) -> None:
+        assert destination == path
+        raise PermissionError("simulated read-only state directory")
+
+    monkeypatch.setattr(httpx.Client, "post", unexpected_enrollment)
+    monkeypatch.setattr(edge, "serve_once", serve)
+    if failure == "lock":
+        with state.lock_enrollment(state_dir):
+            result = edge.main(args)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(state.os, "replace", deny_replace)
+            result = edge.main(args)
+
+    output = capsys.readouterr()
+    if command == "enroll":
+        payload = json.loads(output.out)
+        assert payload["status"] == "blocked"
+        message = payload["error"]["message"]
+    else:
+        message = output.err
+    assert result != 0
+    assert "device.json 加密迁移失败" in message
+    assert all(value not in message for value in (TOKEN, DEVICE_SECRET, "Traceback"))
+    assert not connections
+    assert path.read_bytes() == original
+    assert not list(state_dir.glob(".device.json.*.tmp"))
+
+    assert edge.main(args) == 0
+    assert path.read_bytes().startswith(state.DEVICE_FILE_MAGIC)
+    assert connections == ([(DEVICE_ID, DEVICE_SECRET)] if command == "run" else [])
+    with monkeypatch.context() as patch:
+        patch.setattr(state, "_device_key", state.derive_device_key(TOKEN))
+        assert state.read_device(state_dir).device_id == DEVICE_ID
+
+
 @pytest.mark.skipif(os.name == "nt", reason="status/doctor 的 POSIX 权限检查")
 @pytest.mark.parametrize("command", ["status", "doctor"])
 def test_diagnostics_read_encrypted_identity_and_report_corruption(
