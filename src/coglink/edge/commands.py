@@ -32,7 +32,7 @@ from websockets.exceptions import WebSocketException
 
 from coglink import __version__
 from coglink.common.certs import https_verify_for, ssl_context_for
-from coglink.common.config import EdgeConfig
+from coglink.common.config import EDGE_TOKEN_PLACEHOLDER, EdgeConfig
 from coglink.common.credentials import Secret
 from coglink.common.ids import new_request_id
 from coglink.common.redact import mask_center_url, mask_center_url_in_text
@@ -43,13 +43,16 @@ from coglink.edge.state import (
     INSTALL_ID_FILENAME,
     PENDING_DEVICE_FILENAME,
     RUNTIME_FILENAME,
+    STATE_DIR_MODE,
     DeviceIdentity,
+    EnrollmentInProgress,
     StateError,
     backup_device,
     file_mode,
     generate_local_password,
     load_or_create_install_id,
     lock_enrollment,
+    lock_initialization,
     mask_device_code,
     read_device,
     read_runtime,
@@ -105,6 +108,38 @@ def enroll(
             )
     except (OSError, StateError) as exc:
         return fail(f"无法完成登记操作：{exc}", code=None, next_action=None)
+
+
+def auto_enroll(config: EdgeConfig, state_dir: Path) -> bool:
+    """仅由成功创建状态目录的进程发起首次登记。"""
+    token = config.tokens.edge_token.get_secret_value() if config.tokens else ""
+    if not token or token == EDGE_TOKEN_PLACEHOLDER:
+        raise StateError("内嵌配置缺少有效的注册令牌")
+    try:
+        with lock_initialization(state_dir):
+            try:
+                state_dir.mkdir(mode=STATE_DIR_MODE)
+            except FileExistsError:
+                return False
+            with lock_enrollment(state_dir):
+                result = _enroll_locked(
+                    config,
+                    state_dir,
+                    token=token,
+                    center=None,
+                    as_json=False,
+                    quiet=True,
+                    replace=False,
+                )
+    except EnrollmentInProgress:
+        raise EnrollmentInProgress("另一个实例正在自动登记，请等待其完成后再启动。") from None
+    except OSError:
+        raise StateError("无法创建状态目录或初始化锁，请检查路径和权限") from None
+    except StateError:
+        raise StateError("自动登记失败，请检查状态目录和内嵌 TLS 配置") from None
+    if result != 0:
+        raise StateError("自动登记失败，请检查中心连通性和内嵌注册令牌")
+    return True
 
 
 def _report_existing_identity(state_dir: Path, *, as_json: bool, quiet: bool) -> int | None:
@@ -210,8 +245,9 @@ def _enroll_locked(
         ) as client:
             response = client.post(enroll_url, json=request)
     except httpx.HTTPError as exc:
+        detail = str(exc).replace(raw_token, "***")
         return fail(
-            mask_center_url_in_text(f"无法连接 center：{exc}", enroll_url),
+            mask_center_url_in_text(f"无法连接 center：{detail}", enroll_url),
             code="E_EDGE_NET",
             next_action="open_outbound",
         )
@@ -220,8 +256,8 @@ def _enroll_locked(
     if response.status_code not in (200, 201) or body is None:
         code, message = _error_from_body(body, fallback="center 拒绝了登记请求")
         return fail(
-            mask_center_url_in_text(message, enroll_url),
-            code=code,
+            mask_center_url_in_text(message.replace(raw_token, "***"), enroll_url),
+            code=code.replace(raw_token, "***") if code else None,
             next_action=_next_action_for(code),
         )
 
@@ -233,6 +269,8 @@ def _enroll_locked(
         return fail(f"center 响应缺少字段：{exc}", code=None, next_action="retry_later")
 
     enrolled_at = _optional_text(body, "center_time") or utc_now_rfc3339()
+    if any(raw_token in field for field in (device_id, device_code, raw_secret, enrolled_at)):
+        return fail("center 响应包含登记凭据", code=None, next_action="retry_later")
     local_password = generate_local_password()
     try:
         device_file = write_device(

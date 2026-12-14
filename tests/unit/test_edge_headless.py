@@ -137,7 +137,7 @@ def test_run_falls_back_before_starting_worker(
         assert state_dir == Path(config.agent.state_dir)
         return SimpleNamespace(device_code="TEST-EDGE-CODE", center_url=None, local_password=None)
 
-    async def serve_once(effective: EdgeConfig) -> None:
+    async def serve_once(effective: EdgeConfig, **_kwargs: object) -> None:
         assert effective == config
         steps.append("serve")
         raise KeyboardInterrupt

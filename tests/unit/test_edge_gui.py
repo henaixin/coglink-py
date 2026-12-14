@@ -12,12 +12,30 @@ from coglink.edge import gui
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QLabel, QMainWindow
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtWidgets import QLabel, QMainWindow, QMessageBox
 except ImportError as exc:
     pytest.skip(f"PySide6 unavailable: {exc}", allow_module_level=True)
 
 pytestmark = pytest.mark.gui
+
+
+def test_startup_error_dialog_displays_plain_text() -> None:
+    app = gui._ensure_app()
+    message = "请备份 device.json，再运行 coglink-edge enroll --token <code>"
+    observed: list[tuple[str, Qt.TextFormat]] = []
+
+    def inspect_dialog() -> None:
+        dialog = app.activeModalWidget()
+        if isinstance(dialog, QMessageBox):
+            observed.append((dialog.text(), dialog.textFormat()))
+            dialog.accept()
+        else:
+            app.exit(1)
+
+    QTimer.singleShot(0, inspect_dialog)
+    gui.show_startup_error(message)
+    assert observed == [(message, Qt.TextFormat.PlainText)]
 
 
 @pytest.mark.parametrize(

@@ -239,7 +239,7 @@ def test_packaged_run_uses_explicit_site_identity_and_logs(
 
     connections = []
 
-    async def serve_once(config: cfg.EdgeConfig) -> None:
+    async def serve_once(config: cfg.EdgeConfig, **_kwargs: object) -> None:
         connections.append((config.center.ws_url, edge.agent_credentials(config)))
         raise KeyboardInterrupt
 
@@ -297,6 +297,7 @@ def test_edge_entry_points_share_portable_paths(
     entry: str, portable_install: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, program = portable_install
+    (program / "state").mkdir()
     received: list[cfg.EdgeConfig] = []
     log_dirs: list[str] = []
 
@@ -304,8 +305,9 @@ def test_edge_entry_points_share_portable_paths(
         received.append(config)
         return 0
 
-    async def run_forever(config: cfg.EdgeConfig) -> None:
+    async def run_forever(config: cfg.EdgeConfig) -> int:
         received.append(config)
+        return 0
 
     def configure_logging(*, log_dir: str, **kwargs: object) -> None:
         log_dirs.append(log_dir)
@@ -366,8 +368,10 @@ def test_packaged_startup_uses_existing_identity(
     monkeypatch.setattr(sys, "executable", str(executable))
     if mode == "copy":
         shutil.copytree(original, new_program / "state")
+    elif mode == "exe-only":
+        (new_program / "state").mkdir()
 
-    async def serve_once(config: cfg.EdgeConfig) -> None:
+    async def serve_once(config: cfg.EdgeConfig, **_kwargs: object) -> None:
         assert edge.agent_credentials(config) == ("original-id", "original-secret")
         device = edge.read_device(Path(config.agent.state_dir))
         assert device.device_code == "OLD1-2222-3333"
@@ -387,10 +391,9 @@ def test_packaged_startup_uses_existing_identity(
         args.extend(["--state-dir", str(original)])
     for _ in range(3):
         if mode == "exe-only":
-            with pytest.raises(SystemExit, match="3"):
-                edge.main(["run", "--no-gui", *args])
+            assert edge.main(["run", "--no-gui", *args]) == 3
             output = capsys.readouterr().err
-            assert "一并拷贝 state/" in output and "使用新令牌" in output
+            assert "缺少 device.json" in output and "人工重新登记" in output
         else:
             assert edge.main(["run", "--no-gui", *args]) == 0
     assert edge.main(["status", "--json", *args]) == 0

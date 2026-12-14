@@ -93,9 +93,7 @@ def test_run_after_enroll_failure_does_not_connect(
 
     monkeypatch.setattr(edge_main.websockets, "connect", forbidden_connect)
 
-    with pytest.raises(SystemExit) as excinfo:
-        edge_main.main(["run", "--no-gui", "--config", str(config_path)])
-    assert excinfo.value.code not in (0, None)
+    assert edge_main.main(["run", "--no-gui", "--config", str(config_path)]) != 0
     assert connects == []
 
 
@@ -111,14 +109,68 @@ def test_env_cannot_supply_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(edge_main.websockets, "connect", forbidden_connect)
 
-    with pytest.raises(SystemExit) as excinfo:
-        edge_main.main(["run", "--no-gui", "--config", str(config_path)])
-    assert excinfo.value.code not in (0, None)
+    assert edge_main.main(["run", "--no-gui", "--config", str(config_path)]) != 0
     assert connects == []
 
 
 def test_alias_function_removed() -> None:
     assert not hasattr(edge_main, "agent_secret")
+
+
+@pytest.mark.parametrize("corruption", ["json", "missing-secret", "changed-secret", "directory"])
+def test_run_reports_identity_corruption_without_enrollment(
+    corruption: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path, config = write_edge_config(tmp_path)
+    state_dir = Path(config.agent.state_dir)
+    state_dir.mkdir()
+    identity = state_dir / "device.json"
+    if corruption == "directory":
+        identity.mkdir()
+    elif corruption == "json":
+        identity.write_text("{not json", encoding="utf-8")
+    elif corruption == "missing-secret":
+        identity.write_text('{"device_id":"dev-x"}', encoding="utf-8")
+    else:
+        write_device(state_dir)
+        device = json.loads(identity.read_text(encoding="utf-8"))
+        device["device_secret"] = "changed-fixture"
+        identity.write_text(json.dumps(device), encoding="utf-8")
+
+    class RejectCredentials:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            pass
+
+        async def send(self, frame: str) -> None:
+            assert json.loads(frame)["secret"] == "changed-fixture"
+
+        async def recv(self) -> str:
+            error = ErrorObject(
+                code=ErrorCode.E_AUTH_UNAUTHORIZED, source=ErrorSource.CENTER,
+                message="denied", retryable=False, request_id="test-auth",
+            )
+            return json.dumps({"type": "registered", "ok": False, "error": error.model_dump()})
+
+    def connect(*args: object, **kwargs: object) -> RejectCredentials:
+        assert corruption == "changed-secret"
+        return RejectCredentials()
+
+    def unexpected_enroll(*args: object, **kwargs: object) -> None:
+        pytest.fail("已有状态目录时不得自动登记")
+
+    monkeypatch.setattr(edge_main.websockets, "connect", connect)
+    monkeypatch.setattr(httpx.Client, "post", unexpected_enroll)
+    assert edge_main.main(["run", "--config", str(config_path)]) != 0
+    error = capsys.readouterr().err
+    assert "device.json" in error and ".bak" in error
+    assert 'coglink-edge enroll --token <code> --state-dir "<当前状态目录>"' in error
+    assert "Traceback" not in error
+    if corruption == "changed-secret":
+        assert "E_AUTH_UNAUTHORIZED" in error
 
 
 def test_missing_identity_hint_names_packaged_executable(tmp_path: Path) -> None:
@@ -138,12 +190,12 @@ def test_run_reads_and_prints_startup_information_each_time(
     _, config = write_edge_config(tmp_path)
     state_dir = Path(config.agent.state_dir)
 
-    async def stop_service(_config: EdgeConfig) -> None:
+    async def stop_service(_config: EdgeConfig, **_kwargs: object) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(edge_main, "serve_once", stop_service)
     monkeypatch.setattr(gui, "xcb_available", lambda: True)
-    monkeypatch.setattr(gui, "run_gui", lambda state, *, provider: 0)
+    monkeypatch.setattr(gui, "run_gui", lambda state, **kwargs: 0)
     monkeypatch.setattr(threading.Thread, "start", threading.Thread.run)
     run = edge_main._run_gui if mode == "gui" else edge_main._run_headless
 
@@ -164,13 +216,33 @@ def test_headless_startup_without_stderr(tmp_path: Path, monkeypatch: pytest.Mon
     _, config = write_edge_config(tmp_path)
     write_device(Path(config.agent.state_dir))
 
-    async def stop_service(_config: EdgeConfig) -> None:
+    async def stop_service(_config: EdgeConfig, **_kwargs: object) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(edge_main, "serve_once", stop_service)
     monkeypatch.setattr(sys, "stderr", None)
 
     assert edge_main._run_headless(config, qt_unavailable=True) == 0
+
+
+def test_gui_shows_recovery_before_exiting_on_bad_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, config = write_edge_config(tmp_path)
+    identity = write_device(Path(config.agent.state_dir))
+    identity.write_bytes(b"")
+    dialogs: list[str] = []
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("设备文件不可读时不得启动服务线程")
+
+    monkeypatch.setattr(sys, "stderr", None)
+    monkeypatch.setattr(gui, "xcb_available", lambda: True)
+    monkeypatch.setattr(gui, "show_startup_error", dialogs.append)
+    monkeypatch.setattr(threading.Thread, "start", unexpected)
+    assert edge_main._run_gui(config) == 3
+    (message,) = dialogs
+    assert "device.json" in message and ".bak" in message and "coglink-edge enroll" in message
 
 
 @pytest.mark.parametrize(
@@ -189,7 +261,7 @@ async def test_startup_password_only_goes_to_terminal_stderr(
     _, config = write_edge_config(tmp_path)
     write_device(Path(config.agent.state_dir), local_password=local_password)
 
-    async def stop_service(_config: EdgeConfig) -> None:
+    async def stop_service(_config: EdgeConfig, **_kwargs: object) -> None:
         edge_main.logger.debug("测试服务已启动")
         raise asyncio.CancelledError
 
@@ -240,7 +312,7 @@ async def test_connection_retries_and_recovery_are_printed(
         update={"center": config.center.model_copy(update={"reconnect_min_ms": 1})}
     )
     write_device(Path(config.agent.state_dir))
-    failures = iter([OSError("中心不可达"), OSError("连接超时")])
+    failures = iter([None, OSError("中心不可达"), OSError("连接超时")])
 
     class Socket:
         async def send(self, message: str) -> None:
@@ -258,8 +330,14 @@ async def test_connection_retries_and_recovery_are_printed(
         async def __aexit__(self, *_exc: object) -> None:
             pass
 
+    sessions = 0
+
     async def stop_after_registration(*args: object) -> None:
-        raise asyncio.CancelledError
+        nonlocal sessions
+        sessions += 1
+        if sessions == 2:
+            raise asyncio.CancelledError
+        raise OSError("连接断开")
 
     monkeypatch.setattr(edge_main.websockets, "connect", lambda *args, **kwargs: Socket())
     monkeypatch.setattr(edge_main, "_run_until", stop_after_registration)
@@ -268,6 +346,8 @@ async def test_connection_retries_and_recovery_are_printed(
         await edge_main.run_forever(config)
 
     assert capsys.readouterr().err.splitlines()[1:] == [
+        "[edge] 已连接",
+        "[edge] 连接失败：连接断开",
         "[edge] 连接失败：中心不可达",
         "[edge] 连接失败：连接超时",
         "[edge] 已连接",
@@ -296,7 +376,7 @@ def test_device_state_rejection_stops_after_one_ws_attempt(
     original = identity.read_bytes()
     attempts = []
 
-    async def reject(config: EdgeConfig) -> None:
+    async def reject(config: EdgeConfig, **_kwargs: object) -> None:
         if attempts:
             pytest.fail("终态错误后不得再次尝试连接")
         attempts.append(config)
@@ -313,7 +393,13 @@ def test_device_state_rejection_stops_after_one_ws_attempt(
     def unexpected_enroll(*args: object, **kwargs: object) -> None:
         pytest.fail("reset must never enroll automatically")
 
-    def show_reset(state: gui.GuiState, *, provider: Callable[[], gui.GuiState]) -> int:
+    def show_reset(
+        state: gui.GuiState,
+        *,
+        provider: Callable[[], gui.GuiState],
+        exit_status: Callable[[], int | None],
+    ) -> int:
+        assert exit_status() == 1
         latest = provider()
         assert latest.stopped and not latest.online
         assert reason in latest.last_error
@@ -325,7 +411,7 @@ def test_device_state_rejection_stops_after_one_ws_attempt(
     monkeypatch.setattr(gui, "run_gui", show_reset)
     monkeypatch.setattr(threading.Thread, "start", threading.Thread.run)
     run = edge_main._run_gui if mode == "gui" else edge_main._run_headless
-    assert run(config) == 0
+    assert run(config) == 1
     assert attempts == [config]
     err = capsys.readouterr().err
     assert reason in err
@@ -573,6 +659,83 @@ def test_concurrent_replace_exits_before_contacting_center(
     monkeypatch.setattr(httpx.Client, "post", post)
     assert edge_main.main(args) == 0
     assert read_device(state_dir).device_id == "new-id"
+
+
+@pytest.mark.parametrize("pause_at", ["before-mkdir", "after-mkdir", "during-request"])
+def test_concurrent_first_run_reports_enrollment_under_lock(
+    pause_at: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path, config = write_edge_config(tmp_path)
+    token = "edge_enroll-" + "12" * 16
+    state_dir = Path(config.agent.state_dir)
+    settings = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    settings["tokens"] = {"edge_token": token}
+    settings["logging"]["dir"] = str(state_dir / "logs")
+    embedded = yaml.safe_dump(settings).encode()
+    requests: list[str] = []
+    child_script = """
+import sys
+import httpx
+from pathlib import Path
+from coglink.edge import __main__ as edge
+
+def reject_request(*args, **kwargs):
+    print("unexpected enrollment request", file=sys.stderr)
+    raise AssertionError("unexpected enrollment request")
+
+httpx.Client.post = reject_request
+edge._embedded_config_bytes = lambda: Path(sys.argv[1]).read_bytes()
+raise SystemExit(edge.main(["run", "--no-gui"]))
+"""
+    config_path.write_bytes(embedded)
+
+    def start_competitor() -> None:
+        assert not (state_dir / "device.json").exists()
+        concurrent = subprocess.run(
+            [sys.executable, "-c", child_script, str(config_path)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        assert concurrent.returncode == 3
+        assert "另一个实例正在自动登记" in concurrent.stderr
+        assert "缺少 device.json" not in concurrent.stderr
+        assert "Traceback" not in concurrent.stderr
+        assert "unexpected enrollment request" not in concurrent.stderr
+
+    original_mkdir = Path.mkdir
+
+    def mkdir(path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+        if pause_at == "before-mkdir" and path == state_dir and not exist_ok:
+            start_competitor()
+            assert not state_dir.exists()
+        original_mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+        if pause_at == "after-mkdir" and path == state_dir and not exist_ok:
+            assert not (state_dir / ".enroll.lock").exists()
+            assert requests == []
+            start_competitor()
+
+    def post(client: httpx.Client, url: str, *, json: dict[str, object]) -> httpx.Response:
+        requests.append(url)
+        if pause_at == "during-request":
+            start_competitor()
+        return httpx.Response(201, json={
+            "device_id": "test-first-device", "device_code": "TEST-EDGE-CODE",
+            "device_secret": "fixture-device-credential",
+        })
+
+    async def serve(effective: EdgeConfig, *, on_connected: Callable[[], None]) -> None:
+        assert read_device(Path(effective.agent.state_dir)).device_id == "test-first-device"
+        on_connected()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(edge_main, "_embedded_config_bytes", lambda: embedded)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    monkeypatch.setattr(httpx.Client, "post", post)
+    monkeypatch.setattr(edge_main, "serve_once", serve)
+    monkeypatch.delenv("COGLINK_EDGE_CONFIG", raising=False)
+    assert edge_main.main(["run", "--no-gui"]) == 0
+    assert requests == [config.center.enroll_url]
+    assert token not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("identity_appears_during_lock", [False, True])

@@ -15,13 +15,10 @@ import importlib.util
 import json
 import os
 import re
-import signal
 import stat
 import subprocess
 import sys
-import time
 import zipfile
-from contextlib import suppress
 from pathlib import Path
 from types import ModuleType
 
@@ -515,29 +512,6 @@ def _write_edge_config(tmp_path: Path, home: Path) -> tuple[Path, EdgeConfig]:
     return path, config
 
 
-def _wait_for_log(path: Path, needle: str, *, timeout: float = 10.0) -> str:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if path.is_file():
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if needle in text:
-                return text
-        time.sleep(0.05)
-    raise AssertionError(f"日志里没有出现 {needle!r}：{path}")
-
-
-def _stop(process: subprocess.Popen[bytes]) -> None:
-    if process.poll() is None:
-        with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=5)
-
-
 @pytest.fixture(scope="module")
 def edge_binary() -> Path:
     """真实 onefile 产物；CI 里没有 dist 时按同一入口补一次构建。"""
@@ -548,10 +522,13 @@ def edge_binary() -> Path:
         [
             sys.executable,
             str(ROOT / "tools" / "build.py"),
+            "--v2",
             "--only",
             "edge",
+            "--edge-example",
         ],
         cwd=ROOT,
+        env={**os.environ, "EDGE_ENROLL": "edge_enroll-" + "ab" * 16},
         capture_output=True,
         text=True,
         timeout=600,
@@ -597,6 +574,7 @@ def test_tok_012(edge_binary: Path, build_module: ModuleType, tmp_path: Path) ->
         timeout=30,
     )
     assert help_run.returncode == 0
+    assert "enroll" in help_run.stdout
 
     status_run = subprocess.run(
         [str(edge_binary), "status", "--config", str(config_path), "--json"],
@@ -621,18 +599,18 @@ def test_tok_012(edge_binary: Path, build_module: ModuleType, tmp_path: Path) ->
     assert doctor_run.returncode == 0, doctor_run.stderr
     assert json.loads(doctor_run.stdout)["status"] == "blocked"
 
-    process = subprocess.Popen(
+    run = subprocess.run(
         [str(edge_binary), "run", "--config", str(config_path)],
         env=env,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
+        capture_output=True,
+        timeout=30,
     )
-    try:
-        log_text = _wait_for_log(Path(config.logging.dir) / "edge.log", "准备重连")
-    finally:
-        _stop(process)
+    assert run.returncode != 0
+    assert "连接失败" in run.stderr.decode()
+    log_text = (Path(config.logging.dir) / "edge.log").read_text(encoding="utf-8")
+    assert "edge 首次连接失败" in log_text
+    assert "自动登记" not in log_text
 
     package = build_module.assemble_package("edge", edge_binary, dist=tmp_path / "dist")
     prefix = home / ".local" / "lib" / "coglink-edge"

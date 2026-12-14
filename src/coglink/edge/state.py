@@ -70,12 +70,46 @@ class StateError(Exception):
     """本地身份文件缺失、不可读或结构不对。启动期错误，不套统一错误对象。"""
 
 
+class EnrollmentInProgress(StateError):
+    """另一进程正在初始化身份。"""
+
+
 @contextlib.contextmanager
 def lock_enrollment(state_dir: Path) -> Iterator[None]:
     """同一状态目录只有一个登记者；进程退出时操作系统释放锁。"""
     state_dir.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
     # 保留锁文件，避免删除后另一个进程锁上不同的 inode。
-    fd = os.open(state_dir / ".enroll.lock", os.O_RDWR | os.O_CREAT, STATE_FILE_MODE)
+    with _lock_enrollment_file(state_dir / ".enroll.lock", create=True):
+        yield
+
+
+def _initialization_lock_path(state_dir: Path) -> Path:
+    return state_dir.parent / f".{state_dir.name}.init.lock"
+
+
+@contextlib.contextmanager
+def lock_initialization(state_dir: Path) -> Iterator[None]:
+    """在创建状态目录前锁定同级文件，并保留锁文件供后续进程使用。"""
+    state_dir.parent.mkdir(parents=True, exist_ok=True)
+    with _lock_enrollment_file(_initialization_lock_path(state_dir), create=True):
+        yield
+
+
+def initialization_in_progress(state_dir: Path) -> bool:
+    """探测已有的初始化锁，不创建目录或文件。"""
+    try:
+        with _lock_enrollment_file(_initialization_lock_path(state_dir), create=False):
+            return False
+    except EnrollmentInProgress:
+        return True
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def _lock_enrollment_file(path: Path, *, create: bool) -> Iterator[None]:
+    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDWR
+    fd = os.open(path, flags, STATE_FILE_MODE)
     try:
         try:
             if sys.platform == "win32":
@@ -84,7 +118,9 @@ def lock_enrollment(state_dir: Path) -> Iterator[None]:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EAGAIN):
-                raise StateError("该状态目录已有登记操作，请等待其完成后查看 status") from exc
+                raise EnrollmentInProgress(
+                    "该状态目录已有登记操作，请等待其完成后查看 status"
+                ) from exc
             raise
         yield
     finally:
