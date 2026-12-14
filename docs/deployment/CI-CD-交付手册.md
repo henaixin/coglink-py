@@ -112,6 +112,35 @@ gh workflow run release-center.yml \
 
 两个架构使用同一 `center-v<version>` tag，下载时选择匹配架构的 ZIP。
 
+### 3.4 发版实操清单（2026-12-14 `2.3.0` 复盘补充）
+
+以下五步按顺序做，可以避免 `2.3.0` 那轮出现的全部返工。
+
+1. **版本号只能通过工具改**。`uv run python tools/version_bump.py --component center --impact minor`
+   会同步 `pyproject.toml`、`uv.lock`、`release.yaml`（顶层 + 10 个组件）。手改 `release.yaml`
+   会被两道断言挡住：`tests/unit/test_version.py` 的「三处版本同源」与
+   `tests/unit/test_verify_v2_packages.py:407` 的仓库清单版本断言；后者是硬编码的，必须随 bump 一起改。
+2. **`ca_sha256` 拿不到时，先从工作流要**。部署机上没有 CA 文件时，不要凭记忆填指纹：
+
+   ```bash
+   gh workflow run release-center.yml --ref master \
+     -f version=<version> -f arch=amd64 \
+     -f public_url=https://center.example.invalid \
+     -f validate_template_only=true
+   gh run view <run-id> --log | grep 'Release CA SHA-256'
+   ```
+
+   输出末尾那串 64 位十六进制就是 `ca_sha256`；`validate_template_only` 只校验输入并打印指纹，不发布。
+3. **`arch=admin` 还要 `center_id`**。admin 分支在 `prepare-admin` 阶段同时要求 `ca_sha256`
+   与 `center_id` 非空，缺任一个直接 `exit 1`（`CA_SHA256 is required to pin the bundled CA`）。
+4. **堆叠 PR 的分支不能先删**。若 B 的 base 是 A 的分支，`gh pr merge A --delete-branch`
+   会让 GitHub 静默 `CLOSED` 掉 B。删除前先把 B 的 base 改成 `master`，或先合 B。
+   分支含「已被 squash 合并的上游提交」时，rebase 需要 `git rebase --skip` 跳过这些重复提交，
+   否则会得到一堆同义冲突。
+5. **本地验包不要依赖 `gh release download`**。大资产在某些网络下会被截断（`unzip` 报
+   `End-of-central-directory signature not found`），此时用 `gh api /releases` 的 `size` 字段
+   对照，或直接在 runner 上验。
+
 查看运行结果：
 
 ```bash
