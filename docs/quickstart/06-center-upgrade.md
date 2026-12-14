@@ -1,6 +1,6 @@
-# 06 · center 升级到 2.1.0
+# 06 · center 升级到 2.2.0
 
-已经在跑 2.0.0、要换成 2.1.0 时看这篇。**全新安装看 01 篇**，不要两篇混用。
+已经在跑 2.0.0、要换成 2.2.0 时看这篇。**全新安装看 01 篇**，不要两篇混用。
 
 核心原则只有一条：**数据目录 `data/` 和实例配置 `center.yaml` 原样搬过去，
 镜像换新，schema 由程序启动时做加法迁移。** 不要重跑初始化、不要删 `data/`。
@@ -9,7 +9,7 @@
 
 ```bash
 OLD=/home/corerain/naixin/coglink-center-2.0.0
-NEW=/home/corerain/naixin/coglink-center-2.1.0
+NEW=/home/corerain/naixin/coglink-center-2.2.0
 mkdir -p /home/corerain/naixin/backups
 
 cd "$OLD"
@@ -49,7 +49,7 @@ knowledge.db.principal = 3
 先做一次**在线逻辑备份**（不中断服务，SQLite 用备份 API 保证一致）：
 
 ```bash
-docker exec coglink-center python -m coglink.center backup /data/backups/pre-2.1.0
+docker exec coglink-center python -m coglink.center backup /data/backups/pre-2.2.0
 ```
 
 然后停容器，再做一次**冷备份**（整个 `data/` + `center.yaml`）：
@@ -72,11 +72,11 @@ ls -lh /home/corerain/naixin/backups/
 > `data/secret_key` 在 `data/` 里，会一起备份。它决定登录会话是否有效，
 > **不要单独替换或删除**。
 
-## 第 2 步：下载并校验 2.1.0
+## 第 2 步：下载并校验 2.2.0
 
 ```bash
 cd /home/corerain/naixin
-gh release download center-v2.1.0 --repo henaixin/coglink-py
+gh release download center-v2.2.0 --repo henaixin/coglink-py
 
 sha256sum -c SHA256SUMS
 ```
@@ -87,12 +87,12 @@ sha256sum -c SHA256SUMS
 if [ -e "$NEW" ]; then
   echo "$NEW 已存在，先改名或移走再继续"
 else
-  unzip -q CogLink-Center-2.1.0-linux-arm64.zip
-  mv CogLink-Center-2.1.0-linux-arm64 "$NEW"
+  unzip -q CogLink-Center-2.2.0-linux-arm64.zip
+  mv CogLink-Center-2.2.0-linux-arm64 "$NEW"
 fi
 ```
 
-x86_64 机器把文件名换成 `CogLink-Center-2.1.0-linux-amd64.zip`。
+x86_64 机器把文件名换成 `CogLink-Center-2.2.0-linux-amd64.zip`。
 
 ## 第 3 步：把配置和数据搬进新目录
 
@@ -115,7 +115,7 @@ diff -u "$NEW/center.yaml.example" "$NEW/data/center.yaml" || true
 - 只有新模板里**多出来**的键才补进 `center.yaml`
 - 两边都有的键，以 `center.yaml` 的现值为准
 - `tokens.edge_enroll` 必须保留原值，否则现场 edge 全部掉线
-- 2.1.0 更改了令牌相关键名时，按模板把旧键的值搬到新键，旧键删掉；
+- 2.2.0 更改了令牌相关键名时，按模板把旧键的值搬到新键，旧键删掉；
   升级后立刻用新值同步 edge（见 03 篇）
 
 确认权限：
@@ -127,7 +127,7 @@ ls -l "$NEW/data/center.yaml" "$NEW/data/secret_key"
 
 两者都应是 `-rw-------`。
 
-## 第 4 步：启动 2.1.0
+## 第 4 步：启动 2.2.0
 
 ```bash
 cd "$NEW"
@@ -138,7 +138,7 @@ COGLINK_CENTER_HOST_PORT=18080 bash install.sh
 
 1. 检查 Docker / compose v2
 2. 校验新包
-3. 载入 2.1.0 镜像（旧镜像仍在，回滚要用，**先别 `docker image prune`**）
+3. 载入 2.2.0 镜像（旧镜像仍在，回滚要用，**先别 `docker image prune`**）
 4. 复用 `data/secret_key`（已存在就不重建）
 5. `docker compose up -d` 并等 `/admin/login` 返回 200
 6. 站点包安装构建期清单。通用包校验已有 `data/center-info.yaml` 后，在服务就绪时刷新版本并保留站点身份
@@ -201,14 +201,14 @@ docker inspect coglink-center --format '{{.Config.Image}}'
 grep -n "version" "$NEW/data/center-info.yaml"
 ```
 
-镜像 tag 应是 `coglink-center:2.1.0`，`center-info` 的 `version` 与包版本一致。
+镜像 tag 应是 `coglink-center:2.2.0`，`center-info` 的 `version` 与包版本一致。
 
 ## 第 6 步：回滚（可执行）
 
 触发条件：容器起不来、迁移报错、行数变少、登录不了。
 
 ```bash
-# 1) 停掉 2.1.0
+# 1) 停掉 2.2.0
 cd "$NEW"
 docker compose -f compose.yaml down
 
@@ -226,7 +226,7 @@ docker compose -f compose.yaml logs --tail 50 center
 
 预期返回 `200`，容器 `Up`。
 
-回滚的代价：**2.1.0 运行期间写入的新数据会丢失**（回到升级前那个时点）。
+回滚的代价：**2.2.0 运行期间写入的新数据会丢失**（回到升级前那个时点）。
 所以升级要挑低峰期，且回滚决定要早——不要带着问题跑半天再回滚。
 
 ## 第 7 步：收尾

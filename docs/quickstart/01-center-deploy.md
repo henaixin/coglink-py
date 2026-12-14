@@ -16,13 +16,13 @@ center 是管理平台，所有令牌都由它签发。装完之后你才需要 
 
 ## 第 1 步：下载并解压
 
-在 Releases 页找到 `center-v2.1.0`，下载全部资产（至少要有对应架构的 zip、
+在 Releases 页找到 `center-v2.2.0`，下载全部资产（至少要有对应架构的 zip、
 `SHA256SUMS`、`BUILD-REPORT.md`）：
 
 ```bash
 mkdir -p /home/corerain/naixin
 cd /home/corerain/naixin
-gh release download center-v2.1.0 --repo henaixin/coglink-py
+gh release download center-v2.2.0 --repo henaixin/coglink-py
 ```
 
 ```bash
@@ -33,9 +33,9 @@ sha256sum -c SHA256SUMS
 **不要继续**。
 
 ```bash
-unzip -q CogLink-Center-2.1.0-linux-arm64.zip
-mv CogLink-Center-2.1.0-linux-arm64 /home/corerain/naixin/coglink-center-2.1.0
-cd /home/corerain/naixin/coglink-center-2.1.0
+unzip -q CogLink-Center-2.2.0-linux-arm64.zip
+mv CogLink-Center-2.2.0-linux-arm64 /home/corerain/naixin/coglink-center-2.2.0
+cd /home/corerain/naixin/coglink-center-2.2.0
 ```
 
 包里应当有：
@@ -48,7 +48,7 @@ center.yaml.example
 data/
 images/certs/coglink-center-ca.crt
 images/certs/center-info.yaml（站点正式包）
-images/coglink-center-2.1.0-linux-arm64.tar
+images/coglink-center-2.2.0-linux-arm64.tar
 manifest.json
 SHA256SUMS
 ```
@@ -98,7 +98,7 @@ EDGE_ENROLL="edge_enroll-$(openssl rand -hex 16)"
 ADMIN_TOKEN="admin-$(openssl rand -hex 16)"
 sed -i "s|^  edge_enroll:.*|  edge_enroll: \"$EDGE_ENROLL\"|" data/center.yaml
 sed -i "s|^  admin:.*|  admin: \"$ADMIN_TOKEN\"|" data/center.yaml
-sed -i 's|^  password:.*|  password: "ChangeMe-2.1.0"|' data/center.yaml
+sed -i 's|^  password:.*|  password: "ChangeMe-2.2.0"|' data/center.yaml
 sed -i 's|^  public_url:.*|  public_url: "https://42.4.50.11:8083"|' data/center.yaml
 ```
 
@@ -166,7 +166,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/admin/login
 sed -n '1,25p' data/center-info.yaml
 ```
 
-2.1.0 起它是**占位符模板**：
+2.2.0 起它是**占位符模板**：
 
 - `tokens.edge_enroll`、`tokens.admin_token` 是占位符，不是真令牌
 - `tokens.admin_passwd: coglink`
@@ -178,7 +178,7 @@ sed -n '1,25p' data/center-info.yaml
 ## 常用运维命令
 
 ```bash
-cd /home/corerain/naixin/coglink-center-2.1.0
+cd /home/corerain/naixin/coglink-center-2.2.0
 bash install.sh --check                          # 只校验配置，不启停服务
 docker compose -f compose.yaml ps                # 看容器状态
 docker compose -f compose.yaml logs -f center    # 看实时日志

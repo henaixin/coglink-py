@@ -13,19 +13,19 @@ client 装在「要干活的那台电脑」上，它不是服务，是被 MCP �
 
 ## 第 1 步：下载
 
-在 Releases 页找到 `client-v2.1.0`，下这些文件：
+在 Releases 页找到 `client-v2.2.0`，下这些文件：
 
-- `CogLink-Client-MCP-2.1.0-linux-x86_64.zip`（Linux x86_64）
-- `CogLink-Client-MCP-2.1.0-windows-x86_64.zip`（Windows x86_64）
-- `CogLink-Client-Skill-2.1.0.zip`（Skill，供助手识别 `/ask` 等指令）
+- `CogLink-Client-MCP-2.2.0-linux-x86_64.zip`（Linux x86_64）
+- `CogLink-Client-MCP-2.2.0-windows-x86_64.zip`（Windows x86_64）
+- `CogLink-Client-Skill-2.2.0.zip`（Skill，供助手识别 `/ask` 等指令）
 - `SHA256SUMS`、`BUILD-REPORT.md`
 
 ```bash
 mkdir -p ~/Downloads/coglink-client
 cd ~/Downloads/coglink-client
-gh release download client-v2.1.0 --repo henaixin/coglink-py \
-  --pattern "CogLink-Client-MCP-2.1.0-linux-x86_64.zip" \
-  --pattern "CogLink-Client-Skill-2.1.0.zip" \
+gh release download client-v2.2.0 --repo henaixin/coglink-py \
+  --pattern "CogLink-Client-MCP-2.2.0-linux-x86_64.zip" \
+  --pattern "CogLink-Client-Skill-2.2.0.zip" \
   --pattern "SHA256SUMS" \
   --pattern "BUILD-REPORT.md"
 ```
@@ -61,14 +61,14 @@ vi ~/coglink-enroll.txt
 
 ```bash
 mkdir -p ~/.local/opt
-unzip -q CogLink-Client-MCP-2.1.0-linux-x86_64.zip -d ~/.local/opt
-cd ~/.local/opt/CogLink-Client-MCP-2.1.0-linux-x86_64
+unzip -q CogLink-Client-MCP-2.2.0-linux-x86_64.zip -d ~/.local/opt
+cd ~/.local/opt/CogLink-Client-MCP-2.2.0-linux-x86_64
 ```
 
 解压后目录结构（不要打散）：
 
 ```
-CogLink-Client-MCP-2.1.0-linux-x86_64/
+CogLink-Client-MCP-2.2.0-linux-x86_64/
 ├── bin/coglink-client
 ├── config/client.yaml
 ├── certs/coglink-center-ca.crt
@@ -85,7 +85,7 @@ Windows：把 zip 解压到 `%LOCALAPPDATA%\CogLink\` 之类固定目录，
 ./bin/coglink-client --version
 ```
 
-预期：打印版本号 `2.1.0`。若报 `GLIBC_2.xx not found`，说明目标机太旧，
+预期：打印版本号 `2.2.0`。若报 `GLIBC_2.xx not found`，说明目标机太旧，
 **换一台 ≥ glibc 2.28 的机器**，不要试图在旧机上凑。
 
 ## 第 6 步：用登记码生成身份与令牌
@@ -131,11 +131,11 @@ Windows：把 zip 解压到 `%LOCALAPPDATA%\CogLink\` 之类固定目录，
 {
   "mcpServers": {
     "coglink": {
-      "command": "/home/corerain/.local/opt/CogLink-Client-MCP-2.1.0-linux-x86_64/bin/coglink-client",
+      "command": "/home/corerain/.local/opt/CogLink-Client-MCP-2.2.0-linux-x86_64/bin/coglink-client",
       "args": [
         "mcp",
         "--config",
-        "/home/corerain/.local/opt/CogLink-Client-MCP-2.1.0-linux-x86_64/config/client.yaml"
+        "/home/corerain/.local/opt/CogLink-Client-MCP-2.2.0-linux-x86_64/config/client.yaml"
       ]
     }
   }
@@ -149,11 +149,11 @@ Windows 把 `command` 换成 `.exe` 的绝对路径，注意 JSON 里反斜杠�
 ## 第 9 步：装 Skill（可选，但建议）
 
 ```bash
-unzip -q CogLink-Client-Skill-2.1.0.zip -d ~/.local/opt
+unzip -q CogLink-Client-Skill-2.2.0.zip -d ~/.local/opt
 SKILL_ROOT=~/.pi/agent/skills
 for name in ask coglink remote crip sync-data _shared; do
   mkdir -p "$SKILL_ROOT/$name"
-  cp -R ~/.local/opt/CogLink-Client-Skill-2.1.0/skills/$name/. "$SKILL_ROOT/$name/"
+  cp -R ~/.local/opt/CogLink-Client-Skill-2.2.0/skills/$name/. "$SKILL_ROOT/$name/"
 done
 ```
 
@@ -166,7 +166,7 @@ Linux 默认（来自包内 `config/client.yaml` 的 `knowledge.*` / `logging.fi
 
 | 内容 | 路径 |
 |---|---|
-| 程序与配置 | `~/.local/opt/CogLink-Client-MCP-2.1.0-linux-x86_64/` |
+| 程序与配置 | `~/.local/opt/CogLink-Client-MCP-2.2.0-linux-x86_64/` |
 | 状态目录 | `~/.local/state/coglink/` |
 | 知识库工作区 | `~/.local/state/coglink/workspace/` |
 | 日志 | `~/.local/state/coglink/logs/client.log` |
