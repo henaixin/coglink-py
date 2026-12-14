@@ -63,10 +63,11 @@ yaml_value() {  # $1=文件 $2=段 $3=键
 
 check_config() {
   local image tag
-  if ! image="$(dc config --images center 2>/dev/null)"; then
+  if ! image="$(dc config --images center 2>/dev/null)" || [ -z "$image" ]; then
     [ "$COMPOSE_MAJOR" = 1 ] || die "无法从 compose.yaml 读取 center 镜像"
     dc config -q || die "compose.yaml 无法解析"
-    # 旧版独立 Compose 没有 config --images，按正式包的镜像文件名还原标签。
+    # Compose v1 不支持此参数时可能返回成功但没有镜像名。
+    # 按正式包的镜像文件名还原标签。
     tag="${IMAGE_REL##*/coglink-center-}"
     tag="${tag%.tar}"
     tag="${tag%-linux-$ARCH}"
@@ -74,7 +75,6 @@ check_config() {
       || die "无法从镜像包文件名读取 center 镜像标签：$IMAGE_REL"
     image="coglink-center:$tag"
   fi
-  [ -n "$image" ] || die "compose.yaml 缺少 center 镜像"
   docker run --rm -i --network none --pull never --entrypoint coglink-center "$image" \
     check-config --config /dev/stdin <"$1"
 }

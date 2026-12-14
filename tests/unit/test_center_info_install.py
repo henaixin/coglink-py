@@ -144,7 +144,7 @@ def _fake_install_package(
     *,
     public_url: str | None = None,
     standalone_compose: bool = False,
-    legacy_compose: bool = False,
+    legacy_compose_images_status: int | None = None,
 ) -> tuple[Path, Path]:
     """构造一个最小发布包，并用 PATH stub 跑通 install.sh（不碰 Docker/网络）。"""
     pkg = tmp_path / "center"
@@ -202,7 +202,9 @@ def _fake_install_package(
         '      -f) compose_file="$2"; shift 2 ;;\n'
         "      version) printf 'Docker Compose version v2.24.0\\n'; exit 0 ;;\n"
         '      config) [ "$2" = "--images" ] || exit 0; '
-        '        [ "${COGLINK_LEGACY_COMPOSE:-}" != "1" ] || exit 1; '
+        '        if [ -n "${COGLINK_LEGACY_COMPOSE_IMAGES_STATUS:-}" ]; then '
+        '          printf "Usage: config [options]\\n" >&2; '
+        '          exit "$COGLINK_LEGACY_COMPOSE_IMAGES_STATUS"; fi; '
         "        printf 'coglink-center:test\\n'; exit 0 ;;\n"
         "      exec) exit 23 ;;\n"
         "      ps) exit 0 ;;\n"
@@ -232,13 +234,13 @@ def _fake_install_package(
         "esac\n"
         "exit 0\n"
     )
-    if standalone_compose or legacy_compose:
+    if standalone_compose or legacy_compose_images_status is not None:
         _write_exec(bin_dir / "docker-with-compose", docker_stub)
         standalone = '#!/usr/bin/env bash\n'
-        if legacy_compose:
+        if legacy_compose_images_status is not None:
             standalone += (
-                'if [ "$1" = version ]; then printf "1.24.1\\n"; exit 0; fi\n'
-                'export COGLINK_LEGACY_COMPOSE=1\n'
+                'if [ "$1" = version ]; then printf "1.29.2\\n"; exit 0; fi\n'
+                f'export COGLINK_LEGACY_COMPOSE_IMAGES_STATUS={legacy_compose_images_status}\n'
             )
         standalone += 'exec "$(dirname "$0")/docker-with-compose" compose "$@"\n'
         _write_exec(bin_dir / "docker-compose", standalone)
@@ -775,11 +777,12 @@ def test_install_ignores_non_image_checksums_before_applying_host_port(tmp_path:
     assert "load " in (bin_dir / "docker.log").read_text(encoding="utf-8")
 
 
-def test_legacy_compose_loads_checks_starts_and_stops(tmp_path: Path) -> None:
-    pkg, bin_dir = _fake_install_package(tmp_path, legacy_compose=True)
+@pytest.mark.parametrize("images_status", [0, 1], ids=["empty-output", "nonzero-exit"])
+def test_legacy_compose_loads_checks_starts_and_stops(tmp_path: Path, images_status: int) -> None:
+    pkg, bin_dir = _fake_install_package(tmp_path, legacy_compose_images_status=images_status)
     result = _run_install(pkg, bin_dir, args=("--check",))
     assert result.returncode == 0, result.stderr
-    assert "compose: docker-compose  (1.24.1)" in result.stdout
+    assert "compose: docker-compose  (1.29.2)" in result.stdout
     calls = (bin_dir / "docker.log").read_text()
     assert f"coglink-center:{VERSION} check-config" in calls
     assert "up -d" not in calls
