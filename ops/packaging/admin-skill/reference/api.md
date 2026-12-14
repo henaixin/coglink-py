@@ -1,6 +1,6 @@
 # CogLink Admin API 速查
 
-基址与版本来自 `../../admin.yaml`：
+基址与版本来自外置 `admin.yaml`：
 
 - `center.api_base`：含 scheme、主机与端口；
 - `center.api_version`：当前为 `v1`。

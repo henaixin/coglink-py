@@ -32,6 +32,8 @@ from typing import Any, Final
 
 import yaml
 
+from coglink.common.config import ADMIN_TOKEN_PLACEHOLDER
+
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
 RELEASE_SCHEMA: Final = "coglink.release/v2"
 
@@ -76,7 +78,7 @@ _SECRETS: Final = {
     "center": frozenset({(False, "none")}),
     "client-mcp": frozenset({(True, "edit-yaml"), (False, "enrollment")}),
     "client-skill": frozenset({(False, "none")}),
-    "admin": frozenset({(True, "edit-yaml"), (False, "edit-yaml")}),
+    "admin": frozenset({(False, "edit-yaml")}),
     "edge": frozenset({(True, "rebuild"), (False, "edit-yaml")}),
 }
 
@@ -703,22 +705,50 @@ def _validate_release_payload(
 
     if spec.component == "edge" and not files.keys() >= _EDGE_CONFIG_FILES:
         raise VerifyError("edge 包缺少配置或启动脚本")
-    if spec.component in {"client-mcp", "client-skill", "admin"}:
+    if spec.component in {"client-mcp", "client-skill"}:
         for relative, entry in files.items():
             if relative == _CENTER_INFO_PATH:
                 continue
             data = _read_entry(bundle, entry)
             if b"edge_enroll-" in data or _RELEASE_TOKEN_RE.search(data.decode("latin-1")):
                 raise VerifyError(f"包内含令牌标记：{relative}")
-    if spec.component == "admin":
-        try:
-            config = yaml.safe_load(_read_entry(bundle, files["admin.yaml"]))
-        except (UnicodeError, yaml.YAMLError):
-            raise VerifyError("admin.yaml 必须是有效的 YAML") from None
-        admin = _require_mapping(config, "admin.yaml")
-        credentials = _require_mapping(admin.get("credentials"), "admin.yaml.credentials")
-        if credentials != {"admin_token": TOKEN_TEMPLATE["admin_token"]}:
-            raise VerifyError("admin.yaml 必须使用 Admin 令牌占位符")
+
+
+def _validate_admin_payload(
+    bundle: zipfile.ZipFile,
+    files: dict[str, zipfile.ZipInfo],
+    ca_sha256: str | None,
+) -> None:
+    for relative, entry in files.items():
+        if relative == _CENTER_INFO_PATH:
+            continue
+        data = _read_entry(bundle, entry)
+        expected = [ADMIN_TOKEN_PLACEHOLDER] if relative == "admin.yaml" else []
+        if b"edge_enroll-" in data or _RELEASE_TOKEN_RE.findall(data.decode("latin-1")) != expected:
+            raise VerifyError(f"包内令牌标记不符合占位符契约：{relative}")
+
+    try:
+        text = _read_entry(bundle, files["admin.yaml"]).decode("utf-8")
+        config = yaml.safe_load(text)
+        matches = [
+            match
+            for token in yaml.scan(text)
+            if isinstance(token, yaml.ScalarToken)
+            for match in _RELEASE_TOKEN_RE.findall(token.value)
+        ]
+    except (UnicodeError, yaml.YAMLError):
+        raise VerifyError("admin.yaml 必须是有效的 UTF-8 YAML") from None
+    admin = _require_mapping(config, "admin.yaml")
+    credentials = _require_mapping(admin.get("credentials"), "admin.yaml.credentials")
+    if matches != [ADMIN_TOKEN_PLACEHOLDER] or credentials != {
+        "admin_token": ADMIN_TOKEN_PLACEHOLDER
+    }:
+        raise VerifyError("admin.yaml 必须使用 Admin 令牌占位符")
+    if ca_sha256 is not None:
+        center = _require_mapping(admin.get("center"), "admin.yaml.center")
+        _validate_pinned_ca(
+            center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "admin.yaml.center"
+        )
 
 
 def _verify_single_edge(
@@ -831,6 +861,8 @@ def verify_package(
         payload = set(files) - {"manifest.json", "SHA256SUMS"}
         _check_component_tree(spec, payload - {template_path})
         has_edge_config = spec.component == "edge" and files.keys() >= _EDGE_CONFIG_FILES
+        if spec.component == "admin":
+            _validate_admin_payload(bundle, files, ca_sha256)
         if has_edge_config:
             _check_edge_payload(bundle, files, ca_sha256)
         if template_path in files:
@@ -849,7 +881,7 @@ def verify_package(
                     raise VerifyError("center-info.center_id 与目标站点不符")
                 if ca_sha256 is not None:
                     _validate_release_payload(bundle, files, spec, info, ca_sha256)
-        elif (ca_sha256 is not None and not has_edge_config) or (
+        elif (ca_sha256 is not None and not has_edge_config and spec.component != "admin") or (
             is_center and expected_center_id is not None
         ):
             raise VerifyError("包内缺少 center-info 占位符模板")

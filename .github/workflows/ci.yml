@@ -355,7 +355,6 @@ jobs:
           umask 077
 
           printf 'version: 1\n' > "$tmp/center.yaml"
-          uv run --frozen --all-extras python -c 'import secrets; print("admin-" + secrets.token_hex(16))' > "$tmp/admin.token"
           # Exercise the real packaging path with three distinct component versions.
           uv run --frozen --all-extras python tools/version_bump.py --component client --impact patch
           uv run --frozen --all-extras python tools/version_bump.py --component edge --impact patch
@@ -418,7 +417,7 @@ jobs:
             --version "$client_version" --center-version "$center_version" \
             --out "$tmp/packages" --step client-skill --require-token-free
           uv run --frozen --all-extras python tools/export_skills_v2.py \
-            --center-info "$tmp/center-info.yaml" --admin-token-file "$tmp/admin.token" \
+            --center-info "$tmp/center-info.yaml" \
             --version "$client_version" --center-version "$center_version" \
             --out "$tmp/packages" --step admin
           cp "dist/CogLink-Edge-${edge_version}-windows-x86_64.zip" \

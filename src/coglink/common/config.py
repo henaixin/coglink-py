@@ -502,6 +502,9 @@ class EdgeLogging(_Section):
     dir: str = Field(min_length=1)
 
 
+ADMIN_TOKEN_PLACEHOLDER: Final = "admin-" + "0" * 32
+
+
 EDGE_TOKEN_PLACEHOLDER: Final = "edge_enroll-" + "0" * 32
 
 

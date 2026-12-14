@@ -26,7 +26,7 @@ on:
           - linux
           - windows
       environment:
-        description: "GitHub Environment with CENTER_INFO_PUBLIC_B64 and ADMIN_TOKEN (private Linux Admin export only)"
+        description: "GitHub Environment with CENTER_INFO_PUBLIC_B64"
         required: true
         default: center-delivery
         type: string
@@ -178,19 +178,10 @@ jobs:
 
       - name: Export Linux Admin package
         if: ${{ env.INCLUDE_ADMIN == 'true' }}
-        env:
-          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
         run: |
-          set +x
           set -euo pipefail
-          umask 077
-          [[ -n "$ADMIN_TOKEN" ]] || { echo 'ADMIN_TOKEN missing' >&2; exit 1; }
-          token_file=$(mktemp "$EXPORT_DIR/admin.XXXXXX")
-          trap 'rm -f "$token_file"' EXIT
-          printf '%s\n' "$ADMIN_TOKEN" > "$token_file"
-          unset ADMIN_TOKEN
           uv run --frozen --all-extras python tools/export_skills_v2.py --step admin \
-            --center-info "$EXPORT_DIR/center-info.yaml" --admin-token-file "$token_file" \
+            --center-info "$EXPORT_DIR/center-info.yaml" \
             --version "$VERSION" --out "$EXPORT_DIR/packages"
 
       - name: Verify Linux package subset
@@ -907,7 +898,7 @@ jobs:
             - platforms: `${{ inputs.platforms }}`
             - commit: `${{ github.sha }}`
 
-            Credential-bearing Admin bundles are included only in private Linux exports.
+            Private Linux exports include an Admin template. Supply Admin credentials at runtime.
             An embedded Edge enrollment token can be recovered from the executable.
           files: |
             release/*.zip

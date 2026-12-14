@@ -95,7 +95,7 @@ def test_release_workflow_exporters_with_center_info_template(
     admin = packages / f"CogLink-Admin-{version}.zip"
     with zipfile.ZipFile(admin) as bundle:
         config = yaml.safe_load(bundle.read(f"{admin.stem}/admin.yaml"))
-        assert config["credentials"] == {"admin_token": "__ADMIN_TOKEN__"}
+        assert config["credentials"] == {"admin_token": "admin-" + "0" * 32}
 
     verify_args = [
         "--packages", str(packages), "--expect-center-id", CENTER_ID, "--edge-single-file",

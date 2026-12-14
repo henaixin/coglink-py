@@ -839,14 +839,11 @@ def test_install_configured_admin_token(tmp_path: Path, prebuilt: bool) -> None:
         assert _load_center_info(info, version, require_admin=False).center_id == CENTER_ID
         assert yaml.safe_load(info.read_text())["tokens"] == {"client_id": "config-client"}
         packages = tmp_path / "packages"
-        token_file = tmp_path / "admin.token"
-        token_file.write_text(token + "\n")
-        token_file.chmod(0o600)
         commands = (
             ["export_skills_v2.py", "--center-info", str(info), "--version", version,
              "--out", str(packages), "--step", "client-skill", "--require-token-free"],
             ["export_skills_v2.py", "--center-info", str(info), "--version", version,
-             "--out", str(packages), "--step", "admin", "--admin-token-file", str(token_file)],
+             "--out", str(packages), "--step", "admin"],
             ["verify_v2_packages.py", "--packages", str(packages), "--expect-center-id",
              CENTER_ID, "--entry", "client-skill", "--entry", "admin"],
         )
@@ -863,7 +860,7 @@ def test_install_configured_admin_token(tmp_path: Path, prebuilt: bool) -> None:
                     assert token.encode() not in exported.read(f"{archive.stem}/{metadata}")
                 if archive.name.startswith("CogLink-Admin-"):
                     admin = yaml.safe_load(exported.read(f"{archive.stem}/admin.yaml"))
-                    assert admin["credentials"]["admin_token"] == token
+                    assert admin["credentials"]["admin_token"] == "admin-" + "0" * 32
                 else:
                     assert all(
                         token.encode() not in exported.read(name) for name in exported.namelist()
