@@ -11,6 +11,7 @@ import sys
 import zipfile
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -342,12 +343,15 @@ def _run(
     *,
     expect_center_id: str | None = None,
     expect_center_url: str | None = None,
+    legacy_edge_config: bool = False,
 ) -> tuple[int, str]:
     argv = ["--release", str(release), "--packages", str(packages)]
     if expect_center_id is not None:
         argv.extend(["--expect-center-id", expect_center_id])
     if expect_center_url is not None:
         argv.extend(["--expect-center-url", expect_center_url])
+    if legacy_edge_config:
+        argv.append("--legacy-edge-config")
     code = verifier.main(argv)
     captured = capsys.readouterr()
     return code, captured.out + captured.err
@@ -358,12 +362,14 @@ def _one_component(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     key: str,
+    *,
+    legacy_edge_config: bool = False,
     **build: object,
 ) -> tuple[int, str, Path, Path]:
     packages = tmp_path / "packages"
     release = _write_release(tmp_path, [key])
     _build_package(packages, key, **build)
-    code, output = _run(verifier, release, packages, capsys)
+    code, output = _run(verifier, release, packages, capsys, legacy_edge_config=legacy_edge_config)
     return code, output, release, packages
 
 
@@ -455,7 +461,7 @@ def test_valid_all_components_pass(
     for key in SPECS:
         _build_package(packages, key)
 
-    code, output = _run(verifier, release, packages, capsys)
+    code, output = _run(verifier, release, packages, capsys, legacy_edge_config=True)
 
     assert code == 0, output
     assert "FAIL" not in output
@@ -478,7 +484,7 @@ def test_independent_versions_check_their_own_dispatch_and_package(
         spec["version"] = versions[verifier.GROUPS[spec["component"]]]
         _build_package(packages, key, version=spec["version"])
     release.write_text(yaml.safe_dump(payload), encoding="utf-8")
-    assert _run(verifier, release, packages, capsys)[0] == 0
+    assert _run(verifier, release, packages, capsys, legacy_edge_config=True)[0] == 0
 
     for component, version in versions.items():
         args = ["--release", str(release), "--component", component, "--check-version"]
@@ -491,7 +497,7 @@ def test_independent_versions_check_their_own_dispatch_and_package(
         version=versions["edge"],
         manifest_overrides={"version": versions["client"]},
     )
-    code, output = _run(verifier, release, packages, capsys)
+    code, output = _run(verifier, release, packages, capsys, legacy_edge_config=True)
     assert code == 1
     assert "manifest.version" in output
 
@@ -603,6 +609,64 @@ def test_verifier_placeholder_matches_runtime_constant() -> None:
     assert verifier_module._EDGE_TOKEN_PLACEHOLDER == EDGE_TOKEN_PLACEHOLDER
 
 
+def test_edge_package_with_legacy_config_requires_opt_in(verifier, tmp_path, capsys):
+    code, output, release, packages = _one_component(verifier, tmp_path, capsys, "edge-linux")
+
+    assert code == 1
+    assert all(name in output for name in ("edge.yaml", "start-edge.sh", "start-edge.cmd"))
+    assert "--legacy-edge-config" in output
+
+    code, output = _run(verifier, release, packages, capsys, legacy_edge_config=True)
+    assert code == 0, output
+    assert "OK   CogLink-Edge-" in output
+
+
+@pytest.mark.parametrize(("key", "binary", "variant", "require_putty"), [
+    ("edge-linux", "coglink-edge", "", False),
+    ("edge-linux-arm64", "coglink-edge", "", False),
+    ("edge-windows", "coglink-edge.exe", "gui", True),
+    ("edge-windows-console", "coglink-edge-console.exe", "console", True),
+])
+def test_single_file_edge_passes_by_default(
+    verifier, tmp_path, capsys, monkeypatch, key, binary, variant, require_putty,
+):
+    release = _write_release(tmp_path, [key])
+    archive = tmp_path / SPECS[key]["artifact"].replace("<version>", VERSION)
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr(_zip_info(f"{archive.stem}/{binary}", 0o755), b"executable")
+
+    def read_embedded_config(path, **kwargs):
+        assert path.name == binary
+        assert path.read_bytes() == b"executable"
+        assert kwargs == {
+            "platform": SPECS[key]["platform"], "version": VERSION, "variant": variant,
+            "center_id": CENTER_ID, "require_putty": require_putty,
+        }
+        return CENTER_ID, {}
+
+    spy = Mock(side_effect=read_embedded_config)
+    monkeypatch.setattr(verifier, "read_embedded_config", spy)
+    code, output = _run(verifier, release, tmp_path, capsys, expect_center_id=CENTER_ID)
+    assert code == 0, output
+    assert f"OK   {archive.name}" in output
+    spy.assert_called_once()
+
+
+@pytest.mark.parametrize("extra", ["edge.yaml", "manifest.json", "SHA256SUMS"])
+def test_single_file_edge_rejects_extra_entries(verifier, tmp_path, capsys, extra):
+    release = _write_release(tmp_path, ["edge-linux"])
+    archive = tmp_path / SPECS["edge-linux"]["artifact"].replace("<version>", VERSION)
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr(_zip_info(f"{archive.stem}/coglink-edge", 0o755), b"executable")
+        bundle.writestr(_zip_info(f"{archive.stem}/{extra}", 0o644), b"extra")
+
+    code, output = _run(verifier, release, tmp_path, capsys)
+    assert code == 1
+    assert "Edge ZIP 必须恰好包含一个可执行文件" in output
+    if extra == "edge.yaml":
+        assert "edge.yaml" in output and "--legacy-edge-config" in output
+
+
 def test_legacy_edge_package_without_config_files_passes(
     verifier: ModuleType,
     tmp_path: Path,
@@ -618,6 +682,7 @@ def test_legacy_edge_package_without_config_files_passes(
         tmp_path,
         capsys,
         "edge-linux",
+        legacy_edge_config=True,
         payload=payload,
     )
 
@@ -640,6 +705,7 @@ def test_partial_edge_config_files_fail(
         tmp_path,
         capsys,
         "edge-linux",
+        legacy_edge_config=True,
         payload=payload,
     )
 
@@ -661,6 +727,7 @@ def test_linux_edge_extra_file_fails(
         tmp_path,
         capsys,
         "edge-linux",
+        legacy_edge_config=True,
         payload=payload,
     )
 
@@ -690,6 +757,7 @@ def test_wrong_manifest_fields_fail(
         tmp_path,
         capsys,
         key,
+        legacy_edge_config=key.startswith("edge-"),
         manifest_overrides=overrides,
     )
 
@@ -707,7 +775,7 @@ def test_center_id_mix_fails(
     _build_package(packages, "client-mcp-linux", center_id=CENTER_ID)
     _build_package(packages, "edge-linux", center_id=OTHER_CENTER_ID)
 
-    code, output = _run(verifier, release, packages, capsys)
+    code, output = _run(verifier, release, packages, capsys, legacy_edge_config=True)
 
     assert code == 1
     assert "manifest.center_id" in output
@@ -722,7 +790,10 @@ def test_expect_center_id_mismatch_fails(
     release = _write_release(tmp_path, ["edge-linux"])
     _build_package(packages, "edge-linux", center_id=CENTER_ID)
 
-    code, output = _run(verifier, release, packages, capsys, expect_center_id=OTHER_CENTER_ID)
+    code, output = _run(
+        verifier, release, packages, capsys,
+        expect_center_id=OTHER_CENTER_ID, legacy_edge_config=True,
+    )
 
     assert code == 1
     assert "manifest.center_id" in output
@@ -751,7 +822,9 @@ def test_expect_center_url_matches(
     _build_package(packages, "edge-linux", manifest_overrides={"center": {"public_url": actual}})
     monkeypatch.setenv("CENTER_URL", "https://other.example:443")
 
-    code, output = _run(verifier, release, packages, capsys, expect_center_url=expected)
+    code, output = _run(
+        verifier, release, packages, capsys, expect_center_url=expected, legacy_edge_config=True
+    )
 
     assert code == 0, output
 
@@ -768,7 +841,9 @@ def test_expect_center_url_mismatch_fails(
     packages = tmp_path / "packages"
     _build_package(packages, "edge-linux", manifest_overrides={"center": {"public_url": actual}})
 
-    code, output = _run(verifier, release, packages, capsys, expect_center_url=expected)
+    code, output = _run(
+        verifier, release, packages, capsys, expect_center_url=expected, legacy_edge_config=True
+    )
 
     assert code == 1
     assert "manifest.center.public_url" in output
@@ -789,11 +864,12 @@ def test_expect_center_url_requires_valid_manifest_endpoint(
     _build_package(packages, "edge-linux", manifest_overrides=overrides)
     monkeypatch.setenv("CENTER_URL", "https://center.example:8443")
 
-    code, output = _run(verifier, release, packages, capsys)
+    code, output = _run(verifier, release, packages, capsys, legacy_edge_config=True)
     assert code == 0, output
 
     code, output = _run(
-        verifier, release, packages, capsys, expect_center_url="https://center.example:8443"
+        verifier, release, packages, capsys, expect_center_url="https://center.example:8443",
+        legacy_edge_config=True,
     )
     assert code == 1
     assert "manifest.center.public_url" in output
@@ -820,9 +896,10 @@ def test_expect_center_url_reads_release_environment(
     else:
         monkeypatch.setenv("CENTER_URL", expected)
 
-    code = verifier.main(
-        ["--release", str(release), "--packages", str(packages), "--expect-center-url"]
-    )
+    code = verifier.main([
+        "--release", str(release), "--packages", str(packages),
+        "--legacy-edge-config", "--expect-center-url",
+    ])
 
     output = capsys.readouterr().out
     assert code == exit_code
@@ -861,6 +938,7 @@ def test_bad_checksum_fails(
         tmp_path,
         capsys,
         "edge-linux",
+        legacy_edge_config=True,
         checksum_overrides={"coglink-edge": "0" * 64},
     )
 
@@ -972,6 +1050,7 @@ def test_symlink_zip_entry_fails(
         tmp_path,
         capsys,
         "edge-linux",
+        legacy_edge_config=True,
         extra_entries=[(f"{stem}/link", b"/etc/passwd", stat.S_IFLNK | 0o777)],
     )
 
@@ -1086,7 +1165,9 @@ def test_wrong_platform_binary_name_fails(
 ) -> None:
     payload = {"coglink-edge.exe": (b"MZ", 0o755)}
     code, output, _release, _packages = _one_component(
-        verifier, tmp_path, capsys, "edge-linux", payload=payload
+        verifier, tmp_path, capsys, "edge-linux",
+        legacy_edge_config=True,
+        payload=payload,
     )
 
     assert code == 1
@@ -1110,6 +1191,10 @@ def test_windows_edge_requires_each_bundled_putty_file(
 ) -> None:
     payload = _payload("edge-windows")
     del payload[missing]
-    code, output, _, _ = _one_component(verifier, tmp_path, capsys, "edge-windows", payload=payload)
+    code, output, _, _ = _one_component(
+        verifier, tmp_path, capsys, "edge-windows",
+        legacy_edge_config=True,
+        payload=payload,
+    )
     assert code == 1
     assert "文件集不符" in output and missing in output
