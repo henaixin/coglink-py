@@ -56,6 +56,7 @@ from coglink.edge.state import (
     lock_enrollment,
     lock_initialization,
     mask_device_code,
+    migrate_device_file,
     read_device,
     read_runtime,
     write_device,
@@ -93,6 +94,12 @@ def enroll(
         return fail(
             "--replace 需要原设备的状态目录，请核对 --state-dir", code=None, next_action=None
         )
+    try:
+        migrated = migrate_device_file(state_dir)
+    except StateError as exc:
+        return fail(str(exc), code=None, next_action="retry_later")
+    if migrated and not quiet and sys.stderr is not None:
+        print("[edge] 旧设备身份文件已加密", file=sys.stderr)
     if not replace:
         existing = _report_existing_identity(state_dir, as_json=as_json, quiet=quiet)
         if existing is not None:
