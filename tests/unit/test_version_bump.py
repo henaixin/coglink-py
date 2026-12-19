@@ -134,7 +134,7 @@ def test_bump_updates_delivery_and_center_metadata(
         "client-mcp-linux": client,
         "client-mcp-windows": client,
         "client-skill": client,
-        "admin": client,
+        "admin": center,
         "edge-linux": edge,
         "edge-linux-arm64": edge,
         "edge-windows": edge,

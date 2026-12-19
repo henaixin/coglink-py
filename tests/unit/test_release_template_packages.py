@@ -28,6 +28,7 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
     center_version = release.group_version("center")
     client_version = release.group_version("client")
     edge_version = release.group_version("edge")
+    admin_version = release.group_version("center")
     ca_file = Path(__file__).resolve().parents[2] / "ops/packaging/certs/coglink-center-ca.crt"
     ca_pem = ca_file.read_text(encoding="utf-8")
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest()
@@ -94,7 +95,7 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
             "--center-id", CENTER_ID, "--ca-file", str(ca_file), "--version", client_version,
             "--out", str(packages), "--step", step,
         ]) == 0
-    admin = packages / f"CogLink-Admin-{client_version}.zip"
+    admin = packages / f"CogLink-Admin-{admin_version}.zip"
     with zipfile.ZipFile(admin) as bundle:
         config = yaml.safe_load(bundle.read(f"{admin.stem}/admin.yaml"))
         assert config["credentials"] == {"admin_token": "admin-" + "0" * 32}

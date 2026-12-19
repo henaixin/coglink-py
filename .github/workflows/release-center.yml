@@ -39,7 +39,7 @@ on:
         type: boolean
         default: false
       version:
-        description: "Version declared in release.yaml (client version for admin)"
+        description: "Version declared in release.yaml (center version for Center and Admin)"
         required: true
         type: string
       arch:
@@ -160,7 +160,7 @@ jobs:
               print("public_url not provided: skipping URL validation, which only "
                     "applies to Center releases")
           release = load_release(DEFAULT_RELEASE)
-          if os.environ["VERSION"] != release.group_version("client" if admin else "center"):
+          if os.environ["VERSION"] != release.group_version("center"):
               raise SystemExit("Version does not match release.yaml")
           if admin:
               print("Release CA SHA-256:", fingerprint)
