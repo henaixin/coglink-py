@@ -40,4 +40,9 @@ state/
 *.bak
 specs/.review-*.md
 .aider*
-site/
+/.agent-flow/
+deploy/
+secrets/
+*.pem
+*.key
+/site/
