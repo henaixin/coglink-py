@@ -407,7 +407,7 @@ jobs:
             --out "$tmp/packages" --step client-skill
           uv run --frozen --all-extras python tools/export_skills_v2.py \
             --center-id 01ARZ3NDEKTSV4RRFFQ69G5FAV \
-            --version "$client_version" \
+            --version "$center_version" \
             --out "$tmp/packages" --step admin
           cp "dist/CogLink-Edge-${edge_version}-windows-x86_64.zip" \
             "dist/CogLink-Edge-${edge_version}-windows-x86_64-console.zip" "$tmp/packages/"
