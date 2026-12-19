@@ -495,7 +495,15 @@ sleep() { :; }
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
 @pytest.mark.parametrize("workflow", ["client", "edge-linux", "edge-windows", "release-center"])
 def test_release_preflight_with_public_repository(tmp_path, workflow):
-    version = load_yaml(ROOT / "release.yaml")["version"]
+    release = load_yaml(ROOT / "release.yaml")
+    components = release["components"]
+    group_versions = {
+        "release-center": components["center-amd64"]["version"],
+        "client": components["client-mcp-linux"]["version"],
+        "edge-linux": components["edge-linux"]["version"],
+        "edge-windows": components["edge-windows"]["version"],
+    }
+    version = group_versions[workflow]
     jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
     if workflow == "release-center":
         step_name = "Resolve release tag"
@@ -538,7 +546,9 @@ def test_release_preflight_with_public_repository(tmp_path, workflow):
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
 @pytest.mark.parametrize("deployed_version", [None, "2.0.0"])
 def test_public_admin_release_build(tmp_path, deployed_version):
-    version = load_yaml(ROOT / "release.yaml")["version"]
+    release = load_yaml(ROOT / "release.yaml")
+    version = release["components"]["admin"]["version"]
+    center_version = release["components"]["center-amd64"]["version"]
     center_id = "01M8BRG6CXZ1GEE5CCFVXZQ3V8"
     ca_file = ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
     ca_pem = ca_file.read_text(encoding="utf-8")
@@ -575,7 +585,7 @@ git() { command git -C "$TEST_REPO" "$@"; }
                 "CA_SHA256": fingerprint,
                 "CENTER_ID": center_id,
                 "CA_CRT": ca_pem,
-                "CENTER_VERSION": deployed_version or version,
+                "CENTER_VERSION": deployed_version or center_version,
                 "GITHUB_OUTPUT": str(tmp_path / "github-output"),
                 "PRIVATE_REPO": "false",
                 "RELEASE_TAG": "",
