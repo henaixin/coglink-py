@@ -19,6 +19,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import secrets
 import sqlite3
 import sys
@@ -32,6 +33,7 @@ from pydantic import ValidationError
 from coglink import __version__
 from coglink.center.app import create_app
 from coglink.center.backup import BackupError, create_backup, restore_backup
+from coglink.center.tokens_sync import validate_startup_credentials
 from coglink.common.atomic_write import atomic_write_text
 from coglink.common.config import (
     CONFIG_PATH_ENV,
@@ -42,6 +44,7 @@ from coglink.common.config import (
     resolve_config_path,
 )
 from coglink.common.credentials import (
+    CredentialError,
     PasswordPolicyError,
     fingerprint_secret,
     hash_secret,
@@ -227,6 +230,9 @@ def main(argv: list[str] | None = None) -> int:
     if args_list and args_list[0] in INIT_CONFIG_COMMANDS:
         return _init_config(args_list[1:])
 
+    if args_list and args_list[0] == "check-config":
+        return _check_config(args_list[1:])
+
     # 兼容 `08` §四 的 `coglink-center serve`：serve 只是默认行为的显式写法。
     if args_list and args_list[0] == "serve":
         args_list = args_list[1:]
@@ -240,8 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     port = args.port or config.server.port
     try:
         app = create_app(config)
-    except SecretKeyError as exc:
-        # 唯一不能走到 uvicorn 的启动错误：没有密钥就不该监听端口。
+    except (CredentialError, SecretKeyError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     uvicorn.run(
@@ -253,6 +258,24 @@ def main(argv: list[str] | None = None) -> int:
         # `request_id` 记日志（ERR-002），两套输出并存只会让排障时对不上号。
         access_log=False,
     )
+    return 0
+
+
+def _check_config(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="coglink-center check-config", description="校验 Center 配置和启动凭据。"
+    )
+    parser.add_argument("--config", type=Path, help=CONFIG_HELP)
+    args = parser.parse_args(argv)
+    config = _load_config(resolve_config_path(args.config, DEFAULT_CONFIG_PATH))
+    if config is None:
+        return 2
+    try:
+        validate_startup_credentials(config)
+    except CredentialError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print("Center 配置校验通过")
     return 0
 
 
@@ -735,8 +758,7 @@ def _create_client_enrollment(argv: list[str]) -> int:
 def _create_admin_token(argv: list[str]) -> int:
     """`coglink-center create-admin-token`：签发管理端 Bearer token（P5-R17）。
 
-    包里内置的管理员令牌就由它生成：32 字节随机明文只打印一次，库里只存 argon2id
-    哈希与前 8 位前缀（与 `admin/auth.py` 的 Bearer 校验口径一致）。
+    随机签发只打印一次，存 argon2id 哈希；预置令牌从 stdin 导入，存 SHA-256 指纹。
     """
     parser = argparse.ArgumentParser(
         prog="coglink-center create-admin-token",
@@ -751,6 +773,9 @@ def _create_admin_token(argv: list[str]) -> int:
     )
     parser.add_argument("--expires-days", type=int, default=90, help="有效期天数（默认 90）")
     parser.add_argument("--json", action="store_true", help="只输出 JSON")
+    parser.add_argument(
+        "--from-stdin", action="store_true", help="从标准输入导入预置令牌，只输出元数据"
+    )
     args = parser.parse_args(argv)
 
     if args.expires_days <= 0:
@@ -764,8 +789,18 @@ def _create_admin_token(argv: list[str]) -> int:
     if not _require_db(admin_path):
         return 2
 
+    if args.from_stdin:
+        lines = [line for line in sys.stdin.read().split("\n") if line.strip()]
+        if len(lines) != 1 or not re.fullmatch(r"[A-Za-z0-9._~+/=\-]{20,}", lines[0]):
+            print("预置 admin token 必须是单行合法的 Bearer 令牌", file=sys.stderr)
+            return 2
+        token = lines[0]
+    else:
+        token = secrets.token_urlsafe(32)
+
     token_id = new_ulid()
-    token = secrets.token_urlsafe(32)
+    name = "admin-install-preset" if args.from_stdin else f"admin-cli-{token_id}"
+    token_hash = fingerprint_secret(token) if args.from_stdin else hash_secret(token)
     created_at = utc_now_rfc3339()
     expires_at = to_rfc3339(utc_now() + timedelta(days=args.expires_days))
 
@@ -773,27 +808,49 @@ def _create_admin_token(argv: list[str]) -> int:
     conn = database.connect()
     try:
         with conn:
-            conn.execute(
-                "INSERT INTO admin_token"
-                " (token_id, name, token_hash, role, enabled, created_at,"
-                "  prefix, expires_at)"
-                " VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
-                (
-                    token_id,
-                    f"admin-cli-{token_id}",
-                    hash_secret(token),
-                    args.role,
-                    created_at,
-                    token[:8],
-                    expires_at,
-                ),
-            )
+            existing: list[sqlite3.Row] = []
+            if args.from_stdin:
+                # name 没有 UNIQUE 约束，串行化查询和插入以避免并发重复导入。
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT token_id, token_hash, role, enabled, prefix, revoked_at, expires_at"
+                    " FROM admin_token WHERE name = ?",
+                    (name,),
+                ).fetchall()
+            if existing:
+                row = existing[0]
+                if (
+                    len(existing) != 1
+                    or not secrets.compare_digest(str(row["token_hash"]), token_hash)
+                    or row["role"] != args.role
+                    or not row["enabled"]
+                    or row["prefix"] != token[:8]
+                    or row["revoked_at"] is not None
+                    or (row["expires_at"] is not None and row["expires_at"] <= created_at)
+                ):
+                    print("已存在冲突或不可用的预置 admin token，保留原记录", file=sys.stderr)
+                    return 1
+                token_id = str(row["token_id"])
+            else:
+                conn.execute(
+                    "INSERT INTO admin_token"
+                    " (token_id, name, token_hash, role, enabled, created_at,"
+                    "  prefix, expires_at)"
+                    " VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
+                    (token_id, name, token_hash, args.role, created_at, token[:8], expires_at),
+                )
     except sqlite3.Error as exc:
         print(f"签发失败：{exc}", file=sys.stderr)
         return 1
     finally:
         conn.close()
 
+    if args.from_stdin:
+        if args.json:
+            print(json.dumps({"token_id": token_id}, ensure_ascii=False))
+        else:
+            print(f"token_id: {token_id}")
+        return 0
     if args.json:
         print(json.dumps({"token": token, "token_id": token_id}, ensure_ascii=False))
         return 0

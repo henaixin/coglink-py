@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "coglink"
-version = "1.4.2.7"
+version = "2.3.1"
 description = "CogLink：本地 MCP 控制端、center 服务与 edge 执行器"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -31,7 +31,9 @@ client = [
 ]
 # 被控端：首启向导与设备信息页（PySide6 约 60-80 MB，只给 edge）。
 edge = [
-    "PySide6>=6.6",
+    "cryptography>=42",
+    "PySide6==6.9.1; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "PySide6>=6.6; sys_platform != 'linux' or platform_machine != 'x86_64'",
 ]
 # 中心端：HTTP/WS 服务。裸 `uvicorn` 不含 WS 实现，必须是 `[standard]`。
 center = [
@@ -101,10 +103,17 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = "-ra --strict-markers"
+# CI and local runs default to -m "not slow". Use -m slow for slow tests only,
+# or -m "slow or not slow" to run the complete suite.
+addopts = '''-ra --strict-markers -m "not slow"'''
 markers = [
     "known_defect: 本轮已知缺陷（不修，按缺陷记档；与 xfail 配合，可通过 -m known_defect 统计）",
     "gui: requires GUI system libraries",
+    "slow: resource-intensive tests selected explicitly with -m slow",
+    # 并行不安全的用例：独占固定端口/共享全局状态/写同一份临时资源，必须单进程串行跑。
+    # CI 并行步骤用 `-m "not serial"` 排除它们，另起一步 `-m serial` 串行执行。
+    # 能靠 tmp_path / 随机端口隔离的用例不要打这个标记。
+    "serial: 不能并行执行的用例（CI 单列一步串行跑；见 docs/delivery/测试流程.md）",
 ]
 
 [tool.coverage.run]

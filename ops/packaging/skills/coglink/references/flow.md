@@ -191,8 +191,8 @@ ljb_disconnect(conn_id="conn-...")
 
 ```text
 ljb_call(action="exec", args={"command": "systemctl status crip", "timeout_ms": 15000})
-ljb_call(action="tcp_probe", args={"host": "10.0.0.20", "port": 8080, "timeout_ms": 3000})
-ljb_call(action="ssh_exec", args={"host": "10.0.0.30", "user": "ops", "command": "df -h"})
+ljb_call(action="tcp_probe", args={"host": "192.0.2.12", "port": 8080, "timeout_ms": 3000})
+ljb_call(action="ssh_exec", args={"host": "192.0.2.13", "user": "ops", "command": "df -h"})
 ljb_call(action="http_request", args={"url": "http://127.0.0.1:8080/health", "method": "GET"})
 ljb_call(action="crip_scan", args={...})
 ljb_call(action="crip_call", args={...})

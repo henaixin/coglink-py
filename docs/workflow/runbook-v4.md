@@ -154,7 +154,7 @@ Pi   盲测裁判      →  ② 审那一页纸      ③-C 盲验收（不看实
 3. 09-开发交接书.md —— §三 三档边界、§六 本轮交付清单、§八 DoD、§九 缺口处理
 4. 00-目标架构.md —— §二 不可协商决策、§三 明确不做的事
 5. 03/04/05 —— 只读本轮涉及的工具字段、错误码、WS 消息、HTTP 路由
-6. 上一轮的实现事实：IMPLEMENTATION-NOTES.md、上一轮的 specs/.test-report-*.md（有就读）
+6. 上一轮的实现事实：IMPLEMENTATION-NOTES.md、上一轮的验收报告（已归档报告见 archive/specs-r1-r6/.test-report-*.md，当前轮次产物见 specs/）
 
 【五节结构，一节不许省，不许扩写】
 
@@ -532,7 +532,7 @@ diff 里出现下一轮才允许的东西，只按两种处理：
 | 在哪开 | Pi Agent，新会话，thinking 关 |
 | **只喂什么** | `<SPEC>` 的 §2 那张表 + `07 §2.2` 的命令 |
 | **绝对不给** | 代码、diff、`IMPLEMENTATION-NOTES.md`、任何问题单、P5 的对话 |
-| 出口 | `specs/.test-report-R<n>.md`，失败 0 且本轮 P0 用例 100% |
+| 出口 | `specs/.test-report-R<n>.md`，失败 0 且本轮 P0 用例 100%。历史报告见 `archive/specs-r1-r6/.test-report-*.md`。 |
 
 ```
 你是 CogLink <n> 轮次的独立验收者。你没看过实现代码，也不打算看。

@@ -1,12 +1,7 @@
 """Center 自签 CA 的加载与 TLS 上下文构造。
 
-包内位置固定：`<包根>/certs/coglink-center-ca.crt`（与 `bin/` 同级）。
-启动时把它追加到默认信任库，写成一份合并 bundle，再通过 `SSL_CERT_FILE` 交给
-`ssl` / `httpx` / `websockets` —— 不需要用户改系统设置，也不要求管理员权限。
-
-除随包 CA 外，v2 `client.yaml` 还允许在 `center.ca_pem` 内联同一份 CA。内联值
-必须显式加载，不能依赖启动时的 `SSL_CERT_FILE`，否则配置文件与进程环境的信任
-链会各说各话。
+Client 从 `client.yaml` 的 `center.ca_pem` 加载站点 CA。
+`install_bundled_ca()` 为仍调用它的 Edge 保留旧包目录证书支持。
 """
 
 from __future__ import annotations
@@ -85,36 +80,28 @@ def _install_bundled_ca() -> Path | None:
     return Path(name)
 
 
-def _load_inline_ca(context: ssl.SSLContext, ca_pem: str) -> None:
-    """把内联 PEM CA 加入 `context`；非法输入必须显式失败。"""
+def inline_ca_context(ca_pem: str, *, include_default_roots: bool = True) -> ssl.SSLContext:
+    """加载内联 CA，可按调用场景保留系统信任库。"""
     import ssl
 
     if not isinstance(ca_pem, str) or not ca_pem.strip():
         raise ValueError("center.ca_pem 必须是非空 PEM 字符串")
     try:
-        context.load_verify_locations(cadata=ca_pem)
+        context = ssl.create_default_context(cadata=ca_pem)
     except (ssl.SSLError, ValueError) as exc:
         detail = str(exc).strip()
         suffix = f"（{detail}）" if detail else ""
         raise ValueError(f"center.ca_pem 不是合法的 PEM CA 证书{suffix}") from exc
+    if include_default_roots:
+        context.load_default_certs()
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    return context
 
 
 def validate_ca_pem(ca_pem: str) -> str:
     """校验内联 PEM CA；返回原值，错误信息不回显证书内容。"""
-    import ssl
-
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    _load_inline_ca(context, ca_pem)
+    inline_ca_context(ca_pem, include_default_roots=False)
     return ca_pem
-
-
-def inline_ca_context(ca_pem: str) -> ssl.SSLContext:
-    """构造校验上下文：系统信任库 + `ca_pem` 内联 CA。"""
-    import ssl
-
-    context = ssl.create_default_context()
-    _load_inline_ca(context, ca_pem)
-    return context
 
 
 def https_verify_for(tls_verify: bool, ca_pem: str | None) -> ssl.SSLContext | bool:

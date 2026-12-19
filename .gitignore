@@ -41,8 +41,10 @@ state/
 specs/.review-*.md
 .aider*
 /.agent-flow/
+/site/
+
+# Deployment credentials
 deploy/
 secrets/
 *.pem
 *.key
-/site/

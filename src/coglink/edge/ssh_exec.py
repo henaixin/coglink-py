@@ -654,12 +654,12 @@ async def ssh_exec_action(task: TaskMessage, sink: ProgressSink) -> ResultMessag
 
     try:
         if putty_resolve.engine_choice() == "plink":
-            tool = await asyncio.to_thread(putty_resolve.plink)
+            tool, plink_failure = await asyncio.to_thread(putty_resolve.plink_state)
             if tool is None:
                 # 包内 plink 缺失/跑不起来：按用户口径回退系统级 OpenSSH，并在结果里
                 # 留下 engine_fallback，避免"看起来一切正常"的静默降级。
-                details["engine_fallback"] = "plink_missing"
-                logger.warning("ssh_exec 未找到可用的 plink，回退系统 OpenSSH")
+                details["engine_fallback"] = plink_failure
+                logger.warning("ssh_exec 回退系统 OpenSSH", reason=plink_failure)
             else:
                 details.update(
                     engine="plink",
@@ -688,7 +688,12 @@ async def _openssh_flow(
     # Probe off the WS loop: a missing or unresponsive client must not stall heartbeats.
     usable = ssh_resolve.usable(options)
     selected = await asyncio.to_thread(next, usable, None)
+    plink_failure = details.get("engine_fallback")
     if selected is None:
+        if isinstance(plink_failure, str):
+            return _resolution_failure(
+                task, details, plink_failure, "未找到可用的 plink 或 OpenSSH"
+            )
         reason = "unusable" if options else "missing"
         return _resolution_failure(task, details, reason, "未找到可用的 OpenSSH 客户端")
 
@@ -713,7 +718,7 @@ async def _openssh_flow(
         return _resolution_failure(
             task,
             details,
-            "plink_missing",
+            plink_failure if isinstance(plink_failure, str) else "plink_missing",
             "Windows 上口令认证依赖包内 plink；当前没有可用的 plink",
         )
 
@@ -901,13 +906,29 @@ async def _plink_flow(
                     "hostkey": hostkey is not None,
                 }
             )
-            outcome = await _execute(
-                argv,
-                password=None,
-                use_sshpass=False,
-                timeout=max(0, deadline - time.monotonic()),
-                diag=diag,
-            )
+            try:
+                outcome = await _execute(
+                    argv,
+                    password=None,
+                    use_sshpass=False,
+                    timeout=max(0, deadline - time.monotonic()),
+                    diag=diag,
+                )
+            except OSError as exc:
+                reason = "plink_unusable"
+                try:
+                    Path(plink_path).stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    reason = "plink_missing"
+                except OSError:
+                    pass
+                attempts[-1]["reason"] = reason
+                logger.warning(
+                    "ssh_exec 无法启动 plink",
+                    path=plink_path,
+                    error_type=type(exc).__name__,
+                )
+                return _resolution_failure(task, details, reason, "plink 无法启动")
             attempts[-1]["exit_code"] = outcome.exit_code
             failure = engine.classify(outcome)
             if failure is not None:
@@ -1003,7 +1024,13 @@ def _resolution_failure(
 ) -> ResultMessage:
     paths = details["candidates"]
     hint = f"候选路径：{paths}。请运行 {details['fix_command']}。"
-    if reason in {"plink_missing", "plink_unusable"}:
+    if reason == "plink_unusable":
+        hint = (
+            "请检查 putty\\plink.exe 的执行权限（ACL/EDR），"
+            "或用 COGLINK_PLINK_BIN 指向可执行的 plink.exe。"
+            "也可设 COGLINK_SSH_ENGINE=openssh 改用 PATH 里的系统 OpenSSH。"
+        )
+    elif reason == "plink_missing":
         hint = (
             "Windows 默认走包内 putty\\plink.exe：请确认 edge 包内 putty 目录完整，"
             "或用 COGLINK_PLINK_BIN 指向 plink.exe；也可设 COGLINK_SSH_ENGINE=openssh "

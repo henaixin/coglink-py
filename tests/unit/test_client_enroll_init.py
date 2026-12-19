@@ -109,6 +109,47 @@ def _assert_verified_context(context: object) -> None:
     assert context.check_hostname is True
 
 
+@pytest.mark.parametrize("placeholder_field", ["ws_url", "api_url"])
+@pytest.mark.parametrize("command", ["init", "run", "mcp", "doctor"])
+def test_placeholder_center_exits_before_network(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    placeholder_field: str,
+    command: str,
+) -> None:
+    payload = _config()
+    center = payload["center"]
+    assert isinstance(center, dict)
+    center[placeholder_field] = center[placeholder_field].replace(
+        "center.example.test", "center.example.invalid"
+    )
+    config = _write_config(tmp_path / "client.yaml", payload)
+    args = [command, "--config", str(config)]
+    if command == "init":
+        args += ["--enrollment-code-file", str(_write_code(tmp_path / "code.txt"))]
+
+    def unexpected_network(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("placeholder configuration reached the network")
+
+    monkeypatch.setattr(entry, "request_client_enrollment", unexpected_network)
+    monkeypatch.setattr(entry, "_serve", unexpected_network)
+    monkeypatch.setattr(entry, "_doctor", unexpected_network)
+    monkeypatch.setattr("socket.getaddrinfo", unexpected_network)
+
+    assert entry.main(args) == 2
+    message = "请把 `client.yaml` 里的 `center.example.invalid` 改成你的域名"
+    assert message in capsys.readouterr().err
+
+    if command == "init":
+        _write_config(config)
+        monkeypatch.setattr(
+            entry, "request_client_enrollment", enroll_module.request_client_enrollment
+        )
+        _install_fake_http(monkeypatch)
+        assert entry.main(args) == 0
+
+
 def test_enrollment_init_writes_identity_token_and_private_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -121,18 +162,6 @@ def test_enrollment_init_writes_identity_token_and_private_config(
     config = _write_config(tmp_path / "client.yaml", payload)
     code_file = _write_code(tmp_path / "code.txt")
     captured = _install_fake_http(monkeypatch)
-    captured_ssl: dict[str, object] = {}
-    real_create_default_context = ssl.create_default_context
-
-    def fake_create_default_context(*, cadata: str | None = None) -> ssl.SSLContext:
-        captured_ssl["cadata"] = cadata
-        return real_create_default_context()
-
-    monkeypatch.setattr(
-        enroll_module.ssl,
-        "create_default_context",
-        fake_create_default_context,
-    )
 
     rc = entry.main(
         [
@@ -149,8 +178,10 @@ def test_enrollment_init_writes_identity_token_and_private_config(
     assert captured["url"] == ENROLL_URL
     assert captured["json"] == {"code": CODE, "client_version": coglink.__version__}
     assert captured["client_kwargs"]["timeout"] == 2.5
-    assert captured_ssl["cadata"] == CA_PEM
-    _assert_verified_context(captured["client_kwargs"]["verify"])
+    verify = captured["client_kwargs"]["verify"]
+    _assert_verified_context(verify)
+    assert verify.cert_store_stats()["x509"] == 1
+    assert verify.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN
 
     raw = yaml.safe_load(config.read_text(encoding="utf-8"))
     assert raw["client"] == {"id": NODE_ID, "name": "门店 A"}

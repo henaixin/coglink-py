@@ -5,9 +5,8 @@ device.json 落盘 → 之后只读 device.json**。因此测试不 mock 任何�
 
 - center 用真 uvicorn（随机端口、进程内线程）起，库是真迁移的 SQLite；
 - 安装器跑真 `ops/packaging/install.sh`，包由 `tools/build.py` 的 assemble 路径组装；
-- edge 跑真 `dist/coglink-edge` onefile 产物，令牌走构建期资源同一条读取路径
-  （`COGLINK_RESOURCE_ROOT/edge_token.txt`，与 `--add-data` 打进 onefile 后等价）；
-- 是否发过 enroll 请求，用 center 自己的 `edge_enroll_event` 表回答，不看日志。
+- edge 跑真 `dist/coglink-edge` onefile 产物，显式登记从测试配置取令牌；
+- 通过中心的 HTTP 请求计数核对是否调用登记端点，通过 `edge_enroll_event` 核对登记结果。
 
 测试全部落在临时目录：临时 HOME、临时 state_dir、随机端口，不依赖 172.17.0.1。
 """
@@ -18,6 +17,7 @@ import contextlib
 import importlib.util
 import json
 import os
+import secrets
 import signal
 import socket
 import sqlite3
@@ -39,16 +39,12 @@ from coglink.common.credentials import fingerprint_secret
 from coglink.common.db import Database, default_migrations_dir
 from coglink.common.ids import new_ulid
 from coglink.common.time import utc_now_rfc3339
+from coglink.protocol.routes import ENROLL_PATH
 
 ROOT = Path(__file__).resolve().parents[2]
 EDGE_BINARY = ROOT / "dist" / "coglink-edge"
-#: 测试自己的「内置令牌」：与构建脚本注入的是同一条读取路径，值由本用例掌握。
-#: 同 test_edge_binary：编译期内嵌的就是 `ops/packaging/edge.yaml` 里的那一枚。
-EDGE_TOKEN = str(
-    yaml.safe_load((ROOT / "ops" / "packaging" / "edge.yaml").read_text(encoding="utf-8"))[
-        "tokens"
-    ]["edge_token"]
-)
+#: 运行时配置、Center 测试库和输出检查共用同一枚测试令牌。
+EDGE_TOKEN = f"edge_enroll-{secrets.token_hex(16)}"
 CENTER_TIMEOUT_S = 15.0
 
 
@@ -79,10 +75,13 @@ def edge_binary() -> Path:
         [
             sys.executable,
             str(ROOT / "tools" / "build.py"),
+            "--v2",
             "--only",
             "edge",
+            "--edge-example",
         ],
         cwd=ROOT,
+        env={**os.environ, "EDGE_ENROLL": EDGE_TOKEN},
         capture_output=True,
         text=True,
         timeout=600,
@@ -159,9 +158,18 @@ class RunningCenter:
     """在后台线程跑真 uvicorn；只有 `started` 置位后才返回基址。"""
 
     def __init__(self, config: CenterConfig, port: int) -> None:
+        self.enroll_requests = 0
+        app = create_app(config)
+
+        @app.middleware("http")
+        async def count_enroll_requests(request, call_next):
+            if request.method == "POST" and request.url.path == ENROLL_PATH:
+                self.enroll_requests += 1
+            return await call_next(request)
+
         self._server = uvicorn.Server(
             uvicorn.Config(
-                create_app(config),
+                app,
                 host="127.0.0.1",
                 port=port,
                 log_level="warning",
@@ -279,9 +287,11 @@ def run_edge(
     resource_root: Path,
     timeout: float = 30.0,
 ) -> subprocess.CompletedProcess[str]:
+    env = base_env(home, resource_root=resource_root)
+    env["COGLINK__AGENT__STATE_DIR"] = str(home / ".local" / "state" / "coglink-edge")
     return subprocess.run(
         [str(binary), *args],
-        env=base_env(home, resource_root=resource_root),
+        env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -340,7 +350,8 @@ def test_agt_002(
         receipt = receipt_of(install.stdout)
         assert receipt["result"] == "installed"
         assert_no_secret_value("安装回执", install.stdout, install.stderr)
-        assert_does_not_ask_for_token("安装回执", install.stdout, install.stderr)
+        assert "首次安装请先显式登记" in receipt["next_step"]
+        assert f"--state-dir '{prefix / 'bin' / 'state'}'" in receipt["next_steps"][1]
 
         bundle = write_bundle(tmp_path)
         enroll = run_edge(
@@ -397,7 +408,7 @@ def test_agt_008(
         assert install.returncode == 0, install.stderr
         assert (prefix / "bin" / "coglink-edge").is_file()
         assert_no_secret_value("吊销场景的安装回执", install.stdout, install.stderr)
-        assert_does_not_ask_for_token("吊销场景的安装回执", install.stdout, install.stderr)
+        assert "首次安装请先显式登记" in receipt_of(install.stdout)["next_step"]
 
         bundle = write_bundle(tmp_path)
         enroll = run_edge(
@@ -449,7 +460,8 @@ def test_agt_009(
     forward_db = Path(center_config.storage.forward_db)
     home = tmp_path / "home"
 
-    with RunningCenter(center_config, free_port()) as base:
+    center = RunningCenter(center_config, free_port())
+    with center as base:
         config_path, config = write_edge_config(tmp_path, home, base)
         package = assemble(build_module, edge_binary, tmp_path)
         prefix = home / ".local" / "lib" / "coglink-edge"
@@ -470,10 +482,10 @@ def test_agt_009(
         device_before = device_file_of(config).read_bytes()
         events_after_first = count(forward_db, "SELECT COUNT(*) FROM edge_enroll_event")
         assert events_after_first == 1
+        assert center.enroll_requests == 1
 
         second_install = run_installer(package, home, prefix=prefix)
         assert second_install.returncode == 0, second_install.stderr
-        second_bundle = write_bundle(tmp_path)
         second_enroll = run_edge(
             edge_binary,
             home,
@@ -481,7 +493,7 @@ def test_agt_009(
             "--config",
             str(config_path),
             "--json",
-            resource_root=second_bundle,
+            resource_root=write_bundle(tmp_path),
         )
         assert second_enroll.returncode == 0, second_enroll.stdout + second_enroll.stderr
         second = json.loads(second_enroll.stdout)
@@ -489,7 +501,7 @@ def test_agt_009(
         assert second["already_registered"] is True
         assert second["device_code"] == first["device_code"]
         assert device_file_of(config).read_bytes() == device_before
-        assert not (second_bundle / "edge_token.txt").exists(), "已有 device.json 时不应读取令牌"
+        assert center.enroll_requests == 1, "重装后不得向登记端点发请求"
         assert count(forward_db, "SELECT COUNT(*) FROM edge_enroll_event") == events_after_first
         assert count(forward_db, "SELECT COUNT(*) FROM principal WHERE role = 'edge'") == 1
 
@@ -535,7 +547,7 @@ def test_agt_010(
     build_module: ModuleType,
     tmp_path: Path,
 ) -> None:
-    """连续重启 3 次：每次都不发 enroll，设备码与 secret 不变，center 始终只有一台。"""
+    """沿用旧安装目录中的设备身份，连续启动三次且不重新登记。"""
     center_config = write_center_config(tmp_path)
     seed_enroll_token(center_config)
     forward_db = Path(center_config.storage.forward_db)
@@ -559,16 +571,22 @@ def test_agt_010(
         enrolled = json.loads(enroll.stdout)
         device_file = device_file_of(config)
         device_before = device_file.read_bytes()
-        device_id = str(json.loads(device_before)["device_id"])
+        [(device_id,)] = query(forward_db, "SELECT entity_id FROM principal WHERE role = 'edge'")
         assert device_id.startswith("dev-")
+        assert device_before.startswith(b"COGLINK-DEV1:")
+        assert device_id.encode() not in device_before
         assert enrolled["device_code"]
         events = count(forward_db, "SELECT COUNT(*) FROM edge_enroll_event")
         assert events == 1
+        used = query(forward_db, "SELECT used_count FROM edge_enroll_token")
+        install_id = (device_file.parent / "install_id").read_bytes()
 
+        deployed_binary = prefix / "bin" / "coglink-edge"
+        assert not (deployed_binary.parent / "state" / "device.json").exists()
         last_seen: object = None
         for index in range(3):
             process = subprocess.Popen(
-                [str(edge_binary), "run", "--config", str(config_path)],
+                [str(deployed_binary), "run", "--config", str(config_path)],
                 env=base_env(home, resource_root=write_bundle(tmp_path)),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -583,4 +601,6 @@ def test_agt_010(
                 f"第 {index + 1} 次重启改写了 device.json"
             )
             assert count(forward_db, "SELECT COUNT(*) FROM edge_enroll_event") == events
+            assert query(forward_db, "SELECT used_count FROM edge_enroll_token") == used
+            assert (device_file.parent / "install_id").read_bytes() == install_id
             assert count(forward_db, "SELECT COUNT(*) FROM principal WHERE role = 'edge'") == 1

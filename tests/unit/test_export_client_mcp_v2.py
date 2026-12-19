@@ -6,11 +6,13 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import stat
 import sys
 import zipfile
 from pathlib import Path
 from types import ModuleType
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -26,9 +28,8 @@ CLIENT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 CLIENT_TOKEN = "client-" + "a" * 32
 EDGE_TOKEN = "edge_enroll-" + "b" * 32
 ADMIN_TOKEN = "admin-" + "c" * 32
-PUBLIC_URL = "https://center.example:10083"
-CLIENT_WS_URL = "wss://center.example:10083/ws/v1/client"
-API_URL = "https://center.example:10083/api/v1"
+CLIENT_WS_URL = "wss://center.example.invalid/ws/v1/client"
+API_URL = "https://center.example.invalid/api/v1"
 CA_PEM = """-----BEGIN CERTIFICATE-----
 MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAwDQYJKoZIhvcNAQEL
 -----END CERTIFICATE-----
@@ -69,42 +70,11 @@ def exporter() -> ModuleType:
     return _load_exporter()
 
 
-def _center_info_payload() -> dict[str, object]:
-    return {
-        "schema": "coglink.center-info/v1",
-        "center_id": CENTER_ID,
-        "version": VERSION,
-        "api_version": "v1",
-        "generated_at": "2026-11-24T00:00:00.000Z",
-        "server": {
-            "public_url": PUBLIC_URL,
-            "client_ws_url": CLIENT_WS_URL,
-            "edge_ws_url": "wss://center.example:10083/ws/v1/edge",
-            "api_url": API_URL,
-            "edge_enroll_url": "https://center.example:10083/api/v1/edge/enroll",
-        },
-        "tls": {"verify": True, "ca_pem": CA_PEM},
-        "tokens": {
-            "client_id": CLIENT_ID,
-            "client_token": CLIENT_TOKEN,
-            "edge_enroll_token": EDGE_TOKEN,
-            "admin_token": ADMIN_TOKEN,
-        },
-    }
-
-
-def _write_center_info(path: Path, payload: dict[str, object] | None = None) -> Path:
-    path.write_text(
-        yaml.safe_dump(payload if payload is not None else _center_info_payload(), sort_keys=False),
-        encoding="utf-8",
-    )
-    path.chmod(0o600)
-    return path
-
-
 @pytest.fixture()
-def center_info(tmp_path: Path) -> Path:
-    return _write_center_info(tmp_path / "center-info.yaml")
+def ca_file(tmp_path: Path) -> Path:
+    path = tmp_path / "ca.crt"
+    path.write_text(CA_PEM, encoding="utf-8")
+    return path
 
 
 @pytest.fixture()
@@ -128,7 +98,7 @@ def _binary_for(platform: str, elf_binary: Path, pe_binary: Path) -> Path:
 
 def _export(
     exporter: ModuleType,
-    center_info: Path,
+    ca_file: Path,
     out: Path,
     *,
     platform: str,
@@ -136,7 +106,8 @@ def _export(
     **overrides: object,
 ) -> Path:
     kwargs: dict[str, object] = {
-        "center_info": center_info,
+        "ca_file": ca_file,
+        "center_id": CENTER_ID,
         "version": VERSION,
         "platform": platform,
         "binary": binary,
@@ -186,18 +157,30 @@ def _assert_text_absent(text: str, values: tuple[str, ...]) -> None:
 @pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
 def test_zip_name_and_exact_tree(
     exporter: ModuleType,
-    center_info: Path,
+    ca_file: Path,
     tmp_path: Path,
     platform: str,
     elf_binary: Path,
     pe_binary: Path,
 ) -> None:
     binary = _binary_for(platform, elf_binary, pe_binary)
+    before = ca_file.read_bytes()
+    delivery_version = "2.0.1"
     archive = _export(
-        exporter, center_info, tmp_path / "out", platform=platform, binary=binary
+        exporter,
+        ca_file,
+        tmp_path / "out",
+        platform=platform,
+        binary=binary,
+        version=delivery_version,
     )
 
-    assert archive.name == f"CogLink-Client-MCP-{VERSION}-{platform}.zip"
+    assert archive.name == f"CogLink-Client-MCP-{delivery_version}-{platform}.zip"
+    assert (
+        json.loads(_zip_read(archive, f"{archive.stem}/manifest.json"))["version"]
+        == delivery_version
+    )
+    assert ca_file.read_bytes() == before
     assert archive.is_file()
     if os.name != "nt":
         assert stat.S_IMODE(archive.stat().st_mode) == 0o644
@@ -208,25 +191,23 @@ def test_zip_name_and_exact_tree(
     expected = {
         f"{prefix}{config_binary}",
         f"{prefix}config/client.yaml",
-        f"{prefix}certs/coglink-center-ca.crt",
         f"{prefix}manifest.json",
         f"{prefix}SHA256SUMS",
     }
     assert _zip_entries(archive) == expected
     assert _zip_read(archive, f"{prefix}{config_binary}") == binary.read_bytes()
-    assert _zip_read(archive, f"{prefix}certs/coglink-center-ca.crt").decode("utf-8") == CA_PEM
 
     modes = _zip_modes(archive)
     assert modes[f"{prefix}{config_binary}"] == 0o755
     assert modes[f"{prefix}config/client.yaml"] == 0o600
-    for relative in ("certs/coglink-center-ca.crt", "manifest.json", "SHA256SUMS"):
+    for relative in ("manifest.json", "SHA256SUMS"):
         assert modes[f"{prefix}{relative}"] == 0o644
 
 
 @pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
 def test_client_yaml_values_and_platform_paths(
     exporter: ModuleType,
-    center_info: Path,
+    ca_file: Path,
     tmp_path: Path,
     platform: str,
     elf_binary: Path,
@@ -234,7 +215,7 @@ def test_client_yaml_values_and_platform_paths(
 ) -> None:
     binary = _binary_for(platform, elf_binary, pe_binary)
     archive = _export(
-        exporter, center_info, tmp_path / "out", platform=platform, binary=binary
+        exporter, ca_file, tmp_path / "out", platform=platform, binary=binary
     )
     prefix = f"{archive.stem}/"
     config = yaml.safe_load(_zip_read(archive, f"{prefix}config/client.yaml"))
@@ -242,7 +223,7 @@ def test_client_yaml_values_and_platform_paths(
 
     assert config == {
         "version": 1,
-        "client": {"id": CLIENT_ID, "name": "client"},
+        "client": {"id": "__enroll__", "name": "__enroll__"},
         "center": {
             "ws_url": CLIENT_WS_URL,
             "api_url": API_URL,
@@ -252,9 +233,9 @@ def test_client_yaml_values_and_platform_paths(
             "reconnect_min_ms": 1000,
             "reconnect_max_ms": 60000,
         },
-        "credentials": {"token_store": "inline", "token": CLIENT_TOKEN},
+        "credentials": {"token_store": "inline", "token": ""},
         "knowledge": {
-            "node_id": CLIENT_ID,
+            "node_id": "__enroll__",
             "workspace": paths["workspace"],
             "state_dir": paths["state_dir"],
             "ignore_file": ".coglinkignore",
@@ -277,7 +258,7 @@ def test_client_yaml_values_and_platform_paths(
 @pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
 def test_enrollment_template_contains_no_client_identity_or_token(
     exporter: ModuleType,
-    center_info: Path,
+    ca_file: Path,
     tmp_path: Path,
     platform: str,
     elf_binary: Path,
@@ -286,7 +267,7 @@ def test_enrollment_template_contains_no_client_identity_or_token(
     binary = _binary_for(platform, elf_binary, pe_binary)
     archive = _export(
         exporter,
-        center_info,
+        ca_file,
         tmp_path / "out",
         platform=platform,
         binary=binary,
@@ -325,61 +306,85 @@ def test_enrollment_template_contains_no_client_identity_or_token(
     }
 
 
-def test_cli_enrollment_template_flag(
+@pytest.mark.parametrize("platform", list(PLATFORM_PATHS))
+def test_cli_exports_without_client_token_or_enrollment_flag(
     exporter: ModuleType,
-    center_info: Path,
     tmp_path: Path,
     elf_binary: Path,
+    pe_binary: Path,
+    platform: str,
+    ca_file: Path,
 ) -> None:
     out = tmp_path / "template-cli-out"
     code = exporter.main(
         [
-            "--center-info",
-            str(center_info),
+            "--center-id",
+            CENTER_ID,
+            "--ca-file",
+            str(ca_file),
             "--version",
             VERSION,
             "--platform",
-            "linux-x86_64",
+            platform,
             "--binary",
-            str(elf_binary),
+            str(_binary_for(platform, elf_binary, pe_binary)),
             "--out",
             str(out),
-            "--enrollment-template",
         ]
     )
 
-    archive = out / f"CogLink-Client-MCP-{VERSION}-linux-x86_64.zip"
+    archive = out / f"CogLink-Client-MCP-{VERSION}-{platform}.zip"
     assert code == 0
     config = yaml.safe_load(
         _zip_read(archive, f"{archive.stem}/config/client.yaml").decode("utf-8")
     )
-    assert config["client"]["id"] == "__enroll__"
+    assert config["client"]["id"] == config["knowledge"]["node_id"] == "__enroll__"
     assert config["credentials"]["token"] == ""
+    for key in ("ws_url", "api_url"):
+        assert (urlsplit(config["center"][key]).hostname or "").endswith(".invalid")
+    with zipfile.ZipFile(archive) as bundle:
+        for name in bundle.namelist():
+            assert not re.search(
+                rb"edge_enroll-|admin-[0-9a-f]{32}|client_token|BEGIN .*PRIVATE KEY",
+                bundle.read(name),
+            ), name
+
+
+def test_export_rejects_token_in_binary(
+    exporter: ModuleType, ca_file: Path, tmp_path: Path, elf_binary: Path
+) -> None:
+    with elf_binary.open("ab") as binary:
+        binary.write(ADMIN_TOKEN.encode("ascii"))
+    out = tmp_path / "out"
+    with pytest.raises(exporter.ExportError, match="包内不得包含令牌或私钥"):
+        _export(exporter, ca_file, out, platform="linux-x86_64", binary=elf_binary)
+    assert not list(out.glob("*.zip"))
 
 
 def test_exported_enrollment_template_can_be_consumed_by_init(
     exporter: ModuleType,
-    center_info: Path,
     tmp_path: Path,
     elf_binary: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    payload = _center_info_payload()
-    tls = payload["tls"]
-    assert isinstance(tls, dict)
-    tls["ca_pem"] = REPO_CA_PEM
-    info = _write_center_info(tmp_path / "valid-center-info.yaml", payload)
+    ca_file = tmp_path / "valid-ca.crt"
+    ca_file.write_text(REPO_CA_PEM, encoding="utf-8")
     archive = _export(
         exporter,
-        info,
+        ca_file,
         tmp_path / "out",
         platform="linux-x86_64",
         binary=elf_binary,
-        enrollment_template=True,
     )
     prefix = f"{archive.stem}/"
     config = tmp_path / "client.yaml"
     config.write_bytes(_zip_read(archive, f"{prefix}config/client.yaml"))
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            "center.example.invalid", "center.example:10083"
+        ),
+        encoding="utf-8",
+    )
     code_file = tmp_path / "code.txt"
     code = "client_enroll-" + "d" * 32
     code_file.write_text(code + "\n", encoding="utf-8")
@@ -430,7 +435,7 @@ def test_exported_enrollment_template_can_be_consumed_by_init(
 @pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
 def test_manifest_fields_and_checksums(
     exporter: ModuleType,
-    center_info: Path,
+    ca_file: Path,
     tmp_path: Path,
     platform: str,
     elf_binary: Path,
@@ -438,7 +443,7 @@ def test_manifest_fields_and_checksums(
 ) -> None:
     binary = _binary_for(platform, elf_binary, pe_binary)
     archive = _export(
-        exporter, center_info, tmp_path / "out", platform=platform, binary=binary
+        exporter, ca_file, tmp_path / "out", platform=platform, binary=binary
     )
     prefix = f"{archive.stem}/"
     manifest = json.loads(_zip_read(archive, f"{prefix}manifest.json").decode("utf-8"))
@@ -452,13 +457,12 @@ def test_manifest_fields_and_checksums(
     assert isinstance(manifest["built_at"], str) and manifest["built_at"]
     assert manifest["commit"]
     assert manifest["reproducible"] is False
-    assert manifest["secrets"] == {"embedded": True, "rotation": "edit-yaml"}
+    assert manifest["secrets"] == {"embedded": False, "rotation": "enrollment"}
 
     config_binary = PLATFORM_PATHS[platform]["binary"]
     payload_files = {
         config_binary: "0755",
         "config/client.yaml": "0600",
-        "certs/coglink-center-ca.crt": "0644",
     }
     listed = {entry["path"]: entry for entry in manifest["files"]}
     assert set(listed) == set(payload_files)
@@ -483,12 +487,12 @@ def test_manifest_fields_and_checksums(
 
 def test_no_forbidden_files(
     exporter: ModuleType,
-    center_info: Path,
+    ca_file: Path,
     tmp_path: Path,
     elf_binary: Path,
 ) -> None:
     archive = _export(
-        exporter, center_info, tmp_path / "out", platform="linux-x86_64", binary=elf_binary
+        exporter, ca_file, tmp_path / "out", platform="linux-x86_64", binary=elf_binary
     )
     prefix = f"{archive.stem}/"
     names = _zip_entries(archive)
@@ -512,7 +516,7 @@ def test_no_forbidden_files(
 )
 def test_wrong_binary_magic_fails(
     exporter: ModuleType,
-    center_info: Path,
+    ca_file: Path,
     tmp_path: Path,
     platform: str,
     magic: bytes,
@@ -521,12 +525,12 @@ def test_wrong_binary_magic_fails(
     binary.write_bytes(magic)
 
     with pytest.raises(exporter.ExportError):
-        _export(exporter, center_info, tmp_path / "out", platform=platform, binary=binary)
+        _export(exporter, ca_file, tmp_path / "out", platform=platform, binary=binary)
 
 
 @pytest.mark.parametrize("kind", ["missing", "empty"])
 def test_missing_or_empty_binary_fails(
-    exporter: ModuleType, center_info: Path, tmp_path: Path, kind: str
+    exporter: ModuleType, ca_file: Path, tmp_path: Path, kind: str
 ) -> None:
     binary = tmp_path / "binary"
     if kind == "empty":
@@ -534,107 +538,44 @@ def test_missing_or_empty_binary_fails(
 
     with pytest.raises(exporter.ExportError):
         _export(
-            exporter, center_info, tmp_path / "out", platform="linux-x86_64", binary=binary
+            exporter, ca_file, tmp_path / "out", platform="linux-x86_64", binary=binary
         )
 
 
-def test_version_mismatch_fails(
-    exporter: ModuleType, center_info: Path, tmp_path: Path, elf_binary: Path
-) -> None:
-    with pytest.raises(exporter.ExportError):
-        _export(
-            exporter,
-            center_info,
-            tmp_path / "out",
-            platform="linux-x86_64",
-            binary=elf_binary,
-            version="1.2.3",
-        )
+@pytest.mark.parametrize("pem", ["not a certificate", CA_PEM + PRIVATE_KEY])
+def test_invalid_ca_fails(exporter, tmp_path, elf_binary, pem):
+    ca_file = tmp_path / "invalid-ca.crt"
+    ca_file.write_text(pem, encoding="utf-8")
+    with pytest.raises(exporter.ExportError, match="CA 文件"):
+        _export(exporter, ca_file, tmp_path / "out", platform="linux-x86_64", binary=elf_binary)
 
 
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        "schema",
-        "center_id",
-        "version",
-        "public_url",
-        "client_ws_url",
-        "api_url",
-        "tls_verify",
-        "ca_pem",
-        "client_id",
-        "client_token",
-    ],
-)
-def test_bad_center_info_fails(
-    exporter: ModuleType,
-    tmp_path: Path,
-    elf_binary: Path,
-    mutate: str,
-) -> None:
-    payload = _center_info_payload()
-    if mutate == "schema":
-        payload["schema"] = "wrong"
-    elif mutate == "center_id":
-        payload["center_id"] = "not-a-ulid"
-    elif mutate == "version":
-        payload["version"] = "1.0.0"
-    elif mutate == "public_url":
-        payload["server"]["public_url"] = "/relative"
-    elif mutate == "client_ws_url":
-        payload["server"]["client_ws_url"] = "https://center.example/ws"
-    elif mutate == "api_url":
-        payload["server"]["api_url"] = "wss://center.example/api"
-    elif mutate == "tls_verify":
-        payload["tls"]["verify"] = False
-    elif mutate == "ca_pem":
-        payload["tls"]["ca_pem"] = "not a certificate"
-    elif mutate == "client_id":
-        payload["tokens"].pop("client_id")
-    elif mutate == "client_token":
-        payload["tokens"].pop("client_token")
-
-    info = _write_center_info(tmp_path / f"bad-{mutate}.yaml", payload)
-    with pytest.raises(exporter.ExportError):
-        _export(
-            exporter,
-            info,
-            tmp_path / "out",
-            platform="linux-x86_64",
-            binary=elf_binary,
-        )
-
-
-def test_missing_center_info_fails(
-    exporter: ModuleType, tmp_path: Path, elf_binary: Path
-) -> None:
-    with pytest.raises(exporter.ExportError):
-        _export(
-            exporter,
-            tmp_path / "missing.yaml",
-            tmp_path / "out",
-            platform="linux-x86_64",
-            binary=elf_binary,
-        )
+def test_legacy_cli_argument_is_rejected(exporter, elf_binary, tmp_path, capsys):
+    with pytest.raises(SystemExit) as exited:
+        exporter.main([
+            "--center-info", "obsolete.yaml", "--center-id", CENTER_ID, "--version", VERSION,
+            "--platform", "linux-x86_64", "--binary", str(elf_binary), "--out", str(tmp_path),
+        ])
+    assert exited.value.code == 2
+    assert "unrecognized arguments: --center-info obsolete.yaml" in capsys.readouterr().err
 
 
 def test_existing_output_requires_force(
     exporter: ModuleType,
-    center_info: Path,
+    ca_file: Path,
     tmp_path: Path,
     elf_binary: Path,
 ) -> None:
     out = tmp_path / "out"
     archive = _export(
-        exporter, center_info, out, platform="linux-x86_64", binary=elf_binary
+        exporter, ca_file, out, platform="linux-x86_64", binary=elf_binary
     )
     with pytest.raises(exporter.ExportError):
-        _export(exporter, center_info, out, platform="linux-x86_64", binary=elf_binary)
+        _export(exporter, ca_file, out, platform="linux-x86_64", binary=elf_binary)
 
     replaced = _export(
         exporter,
-        center_info,
+        ca_file,
         out,
         platform="linux-x86_64",
         binary=elf_binary,
@@ -647,7 +588,7 @@ def test_existing_output_requires_force(
 
 def test_cli_prints_zip_path_only_and_does_not_leak_secrets(
     exporter: ModuleType,
-    center_info: Path,
+    ca_file: Path,
     tmp_path: Path,
     elf_binary: Path,
     capsys: pytest.CaptureFixture[str],
@@ -655,8 +596,10 @@ def test_cli_prints_zip_path_only_and_does_not_leak_secrets(
     out = tmp_path / "cli-out"
     code = exporter.main(
         [
-            "--center-info",
-            str(center_info),
+            "--center-id",
+            CENTER_ID,
+            "--ca-file",
+            str(ca_file),
             "--version",
             VERSION,
             "--platform",
@@ -674,21 +617,27 @@ def test_cli_prints_zip_path_only_and_does_not_leak_secrets(
     assert captured.err == ""
     assert captured.out.strip() == f"client-mcp: {expected}"
     assert expected.is_file()
+    with zipfile.ZipFile(expected) as bundle:
+        for name in bundle.namelist():
+            data = bundle.read(name)
+            assert b"client_token" not in data
+            for secret in (CLIENT_ID, CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN):
+                assert secret.encode() not in data
     _assert_text_absent(
         captured.out + captured.err,
         (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN, CA_PEM.strip()),
     )
 
 
-def test_client_name_is_rendered(
+def test_legacy_client_name_is_not_embedded(
     exporter: ModuleType,
-    center_info: Path,
+    ca_file: Path,
     tmp_path: Path,
     elf_binary: Path,
 ) -> None:
     archive = _export(
         exporter,
-        center_info,
+        ca_file,
         tmp_path / "out",
         platform="linux-x86_64",
         binary=elf_binary,
@@ -696,4 +645,4 @@ def test_client_name_is_rendered(
     )
     prefix = f"{archive.stem}/"
     config = yaml.safe_load(_zip_read(archive, f"{prefix}config/client.yaml"))
-    assert config["client"]["name"] == "lab-node-1"
+    assert config["client"]["name"] == "__enroll__"

@@ -28,24 +28,24 @@
 
 | 位置 | 现状 | 后果 |
 |---|---|---|
-| [`make_bundle.py`](../tools/make_bundle.py) L47 `PLATFORMS` | 只有 `windows-x86_64` / `linux-x86_64` | `--platform macos-arm64` 直接被拒 |
+| [`make_bundle.py`](../../tools/make_bundle.py) L47 `PLATFORMS` | 只有 `windows-x86_64` / `linux-x86_64` | `--platform macos-arm64` 直接被拒 |
 | 同上 L88-94 `_resolve_platform("auto")` | 非 x86_64 机器直接 `SystemExit("auto 只支持 x86_64")` | M1 上跑 `auto` 必然失败 |
 | 同上 L272-289 `_required()` / L354 扩展名 | 非 Windows 一律 `tar.gz`（保留权限位，正确）；`_required` 无 macos 分支 | 产物名与断言要补 |
-| [`verify_v2_packages.py`](../tools/verify_v2_packages.py) L43-48 | `_COMPONENT_PLATFORMS` 白名单无 macos | 校验器直接判"平台不支持" |
+| [`verify_v2_packages.py`](../../tools/verify_v2_packages.py) L43-48 | `_COMPONENT_PLATFORMS` 白名单无 macos | 校验器直接判"平台不支持" |
 | 同上 L59-67 | `_BINARY_PATHS` / `_EDGE_BINARIES` 无 macos 条目 | 找不到二进制即失败 |
-| [`export_edge_v2.py`](../tools/export_edge_v2.py) L73-85 | `_PLATFORM_SETTINGS[platform]` 只有 linux/linux-arm/windows | `KeyError` |
+| [`export_edge_v2.py`](../../tools/export_edge_v2.py) L73-85 | `_PLATFORM_SETTINGS[platform]` 只有 linux/linux-arm/windows | `KeyError` |
 | 同上 L244-259 `_validate_binary` | 只认 ELF / PE | Mach-O 被判非法 |
-| [`export_client_mcp_v2.py`](../tools/export_client_mcp_v2.py) L67 `_PLATFORM_SETTINGS` | 同上 | `KeyError` |
+| [`export_client_mcp_v2.py`](../../tools/export_client_mcp_v2.py) L67 `_PLATFORM_SETTINGS` | 同上 | `KeyError` |
 | 同上 L243-249 `_validate_binary` | 只认 ELF / PE | Mach-O 被判非法 |
-| [`make_client_kit.py`](../tools/make_client_kit.py) L31 `MCP_PLATFORMS` | 只有 linux/windows | kit 打包拒绝 macos |
-| [`assemble.py`](../tools/assemble.py) L149/221/237/386 | `install.json` 与 `manifest.json` 写死 `{"os": "linux"}` | macOS 包装出来自称 linux |
+| [`make_client_kit.py`](../../tools/make_client_kit.py) L31 `MCP_PLATFORMS` | 只有 linux/windows | kit 打包拒绝 macos |
+| [`assemble.py`](../../tools/assemble.py) L149/221/237/386 | `install.json` 与 `manifest.json` 写死 `{"os": "linux"}` | macOS 包装出来自称 linux |
 | 同上 L325-333 `_PLATFORM_ONLY_FILES` | posix 分类会保留 `install.sh` | macOS 包带一个 systemd 安装器（见 §三） |
-| [`config.py`](../src/coglink/common/config.py) L891-906 `_platform_edge_paths` | 只给 `win32` 做兜底 | macOS 上 `/var/lib/coglink-edge` 不可写 → edge 起不来 |
-| [`edge.yaml`](../ops/packaging/edge.yaml) L6 | `state_dir: /var/lib/coglink-edge` | 同上 |
-| [`install.sh`](../ops/packaging/install.sh) L494 / L784+ | 写死 `"os": "linux"`、systemd 单元 | macOS 上"装服务"步骤全错 |
-| [`.github/workflows/export-center-bundles.yml`](../.github/workflows/export-center-bundles.yml) L20-30 / L473 | `platforms` 选项只有 all/linux/windows；jobs 只有 ubuntu/windows | 没有 macOS 出口 |
-| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) L73 | packaging-matrix 只有 ubuntu/windows | macOS 上没人跑测试 |
-| [`release.yaml`](../release.yaml) | 9 个 component，无 macos | 无法登记 v2 资产 |
+| [`config.py`](../../src/coglink/common/config.py) L891-906 `_platform_edge_paths` | 只给 `win32` 做兜底 | macOS 上 `/var/lib/coglink-edge` 不可写 → edge 起不来 |
+| [`edge.yaml`](../../ops/packaging/edge.yaml) L6 | `state_dir: /var/lib/coglink-edge` | 同上 |
+| [`install.sh`](../../ops/packaging/install.sh) L494 / L784+ | 写死 `"os": "linux"`、systemd 单元 | macOS 上"装服务"步骤全错 |
+| [`.github/workflows/export-center-bundles.yml`](../../.github/workflows/export-center-bundles.yml) L20-30 / L473 | `platforms` 选项只有 all/linux/windows；jobs 只有 ubuntu/windows | 没有 macOS 出口 |
+| [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) L73 | packaging-matrix 只有 ubuntu/windows | macOS 上没人跑测试 |
+| [`release.yaml`](../../release.yaml) | 9 个 component，无 macos | 无法登记 v2 资产 |
 
 **已经就绪、不用动的**：`release_common.host_platform()` 已返回 `macos-arm64`；
 `package.zip_directory()` 已按 `S_IMODE` 写 `external_attr`（解压后执行位不丢）；
@@ -168,33 +168,33 @@ CogLink-Edge-<v>-macos-arm64/
 
 | 文件 | 改什么 |
 |---|---|
-| [`tools/make_bundle.py`](../tools/make_bundle.py) | `PLATFORMS` 加 `macos-arm64`；`_resolve_platform` 支持 arm64 主机；`_required` 加 macos 分支（无 `.exe`） |
-| [`tools/release_common.py`](../tools/release_common.py) | 不用改（`host_platform` 已支持）；补 `_PLATFORM_SUFFIXED` 的注释 |
-| [`tools/verify_v2_packages.py`](../tools/verify_v2_packages.py) | `_COMPONENT_PLATFORMS`、`_BINARY_PATHS`、`_EDGE_BINARIES` 加 macos-arm64 |
-| [`tools/export_edge_v2.py`](../tools/export_edge_v2.py) | `_PLATFORM_SETTINGS` 加 macos 条目；`_validate_binary` 认 Mach-O（`\xcf\xfa\xed\xfe` / `\xca\xfe\xba\xbe`） |
-| [`tools/export_client_mcp_v2.py`](../tools/export_client_mcp_v2.py) | 同上（平台表 + Mach-O） |
-| [`tools/make_client_kit.py`](../tools/make_client_kit.py) | `MCP_PLATFORMS` 加 macos-arm64 |
-| [`tools/assemble.py`](../tools/assemble.py) | `install.json` / `manifest.json` 的 `os` 按 `rc.host_platform()` 推导；`_PLATFORM_ONLY_FILES` 加 `macos` 分类（删 `install.sh`/`start.cmd`） |
-| [`src/coglink/common/config.py`](../src/coglink/common/config.py) | `_platform_edge_paths` 加 `darwin` 分支：`/var/lib/...` → `~/Library/Application Support/CogLink/edge/...` |
-| [`ops/packaging/edge.yaml`](../ops/packaging/edge.yaml) | 不改（Linux 默认值保留）；macOS 由 `export_edge_v2` 写平台路径 |
+| [`tools/make_bundle.py`](../../tools/make_bundle.py) | `PLATFORMS` 加 `macos-arm64`；`_resolve_platform` 支持 arm64 主机；`_required` 加 macos 分支（无 `.exe`） |
+| [`tools/release_common.py`](../../tools/release_common.py) | 不用改（`host_platform` 已支持）；补 `_PLATFORM_SUFFIXED` 的注释 |
+| [`tools/verify_v2_packages.py`](../../tools/verify_v2_packages.py) | `_COMPONENT_PLATFORMS`、`_BINARY_PATHS`、`_EDGE_BINARIES` 加 macos-arm64 |
+| [`tools/export_edge_v2.py`](../../tools/export_edge_v2.py) | `_PLATFORM_SETTINGS` 加 macos 条目；`_validate_binary` 认 Mach-O（`\xcf\xfa\xed\xfe` / `\xca\xfe\xba\xbe`） |
+| [`tools/export_client_mcp_v2.py`](../../tools/export_client_mcp_v2.py) | 同上（平台表 + Mach-O） |
+| [`tools/make_client_kit.py`](../../tools/make_client_kit.py) | `MCP_PLATFORMS` 加 macos-arm64 |
+| [`tools/assemble.py`](../../tools/assemble.py) | `install.json` / `manifest.json` 的 `os` 按 `rc.host_platform()` 推导；`_PLATFORM_ONLY_FILES` 加 `macos` 分类（删 `install.sh`/`start.cmd`） |
+| [`src/coglink/common/config.py`](../../src/coglink/common/config.py) | `_platform_edge_paths` 加 `darwin` 分支：`/var/lib/...` → `~/Library/Application Support/CogLink/edge/...` |
+| [`ops/packaging/edge.yaml`](../../ops/packaging/edge.yaml) | 不改（Linux 默认值保留）；macOS 由 `export_edge_v2` 写平台路径 |
 | `ops/macos/build-client.sh` / `build-edge.sh` | 新增：`make_bundle.py --kind <k> --platform macos-arm64`（照 `ops/linux/*.sh`） |
 | `ops/macos/README-MACOS.txt` | 新增：ASCII，解压即用 + Gatekeeper 放行 + 关终端即离线 |
 | `.app` 外壳生成 | `export_edge_v2.py` 内加 `_write_app_shell()`（ASCII Info.plist + `launch.sh`），只对 macos-arm64 生效；不参与 `_EDGE_BINARIES` 断言 |
-| [`ops/packaging/install.sh`](../ops/packaging/install.sh) | 不改（macOS 包不带它）；`assemble` 里按平台删 |
-| [`.github/workflows/export-center-bundles.yml`](../.github/workflows/export-center-bundles.yml) | `platforms` 选项 + `macos-export` job + `codesign` 断言 + 默认关闭的公证 step |
-| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | packaging-matrix 加 `macos-14`（只跑导出/校验单测） |
-| [`release.yaml`](../release.yaml) | 两个 component（§五） |
-| [`pyproject.toml`](../pyproject.toml) / `release-v1.yaml` / [`src/coglink/__init__.py`](../src/coglink/__init__.py) | 版本号四处一致（与 `release.yaml` 一起） |
+| [`ops/packaging/install.sh`](../../ops/packaging/install.sh) | 不改（macOS 包不带它）；`assemble` 里按平台删 |
+| [`.github/workflows/export-center-bundles.yml`](../../.github/workflows/export-center-bundles.yml) | `platforms` 选项 + `macos-export` job + `codesign` 断言 + 默认关闭的公证 step |
+| [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | packaging-matrix 加 `macos-14`（只跑导出/校验单测） |
+| [`release.yaml`](../../release.yaml) | 两个 component（§五） |
+| [`pyproject.toml`](../../pyproject.toml) / `release-v1.yaml` / [`src/coglink/__init__.py`](../../src/coglink/__init__.py) | 版本号四处一致（与 `release.yaml` 一起） |
 | `tests/unit/test_export_edge_v2.py` / `test_export_client_mcp_v2.py` / `test_verify_v2_packages.py` | 加 macos-arm64 表驱动用例（Mach-O fixture 用 4 字节魔数构造，不需要真二进制） |
 | `tests/unit/test_bundle_config.py` / `test_build_edge_config.py` | `_platform_edge_paths` 的 darwin 用例 |
-| [`docs/deployment/CI-CD-交付手册.md`](../docs/deployment/CI-CD-交付手册.md) | §1 平台表加 macos-arm64；阶段 C 加 macOS job 说明 |
-| [`docs/deployment/agent-client-install.md`](../docs/deployment/agent-client-install.md) | macOS 安装段（解压、执行位、MCP 客户端配置路径） |
-| [`docs/delivery/发布命名规范.md`](../docs/delivery/发布命名规范.md) | 平台段枚举加 `macos-arm64` |
-| [`docs/workflow/项目状态.md`](../docs/workflow/项目状态.md) | D1–D7 决策表 + 本文件 |
+| [`docs/deployment/CI-CD-交付手册.md`](../../docs/deployment/CI-CD-交付手册.md) | §1 平台表加 macos-arm64；阶段 C 加 macOS job 说明 |
+| [`docs/deployment/agent-client-install.md`](../../docs/deployment/agent-client-install.md) | macOS 安装段（解压、执行位、MCP 客户端配置路径） |
+| [`docs/delivery/发布命名规范.md`](../../docs/delivery/发布命名规范.md) | 平台段枚举加 `macos-arm64` |
+| [`docs/workflow/项目状态.md`](../../docs/workflow/项目状态.md) | D1–D7 决策表 + 本文件 |
 
 ## 七、验收判据
 
-> 可逐项勾选的执行版见 [`docs/delivery/macOS-验收清单.md`](../docs/delivery/macOS-验收清单.md)
+> 可逐项勾选的执行版见 [`docs/delivery/macOS-验收清单.md`](../../docs/delivery/macOS-验收清单.md)
 > （含 Linux 预检命令、真机步骤与结论模板）。
 
 ### 7.1 Linux 上可自动化的（本机就能跑）

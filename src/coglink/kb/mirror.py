@@ -30,6 +30,7 @@ from coglink.center.knowledge.manifest import ManifestFile
 from coglink.common.errors import CogLinkError
 from coglink.common.ids import new_ulid
 from coglink.common.time import to_rfc3339
+from coglink.kb.index import INDEX_SCHEMA, IndexTerms
 from coglink.kb.paths import ensure_within_root, validate_kb_path
 from coglink.kb.version import version_key
 from coglink.protocol.errors import ErrorCode
@@ -127,7 +128,30 @@ class MirrorStore:
             return None
         return target.read_bytes()
 
-    def iter_active_files(self) -> Iterator[MirrorFile]:
+    def index_terms(self, active: ActiveMirror) -> dict[str, IndexTerms]:
+        """读取和镜像同一代提交的发布索引。"""
+        try:
+            raw = json.loads((active.root / _MANIFEST_NAME).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        if not isinstance(raw, dict) or raw.get("generation") != active.generation:
+            return {}
+        metadata = raw.get("search_index")
+        if not isinstance(metadata, dict) or metadata.get("schema") != INDEX_SCHEMA:
+            return {}
+        entries = metadata.get("entries")
+        if not isinstance(entries, dict):
+            return {}
+        terms: dict[str, IndexTerms] = {}
+        for item in active.files:
+            parsed = IndexTerms.from_wire(entries.get(item.path))
+            if parsed is not None:
+                terms[item.path] = parsed
+        return terms
+
+    def iter_active_files(
+        self, *, excluding: frozenset[str] = frozenset()
+    ) -> Iterator[MirrorFile]:
         active = self.active()
         if active is None:
             return
@@ -136,6 +160,8 @@ class MirrorStore:
                 continue
             relative = path.relative_to(active.root).as_posix()
             validate_kb_path(relative)
+            if relative in excluding:
+                continue
             content = path.read_bytes()
             stat = path.stat()
             yield MirrorFile(
@@ -234,12 +260,21 @@ class MirrorStore:
                 staging.mkdir(parents=True)
             self._apply_changes(staging, verified)
             self._check_staging_matches_manifest(staging, verified)
+            index_terms = (
+                self.index_terms(current)
+                if current is not None and verified.mode == "delta"
+                else {}
+            )
+            for change in verified.changes:
+                index_terms.pop(change.path, None)
+            index_terms.update(verified.index_terms)
             self._write_version_meta(
                 staging,
                 version=expected_to,
                 generation=generation,
                 manifest_md5=verified.manifest.manifest_md5,
                 files=verified.manifest.files,
+                index_terms=index_terms,
             )
             target = self.versions_dir / expected_to
             active_generation = self._install_version(staging, target, verified, generation)
@@ -355,6 +390,7 @@ class MirrorStore:
         generation: str,
         manifest_md5: str,
         files: tuple[ManifestFile, ...],
+        index_terms: Mapping[str, IndexTerms],
     ) -> None:
         payload = {
             "version": version,
@@ -362,6 +398,10 @@ class MirrorStore:
             "manifest_md5": manifest_md5,
             "applied_at": to_rfc3339(datetime.now(UTC)),
             "files": [{"path": item.path, "md5": item.md5, "size": item.size} for item in files],
+            "search_index": {
+                "schema": INDEX_SCHEMA,
+                "entries": {path: terms.to_wire() for path, terms in index_terms.items()},
+            },
         }
         _write_json(root / _MANIFEST_NAME, payload)
 

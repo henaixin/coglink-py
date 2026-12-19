@@ -11,7 +11,7 @@ import os
 import tempfile
 from pathlib import Path
 
-__all__ = ["atomic_write_text"]
+__all__ = ["atomic_write_bytes", "atomic_write_text"]
 
 
 def _preserve_owner(descriptor: int, existing: os.stat_result) -> None:
@@ -39,6 +39,12 @@ def _fsync_directory(path: Path) -> None:
 def atomic_write_text(path: Path, text: str, *, mode: int) -> None:
     """原子写入 UTF-8 文本，并强制目标权限为 `mode`。"""
 
+    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+
+
+def atomic_write_bytes(path: Path, content: bytes, *, mode: int) -> None:
+    """原子写入字节，并强制目标权限为 `mode`。"""
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -46,14 +52,14 @@ def atomic_write_text(path: Path, text: str, *, mode: int) -> None:
     except FileNotFoundError:
         existing = None
 
-    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=".coglink-write-")
     temporary = Path(name)
     try:
         if existing is not None:
             _preserve_owner(descriptor, existing)
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+        with os.fdopen(descriptor, "wb") as handle:
             descriptor = -1
-            handle.write(text)
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         temporary.chmod(mode)

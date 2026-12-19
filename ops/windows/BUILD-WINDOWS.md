@@ -7,7 +7,7 @@
 | Windows | 10 / 11 / Server 2019+ | x86_64 |
 | Python | **3.12** | 安装时勾选 `Add python.exe to PATH` |
 | uv | 最新 | 安装命令见下方「安装 uv」 |
-| 磁盘 | ≥ 3 GB | 依赖 + 两个 onefile 产物 |
+| 磁盘 | ≥ 3 GB | 依赖 + Client 及 Edge GUI/console 产物 |
 
 不需要 Visual Studio、不需要编译工具链（PyInstaller 用预编译 wheel）。
 
@@ -17,33 +17,39 @@
 powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-## 二、一条命令
+## 二、构建
+
+准备含 `plink.exe`、`pscp.exe`、`puttygen.exe`、`LICENSE.txt` 的 PuTTY 构建目录。
+`tools/build_putty.py` 的默认 Windows 产物目录为 `build/putty/win64`。启动前在当前进程环境设置
+`EDGE_ENROLL`、`CONFIG`（包含站点 `center_id` 和 `server.public_url` 的 YAML）、`CENTER_ID` 与 `CA_CRT`。
+可选设置 `CA_SHA256` 来核对证书指纹。正式 Actions 使用站点 Environment 的 `CONFIG`、`CA_CRT` 和 `EDGE_ENROLL`。
 
 ```powershell
-cd <仓库根目录>
-powershell -ExecutionPolicy Bypass -File ops\windows\build-windows.ps1
+powershell -ExecutionPolicy Bypass -File ops\windows\build-windows.ps1 `
+  -EdgeCenterFromEnv -EdgeCenterVersion $CenterVersion -PuttyDir $PuttyDir
 ```
 
-脚本会：检查环境 → `uv sync` → 用 `COGLINK_BUILD_PLATFORM=windows-x86_64` 覆盖
-`release-v1.yaml` 声明的平台（**不改文件**）→ `tools/build.py --only client --only edge`
-→ 打印产物与 MD5。
+环境模式要求 `-EdgeCenterVersion` 指定已部署 Center 版本。省略 `-PuttyDir` 时使用仓库内的默认目录。
+默认同时构建旧版 Client 开发包和 v2 Edge 包。只需要 Edge 时加 `-EdgeOnly`。
 
 ## 三、预期产物
 
-```
-dist\coglink-client-1.0.0-windows-x86_64.zip
-dist\coglink-edge-1.0.0-windows-x86_64.zip
+```text
+dist\coglink-client-<legacy-version>-windows-x86_64.zip
+dist\CogLink-Edge-<edge-version>-windows-x86_64.zip
+dist\CogLink-Edge-<edge-version>-windows-x86_64-console.zip
 ```
 
-冒烟：解压后 `bin\coglink-client.exe --version` 应为 `1.0.0`（脚本已自动跑）。
+两个 Edge ZIP 分别只含 `coglink-edge.exe` 或 `coglink-edge-console.exe`。脚本会运行控制台版的
+`--version` 做冒烟检查。
 
 ## 四、大概率会遇到的报错
 
 | 报错 | 原因 | 处理 |
 |---|---|---|
 | `uv: command not found` | uv 没装或没进 PATH | 重开终端；或 `%USERPROFILE%\.local\bin` 加进 PATH |
-| `PyInstaller: command not found` | `uv sync` 没跑到 | 单独跑 `uv sync --all-groups` |
-| `ModuleNotFoundError: mcp` | 同上，dev 组没装 | `uv sync --all-groups` |
+| `PyInstaller: command not found` | `uv sync` 没跑到 | 单独跑 `uv sync --frozen --extra client --extra edge` |
+| `ModuleNotFoundError: mcp` | 同上，dev 组没装 | `uv sync --frozen --extra client --extra edge` |
 | 构建成功但 `--version` 报 `Failed to execute script` | 隐藏导入缺失 | 看 `build\coglink-*\warn-*.txt`，把模块名加进 `tools/build.py` 的 `hiddenimports` |
 | `PermissionError: dist\...` | 产物被占用 | 关掉正在运行的同名进程后重试 |
 
@@ -65,4 +71,4 @@ Expand-Archive dist\coglink-client-1.0.0-windows-x86_64.zip -DestinationPath C:\
 C:\coglink\client\bin\coglink-client.exe --version
 ```
 
-edge 同理；注册仍要 `coglink-agent.exe enroll --token ... --center ...`，与 Linux 一致。
+Edge 解压后可双击 GUI 版运行，或执行 `coglink-edge-console.exe enroll` 完成登记。站点配置随可执行文件交付。

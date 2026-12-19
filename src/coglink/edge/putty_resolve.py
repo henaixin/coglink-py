@@ -153,13 +153,25 @@ def plink(
     *, program_dir: Path | None = None, which: Callable[[str], str | None] = shutil.which
 ) -> PuttyTool | None:
     """可用的 plink；找不到或跑不起来都返回 `None`（调用方据此回退 OpenSSH）。"""
+    return plink_state(program_dir=program_dir, which=which)[0]
+
+
+def plink_state(
+    *, program_dir: Path | None = None, which: Callable[[str], str | None] = shutil.which
+) -> tuple[PuttyTool | None, str]:
+    """返回可用 plink 和失败分类，供诊断区分缺文件与 probe 不可执行。"""
     found = _find(
         PLINK_NAME,
         env_var=PLINK_BINARY_ENV,
         program_dir=program_dir or exe_dir(),
         which=which,
     )
-    return _usable(found)
+    if found is None:
+        return None, "plink_missing"
+    usable = _usable(found)
+    if usable is None:
+        return None, "plink_unusable"
+    return usable, ""
 
 
 def pscp(
