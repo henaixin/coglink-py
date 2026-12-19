@@ -40,3 +40,4 @@ state/
 *.bak
 specs/.review-*.md
 .aider*
+site/
