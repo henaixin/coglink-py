@@ -55,6 +55,11 @@ on:
         description: "Public center URL: https://host[:port], no path/query/fragment (required for Center releases, optional for validate_template_only)"
         required: false
         type: string
+      base_image:
+        description: "Optional Docker base image override for Center builds"
+        required: false
+        default: docker.m.daocloud.io/library/python:3.12-slim
+        type: string
       center_version:
         description: Deprecated compatibility input
         required: false
@@ -219,11 +224,13 @@ jobs:
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
           PUBLIC_URL: ${{ inputs.public_url }}
+          BASE_IMAGE: ${{ inputs.base_image }}
         run: |
           set -euo pipefail
           : "${PUBLIC_URL:?public_url is required for Center releases}"
           uv run --frozen python tools/build_center_package.py \
             --arch "$ARCH" --version "$VERSION" --public-url "$PUBLIC_URL" \
+            --base-image "$BASE_IMAGE" \
             --out "dist/$VERSION"
 
       - name: Verify center package

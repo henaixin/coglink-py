@@ -92,6 +92,7 @@ TEXT_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".crt", ".json", ".md", ".sh", ".txt", ".yaml", ".yml"}
 )
 PLACEHOLDER_PUBLIC_URL: Final = "https://center.example.invalid"
+DEFAULT_BASE_IMAGE: Final = "docker.m.daocloud.io/library/python:3.12-slim"
 CLIENT_TOKEN_BYTES: Final = re.compile(rb"client-[0-9a-f]{32}", re.IGNORECASE)
 
 CENTER_DIRECTORIES: Final = frozenset({"data", "images"})
@@ -358,7 +359,7 @@ def _zip_package(staging: Path, package: Path, archive: Path) -> Path:
 
 
 def _save_with_docker(
-    *, arch: str, image: str, version: str, destination: Path, root: Path
+    *, arch: str, image: str, version: str, destination: Path, root: Path, base_image: str
 ) -> None:
     docker_platform = DOCKER_PLATFORM_BY_ARCH[arch]
     dockerfile = root / "ops" / "docker" / "Dockerfile"
@@ -370,6 +371,8 @@ def _save_with_docker(
             "build",
             "--platform",
             docker_platform,
+            "--build-arg",
+            f"BASE_IMAGE={base_image}",
             "--load",
             "-f",
             str(dockerfile),
@@ -418,12 +421,16 @@ def build_center_package(
     skip_build: bool = False,
     center_info: Path | None = None,
     public_url: str | None = None,
+    base_image: str = DEFAULT_BASE_IMAGE,
     root: Path = ROOT,
 ) -> Path:
     """Build one v2 center package and return the zip path."""
     if arch not in COMPOSE_BY_ARCH:
         raise PackageError(f"不支持的架构：{arch!r}（只允许 amd64 / arm64）")
     version = _validate_version(version)
+    base_image = base_image.strip()
+    if not base_image:
+        raise PackageError("base_image 不能为空")
     if public_url is not None:
         public_url = _validate_public_url(public_url)
     if center_info is not None:
@@ -478,6 +485,7 @@ def build_center_package(
                 version=version,
                 destination=destination_tar,
                 root=root,
+                base_image=base_image,
             )
         _resolve_source(destination_tar, "镜像 tar")
         destination_tar.chmod(0o644)
@@ -520,6 +528,11 @@ def main(argv: list[str] | None = None) -> int:
         help="站点 URL（https://host[:port]），仅校验，不写入包内",
     )
     parser.add_argument(
+        "--base-image",
+        default=DEFAULT_BASE_IMAGE,
+        help="Docker Center 基础镜像（默认使用项目当前镜像源）",
+    )
+    parser.add_argument(
         "--skip-build",
         action="store_true",
         help="不构建镜像；必须同时给出 --image-tar",
@@ -545,6 +558,7 @@ def main(argv: list[str] | None = None) -> int:
             skip_build=args.skip_build,
             center_info=args.center_info,
             public_url=args.public_url,
+            base_image=args.base_image,
         )
     except PackageError as exc:
         print(f"xx {exc}", file=sys.stderr)
