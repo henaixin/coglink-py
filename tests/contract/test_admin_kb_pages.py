@@ -573,6 +573,68 @@ def test_admin_010_kb_pages_only_hit_admin_api(
     assert all(path.startswith("/api/v1/admin/") for path in paths), paths
 
 
+def test_release_pages_link_versioned_documents_and_search(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    response = _put_file(
+        center,
+        admin_headers,
+        path="docs/page.md",
+        content="# page\n",
+        revision=1,
+    )
+    assert response.status_code == 200, response.text
+    assert _publish(center, admin_headers, summary="页面").status_code == 201
+
+    detail = center.get(PAGE_RELEASE_DETAIL.format(version="V1.1"), headers=admin_headers)
+    assert detail.status_code == 200, detail.text
+    assert "/admin/kb/documents/docs/page.md?version=V1.1" in detail.text
+
+    documents = center.get(
+        "/admin/kb/documents", headers=admin_headers, params={"version": "V1.1", "limit": 1}
+    )
+    assert documents.status_code == 200, documents.text
+    assert "正式文件列表" in documents.text
+    assert "下一页" in documents.text
+
+    search = center.get(
+        "/admin/kb/search",
+        headers=admin_headers,
+        params={"q": "page", "scope": "release", "version": "V1.1"},
+    )
+    assert search.status_code == 200, search.text
+    assert "/admin/kb/documents/docs/page.md?version=V1.1" in search.text
+
+
+def test_publish_requires_confirmation_revision(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    draft = center.get(PAGE_DRAFT, headers=admin_headers)
+    assert draft.status_code == 200, draft.text
+    assert "发布草稿" in draft.text
+
+    confirm = center.get("/admin/kb/release-confirm", headers=admin_headers)
+    assert confirm.status_code == 200, confirm.text
+    assert "确认发布知识库" in confirm.text
+    assert 'name="expected_revision"' in confirm.text
+
+    stale = center.post(
+        "/admin/kb/release-confirm",
+        headers={**admin_headers, "Content-Type": "application/x-www-form-urlencoded"},
+        content=urlencode(
+            {
+                "csrf_token": admin_headers.get("X-CSRF-Token", ""),
+                "expected_revision": "1",
+                "summary": "stale",
+            }
+        ),
+        follow_redirects=False,
+    )
+    assert stale.status_code in (400, 409), stale.text
+
+
 def test_batch_accept_stages_submissions_and_draft_shows_them(
     center: TestClient, admin_headers: dict[str, str]
 ) -> None:

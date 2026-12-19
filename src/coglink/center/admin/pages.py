@@ -38,6 +38,8 @@ from coglink.protocol.routes import (
     ADMIN_DEVICE_PURGE_PATH,
     ADMIN_DEVICE_RESET_PATH,
     ADMIN_DEVICES_PATH,
+    ADMIN_KB_DOCUMENT_DETAIL_PATH,
+    ADMIN_KB_DOCUMENTS_PATH,
     ADMIN_KB_DRAFT_FILE_PATH,
     ADMIN_KB_DRAFT_PATH,
     ADMIN_KB_NODE_DETAIL_PATH,
@@ -45,6 +47,7 @@ from coglink.protocol.routes import (
     ADMIN_KB_RELEASE_DETAIL_PATH,
     ADMIN_KB_RELEASE_DIFF_PATH,
     ADMIN_KB_RELEASES_PATH,
+    ADMIN_KB_SEARCH_PATH,
     ADMIN_KB_SUBMISSION_APPLY_PATH,
     ADMIN_KB_SUBMISSION_DETAIL_PATH,
     ADMIN_KB_SUBMISSION_REVIEW_PATH,
@@ -73,6 +76,9 @@ __all__ = [
     "PAGE_KB_NODE_DETAIL_PATH",
     "PAGE_KB_RELEASES_PATH",
     "PAGE_KB_RELEASE_DETAIL_PATH",
+    "PAGE_KB_DOCUMENTS_PATH",
+    "PAGE_KB_DOCUMENT_DETAIL_PATH",
+    "PAGE_KB_SEARCH_PATH",
     "PAGE_KB_SUBMISSIONS_PATH",
     "PAGE_KB_SUBMISSION_DETAIL_PATH",
     "PAGE_TASK_DETAIL_PATH",
@@ -97,6 +103,9 @@ PAGE_DEVICE_PURGE_PATH = "/admin/devices/purge"
 
 PAGE_KB_RELEASES_PATH = "/admin/kb/releases"
 PAGE_KB_RELEASE_DETAIL_PATH = "/admin/kb/releases/{version}"
+PAGE_KB_DOCUMENTS_PATH = "/admin/kb/documents"
+PAGE_KB_DOCUMENT_DETAIL_PATH = "/admin/kb/documents/{path:path}"
+PAGE_KB_SEARCH_PATH = "/admin/kb/search"
 PAGE_KB_SUBMISSIONS_PATH = "/admin/kb/submissions"
 PAGE_KB_SUBMISSION_DETAIL_PATH = "/admin/kb/submissions/{submission_id}"
 PAGE_DRAFT_PATH = "/admin/kb/draft"
@@ -110,6 +119,7 @@ PAGE_KB_REVIEW_ACTION_PATH = "/admin/kb/submissions/{submission_id}/review"
 PAGE_DRAFT_FILE_SAVE_PATH = "/admin/kb/draft/files/{path:path}"
 PAGE_DRAFT_FILE_DELETE_PATH = "/admin/kb/draft/delete/{path:path}"
 PAGE_KB_PUBLISH_ACTION_PATH = "/admin/kb/releases"
+PAGE_KB_PUBLISH_CONFIRM_PATH = "/admin/kb/release-confirm"
 PAGE_KB_APPLY_ACTION_PATH = "/admin/kb/submissions/{submission_id}/apply"
 PAGE_KB_BATCH_ACTION_PATH = "/admin/kb/submissions/batch"
 
@@ -259,6 +269,8 @@ def _page(title: str, body: str, *, role: str | None = None, body_class: str = "
             ("客户端", PAGE_CLIENTS_PATH),
             ("设备", PAGE_DEVICES_PATH),
             ("知识库版本", PAGE_KB_RELEASES_PATH),
+            ("知识库文件", PAGE_KB_DOCUMENTS_PATH),
+            ("知识库搜索", PAGE_KB_SEARCH_PATH),
             ("提交审核", PAGE_KB_SUBMISSIONS_PATH),
         ]
         if role != _ROLE_VIEWER:
@@ -640,6 +652,158 @@ def _render_releases(payload: object, *, role: str, csrf: str) -> str:
     return _page("知识库版本", body, role=role)
 
 
+def _render_documents(payload: object, *, role: str, version: str, cursor: str | None) -> str:
+    data = _as_mapping(payload)
+    rows: list[str] = []
+    for item in _items(data, "documents"):
+        document = _as_mapping(item)
+        path = _text(document.get("path"))
+        href = f"{PAGE_KB_DOCUMENTS_PATH}/{_quote_path(path)}?version={quote(version, safe='')}"
+        rows.append(
+            "<tr>"
+            f"<td>{_link(href, path)}</td>"
+            f"<td>{_e(document.get('md5'))}</td>"
+            f"<td>{_e(document.get('size'))}</td>"
+            "</tr>"
+        )
+    if not rows:
+        rows.append('<tr><td colspan="3" class="muted">没有文件</td></tr>')
+    next_cursor = _text(data.get("next_cursor"))
+    next_link = ""
+    if next_cursor:
+        next_link = _link(
+            f"{PAGE_KB_DOCUMENTS_PATH}?version={quote(version, safe='')}"
+            f"&cursor={quote(next_cursor, safe='')}",
+            "下一页",
+        )
+    previous = _link(
+        PAGE_KB_RELEASE_DETAIL_PATH.replace("{version}", _quote_segment(version)),
+        "返回版本详情",
+    )
+    body = (
+        f"<p>{previous} {next_link}</p>"
+        f"<p>版本 {_e(version)}，本页 {_e(len(_items(data, 'documents')))} 个文件。</p>"
+        "<table><thead><tr><th>path</th><th>md5</th><th>size</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    )
+    return _page("正式文件列表", body, role=role)
+
+
+def _render_document(payload: object, *, role: str) -> str:
+    document = _as_mapping(payload)
+    version = _text(document.get("version"))
+    path = _text(document.get("path"))
+    listing = f"{PAGE_KB_DOCUMENTS_PATH}?version={quote(version, safe='')}"
+    overview = _field_rows(
+        (
+            ("version", version),
+            ("path", path),
+            ("md5", document.get("md5")),
+            ("size", document.get("size")),
+        )
+    )
+    body = (
+        f"<p>{_link(listing, '返回文件列表')}</p>{overview}<pre>{_e(document.get('content'))}</pre>"
+    )
+    return _page("正式文件详情", body, role=role)
+
+
+def _render_search(
+    payload: object, *, role: str, query: str, scope: str, version: str | None
+) -> str:
+    data = _as_mapping(payload)
+    rows: list[str] = []
+    for item in _items(data, "hits"):
+        hit = _as_mapping(item)
+        path = _text(hit.get("path"))
+        action = _text(hit.get("action"))
+        if scope == "draft":
+            href = f"{PAGE_DRAFT_PATH}/files/{_quote_path(path)}"
+        else:
+            selected_version = version or _text(data.get("version"))
+            href = (
+                f"{PAGE_KB_DOCUMENTS_PATH}/{_quote_path(path)}"
+                f"?version={quote(selected_version, safe='')}"
+            )
+        rows.append(
+            "<tr>"
+            f"<td>{_link(href, path)}</td><td>{_e(action)}</td>"
+            f"<td>{_e(hit.get('matches'))}</td><td><pre>{_e(hit.get('snippet'))}</pre></td>"
+            "</tr>"
+        )
+    if not rows:
+        rows.append('<tr><td colspan="4" class="muted">没有命中</td></tr>')
+    scope_options = "".join(
+        f'<option value="{_e(candidate)}"'
+        f"{' selected' if candidate == scope else ''}>{_e(candidate)}</option>"
+        for candidate in ("release", "draft")
+    )
+    form = (
+        f'<form method="get" action="{PAGE_KB_SEARCH_PATH}">'
+        f'<input name="q" value="{_e(query)}" required>'
+        f'<select name="scope">{scope_options}</select>'
+        f'<input name="version" value="{_e(version or "")}" placeholder="版本（release 可选）">'
+        '<button type="submit">搜索</button></form>'
+    )
+    body = (
+        f"{form}<p>命中 {_e(data.get('total'))} 个文件。</p>"
+        "<table><thead><tr><th>path</th><th>action</th><th>matches</th><th>snippet</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    )
+    return _page("知识库搜索", body, role=role)
+
+
+def _render_publish_confirm(payload: object, *, role: str, csrf: str, summary: str = "") -> str:
+    draft = _as_mapping(payload)
+    files = _items(draft, "files")
+    counts = {action: 0 for action in ("add", "modify", "delete")}
+    for item in files:
+        action = _text(_as_mapping(item).get("action"))
+        if action in counts:
+            counts[action] += 1
+    overview = _field_rows(
+        (
+            ("draft revision", draft.get("revision")),
+            ("文件总数", len(files)),
+            ("新增", counts["add"]),
+            ("修改", counts["modify"]),
+            ("删除", counts["delete"]),
+            ("summary", summary),
+        )
+    )
+    body = (
+        f"<p>{_link(PAGE_DRAFT_PATH, '返回待发布页')}</p>"
+        f"{overview}"
+        f'<form method="post" action="{PAGE_KB_PUBLISH_CONFIRM_PATH}">'
+        f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+        f'<input type="hidden" name="expected_revision" value="{_e(draft.get("revision"))}">'
+        f'<input name="summary" value="{_e(summary)}" placeholder="版本说明" size="60">'
+        '<p><button type="submit">确认发布</button> '
+        f"{_link(PAGE_DRAFT_PATH, '取消')}</p></form>"
+    )
+    return _page("确认发布知识库", body, role=role)
+
+
+def _render_revision_conflict(
+    payload: object, *, role: str, path: str, content: str, expected: int, csrf: str
+) -> str:
+    error = _as_mapping(_as_mapping(payload).get("error"))
+    details = _as_mapping(error.get("details"))
+    overview = _field_rows(
+        (("expected_revision", expected), ("actual_revision", details.get("actual_revision")))
+    )
+    reload_link = _link(f"{PAGE_DRAFT_PATH}/files/{_quote_path(path)}", "重新加载草稿")
+    body = (
+        '<p class="danger">草稿已被其他管理员修改，提交没有覆盖现有内容。</p>'
+        f"{overview}"
+        "<p>以下是本次提交内容，可复制保存。重新加载会读取最新草稿，并丢弃本页之外的输入。</p>"
+        f"<pre>{_e(content)}</pre>"
+        f"<p>{reload_link} "
+        f"{_link(PAGE_DRAFT_PATH, '返回草稿')}</p>"
+    )
+    return _page("草稿 revision 冲突", body, role=role)
+
+
 def _render_release_detail(
     payload: object, *, diff_payload: object, from_version: str | None, role: str
 ) -> str:
@@ -661,9 +825,13 @@ def _render_release_detail(
     for item in _items(release, "files"):
         file_item = _as_mapping(item)
         path = _text(file_item.get("path"))
+        version = _text(release.get("version"))
+        document_href = (
+            f"{PAGE_KB_DOCUMENTS_PATH}/{_quote_path(path)}?version={quote(version, safe='')}"
+        )
         files.append(
             "<tr>"
-            f"<td>{_e(path)}</td>"
+            f"<td>{_link(document_href, path)}</td>"
             f"<td>{_e(file_item.get('md5'))}</td>"
             f"<td>{_e(file_item.get('size'))}</td>"
             "</tr>"
@@ -754,7 +922,7 @@ def _render_submissions(payload: object, *, role: str, csrf: str = "") -> str:
             f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
             '<p><button type="submit">批量接受并加入待发布</button> '
             '<span class="muted">勾选“待审核”或“已接受未发布”的提交；'
-            '只审核不发布，发布动作仍在“待发布”页手动完成。</span></p>'
+            "只审核不发布，发布动作仍在“待发布”页手动完成。</span></p>"
             "</form>"
         )
     body = (
@@ -842,10 +1010,7 @@ def _render_submission_detail(payload: object, *, role: str, csrf: str) -> str:
         )
     elif role in (_ROLE_ADMIN, _ROLE_OPERATOR) and status == "accepted":
         if published:
-            actions = (
-                "<h2>发布状态</h2>"
-                f"<p>该提交已随 <code>{_e(published)}</code> 发布。</p>"
-            )
+            actions = f"<h2>发布状态</h2><p>该提交已随 <code>{_e(published)}</code> 发布。</p>"
         elif staged_at:
             actions = (
                 "<h2>发布状态</h2>"
@@ -948,7 +1113,7 @@ def _render_draft(
     if not staged_rows:
         staged_rows.append(
             '<tr><td colspan="5" class="muted">还没有提交加入待发布；'
-            f'去{_link(PAGE_KB_SUBMISSIONS_PATH, "提交审核")}接受提交。</td></tr>'
+            f"去{_link(PAGE_KB_SUBMISSIONS_PATH, '提交审核')}接受提交。</td></tr>"
         )
 
     body = (
@@ -984,7 +1149,7 @@ def _render_draft_file(payload: object, *, role: str, revision: object, csrf: st
     )
     content = _text(file_item.get("content"))
     actions = ""
-    if role == _ROLE_ADMIN:
+    if role == _ROLE_ADMIN and _text(file_item.get("action")) != "delete":
         save_action = f"{PAGE_DRAFT_PATH}/files/{_quote_path(path)}"
         delete_action = f"{PAGE_DRAFT_PATH}/delete/{_quote_path(path)}"
         actions = (
@@ -1002,6 +1167,8 @@ def _render_draft_file(payload: object, *, role: str, revision: object, csrf: st
             '<button type="submit">删除文件</button>'
             "</form>"
         )
+    elif _text(file_item.get("action")) == "delete":
+        actions = '<p class="warn">该文件已标记删除，发布后将从正式版本移除。</p>'
     else:
         actions = f"<pre>{_e(content)}</pre>"
     body = f"<p>{_link(PAGE_DRAFT_PATH, '返回草稿')}</p>{overview}{actions}"
@@ -1518,6 +1685,9 @@ async def _write_action(
     success_path: str,
     back_href: str,
     back_label: str,
+    conflict_path: str | None = None,
+    conflict_content: str | None = None,
+    conflict_expected_revision: int | None = None,
 ) -> Response:
     client = AdminPageClient(cast(ASGIApp, request.app))
     status, payload = await client.request(
@@ -1525,6 +1695,25 @@ async def _write_action(
     )
     if 200 <= status < 300:
         return RedirectResponse(success_path, status_code=303)
+    error = _as_mapping(_as_mapping(payload).get("error"))
+    if (
+        _text(error.get("code")) == "E_KB_REVISION_CONFLICT"
+        and conflict_path is not None
+        and conflict_content is not None
+        and conflict_expected_revision is not None
+    ):
+        role, _, _ = await _current_role(client, request)
+        return HTMLResponse(
+            _render_revision_conflict(
+                payload,
+                role=role or _ROLE_ADMIN,
+                path=conflict_path,
+                content=conflict_content,
+                expected=conflict_expected_revision,
+                csrf=_csrf_token(request),
+            ),
+            status_code=status,
+        )
     return _error_page(status, payload, back_href=back_href, back_label=back_label)
 
 
@@ -1851,6 +2040,101 @@ def build_pages_router() -> APIRouter:
 
     # ------------------------------------------------------------ 版本页面
 
+    @router.get(PAGE_KB_DOCUMENTS_PATH, response_class=HTMLResponse)
+    async def documents_page(
+        request: Request,
+        version: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, status, payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_KB_DOCUMENTS_PATH,
+                back_label="返回文件列表",
+            )
+        params: dict[str, str] = {}
+        if version:
+            params["version"] = version
+        if cursor:
+            params["cursor"] = cursor
+        if limit is not None:
+            params["limit"] = str(limit)
+        data_status, data = await client.get(
+            ADMIN_KB_DOCUMENTS_PATH, headers=_forward_headers(request), params=params
+        )
+        if data_status != 200:
+            return _auth_failure(
+                status=data_status,
+                payload=data,
+                request=request,
+                back_href=PAGE_KB_RELEASES_PATH,
+                back_label="返回版本列表",
+            )
+        resolved = _text(_as_mapping(data).get("version"))
+        return HTMLResponse(_render_documents(data, role=role, version=resolved, cursor=cursor))
+
+    @router.get(PAGE_KB_DOCUMENT_DETAIL_PATH, response_class=HTMLResponse)
+    async def document_detail(path: str, request: Request, version: str | None = None) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, status, payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                status,
+                payload,
+                request,
+                back_href=PAGE_KB_DOCUMENTS_PATH,
+                back_label="返回文件列表",
+            )
+        api_path = ADMIN_KB_DOCUMENT_DETAIL_PATH.replace("{path:path}", _quote_path(path))
+        params = {"version": version} if version else None
+        data_status, data = await client.get(
+            api_path, headers=_forward_headers(request), params=params
+        )
+        if data_status != 200:
+            return _auth_failure(
+                data_status,
+                data,
+                request,
+                back_href=PAGE_KB_DOCUMENTS_PATH,
+                back_label="返回文件列表",
+            )
+        return HTMLResponse(_render_document(data, role=role))
+
+    @router.get(PAGE_KB_SEARCH_PATH, response_class=HTMLResponse)
+    async def search_page(
+        request: Request,
+        q: str = "",
+        scope: str = "release",
+        version: str | None = None,
+    ) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, status, payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                status, payload, request, back_href=PAGE_KB_SEARCH_PATH, back_label="返回搜索"
+            )
+        if not q:
+            return HTMLResponse(
+                _render_search(
+                    {"hits": [], "total": 0}, role=role, query=q, scope=scope, version=version
+                )
+            )
+        data_status, data = await client.get(
+            ADMIN_KB_SEARCH_PATH,
+            headers=_forward_headers(request),
+            params={"q": q, "scope": scope, **({"version": version} if version else {})},
+        )
+        if data_status != 200:
+            return _auth_failure(
+                data_status, data, request, back_href=PAGE_KB_SEARCH_PATH, back_label="返回搜索"
+            )
+        return HTMLResponse(_render_search(data, role=role, query=q, scope=scope, version=version))
+
     @router.get(PAGE_KB_RELEASES_PATH, response_class=HTMLResponse)
     async def releases_page(request: Request) -> Response:
         client = AdminPageClient(cast(ASGIApp, request.app))
@@ -1939,17 +2223,86 @@ def build_pages_router() -> APIRouter:
             )
         )
 
+    @router.get(PAGE_KB_PUBLISH_CONFIRM_PATH, response_class=HTMLResponse)
+    async def publish_confirm_page(request: Request, summary: str = "") -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, status, payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                status, payload, request, back_href=PAGE_DRAFT_PATH, back_label="返回待发布页"
+            )
+        if role != _ROLE_ADMIN:
+            return _error_page(
+                403,
+                _synthetic_error("E_AUTH_FORBIDDEN", "只有 admin 可以发布"),
+                back_href=PAGE_DRAFT_PATH,
+                back_label="返回待发布页",
+            )
+        draft_status, draft = await client.get(
+            ADMIN_KB_DRAFT_PATH, headers=_forward_headers(request)
+        )
+        if draft_status != 200:
+            return _auth_failure(
+                draft_status, draft, request, back_href=PAGE_DRAFT_PATH, back_label="返回待发布页"
+            )
+        return HTMLResponse(
+            _render_publish_confirm(draft, role=role, csrf=_csrf_token(request), summary=summary)
+        )
+
     @router.post(PAGE_KB_PUBLISH_ACTION_PATH)
     async def publish_action(request: Request) -> Response:
         form = await _form(request)
-        return await _write_action(
-            request,
-            method="POST",
-            api_path=ADMIN_KB_RELEASES_PATH,
-            body={"summary": form.get("summary", "")},
-            success_path=PAGE_KB_RELEASES_PATH,
-            back_href=PAGE_KB_RELEASES_PATH,
-            back_label="返回版本列表",
+        return RedirectResponse(
+            f"{PAGE_KB_PUBLISH_CONFIRM_PATH}?summary={quote(form.get('summary', ''), safe='')}",
+            status_code=303,
+        )
+
+    @router.post(PAGE_KB_PUBLISH_CONFIRM_PATH)
+    async def publish_confirm_action(request: Request) -> Response:
+        form = await _form(request)
+        revision = _required_revision(form)
+        if revision is None:
+            return _error_page(
+                400,
+                _synthetic_error("E_INVALID_PARAMS", "expected_revision 必须是 ≥1 的整数"),
+                back_href=PAGE_DRAFT_PATH,
+                back_label="返回待发布页",
+            )
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        status, payload = await client.request(
+            "POST",
+            ADMIN_KB_RELEASES_PATH,
+            headers=_forward_headers(request),
+            json_body={"summary": form.get("summary", ""), "expected_revision": revision},
+        )
+        if 200 <= status < 300:
+            version = _text(_as_mapping(payload).get("version"))
+            return RedirectResponse(
+                PAGE_KB_RELEASE_DETAIL_PATH.replace("{version}", _quote_segment(version)),
+                status_code=303,
+            )
+        draft_status, draft = await client.get(
+            ADMIN_KB_DRAFT_PATH, headers=_forward_headers(request)
+        )
+        if draft_status == 200:
+            error = _as_mapping(_as_mapping(payload).get("error"))
+            message = _text(error.get("message")) or f"HTTP {status}"
+            confirmation = _render_publish_confirm(
+                draft,
+                role=_ROLE_ADMIN,
+                csrf=_csrf_token(request),
+                summary=form.get("summary", ""),
+            )
+            body = (
+                f'<p class="danger">{_e(message)}</p>'
+                f"{confirmation}"
+            )
+            return HTMLResponse(_page("发布失败", body, role=_ROLE_ADMIN), status_code=status)
+        return _error_page(
+            status,
+            payload,
+            back_href=PAGE_KB_PUBLISH_CONFIRM_PATH,
+            back_label="返回发布确认",
         )
 
     # ------------------------------------------------------------ 审核页面
@@ -2040,7 +2393,7 @@ def build_pages_router() -> APIRouter:
                 '<p class="warn">提交已接受，但没有加入待发布草稿。</p>'
                 f"<p>{_e(message)}</p>"
                 + (f"<p>{_e(hint)}</p>" if hint else "")
-                + f'<p>{_link(detail_href, "返回提交详情，稍后重试加入待发布")}</p>'
+                + f"<p>{_link(detail_href, '返回提交详情，稍后重试加入待发布')}</p>"
             )
             return HTMLResponse(_page("审核结果", warning, role=role))
         return RedirectResponse(detail_href, status_code=303)
@@ -2092,14 +2445,11 @@ def build_pages_router() -> APIRouter:
                     staged.append(submission_id)
             else:
                 error = _as_mapping(_as_mapping(payload).get("error"))
-                failed.append(
-                    (submission_id, _text(error.get("message")) or f"HTTP {status}")
-                )
+                failed.append((submission_id, _text(error.get("message")) or f"HTTP {status}"))
 
         parts = ["<h2>批量结果</h2>"]
         parts.append(
-            f"<p>接受并加入待发布：{len(accepted)} 个；"
-            f"直接加入待发布：{len(staged)} 个。</p>"
+            f"<p>接受并加入待发布：{len(accepted)} 个；直接加入待发布：{len(staged)} 个。</p>"
         )
         if failed:
             items = "".join(
@@ -2107,8 +2457,8 @@ def build_pages_router() -> APIRouter:
             )
             parts.append(f"<h3>未处理</h3><ul>{items}</ul>")
         parts.append(
-            f'<p>{_link(PAGE_KB_SUBMISSIONS_PATH, "返回提交列表")} '
-            f'{_link(PAGE_DRAFT_PATH, "去待发布页")}</p>'
+            f"<p>{_link(PAGE_KB_SUBMISSIONS_PATH, '返回提交列表')} "
+            f"{_link(PAGE_DRAFT_PATH, '去待发布页')}</p>"
         )
         role, _, _ = await _current_role(client, request)
         return HTMLResponse(_page("批量审核", "".join(parts), role=role))
@@ -2118,9 +2468,7 @@ def build_pages_router() -> APIRouter:
         return await _write_action(
             request,
             method="POST",
-            api_path=ADMIN_KB_SUBMISSION_APPLY_PATH.format(
-                id=_quote_segment(submission_id)
-            ),
+            api_path=ADMIN_KB_SUBMISSION_APPLY_PATH.format(id=_quote_segment(submission_id)),
             body={},
             success_path=f"{PAGE_KB_SUBMISSIONS_PATH}/{_quote_segment(submission_id)}",
             back_href=PAGE_KB_SUBMISSIONS_PATH,
@@ -2317,6 +2665,9 @@ def build_pages_router() -> APIRouter:
             success_path=f"{PAGE_DRAFT_PATH}/files/{_quote_path(path)}",
             back_href=PAGE_DRAFT_PATH,
             back_label="返回草稿",
+            conflict_path=path,
+            conflict_content=form.get("content", ""),
+            conflict_expected_revision=revision,
         )
 
     # 删除使用独立前缀，避免 `files/{path:path}` 把名为 `delete` 的文件当成删除动作。
@@ -2360,6 +2711,9 @@ def build_pages_router() -> APIRouter:
             success_path=f"{PAGE_DRAFT_PATH}/files/{_quote_path(path)}",
             back_href=PAGE_DRAFT_PATH,
             back_label="返回草稿",
+            conflict_path=path,
+            conflict_content=form.get("content", ""),
+            conflict_expected_revision=revision,
         )
 
     # ------------------------------------------------------------ 客户端页面
@@ -2385,9 +2739,7 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_CLIENTS_PATH,
                 back_label="返回客户端列表",
             )
-        return HTMLResponse(
-            _render_clients(data, role=role, csrf=_csrf_token(request))
-        )
+        return HTMLResponse(_render_clients(data, role=role, csrf=_csrf_token(request)))
 
     @router.post(PAGE_CLIENTS_PATH)
     async def clients_create(request: Request) -> Response:
@@ -2401,9 +2753,7 @@ def build_pages_router() -> APIRouter:
         if not name or not 1 <= ttl <= 168:
             return _error_page(
                 400,
-                _synthetic_error(
-                    "E_INVALID_PARAMS", "name 必填，ttl_hours 必须在 1..168 之间"
-                ),
+                _synthetic_error("E_INVALID_PARAMS", "name 必填，ttl_hours 必须在 1..168 之间"),
                 back_href=PAGE_CLIENTS_PATH,
                 back_label="返回客户端列表",
             )
@@ -2464,9 +2814,7 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_CLIENTS_PATH,
                 back_label="返回客户端列表",
             )
-        return HTMLResponse(
-            _render_client_detail(data, role=role, csrf=_csrf_token(request))
-        )
+        return HTMLResponse(_render_client_detail(data, role=role, csrf=_csrf_token(request)))
 
     @router.post(PAGE_CLIENT_UPDATE_ACTION_PATH)
     async def client_update(node_id: str, request: Request) -> Response:

@@ -711,3 +711,82 @@ def test_stage_review_base_conflict_returns_200_with_stage_error(
     assert all(row[7] == "ok" for row in review_rows if row[4] == stale_id)
     apply_rows = _audit_rows(query_db, admin_db, action="admin.kb.submission.apply")
     assert any(row[4] == stale_id and row[7] == "error" for row in apply_rows)
+
+
+def test_documents_supports_path_cursor_pagination(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    revision = 1
+    for path in ("docs/a.md", "docs/b.md", "docs/c.md"):
+        response = _put_file(
+            center,
+            admin_headers,
+            path=path,
+            content=f"# {path}\n",
+            expected_revision=revision,
+        )
+        assert response.status_code == 200, response.text
+        revision += 1
+    assert _publish(center, admin_headers, summary="分页").status_code == 201
+
+    first = center.get(
+        f"{KB}/documents", headers=admin_headers, params={"version": "V1.1", "limit": 2}
+    )
+    assert first.status_code == 200, first.text
+    first_body = first.json()
+    assert [item["path"] for item in first_body["documents"]] == [
+        "docs/a.md",
+        "docs/b.md",
+    ]
+    assert first_body["next_cursor"]
+
+    second = center.get(
+        f"{KB}/documents",
+        headers=admin_headers,
+        params={
+            "version": "V1.1",
+            "limit": 2,
+            "cursor": first_body["next_cursor"],
+        },
+    )
+    assert second.status_code == 200, second.text
+    assert [item["path"] for item in second.json()["documents"]] == [
+        "docs/base.md",
+        "docs/c.md",
+    ]
+
+    invalid = center.get(
+        f"{KB}/documents", headers=admin_headers, params={"version": "V1.1", "limit": 201}
+    )
+    assert invalid.status_code == 400, invalid.text
+    assert invalid.json()["error"]["code"] == "E_INVALID_PARAMS"
+
+
+def test_draft_search_includes_delete_marker(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    revision = 1
+    deleted = center.request(
+        "DELETE",
+        f"{KB}/draft/files/docs/base.md",
+        headers=admin_headers,
+        json={"expected_revision": revision},
+    )
+    assert deleted.status_code == 200, deleted.text
+
+    search = center.get(
+        f"{KB}/search",
+        headers=admin_headers,
+        params={"q": "base", "scope": "draft"},
+    )
+    assert search.status_code == 200, search.text
+    assert search.json()["hits"] == [
+        {
+            "path": "docs/base.md",
+            "action": "delete",
+            "matches": 1,
+            "snippet": "已标记删除",
+        }
+    ]
