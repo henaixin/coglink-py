@@ -1,5 +1,5 @@
 # center 镜像（R5 · P5-PKG-05）。基础镜像走加速地址，可用 --build-arg 覆盖。
-ARG BASE_IMAGE=docker.m.daocloud.io/library/python:3.12-slim
+ARG BASE_IMAGE=python:3.12-slim
 FROM ${BASE_IMAGE}
 
 ENV PYTHONUNBUFFERED=1 \

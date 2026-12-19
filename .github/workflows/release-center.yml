@@ -39,7 +39,7 @@ on:
         type: boolean
         default: false
       version:
-        description: "Version declared in release.yaml (client version for admin)"
+        description: "Version declared in release.yaml (center version for Center and Admin)"
         required: true
         type: string
       arch:
@@ -54,6 +54,11 @@ on:
       public_url:
         description: "Public center URL: https://host[:port], no path/query/fragment (required for Center releases, optional for validate_template_only)"
         required: false
+        type: string
+      base_image:
+        description: "Optional Docker base image override for Center builds"
+        required: false
+        default: python:3.12-slim
         type: string
       center_version:
         description: Deprecated compatibility input
@@ -160,7 +165,7 @@ jobs:
               print("public_url not provided: skipping URL validation, which only "
                     "applies to Center releases")
           release = load_release(DEFAULT_RELEASE)
-          if os.environ["VERSION"] != release.group_version("client" if admin else "center"):
+          if os.environ["VERSION"] != release.group_version("center"):
               raise SystemExit("Version does not match release.yaml")
           if admin:
               print("Release CA SHA-256:", fingerprint)
@@ -219,11 +224,13 @@ jobs:
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
           PUBLIC_URL: ${{ inputs.public_url }}
+          BASE_IMAGE: ${{ inputs.base_image }}
         run: |
           set -euo pipefail
           : "${PUBLIC_URL:?public_url is required for Center releases}"
           uv run --frozen python tools/build_center_package.py \
             --arch "$ARCH" --version "$VERSION" --public-url "$PUBLIC_URL" \
+            --base-image "$BASE_IMAGE" \
             --out "dist/$VERSION"
 
       - name: Verify center package
@@ -234,7 +241,7 @@ jobs:
           set -euo pipefail
           uv run --frozen python tools/verify_v2_packages.py \
             --component center --entry "center-$ARCH" --packages "dist/$VERSION" \
-            --expect-center-url https://center.example.invalid
+            --expect-center-url https://center.example.invalid:443
 
       - name: Upload center ZIP to Release
         env:
@@ -385,8 +392,8 @@ jobs:
             exit 1
           fi
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
-            --component center --packages "$release_dir" \
-            --expect-center-url https://center.example.invalid
+            --entry center-amd64 --entry center-arm64 --packages "$release_dir" \
+            --expect-center-url https://center.example.invalid:443
           (
             cd "$release_dir"
             sha256sum -- CogLink-Center-*.zip BUILD-REPORT.md | LC_ALL=C sort -k2,2 > actual.sums
@@ -446,7 +453,7 @@ jobs:
             echo 'CA_SHA256 is required to pin the bundled CA' >&2
             exit 1
           fi
-          uv run --frozen python tools/verify_v2_packages.py --component client --check-version "$VERSION"
+          uv run --frozen python tools/verify_v2_packages.py --component center --check-version "$VERSION"
           center_id="${CENTER_ID^^}"
           [[ "$center_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || { echo 'Invalid center_id ULID' >&2; exit 1; }
           tag="${RELEASE_TAG:-center-v${VERSION}-admin-${center_id}}"

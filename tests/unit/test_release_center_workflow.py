@@ -55,6 +55,7 @@ def test_release_center_workflow_inputs_and_job() -> None:
         "version",
         "arch",
         "public_url",
+        "base_image",
         "ca_sha256",
         "validate_template_only",
         "release_tag",
@@ -71,6 +72,12 @@ def test_release_center_workflow_inputs_and_job() -> None:
         "options": ["amd64", "arm64", "admin"],
     }
     assert inputs["public_url"]["required"] is False
+    assert inputs["base_image"] == {
+        "description": "Optional Docker base image override for Center builds",
+        "required": False,
+        "default": "python:3.12-slim",
+        "type": "string",
+    }
     assert inputs["release_tag"]["required"] is False
 
     assert workflow["permissions"] == {"contents": "read"}
@@ -85,6 +92,7 @@ def test_release_center_workflow_inputs_and_job() -> None:
         step = _step_named(release_job, step_name)
         assert "CONFIG" not in step["env"]
         assert "--center-info" not in step["run"]
+    assert "--base-image \"$BASE_IMAGE\"" in _step_named(job, "Build center package")["run"]
 
     assert "needs" not in job
     assert "CA_CRT" not in str(job)
@@ -525,7 +533,7 @@ uv() { [[ "$1 $2 $3" == 'run --frozen --no-sync' ]] && "$TEST_PYTHON" "${@:5}"; 
             "TEST_PYTHON": sys.executable,
             "RELEASE_TAG": f"center-v{version}",
             "VERSION": version,
-            "PUBLIC_URL": "https://center.example.com",
+            "PUBLIC_URL": "https://center.example.com:443",
         },
         text=True,
         capture_output=True,

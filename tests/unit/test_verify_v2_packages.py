@@ -403,8 +403,10 @@ def test_repo_release_v2_manifest_is_valid(verifier: ModuleType) -> None:
     assert verifier.DEFAULT_RELEASE == ROOT / "release.yaml"
     release = verifier.load_release(verifier.DEFAULT_RELEASE)
 
-    assert release.version == "2.3.1"
-    assert {component.version for component in release.components} == {release.version}
+    assert release.version == "2.3.2"
+    assert release.group_version("center") == "2.3.2"
+    assert release.group_version("client") == "2.3.0"
+    assert release.group_version("edge") == "2.3.0"
     assert release.api_version == "v1"
     assert {
         component.key: {

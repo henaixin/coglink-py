@@ -25,7 +25,10 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     release = verify_v2_packages.load_release(verify_v2_packages.DEFAULT_RELEASE)
-    version = release.version
+    center_version = release.group_version("center")
+    client_version = release.group_version("client")
+    edge_version = release.group_version("edge")
+    admin_version = release.group_version("center")
     ca_file = Path(__file__).resolve().parents[2] / "ops/packaging/certs/coglink-center-ca.crt"
     ca_pem = ca_file.read_text(encoding="utf-8")
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest()
@@ -41,7 +44,7 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
     image_tar.write_bytes(b"fixture image")
     for arch in ("amd64", "arm64"):
         build_center_package.build_center_package(
-            arch=arch, version=version, out=packages, image_tar=image_tar,
+            arch=arch, version=center_version, out=packages, image_tar=image_tar,
             public_url="https://center.example.com:8083",
         )
 
@@ -51,7 +54,11 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
     windows_binary.write_bytes(b"MZfixture")
     for platform, binary in (("linux-x86_64", linux_binary), ("windows-x86_64", windows_binary)):
         export_client_mcp_v2.export_client_mcp(
-            center_id=CENTER_ID, ca_file=ca_file, version=version, platform=platform, binary=binary,
+            center_id=CENTER_ID,
+            ca_file=ca_file,
+            version=client_version,
+            platform=platform,
+            binary=binary,
             out=packages,
         )
     putty = tmp_path / "putty"
@@ -70,8 +77,13 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
         ("windows-x86_64", "console"),
     ):
         metadata = export_edge_v2.build_constant(
-            None, center_version=version, from_env=True, platform=platform, version=version,
-            variant=variant or "", edge_name="edge",
+            None,
+            center_version=center_version,
+            from_env=True,
+            platform=platform,
+            version=edge_version,
+            variant=variant or "",
+            edge_name="edge",
         )
         hook.write_text(f"from coglink.edge import bundled\nbundled.EMBEDDED_CONFIG = {metadata!r}")
         entries = [("edge_embedded", str(hook), True, "s")]
@@ -80,7 +92,7 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
         CArchiveWriter(str(pkg), entries, "python")
         edge_binary.write_bytes((b"MZ" if variant else b"\x7fELF") + pkg.read_bytes())
         archive = export_edge_v2.export_edge(
-            version=version, platform=platform, binary=edge_binary,
+            version=edge_version, platform=platform, binary=edge_binary,
             windows_variant=variant, out=packages, center_id=CENTER_ID,
         )
 
@@ -88,11 +100,12 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
             assert all(Path(name).name != "center-info.yaml" for name in bundle.namelist())
 
     for step in ("client-skill", "admin"):
+        step_version = client_version if step == "client-skill" else admin_version
         assert export_skills_v2.main([
-            "--center-id", CENTER_ID, "--ca-file", str(ca_file), "--version", version,
+            "--center-id", CENTER_ID, "--ca-file", str(ca_file), "--version", step_version,
             "--out", str(packages), "--step", step,
         ]) == 0
-    admin = packages / f"CogLink-Admin-{version}.zip"
+    admin = packages / f"CogLink-Admin-{admin_version}.zip"
     with zipfile.ZipFile(admin) as bundle:
         config = yaml.safe_load(bundle.read(f"{admin.stem}/admin.yaml"))
         assert config["credentials"] == {"admin_token": "admin-" + "0" * 32}
