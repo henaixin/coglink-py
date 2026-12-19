@@ -811,3 +811,48 @@ def test_publish_rechecks_confirmation_revision(
     )
     assert stale.status_code == 409
     assert stale.json()["error"]["code"] == "E_KB_REVISION_CONFLICT"
+
+
+def test_old_publish_confirmation_cannot_match_after_a_new_release_cycle(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    first_edit = _put_file(
+        center,
+        admin_headers,
+        path="docs/first-cycle.md",
+        content="# first cycle\n",
+        expected_revision=1,
+    )
+    assert first_edit.status_code == 200
+    stale_revision = first_edit.json()["revision"]
+    stale_base_version = center.get(f"{KB}/draft", headers=admin_headers).json()["base_version"]
+    first_release = _publish(
+        center,
+        admin_headers,
+        summary="first cycle",
+    )
+    assert first_release.status_code == 201
+
+    second_edit = _put_file(
+        center,
+        admin_headers,
+        path="docs/second-cycle.md",
+        content="# second cycle\n",
+        expected_revision=1,
+    )
+    assert second_edit.status_code == 200
+    stale_publish = center.post(
+        f"{KB}/releases",
+        headers=admin_headers,
+        json={
+            "summary": "stale confirmation",
+            "expected_revision": stale_revision,
+            "expected_base_version": stale_base_version,
+        },
+    )
+    assert stale_publish.status_code == 409
+    assert stale_publish.json()["error"]["code"] == "E_KB_REVISION_CONFLICT"
+    assert center.get(f"{KB}/releases", headers=admin_headers).json()["releases"][-1][
+        "version"
+    ] == "V1.0"

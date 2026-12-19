@@ -140,6 +140,7 @@ class ReleaseService:
         summary: str,
         created_by: str,
         expected_revision: int | None = None,
+        expected_base_version: str | None = None,
         before_commit: Callable[[ReleaseRecord], Awaitable[None]] | None = None,
     ) -> ReleaseRecord:
         """把当前草稿发布成一个新版本；失败时库内状态不变。
@@ -147,22 +148,31 @@ class ReleaseService:
         `before_commit` 在发布事务提交前执行（管理面用它写审计）；抛错则整体回滚，
         不会留下半个版本，也不会清空草稿。
         """
-        snapshot = await self._read_draft()
-
         def work(conn: sqlite3.Connection) -> ReleaseRecord:
-            if expected_revision is not None:
-                row = conn.execute("SELECT revision FROM kb_draft WHERE draft_id = 1").fetchone()
-                actual_revision = 1 if row is None else int(row["revision"])
-                if actual_revision != expected_revision:
-                    raise CogLinkError(
-                        ErrorCode.E_KB_REVISION_CONFLICT,
-                        "草稿已被其他修改更新，revision 不匹配",
-                        hint="重新读取草稿后基于最新 revision 重试",
-                        details={
-                            "expected_revision": expected_revision,
-                            "actual_revision": actual_revision,
-                        },
-                    )
+            snapshot = self._read_draft_in_transaction(conn)
+            if expected_revision is not None and snapshot.revision != expected_revision:
+                raise CogLinkError(
+                    ErrorCode.E_KB_REVISION_CONFLICT,
+                    "草稿已被其他修改更新，revision 不匹配",
+                    hint="重新读取草稿后基于最新 revision 重试",
+                    details={
+                        "expected_revision": expected_revision,
+                        "actual_revision": snapshot.revision,
+                    },
+                )
+            if (
+                expected_base_version is not None
+                and snapshot.base_version != expected_base_version
+            ):
+                raise CogLinkError(
+                    ErrorCode.E_KB_REVISION_CONFLICT,
+                    "草稿已进入新的发布轮次，确认页已失效",
+                    hint="重新打开发布确认页后再试",
+                    details={
+                        "expected_base_version": expected_base_version,
+                        "actual_base_version": snapshot.base_version,
+                    },
+                )
             return self._publish_in_transaction(conn, snapshot, summary, created_by)
 
         return cast(
@@ -275,6 +285,21 @@ class ReleaseService:
             " LEFT JOIN kb_draft_file AS f ON 1 = 1"
             " ORDER BY f.path"
         )
+        return self._draft_snapshot_from_rows(rows)
+
+    def _read_draft_in_transaction(self, conn: sqlite3.Connection) -> _DraftSnapshot:
+        rows = conn.execute(
+            "SELECT (SELECT base_version FROM kb_draft WHERE draft_id = 1) AS base_version,"
+            " (SELECT revision FROM kb_draft WHERE draft_id = 1) AS revision,"
+            " f.path AS path, f.action AS action, f.blob_md5 AS blob_md5, f.size AS size"
+            " FROM (SELECT 1 AS one) AS dummy"
+            " LEFT JOIN kb_draft_file AS f ON 1 = 1"
+            " ORDER BY f.path"
+        ).fetchall()
+        return self._draft_snapshot_from_rows(rows)
+
+    @staticmethod
+    def _draft_snapshot_from_rows(rows: Sequence[sqlite3.Row]) -> _DraftSnapshot:
         if not rows:  # pragma: no cover - 子查询保证至少一行
             return _DraftSnapshot(base_version=None, revision=1, files=())
         head = rows[0]

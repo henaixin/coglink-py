@@ -716,6 +716,7 @@ class AdminKbService:
         request_id: str,
         ip: str | None,
         expected_revision: int | None = None,
+        expected_base_version: str | None = None,
     ) -> dict[str, object]:
         async def audit(record: ReleaseRecord) -> None:
             await self._audit.record(
@@ -739,6 +740,7 @@ class AdminKbService:
                 summary=summary,
                 created_by=_actor_id(actor),
                 expected_revision=expected_revision,
+                expected_base_version=expected_base_version,
                 before_commit=audit,
             )
         except CogLinkError as exc:
@@ -1789,12 +1791,14 @@ def build_admin_kb_router(
             expected_revision = body.get("expected_revision")
             if expected_revision is not None:
                 expected_revision = _required_int(body, "expected_revision")
+            expected_base_version = _optional_text(body, "expected_base_version")
             payload = await service.publish(
                 summary=summary,
                 actor=actor,
                 request_id=request_id,
                 ip=client_ip(request),
                 expected_revision=expected_revision,
+                expected_base_version=expected_base_version,
             )
             await remember_response(
                 request,

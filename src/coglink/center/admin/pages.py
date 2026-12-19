@@ -835,6 +835,8 @@ def _render_publish_confirm(
         f'<form method="post" action="{PAGE_KB_PUBLISH_CONFIRM_PATH}">'
         f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
         f'<input type="hidden" name="expected_revision" value="{_e(draft.get("revision"))}">'
+        f'<input type="hidden" name="expected_base_version" '
+        f'value="{_e(draft.get("base_version"))}">'
         f'<input name="summary" value="{_e(summary)}" size="60">'
         f'<p><button type="submit">确认发布</button> {_link(PAGE_DRAFT_PATH, "取消")}</p></form>'
     )
@@ -2258,11 +2260,16 @@ def build_pages_router() -> APIRouter:
                 back_label="返回待发布页",
             )
         summary = form.get("summary", "")
+        expected_base_version = form.get("expected_base_version") or None
         api_status, api_payload = await client.request(
             "POST",
             ADMIN_KB_RELEASES_PATH,
             headers=_forward_headers(request),
-            json_body={"summary": summary, "expected_revision": revision},
+            json_body={
+                "summary": summary,
+                "expected_revision": revision,
+                "expected_base_version": expected_base_version,
+            },
         )
         if 200 <= api_status < 300:
             version = _text(_as_mapping(api_payload).get("version"))
@@ -2280,11 +2287,19 @@ def build_pages_router() -> APIRouter:
         ):
             error = _as_mapping(_as_mapping(api_payload).get("error"))
             details = _as_mapping(error.get("details"))
-            conflict_message = (
-                f"{_text(error.get('message'))}。确认页 revision "
-                f"{_text(details.get('expected_revision'))}，当前 revision "
-                f"{_text(details.get('actual_revision'))}。"
-            )
+            expected_revision_text = _text(details.get("expected_revision"))
+            actual_revision_text = _text(details.get("actual_revision"))
+            if expected_revision_text and actual_revision_text:
+                conflict_message = (
+                    f"{_text(error.get('message'))}。确认页 revision "
+                    f"{expected_revision_text}，当前 revision {actual_revision_text}。"
+                )
+            else:
+                conflict_message = (
+                    f"{_text(error.get('message'))}。确认基线 "
+                    f"{_text(details.get('expected_base_version'))}，当前基线 "
+                    f"{_text(details.get('actual_base_version'))}。"
+                )
             if draft_status == 200:
                 return HTMLResponse(
                     _render_publish_confirm(
