@@ -2590,10 +2590,10 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_DRAFT_PATH,
                 back_label="返回草稿",
             )
-        if role == _ROLE_VIEWER:
+        if role != _ROLE_ADMIN:
             return _error_page(
                 403,
-                _synthetic_error("E_AUTH_FORBIDDEN", "viewer 不可读草稿"),
+                _synthetic_error("E_AUTH_FORBIDDEN", "只有管理员可以新建草稿文件"),
                 back_href=PAGE_KB_RELEASES_PATH,
                 back_label="返回版本列表",
             )

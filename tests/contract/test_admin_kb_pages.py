@@ -31,6 +31,7 @@ PAGE_RELEASE_DETAIL = "/admin/kb/releases/{version}"
 PAGE_SUBMISSIONS = "/admin/kb/submissions"
 PAGE_SUBMISSION_DETAIL = "/admin/kb/submissions/{submission_id}"
 PAGE_DRAFT = "/admin/kb/draft"
+PAGE_DRAFT_CREATE = "/admin/kb/draft/create"
 PAGE_DRAFT_FILE = "/admin/kb/draft/files/{path:path}"
 PAGE_DRAFT_DELETE = "/admin/kb/draft/delete/{path:path}"
 PAGE_NODES = "/admin/kb/nodes"
@@ -421,6 +422,10 @@ def test_operator_sees_no_write_buttons(
     assert _LABEL_SAVE not in draft.text
     assert _LABEL_DELETE not in draft.text
     assert "新建文件" not in draft.text
+
+    create = center.get(PAGE_DRAFT_CREATE, headers=operator_headers)
+    assert create.status_code == 403, create.text
+    assert "<form" not in create.text
 
 
 def test_kb_document_pages_preserve_version_and_search_links(
