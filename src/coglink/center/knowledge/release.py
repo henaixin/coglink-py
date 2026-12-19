@@ -148,8 +148,12 @@ class ReleaseService:
         `before_commit` 在发布事务提交前执行（管理面用它写审计）；抛错则整体回滚，
         不会留下半个版本，也不会清空草稿。
         """
+        legacy_snapshot = None
+        if expected_revision is None and expected_base_version is None:
+            legacy_snapshot = await self._read_draft()
+
         def work(conn: sqlite3.Connection) -> ReleaseRecord:
-            snapshot = self._read_draft_in_transaction(conn)
+            snapshot = legacy_snapshot or self._read_draft_in_transaction(conn)
             if expected_revision is not None and snapshot.revision != expected_revision:
                 raise CogLinkError(
                     ErrorCode.E_KB_REVISION_CONFLICT,
@@ -162,7 +166,7 @@ class ReleaseService:
                 )
             if (
                 expected_base_version is not None
-                and snapshot.base_version != expected_base_version
+                and (snapshot.base_version or "") != expected_base_version
             ):
                 raise CogLinkError(
                     ErrorCode.E_KB_REVISION_CONFLICT,

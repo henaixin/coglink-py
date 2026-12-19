@@ -500,6 +500,36 @@ def test_publish_forms_open_confirmation_and_keep_conflict_summary(
     assert "确认页 revision" in conflict.text
 
 
+def test_first_release_confirmation_accepts_empty_base_version(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    saved = _put_file(
+        center,
+        admin_headers,
+        path="docs/bootstrap.md",
+        content="# bootstrap\n",
+        revision=1,
+    )
+    assert saved.status_code == 200
+    confirm = center.get(
+        "/admin/kb/release-confirm", headers=admin_headers, params={"summary": "首发"}
+    )
+    assert confirm.status_code == 200, confirm.text
+    assert 'name="expected_base_version" value=""' in confirm.text
+    published = center.post(
+        "/admin/kb/release-confirm",
+        headers=admin_headers,
+        data={
+            "summary": "首发",
+            "expected_revision": "2",
+            "expected_base_version": "",
+        },
+        follow_redirects=False,
+    )
+    assert published.status_code == 302, published.text
+    assert published.headers["location"].endswith("/admin/kb/releases/V1.0")
+
+
 def test_delete_draft_page_is_read_only_and_publish_has_confirmation_summary(
     center: TestClient, admin_headers: dict[str, str]
 ) -> None:

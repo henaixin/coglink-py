@@ -244,13 +244,28 @@ async def test_kb_004_failed_release_leaves_no_partial_version(kb: Kb) -> None:
 
 
 async def test_kb_005_concurrent_release_conflicts_on_same_base(
-    kb: Kb,
+    kb: Kb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """KB-005：发布事务串行化，后续空草稿发布被拒绝。"""
+    """KB-005：同一 base 并发发布，一方成功，另一方 `E_KB_BASE_VERSION_CONFLICT`。"""
     await _set_draft(kb, [("a.md", "add", b"a0")], base_version=None)
     await kb.service.publish(summary="V1.0", created_by="fixture-admin")
 
     await _set_draft(kb, [("a.md", "modify", b"a1")], base_version="V1.0")
+
+    original = kb.service._read_draft  # noqa: SLF001 - 只用于卡住双方快照时序
+    both_snapshotted = asyncio.Event()
+    snapshots = 0
+
+    async def gated_snapshot():  # type: ignore[no-untyped-def]
+        nonlocal snapshots
+        snapshot = await original()
+        snapshots += 1
+        if snapshots == 2:
+            both_snapshotted.set()
+        await asyncio.wait_for(both_snapshotted.wait(), timeout=3)
+        return snapshot
+
+    monkeypatch.setattr(kb.service, "_read_draft", gated_snapshot)
 
     first = asyncio.create_task(kb.service.publish(summary="并发 A", created_by="admin-a"))
     second = asyncio.create_task(kb.service.publish(summary="并发 B", created_by="admin-b"))
@@ -261,8 +276,8 @@ async def test_kb_005_concurrent_release_conflicts_on_same_base(
     assert len(successes) == 1
     assert successes[0].version == "V1.1"
     assert len(failures) == 1
-    assert failures[0].code is ErrorCode.E_INVALID_PARAMS
-    assert failures[0].details == {"reason": "empty_draft"}
+    assert failures[0].code is ErrorCode.E_KB_BASE_VERSION_CONFLICT
+    assert failures[0].details == {"base_version": "V1.0", "latest_version": "V1.1"}
 
     versions = [
         row["version"]
@@ -357,7 +372,7 @@ async def test_first_release_requires_bootstrap_document(kb: Kb) -> None:
 
 
 async def test_pub_003_publish_is_a_consistent_snapshot(
-    kb: Kb,
+    kb: Kb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """PUB-003：发布同时修改草稿，版本仍是完整一致的快照，不混入未提交改动。"""
     await _set_draft(
@@ -373,10 +388,27 @@ async def test_pub_003_publish_is_a_consistent_snapshot(
         base_version="V1.0",
     )
 
-    record = await kb.service.publish(summary="V1.1", created_by="fixture-admin")
-    assert record.version == "V1.1"
+    original = kb.service._read_draft  # noqa: SLF001 - 只用于制造快照后的并发修改
+    snapshotted = asyncio.Event()
+    proceed = asyncio.Event()
 
+    async def gated_snapshot():  # type: ignore[no-untyped-def]
+        snapshot = await original()
+        snapshotted.set()
+        await asyncio.wait_for(proceed.wait(), timeout=3)
+        return snapshot
+
+    monkeypatch.setattr(kb.service, "_read_draft", gated_snapshot)
+
+    publishing = asyncio.create_task(kb.service.publish(summary="V1.1", created_by="fixture-admin"))
+    await asyncio.wait_for(snapshotted.wait(), timeout=3)
+
+    # 快照已经取走，此时修改草稿里的 a.md；发布事务不得看到这个后到的内容。
     await _edit_draft_file(kb, "a.md", b"a2")
+
+    proceed.set()
+    record = await asyncio.wait_for(publishing, timeout=3)
+    assert record.version == "V1.1"
 
     manifest = await kb.service.get_manifest("V1.1")
     by_path = {item.path: item for item in manifest.files}
@@ -387,7 +419,7 @@ async def test_pub_003_publish_is_a_consistent_snapshot(
         [(item.path, item.md5, item.size) for item in manifest.files]
     )
 
-    # 已验证快照的清单完整落库，发布后草稿行已清空。
+    # 已验证快照的清单完整落库；发布后清单里的行被清掉，快照之后的新改动保留。
     assert (
         _scalar(
             kb.db, "SELECT COUNT(*) FROM kb_release_file WHERE release_id = ?", (record.release_id,)
@@ -395,7 +427,7 @@ async def test_pub_003_publish_is_a_consistent_snapshot(
         == 2
     )
     remaining = _rows(kb.db, "SELECT path, blob_md5 FROM kb_draft_file")
-    assert remaining == []
+    assert [(row["path"], row["blob_md5"]) for row in remaining] == [("a.md", _md5(b"a2"))]
 
 
 async def test_manifest_unknown_version(kb: Kb) -> None:
