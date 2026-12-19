@@ -462,8 +462,12 @@ class AdminKbService:
         needle = query.casefold()
         hits: list[dict[str, object]] = []
         for path, action, text in candidates:
-            haystack = text.casefold()
-            count = haystack.count(needle) if text else 1
+            if action == "delete":
+                haystack = path.casefold()
+                count = haystack.count(needle)
+            else:
+                haystack = text.casefold()
+                count = haystack.count(needle) if text else 0
             if count == 0:
                 continue
             if text:

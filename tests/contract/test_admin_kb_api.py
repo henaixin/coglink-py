@@ -777,6 +777,14 @@ def test_draft_search_includes_delete_and_viewer_is_denied(
     )
     assert search.status_code == 200
     assert search.json()["hits"][0]["action"] == "delete"
+    no_match = center.get(
+        f"{KB}/search",
+        headers=admin_headers,
+        params={"q": "absolutely-no-such-text-xyz", "scope": "draft"},
+    )
+    assert no_match.status_code == 200
+    assert no_match.json()["total"] == 0
+    assert no_match.json()["hits"] == []
     denied = center.get(
         f"{KB}/search", headers=viewer_headers, params={"q": "base", "scope": "draft"}
     )
