@@ -139,6 +139,7 @@ class ReleaseService:
         *,
         summary: str,
         created_by: str,
+        expected_revision: int | None = None,
         before_commit: Callable[[ReleaseRecord], Awaitable[None]] | None = None,
     ) -> ReleaseRecord:
         """把当前草稿发布成一个新版本；失败时库内状态不变。
@@ -149,6 +150,19 @@ class ReleaseService:
         snapshot = await self._read_draft()
 
         def work(conn: sqlite3.Connection) -> ReleaseRecord:
+            if expected_revision is not None:
+                row = conn.execute("SELECT revision FROM kb_draft WHERE draft_id = 1").fetchone()
+                actual_revision = 1 if row is None else int(row["revision"])
+                if actual_revision != expected_revision:
+                    raise CogLinkError(
+                        ErrorCode.E_KB_REVISION_CONFLICT,
+                        "草稿已被其他修改更新，revision 不匹配",
+                        hint="重新读取草稿后基于最新 revision 重试",
+                        details={
+                            "expected_revision": expected_revision,
+                            "actual_revision": actual_revision,
+                        },
+                    )
             return self._publish_in_transaction(conn, snapshot, summary, created_by)
 
         return cast(
