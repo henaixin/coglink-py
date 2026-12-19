@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import secrets
 import sqlite3
 from collections.abc import Mapping
@@ -120,6 +121,28 @@ SUBMISSION_STATUSES = frozenset({"pending", "accepted", "rejected"})
 #: 整库正文一次倒给页面。
 _SEARCH_LIMIT = 50
 _SNIPPET_RADIUS = 60
+
+
+def _encode_document_cursor(version: str, path: str) -> str:
+    raw = json.dumps({"version": version, "path": path}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_document_cursor(cursor: str) -> tuple[str, str]:
+    if not cursor:
+        raise ValueError("cursor 不能为空")
+    padded = cursor + "=" * (-len(cursor) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError("cursor 不是合法的 base64url") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("cursor 内容必须是对象")
+    version = payload.get("version")
+    path = payload.get("path")
+    if not isinstance(version, str) or not version or not isinstance(path, str) or not path:
+        raise ValueError("cursor 缺少 version 或 path")
+    return version, path
 
 
 def _actor_id(actor: AdminPrincipal) -> str:
@@ -338,14 +361,46 @@ class AdminKbService:
             "changes": [change_wire(item) for item in changes],
         }
 
-    async def list_documents(self, *, version: str | None = None) -> dict[str, object]:
+    async def list_documents(
+        self,
+        *,
+        version: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, object]:
         resolved = await self._resolve_version(version)
         manifest = await self._release.get_manifest(resolved)
+        size = normalize_limit(limit)
+        documents = sorted(manifest.files, key=lambda item: item.path.encode("utf-8"))
+        start = 0
+        if cursor is not None:
+            try:
+                cursor_version, cursor_path = _decode_document_cursor(cursor)
+            except ValueError as exc:
+                raise CogLinkError(ErrorCode.E_INVALID_PARAMS, f"cursor 非法：{exc}") from exc
+            if cursor_version != resolved:
+                raise CogLinkError(
+                    ErrorCode.E_INVALID_PARAMS,
+                    "cursor 与 version 不匹配",
+                    details={"field": "cursor"},
+                )
+            paths = [item.path for item in documents]
+            if cursor_path not in paths:
+                raise CogLinkError(
+                    ErrorCode.E_INVALID_PARAMS,
+                    "cursor 不是该版本中已存在的路径",
+                    details={"field": "cursor"},
+                )
+            start = paths.index(cursor_path) + 1
+        page = documents[start : start + size]
+        has_more = start + size < len(documents)
+        next_cursor = _encode_document_cursor(resolved, page[-1].path) if has_more else None
         return {
             "version": resolved,
-            "documents": [
-                {"path": item.path, "md5": item.md5, "size": item.size} for item in manifest.files
-            ],
+            "documents": [{"path": item.path, "md5": item.md5, "size": item.size} for item in page],
+            "total": len(documents),
+            "limit": size,
+            "next_cursor": next_cursor,
         }
 
     async def get_document(self, *, path: str, version: str | None = None) -> dict[str, object]:
@@ -381,37 +436,49 @@ class AdminKbService:
                 details={"field": "scope", "value": scope},
             )
 
-        candidates: list[tuple[str, str]] = []
+        candidates: list[tuple[str, str | None, str]] = []
         resolved: str | None = None
         if scope == "release":
             resolved = await self._resolve_version(version)
             manifest = await self._release.get_manifest(resolved)
             for item in manifest.files:
                 content = await self._release.blob_content(item.md5)
-                candidates.append((item.path, content.decode("utf-8", errors="replace")))
+                candidates.append((item.path, None, content.decode("utf-8", errors="replace")))
         else:
             draft = await self._draft.get_draft()
             for draft_item in draft.files:
                 if draft_item.action == "delete" or draft_item.blob_md5 is None:
-                    continue
-                content = await self._release.blob_content(draft_item.blob_md5)
-                candidates.append((draft_item.path, content.decode("utf-8", errors="replace")))
+                    candidates.append((draft_item.path, draft_item.action, ""))
+                else:
+                    content = await self._release.blob_content(draft_item.blob_md5)
+                    candidates.append(
+                        (
+                            draft_item.path,
+                            draft_item.action,
+                            content.decode("utf-8", errors="replace"),
+                        )
+                    )
 
         needle = query.casefold()
         hits: list[dict[str, object]] = []
-        for path, text in candidates:
+        for path, action, text in candidates:
             haystack = text.casefold()
-            count = haystack.count(needle)
+            count = haystack.count(needle) if text else 1
             if count == 0:
                 continue
-            index = haystack.index(needle)
-            start = max(0, index - _SNIPPET_RADIUS)
-            end = min(len(text), index + len(query) + _SNIPPET_RADIUS)
+            if text:
+                index = haystack.index(needle)
+                start = max(0, index - _SNIPPET_RADIUS)
+                end = min(len(text), index + len(query) + _SNIPPET_RADIUS)
+                snippet = text[start:end]
+            else:
+                snippet = "该文件已标记删除"
             hits.append(
                 {
                     "path": path,
+                    "action": action,
                     "matches": count,
-                    "snippet": text[start:end],
+                    "snippet": snippet,
                 }
             )
             if len(hits) >= _SEARCH_LIMIT:
@@ -648,6 +715,7 @@ class AdminKbService:
         actor: AdminPrincipal,
         request_id: str,
         ip: str | None,
+        expected_revision: int | None = None,
     ) -> dict[str, object]:
         async def audit(record: ReleaseRecord) -> None:
             await self._audit.record(
@@ -668,7 +736,10 @@ class AdminKbService:
 
         try:
             record = await self._release.publish(
-                summary=summary, created_by=_actor_id(actor), before_commit=audit
+                summary=summary,
+                created_by=_actor_id(actor),
+                expected_revision=expected_revision,
+                before_commit=audit,
             )
         except CogLinkError as exc:
             await self._audit_error(
@@ -1532,11 +1603,16 @@ def build_admin_kb_router(
             return error_response(exc, request_id=request_id)
 
     @router.get(ADMIN_KB_DOCUMENTS_PATH)
-    async def list_documents(request: Request, version: str | None = None) -> JSONResponse:
+    async def list_documents(
+        request: Request,
+        version: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> JSONResponse:
         request_id = request_id_of(request)
         try:
             await gate.require(request, ALL_ADMIN_ROLES, action="admin.kb.documents.list")
-            payload = await service.list_documents(version=version)
+            payload = await service.list_documents(version=version, limit=limit, cursor=cursor)
             return json_response(payload, status_code=200, request_id=request_id)
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)
@@ -1562,7 +1638,8 @@ def build_admin_kb_router(
     ) -> JSONResponse:
         request_id = request_id_of(request)
         try:
-            await gate.require(request, ALL_ADMIN_ROLES, action="admin.kb.search")
+            roles = OPERATOR_ROLES if scope == "draft" else ALL_ADMIN_ROLES
+            await gate.require(request, roles, action="admin.kb.search")
             payload = await service.search(query=q, scope=scope, version=version)
             return json_response(payload, status_code=200, request_id=request_id)
         except CogLinkError as exc:
@@ -1709,8 +1786,15 @@ def build_admin_kb_router(
             if replay is not None:
                 return replay
             summary = _optional_text(body, "summary") or ""
+            expected_revision = body.get("expected_revision")
+            if expected_revision is not None:
+                expected_revision = _required_int(body, "expected_revision")
             payload = await service.publish(
-                summary=summary, actor=actor, request_id=request_id, ip=client_ip(request)
+                summary=summary,
+                actor=actor,
+                request_id=request_id,
+                ip=client_ip(request),
+                expected_revision=expected_revision,
             )
             await remember_response(
                 request,

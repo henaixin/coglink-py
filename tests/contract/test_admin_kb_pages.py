@@ -422,6 +422,81 @@ def test_operator_sees_no_write_buttons(
     assert _LABEL_DELETE not in draft.text
 
 
+def test_kb_document_pages_preserve_version_and_search_links(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    listing = center.get("/admin/kb/documents", headers=admin_headers, params={"version": "V1.0"})
+    assert listing.status_code == 200, listing.text
+    assert "version=V1.0" in listing.text
+    detail = center.get(
+        "/admin/kb/documents/docs/base.md", headers=admin_headers, params={"version": "V1.0"}
+    )
+    assert detail.status_code == 200, detail.text
+    assert "# base" in detail.text
+    search = center.get(
+        "/admin/kb/search",
+        headers=admin_headers,
+        params={"q": "base", "scope": "release", "version": "V1.0"},
+    )
+    assert search.status_code == 200, search.text
+    assert "/admin/kb/documents/docs/base.md?version=V1.0" in search.text
+
+
+def test_delete_draft_page_is_read_only_and_publish_has_confirmation_summary(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    deleted = center.request(
+        "DELETE",
+        f"{KB}/draft/files/docs/base.md",
+        headers=admin_headers,
+        json={"expected_revision": 1},
+    )
+    assert deleted.status_code == 200
+    page = center.get("/admin/kb/draft/files/docs/base.md", headers=admin_headers)
+    assert page.status_code == 200, page.text
+    assert "已标记删除" in page.text
+    assert _LABEL_SAVE not in page.text
+    confirm = center.get(
+        "/admin/kb/release-confirm", headers=admin_headers, params={"summary": "确认说明"}
+    )
+    assert confirm.status_code == 200, confirm.text
+    assert "确认说明" in confirm.text
+    assert "delete" in confirm.text
+    revision = center.get(f"{KB}/draft", headers=admin_headers).json()["revision"]
+    published = center.post(
+        "/admin/kb/release-confirm",
+        headers=admin_headers,
+        data={"summary": "确认说明", "expected_revision": str(revision)},
+        follow_redirects=False,
+    )
+    assert published.status_code == 302, published.text
+    assert "/admin/kb/releases/V1.1" in published.headers["location"]
+
+
+def test_page_revision_conflict_keeps_submitted_content(
+    https_center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(https_center, admin_headers)
+    csrf = _login(https_center, username=ADMIN_USERNAME, password=ADMIN_PASSWORD)
+    first = https_center.post(
+        _page_draft_file("docs/base.md"),
+        data={"content": "# first\n", "expected_revision": "1", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert first.status_code == 303
+    conflict = https_center.post(
+        _page_draft_file("docs/base.md"),
+        data={"content": "<script>keep me</script>", "expected_revision": "1", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert "keep me" in conflict.text
+    assert "expected_revision" in conflict.text
+    assert "actual_revision" in conflict.text
+
+
 # ------------------------------------------------------------- 分发状态页
 
 
