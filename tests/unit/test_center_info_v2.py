@@ -14,6 +14,7 @@ from types import ModuleType
 
 import pytest
 import yaml
+from tools import version_bump
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "9.9.9"
@@ -23,6 +24,12 @@ CLIENT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 CLIENT_TOKEN = "client-" + "a" * 32
 EDGE_TOKEN = "edge_enroll-" + "b" * 32
 ADMIN_TOKEN = "admin-" + "c" * 32
+ADMIN_PASSWORD = "site-specific-password"
+EXPECTED_TOKENS = {
+    "edge_enroll": "__EDGE_ENROLL_TOKEN__",
+    "admin_token": "__ADMIN_TOKEN__",
+    "admin_passwd": "coglink",
+}
 CA_PEM = """-----BEGIN CERTIFICATE-----
 MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAwDQYJKoZIhvcNAQEL
 -----END CERTIFICATE-----
@@ -48,18 +55,17 @@ def builder() -> ModuleType:
 class Inputs:
     center_yaml: Path
     ca_file: Path
-    admin_token_file: Path
 
 
-def _write_center_yaml(path: Path, tokens: dict[str, str] | None = None) -> None:
+def _write_center_yaml(path: Path) -> None:
     payload = {
         "version": 1,
-        "tokens": tokens
-        if tokens is not None
-        else {
+        "tokens": {
             "client_id": CLIENT_ID,
             "client": CLIENT_TOKEN,
             "edge_enroll": EDGE_TOKEN,
+            "admin_token": ADMIN_TOKEN,
+            "admin_passwd": ADMIN_PASSWORD,
         },
     }
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
@@ -71,9 +77,7 @@ def inputs(tmp_path: Path) -> Inputs:
     _write_center_yaml(center_yaml)
     ca_file = tmp_path / "ca.crt"
     ca_file.write_text(CA_PEM, encoding="utf-8")
-    admin_token_file = tmp_path / "admin.token"
-    admin_token_file.write_text(f"{ADMIN_TOKEN}\n", encoding="utf-8")
-    return Inputs(center_yaml=center_yaml, ca_file=ca_file, admin_token_file=admin_token_file)
+    return Inputs(center_yaml=center_yaml, ca_file=ca_file)
 
 
 def _generate(builder: ModuleType, inputs: Inputs, out: Path, **overrides: object) -> Path:
@@ -81,7 +85,6 @@ def _generate(builder: ModuleType, inputs: Inputs, out: Path, **overrides: objec
         "center_yaml": inputs.center_yaml,
         "public_url": PUBLIC_URL,
         "ca_file": inputs.ca_file,
-        "admin_token_file": inputs.admin_token_file,
         "out": out,
         "version": VERSION,
         "center_id": CENTER_ID,
@@ -92,6 +95,34 @@ def _generate(builder: ModuleType, inputs: Inputs, out: Path, **overrides: objec
 
 def _load(path: Path) -> dict[str, object]:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def test_center_info_is_stable_across_downstream_bumps(
+    builder: ModuleType, inputs: Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("release.yaml", "pyproject.toml", "uv.lock"):
+        (tmp_path / name).write_bytes((ROOT / name).read_bytes())
+    out = tmp_path / "center-info.yaml"
+
+    def generate(timestamp: str) -> None:
+        monkeypatch.setattr(builder, "utc_now_rfc3339", lambda: timestamp)
+        _generate(
+            builder, inputs, out, center_id=None,
+            version=builder.pyproject_version(tmp_path), force=True,
+        )
+
+    generate("2026-12-11T08:00:00Z")
+    before = out.read_bytes()
+    center_id = _load(out)["center_id"]
+    for component in ("client", "edge"):
+        version_bump.bump(tmp_path, component, "patch")
+        generate("2026-12-11T09:00:00Z")
+        assert out.read_bytes() == before
+
+    updated = version_bump.bump(tmp_path, "center", "patch")
+    generate("2026-12-11T10:00:00Z")
+    assert _load(out)["version"] == updated["center"]
+    assert _load(out)["center_id"] == center_id
 
 
 def test_schema_fields_and_derived_urls(
@@ -127,12 +158,10 @@ def test_schema_fields_and_derived_urls(
         "edge_enroll_url": "https://center.example:10083/api/v1/edge/enroll",
     }
     assert data["tls"] == {"verify": True, "ca_pem": CA_PEM}
-    assert data["tokens"] == {
-        "client_id": CLIENT_ID,
-        "client_token": CLIENT_TOKEN,
-        "edge_enroll_token": EDGE_TOKEN,
-        "admin_token": ADMIN_TOKEN,
-    }
+    assert data["tokens"] == EXPECTED_TOKENS
+    raw = out.read_text(encoding="utf-8")
+    for value in ("edge_enroll-", CLIENT_ID, CLIENT_TOKEN, ADMIN_TOKEN, ADMIN_PASSWORD):
+        assert value not in raw
 
 
 def test_output_and_created_parent_permissions(
@@ -168,28 +197,18 @@ def test_invalid_center_id_fails(
         _generate(builder, inputs, tmp_path / "bad-id.yaml", center_id=center_id)
 
 
-@pytest.mark.parametrize("key", ["client_id", "client", "edge_enroll"])
-@pytest.mark.parametrize("state", ["missing", "empty"])
-def test_missing_or_empty_tokens_fail(
+@pytest.mark.parametrize(
+    "center_yaml", ["version: 1\n", "tokens: {}\n", "tokens:\n  client_id: ''\n"]
+)
+def test_tokens_are_independent_of_center_config(
     builder: ModuleType,
     inputs: Inputs,
     tmp_path: Path,
-    key: str,
-    state: str,
+    center_yaml: str,
 ) -> None:
-    tokens = {
-        "client_id": CLIENT_ID,
-        "client": CLIENT_TOKEN,
-        "edge_enroll": EDGE_TOKEN,
-    }
-    if state == "missing":
-        tokens.pop(key)
-    else:
-        tokens[key] = "  "
-    _write_center_yaml(inputs.center_yaml, tokens)
-
-    with pytest.raises(builder.CenterInfoError, match=key):
-        _generate(builder, inputs, tmp_path / "missing-token.yaml")
+    inputs.center_yaml.write_text(center_yaml, encoding="utf-8")
+    out = _generate(builder, inputs, tmp_path / "template.yaml")
+    assert _load(out)["tokens"] == EXPECTED_TOKENS
 
 
 @pytest.mark.parametrize(
@@ -229,14 +248,6 @@ def test_bad_ca_fails(
         _generate(builder, inputs, tmp_path / "bad-ca.yaml")
 
 
-def test_empty_admin_token_file_fails(
-    builder: ModuleType, inputs: Inputs, tmp_path: Path
-) -> None:
-    inputs.admin_token_file.write_text("\n", encoding="utf-8")
-    with pytest.raises(builder.CenterInfoError, match="admin token"):
-        _generate(builder, inputs, tmp_path / "bad-admin.yaml")
-
-
 def test_cli_prints_path_only_and_does_not_leak_secrets(
     builder: ModuleType, inputs: Inputs, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -249,8 +260,6 @@ def test_cli_prints_path_only_and_does_not_leak_secrets(
             PUBLIC_URL,
             "--ca-file",
             str(inputs.ca_file),
-            "--admin-token-file",
-            str(inputs.admin_token_file),
             "--version",
             VERSION,
             "--center-id",
@@ -266,13 +275,13 @@ def test_cli_prints_path_only_and_does_not_leak_secrets(
     for secret in (CLIENT_TOKEN, EDGE_TOKEN, ADMIN_TOKEN, CA_PEM.strip()):
         assert secret not in captured.out
         assert secret not in captured.err
-    assert _load(out)["tokens"]["admin_token"] == ADMIN_TOKEN
+    assert _load(out)["tokens"] == EXPECTED_TOKENS
 
 
 def test_cli_failure_does_not_leak_other_secrets(
     builder: ModuleType, inputs: Inputs, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    inputs.admin_token_file.write_text("\n", encoding="utf-8")
+    inputs.center_yaml.write_text(f"tokens: [{ADMIN_TOKEN}\n", encoding="utf-8")
     code = builder.main(
         [
             "--center-yaml",
@@ -281,8 +290,6 @@ def test_cli_failure_does_not_leak_other_secrets(
             PUBLIC_URL,
             "--ca-file",
             str(inputs.ca_file),
-            "--admin-token-file",
-            str(inputs.admin_token_file),
             "--version",
             VERSION,
             "--out",
@@ -319,3 +326,15 @@ def test_version_defaults_to_pyproject(
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert _load(out)["version"] == project["project"]["version"]
+
+
+def test_version_follows_pyproject_on_regeneration(
+    builder: ModuleType, inputs: Inputs, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(builder, "ROOT", tmp_path)
+    project = tmp_path / "pyproject.toml"
+    out = tmp_path / "template.yaml"
+    for version in ("2.0.0", "2.0.1"):
+        project.write_text(f'[project]\nversion = "{version}"\n', encoding="utf-8")
+        _generate(builder, inputs, out, version=None, force=True)
+        assert _load(out)["version"] == version

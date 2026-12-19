@@ -118,7 +118,11 @@ class DraftService:
             self._bump(conn, revision, expected_revision, updated_by, now)
             return self._read_draft(conn)
 
-        return cast(Draft, await self._writer.transaction(work, before_commit=before_commit))
+        return await self._writer.transaction(
+            work,
+            before_commit=before_commit,
+            commit_context=lambda conn: self._release.originals(conn, ((path, content),)),
+        )
 
     async def delete_file(
         self,

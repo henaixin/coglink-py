@@ -74,7 +74,7 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
     assert inputs["platforms"]["default"] == "all"
     assert inputs["platforms"]["options"] == ["all", "linux", "windows"]
     assert inputs["environment"] == {
-        "description": "GitHub Environment that holds CENTER_INFO_B64",
+        "description": "GitHub Environment with CONFIG, CA_CRT and EDGE_ENROLL",
         "required": True,
         "default": "center-delivery",
         "type": "string",
@@ -89,7 +89,7 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
 def test_build_jobs_use_environment_and_expected_runners() -> None:
     workflow = _load_workflow()
     assert set(workflow["jobs"]) == {
-        "linux-export", "linux-arm-export", "build-askpass", "windows-export",
+        "linux-export", "linux-arm-export", "build-putty", "windows-export",
         "publish",
     }
 
@@ -113,27 +113,17 @@ def test_build_jobs_use_environment_and_expected_runners() -> None:
 def test_secret_is_read_from_environment_and_never_echoed() -> None:
     workflow = _load_workflow()
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert text.count("${{ secrets.CENTER_INFO_B64 }}") == 3
-    assert "CENTER_INFO_B64 missing" in text
-    assert "CENTER_INFO_B64" in text
-    assert "0o600" in text
-    assert "chmod 600" in text
-
-    lowered = text.lower()
-    assert "set -x" not in lowered
-    assert 'echo "$center_info_b64"' not in lowered
-    assert "printf '%s' \"$center_info_b64\"" not in lowered
-    assert "echo ${center_info_b64}" not in lowered
+    assert "CENTER_INFO_PUBLIC_B64" not in text
+    assert "secrets.ADMIN_TOKEN" not in text
+    assert "set -x" not in text
 
     for name in ("linux-export", "linux-arm-export", "windows-export"):
         job = _job(workflow, name)
-        decode_steps = [
-            step for step in _steps(job) if "decode center info" in str(step.get("name", ""))
-        ]
-        assert len(decode_steps) == 1
-        env = decode_steps[0]["env"]
-        assert env["CENTER_INFO_B64"] == "${{ secrets.CENTER_INFO_B64 }}"
-        assert env["ENVIRONMENT_NAME"] == "${{ inputs.environment }}"
+        [step] = [step for step in _steps(job) if "--edge-center-from-env" in step.get("run", "")]
+        assert step["env"]["CONFIG"] == "${{ secrets.CONFIG }}"
+        assert step["env"]["CA_CRT"] == "${{ secrets.CA_CRT }}"
+        assert step["env"]["EDGE_ENROLL"] == "${{ secrets.EDGE_ENROLL }}"
+        assert "prepare_release_center_info.py" not in text
 
 
 def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
@@ -141,21 +131,31 @@ def test_linux_exports_only_linux_components_and_verifies_subset() -> None:
     linux = _job(workflow, "linux-export")
     runs = _run_text(linux)
 
-    assert "uv run --frozen --all-extras python tools/build.py --only client" in runs
+    assert "uv run --frozen --all-extras python tools/build.py --v2 --only client" in runs
     assert "tools/export_edge_v2.py" in runs
     assert "--binary dist/coglink-client" in runs
-    assert '--edge-config-out "$EXPORT_DIR/edge.yaml"' in runs
-    assert '--out "$EXPORT_DIR/edge-config-only"' in runs
     assert "--platform linux-x86_64" in runs
     assert '--only edge' in runs
-    assert '--edge-config "$EXPORT_DIR/edge.yaml"' in runs
+    assert "--edge-center-from-env" in runs
+    assert "--edge-config-out" not in runs
+    assert '--edge-name "$SITE"' in runs
     assert "tools/export_client_mcp_v2.py" in runs
-    assert "--enrollment-template" in runs
+    assert '--ca-file "$EXPORT_DIR/client-ca.crt"' in runs
+    assert "--center-info" not in runs
+    assert "--edge-token-placeholder" not in runs
     assert '--client-name "$SITE"' not in runs
-    assert "tools/export_skills_v2.py" in runs
+    assert "--step client-skill" in runs
+    admin_step = next(
+        step for step in _steps(linux) if step["name"] == "Export Linux Admin package"
+    )
+    assert linux["env"]["INCLUDE_ADMIN"] == "${{ github.event.repository.private }}"
+    assert admin_step["if"] == "${{ env.INCLUDE_ADMIN == 'true' }}"
+    assert "env" not in admin_step
+    assert "--step admin" in admin_step["run"]
     assert "tools/verify_v2_packages.py" in runs
     assert '--expect-center-id "$CENTER_ID"' in runs
-    assert 'keep = ("client-mcp-linux", "client-skill", "admin", "edge-linux")' in runs
+    assert 'keep = ("client-mcp-linux", "client-skill", "edge-linux")' in runs
+    assert 'if os.environ.get("INCLUDE_ADMIN") == "true":\n    keep += ("admin",)' in runs
     assert "dist/coglink-client.exe" not in runs
     assert "windows-x86_64" not in runs
 
@@ -167,16 +167,20 @@ def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
 
     assert '.venv/Scripts/python.exe' in runs
     assert 'uv pip install --python "$py" "PySide6>=6.6"' in runs
-    assert "uv run --frozen --no-sync python tools/build.py --only client" in runs
+    assert "uv run --frozen --no-sync python tools/build.py --v2 --only client" in runs
     assert "dist/coglink-client.exe" in runs
     assert "--platform windows-x86_64" in runs
-    assert '--edge-config-out "$EXPORT_DIR/edge.yaml"' in runs
     assert "uv run --frozen --no-sync python tools/build.py" in runs
     assert "--only edge" in runs
-    assert '--edge-config "$EXPORT_DIR/edge.yaml"' in runs
+    # 2.1.0（CORE-59）：同上，配置只进包，不进二进制。
+    assert "--edge-center-from-env" in runs
+    assert "--edge-config-out" not in runs
+    assert '--edge-name "$SITE"' in runs
     assert "dist/coglink-edge.exe" in runs
     assert "tools/export_client_mcp_v2.py" in runs
-    assert "--enrollment-template" in runs
+    assert '--ca-file "$EXPORT_DIR/client-ca.crt"' in runs
+    assert "--center-info" not in runs
+    assert "--edge-token-placeholder" not in runs
     assert '--client-name "$SITE"' not in runs
     assert "tools/export_edge_v2.py" in runs
     assert 'keep = ("client-mcp-windows", "edge-windows")' in runs
@@ -186,34 +190,36 @@ def test_windows_builds_native_binaries_and_keeps_pyside6() -> None:
     assert '.venv/Scripts/python.exe' in runs
 
 
-def test_windows_ssh_payload_is_required_in_ci() -> None:
+def test_windows_putty_payload_is_required_in_ci() -> None:
     workflow = _load_workflow()
-    askpass = _job(workflow, "build-askpass")
+    putty = _job(workflow, "build-putty")
     windows = _job(workflow, "windows-export")
-    assert askpass["runs-on"] == "ubuntu-latest"
-    assert askpass["if"] == windows["if"]
-    assert windows["needs"] == "build-askpass"
-    assert "apt-get install -y gcc-mingw-w64-x86-64" in _run_text(askpass)
-    assert "python tools/build_askpass.py" in _run_text(askpass)
-    save = _step_using(askpass, "actions/cache/save")
+    assert putty["runs-on"] == "ubuntu-latest"
+    assert putty["if"] == windows["if"]
+    assert windows["needs"] == "build-putty"
+    assert "gcc-mingw-w64-x86-64" in _run_text(putty)
+    assert "python3 tools/build_putty.py" in _run_text(putty)
+    save = _step_using(putty, "actions/cache/save")
     restore = _step_using(windows, "actions/cache/restore")
-    assert (save["name"], save["uses"]) == ("Save Windows askpass", "actions/cache/save@v4")
+    assert (save["name"], save["uses"]) == ("Save Windows PuTTY", "actions/cache/save@v4")
     assert (restore["name"], restore["uses"]) == (
-        "Restore Windows askpass", "actions/cache/restore@v4",
+        "Restore Windows PuTTY", "actions/cache/restore@v4",
     )
     assert save["with"] == {
-        "path": "build/askpass/win64/coglink-askpass.exe",
-        "key": "coglink-askpass-${{ github.run_id }}-${{ github.run_attempt }}",
+        "path": "build/putty/win64",
+        "key": "coglink-putty-${{ github.run_id }}-${{ github.run_attempt }}",
         "enableCrossOsArchive": True,
     }
     assert restore["with"] == {**save["with"], "fail-on-cache-miss": True}
     windows_steps = [step["name"] for step in _steps(windows)]
-    assert windows_steps.index(restore["name"]) < windows_steps.index("Prepare Windows SSH payload")
+    assert windows_steps.index(restore["name"]) < windows_steps.index(
+        "Check Windows PuTTY payload"
+    )
     runs = _run_text(windows)
-    assert "python tools/fetch_openssh.py --check" in runs
-    assert "--ssh-dir build/openssh/win64" in runs
-    assert runs.index("cp build/askpass/win64/") < runs.index("--ssh-dir")
-    assert runs.index("--ssh-dir") < runs.index("archive.namelist()")
+    assert "tools/fetch_openssh.py" not in runs
+    assert "--ssh-dir" not in runs
+    assert "--putty-dir build/putty/win64" in runs
+    assert runs.index("--putty-dir") < runs.index("tools/export_edge_v2.py")
 
 
 def test_linux_arm64_builds_and_verifies_only_edge() -> None:
@@ -231,13 +237,14 @@ def test_linux_arm64_builds_and_verifies_only_edge() -> None:
     assert '"CogLink-Edge-${VERSION}-linux-arm64.zip"' in runs
 
 
-def test_publish_requires_selected_success_and_creates_private_release() -> None:
+def test_publish_requires_selected_success_and_creates_release() -> None:
     workflow = _load_workflow()
     publish = _job(workflow, "publish")
     assert publish["needs"] == [
         "linux-export", "windows-export", "linux-arm-export",
     ]
     assert publish["permissions"] == {"contents": "write"}
+    assert publish["env"]["INCLUDE_ADMIN"] == "${{ github.event.repository.private }}"
 
     condition = str(publish["if"])
     assert "always()" in condition
@@ -280,7 +287,6 @@ def test_publish_requires_selected_success_and_creates_private_release() -> None
     assert "release/*.zip" in with_["files"]
     assert "release/SHA256SUMS" in with_["files"]
     assert "release/BUILD-REPORT.md" in with_["files"]
-    assert "private" in with_["body"].lower()
 
     tag_steps = [step for step in _steps(publish) if step.get("id") == "release-tag"]
     assert len(tag_steps) == 1
@@ -299,19 +305,23 @@ def test_publish_requires_selected_success_and_creates_private_release() -> None
         ("windows", False),
     ],
 )
-def test_publish_collects_and_hashes_optional_arm_archive(
-    tmp_path: Path, platforms: str, with_arm: bool
+@pytest.mark.parametrize("private", [False, True], ids=["public", "private"])
+def test_publish_collects_and_hashes_expected_archives(
+    tmp_path: Path, platforms: str, with_arm: bool, private: bool
 ) -> None:
     publish = _job(_load_workflow(), "publish")
     scripts = {step["name"]: step["run"] for step in _steps(publish) if "run" in step}
     runner_temp = tmp_path / "runner-temp"
     runner_temp.mkdir()
     bundle_names = {}
+    admin_archive = "CogLink-Admin-1.0.zip"
     if platforms in {"all", "linux"}:
         bundle_names["linux"] = [
             "CogLink-Client-MCP-1.0-linux-x86_64.zip", "CogLink-Client-Skill-1.0.zip",
-            "CogLink-Admin-1.0.zip", "CogLink-Edge-1.0-linux-x86_64.zip",
+            "CogLink-Edge-1.0-linux-x86_64.zip",
         ]
+        if private:
+            bundle_names["linux"].append(admin_archive)
     if platforms in {"all", "windows"}:
         bundle_names["windows"] = [
             "CogLink-Client-MCP-1.0-windows-x86_64.zip", "CogLink-Edge-1.0-windows-x86_64.zip",
@@ -332,6 +342,7 @@ def test_publish_collects_and_hashes_optional_arm_archive(
     env = {
         "DOWNLOADS": str(runner_temp / "downloaded-center-bundles"),
         "PLATFORMS": platforms, "VERSION": "1.0",
+        "INCLUDE_ADMIN": str(private).lower(),
         "CENTER_ID": "test", "SITE": "test", "RELEASE_TAG_VALUE": "test",
         "GITHUB_SHA": "test", "GITHUB_REPOSITORY": "test", "GITHUB_RUN_ID": "test",
     }
@@ -348,13 +359,23 @@ def test_publish_collects_and_hashes_optional_arm_archive(
     expected_names = sorted(name for names in bundle_names.values() for name in names)
     assert [line.split()[1] for line in sums] == [*expected_names, "BUILD-REPORT.md"]
 
+    if not private:
+        restored = Path(env["DOWNLOADS"]) / next(iter(bundle_names))
+        (restored / admin_archive).write_bytes(b"unexpected archive")
+        collect = subprocess.run(
+            ["bash", "-c", scripts["Collect and validate release archives"]],
+            env=env, cwd=tmp_path, check=False, capture_output=True, text=True,
+        )
+        assert collect.returncode == 1
+        assert "Unexpected release assets" in collect.stderr
 
-def test_public_repository_is_rejected_before_export() -> None:
+
+def test_export_workflow_does_not_gate_on_repository_visibility() -> None:
     workflow = _load_workflow()
     for name in ("linux-export", "linux-arm-export", "windows-export"):
-        runs = _run_text(_job(workflow, name))
-        assert "private repository required" in runs.lower()
-        assert "::error" in runs
+        runs = _run_text(_job(workflow, name)).lower()
+        assert "private repository" not in runs
+        assert "requires a private repository" not in runs
 
 
 def test_embedded_bash_blocks_parse() -> None:
@@ -378,18 +399,23 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
     for needle in (
         "CENTER_INFO_B64",
         "gh secret set CENTER_INFO_B64 --env center-delivery",
-        "gh workflow run export-center-bundles.yml",
+        "gh workflow run client.yml",
+        "gh workflow run edge-linux.yml",
+        "gh workflow run edge-windows.yml",
+        '-f center_version="$CENTER_VERSION"',
+        "自 2026-12-11 起弃用",
         "gh release download",
         "sha256sum -c SHA256SUMS",
         "private",
         "轮换",
         "client-skill",
-        "windows-2022",
-        "--no-sync",
-        "--enrollment-template",
+        "Windows x86_64",
+        "manylinux_2_28",
         "create-client-enrollment",
         "通用",
-        "<site>-clients-v<version>-<center_id>",
+        "client-v<version>",
+        "edge-linux-v<version>",
+        "edge-windows-v<version>",
     ):
         assert needle in text
 
@@ -397,11 +423,11 @@ def test_delivery_doc_covers_setup_dispatch_and_rotation() -> None:
 def test_release_naming_doc_defines_site_first_scheme() -> None:
     text = NAMING_DOC.read_text(encoding="utf-8")
     for needle in (
-        "<site>-center-v<version>",
-        "<site>-clients-v<version>-<center_id>",
+        "site-b-center-v<version>",
+        "site-b-clients-v<version>-<center_id>",
         "test-v<version>-<arch>",
         "CogLink Test Center v<version> — linux-<arch>",
-        "站点隔离边界",
+        "包的归属",
         "私有 Release 规则",
         "迁移说明",
     ):

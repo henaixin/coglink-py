@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import builtins
+import json
+import logging
 import os
 import subprocess
 import sys
 import threading
+from contextlib import asynccontextmanager
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +19,7 @@ import httpx
 import pytest
 
 from coglink.common.config import EdgeConfig
+from coglink.common.log import JsonFormatter
 from coglink.edge import __main__ as edge
 from coglink.edge import gui
 from coglink.edge.commands import enroll
@@ -101,7 +106,8 @@ def test_startup_dispatches_by_stdout(
 ) -> None:
     calls: list[str] = []
     monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
-    monkeypatch.setattr(edge, "load_edge_config", lambda path: config)
+    monkeypatch.setattr(edge, "_embedded_config_bytes", lambda: b"")
+    monkeypatch.setattr(edge, "load_embedded_edge_config", lambda payload, executable: config)
     monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
     monkeypatch.setattr(gui, "has_display", lambda: True)
     monkeypatch.setattr(edge, "_qt_available", lambda: True)
@@ -126,22 +132,12 @@ def test_run_falls_back_before_starting_worker(
         pytest.fail("无界面运行不应打开窗口或启动服务线程")
 
     steps: list[str] = []
-    identity_path = Path(config.agent.state_dir) / DEVICE_FILENAME
-
-    def enroll_for_startup(effective: EdgeConfig, **kwargs: object) -> int:
-        assert effective == config
-        assert kwargs == {"token": None, "center": None, "as_json": False, "quiet": True}
-        assert not identity_path.exists()
-        steps.append("enroll")
-        identity_path.touch()
-        return 0
 
     def read_device(state_dir: Path) -> SimpleNamespace:
-        if not (state_dir / DEVICE_FILENAME).exists():
-            raise edge.StateError("没有身份文件")
+        assert state_dir == Path(config.agent.state_dir)
         return SimpleNamespace(device_code="TEST-EDGE-CODE", center_url=None, local_password=None)
 
-    async def serve_once(effective: EdgeConfig) -> None:
+    async def serve_once(effective: EdgeConfig, **_kwargs: object) -> None:
         assert effective == config
         steps.append("serve")
         raise KeyboardInterrupt
@@ -149,7 +145,6 @@ def test_run_falls_back_before_starting_worker(
     monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
     monkeypatch.setattr(edge, "load_edge_config", lambda path: config)
     monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
-    monkeypatch.setattr(edge, "enroll_fn", enroll_for_startup)
     monkeypatch.setattr(edge, "read_device", read_device)
     monkeypatch.setattr(edge, "serve_once", serve_once)
     monkeypatch.setattr(threading.Thread, "start", unexpected)
@@ -157,7 +152,7 @@ def test_run_falls_back_before_starting_worker(
     monkeypatch.setattr(sys, "stdout", None)
     monkeypatch.setenv("DISPLAY", ":0")
     monkeypatch.delenv(gui.NO_GUI_ENV, raising=False)
-    args = ["run"]
+    args = ["run", "--config", "edge.yaml"]
     if mode == "qt-import":
         monkeypatch.setattr(edge, "_qt_available", lambda: False)
         monkeypatch.setattr(edge, "_run_gui", unexpected)
@@ -188,10 +183,10 @@ def test_run_falls_back_before_starting_worker(
             monkeypatch.setenv(gui.NO_GUI_ENV, " YES ")
 
     assert edge.main(args) == 0
-    assert steps == ["enroll", "serve"]
+    assert steps == ["serve"]
     lines = capsys.readouterr().err.splitlines()
     assert (
-        f"[edge] 设备码：TEST-EDGE-CODE  中心地址：{config.center.enroll_url}  "
+        f"[edge] 设备码：TEST-EDGE-CODE  中心地址：http://127.***.***.1:1  "
         f"日志目录：{config.logging.dir}"
     ) in lines
     if mode == "xcb-plugin":
@@ -239,3 +234,75 @@ def test_enroll_preserves_invalid_identity(
     assert after.st_mtime_ns == original.st_mtime_ns
     assert contents() == original_content
     assert list(state_dir.iterdir()) == [path]
+
+
+@pytest.mark.asyncio
+async def test_runtime_masks_center_in_banner_and_log_file(
+    config: EdgeConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = config.model_copy(
+        update={"center": config.center.model_copy(update={"reconnect_min_ms": 1})}
+    )
+    base = "http://127.0.0.1"
+    device_path = Path(config.agent.state_dir) / DEVICE_FILENAME
+    device_path.write_text(
+        json.dumps(
+            {
+                "device_id": "device-id",
+                "device_code": "7K2M-ABCD-EFGH",
+                "device_secret": "fixture-secret",
+                "center_url": base,
+            }
+        ),
+        encoding="utf-8",
+    )
+    device_path.chmod(0o600)
+
+    @asynccontextmanager
+    async def connect(url: str, **kwargs: object):
+        assert url == config.center.ws_url
+        yield object()
+
+    async def register(self: edge.EdgeWs, **kwargs: object) -> None:
+        assert kwargs["entity_id"] == "device-id"
+
+    attempts = 0
+
+    async def run_until(*args: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError(f'cannot reach "{base}:80/?session=demo,private-part#hidden;value"')
+        if attempts == 2:
+            raise RuntimeError(f"unexpected response from {base}")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(edge.websockets, "connect", connect)
+    monkeypatch.setattr(edge.EdgeWs, "register", register)
+    monkeypatch.setattr(edge, "_run_until", run_until)
+    logger = logging.getLogger(edge.__name__)
+    caplog.set_level(logging.INFO, logger=logger.name)
+    log_path = tmp_path / "edge.log"
+    handler = logging.FileHandler(log_path, encoding="utf-8")
+    handler.setFormatter(JsonFormatter())
+    logger.addHandler(handler)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await edge.run_forever(config)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+    console = capsys.readouterr().err
+    log = log_path.read_text(encoding="utf-8")
+    assert "中心地址：http://127.***.***.1  日志目录：" in console
+    assert "127.0.0.1" not in console + log
+    assert all(value not in console + log for value in ("session=demo", "private-part", "hidden"))
+    records = [json.loads(line) for line in log.splitlines()]
+    assert records[0]["ws_url"] == "ws://127.***.***.1:1/ws"
+    assert records[1]["detail"] == 'cannot reach "http://127.***.***.1:80/"'
+    assert "RuntimeError: unexpected response from http://127.***.***.1" in records[3]["error"]

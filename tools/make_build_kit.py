@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""产出 client / edge 的**编译包**（到目标机现编，不是预编译产物）。
+"""产出旧版 Edge 的**编译包**（到目标机现编，不是预编译产物）。
 
 用法：
-    python3 tools/make_build_kit.py --kind client --version 1.2.0 [--out dist/1.2.0]
     python3 tools/make_build_kit.py --kind edge --version 1.2.0 [--out dist/1.2.0]
 
 包内容（不含 .venv / dist / packs）：
@@ -232,6 +231,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", required=True)
     parser.add_argument("--out", type=Path, default=None, help="输出目录（默认 dist/<版本>）")
     args = parser.parse_args(argv)
+
+    if args.kind == "client":
+        parser.error(
+            "当前 Client 使用 v2 发布流程；复现旧编译包请按交付与部署手册切到相应的发布源码"
+        )
 
     out = args.out or (ROOT / "dist" / args.version)
     out.mkdir(parents=True, exist_ok=True)

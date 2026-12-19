@@ -4,6 +4,21 @@
 
 从 [AGENTS.md](AGENTS.md) 接手。当前版本、验收基线与下一步见[项目状态](docs/workflow/项目状态.md)。历史设计规格见 `docs/refactor/`（只读）。
 
+## 部署与升级（傻瓜教程）
+
+不读源码、只照着敲命令，看 [`docs/quickstart/`](docs/quickstart/README.md)：
+
+| 场景 | 文档 |
+|---|---|
+| center 全新部署 | [01-center-deploy.md](docs/quickstart/01-center-deploy.md) |
+| client 安装并连上 center | [02-client-install.md](docs/quickstart/02-client-install.md) |
+| edge 安装、换令牌、升级 | [03-edge-token-and-rebuild.md](docs/quickstart/03-edge-token-and-rebuild.md) |
+| center 升级到 2.3.0 | [06-center-upgrade.md](docs/quickstart/06-center-upgrade.md) |
+| client 换新 center / 新 CA | [07-client-upgrade.md](docs/quickstart/07-client-upgrade.md) |
+
+设计与验收判据见 [`docs/refactor/08-部署与升级.md`](docs/refactor/08-部署与升级.md)。
+下面的「起三端」是**开发调试**用法，不是装包流程。
+
 ## 前置条件
 
 - 开发与 CI 使用 Python 3.12。包元数据声明 `requires-python >=3.11`。
@@ -25,7 +40,14 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy src
 uv run pytest -q
+# 并行跑单元 + 契约（pytest-xdist）：
+uv run --frozen pytest -q -n 4 -m "not serial" tests/unit tests/contract
 ```
+
+并行度按内存给，不是按核数：本仓库实测 8 核 / 15 GB 且 swap 已满，`-n 4` 是上限；
+3 核机器用 `-n 2`。并行不安全的用例用 `@pytest.mark.serial` 标记，不会被上面的
+`-m "not serial"` 选中，CI 另起一步串行执行（清单与原因见
+[docs/delivery/测试流程.md](docs/delivery/测试流程.md) 的「五之八」）。
 
 跑全量测试时建议给 pytest 一个工作区内的临时目录，避免沙箱 `/tmp` 太小：
 
@@ -85,7 +107,37 @@ coglink-agent run --config ./edge.yaml
 python -m coglink.edge run --config ./edge.yaml
 ```
 
-`--config` 默认 `/etc/coglink-agent/config.yaml`。断线后按 `center.reconnect_min_ms` /
+打包版使用内嵌配置时，默认使用 exe 同级的 `state/` 和 `logs/`。加载外部配置时使用该配置的
+`agent.state_dir` 和 `logging.dir`，相对路径以配置文件所在目录为基准。`--state-dir` 放在子命令后，
+指向已存在且可写的目录，并优先于配置中的状态路径。`status` 和 `status --json` 会显示实际使用的目录。
+
+搬迁设备时一起复制 exe 与完整 `state/`。如旧版将状态写在其他目录，升级时用
+`run --state-dir <旧目录>` 可指定旧状态。Linux systemd 安装默认沿用系统
+状态目录，并在注销或缺少身份时停止自动重启。`run` 缺少设备身份时会给出指引。
+首次登记使用 `coglink-agent enroll --token <code>`。后台注销后，向管理员索取新令牌并用
+`coglink-agent enroll --token <code> --replace` 显式替换身份。同一 `install_id` 换码不增加令牌用量。
+打包版用 `coglink-edge` 执行同样的子命令。
+
+#### systemd 首次登记与注销恢复
+
+先执行 `sudo systemctl cat coglink-edge.service`。使用单元 `ExecStart` 中的二进制和外部
+`--config` 参数（如果有），状态目录取单元的 `COGLINK__AGENT__STATE_DIR` 或启动日志所提示的
+实际目录。以下例子使用 `/var/lib/coglink-edge`，请替换为服务的实际路径。首次安装后先登记，
+再启动服务。将 `$EDGE_BINARY` 设为单元中二进制的绝对路径，`$ENROLL_TOKEN` 设为管理员发放的令牌。
+如果单元使用外部配置，在登记命令后加同一份 `--config`。
+
+```bash
+sudo "$EDGE_BINARY" enroll --token "$ENROLL_TOKEN" --state-dir /var/lib/coglink-edge
+sudo systemctl restart coglink-edge.service
+```
+
+后台注销后先停止服务，换用管理员发放的新令牌，在同一登记命令后加 `--replace`。保留原目录里的
+`install_id` 和 `device.json`，登记成功后再重启服务。如果中心签发成功但本地提交失败，先修复
+状态目录，再重跑原 `--replace` 命令。若 `device.json.pending` 已落盘，重试直接提交该文件。
+待提交文件尚未落盘时，重试仍使用原 `install_id` 向中心请求换码。
+
+配置优先级为子命令的 `--config`、`COGLINK_EDGE_CONFIG`、构建期内嵌配置。源码运行须显式指定配置路径。
+断线后按 `center.reconnect_min_ms` /
 `center.reconnect_max_ms` 做指数退避重连（`08` §六）。**不补传**：断线期间的任务不缓存（`outbox` 属 P5）。
 
 ### 3. local-client（MCP）

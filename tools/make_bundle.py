@@ -1,24 +1,7 @@
 #!/usr/bin/env python3
-"""把 client / edge 打成可直接发给现场的安装包（跨平台，纯标准库）。
+"""Build the legacy client bundle or the v2 single-file Edge ZIP.
 
-职责只有四步：
-
-1. 调 `tools/build.py --only <kind>` 产出 onefile 二进制（`--skip-build` 时改用
-   `tools/assemble.py` 复用 `dist/` 里已有的二进制，并刷新 `packs/`）；
-2. 从 `ops/product/` 复制静态文件（安装器、卸载器、自检脚本、README、Agent 协议）；
-3. 复制 `ops/packaging/client.yaml` / `edge.yaml` 进包（**逐字**，不生成、不校验、
-   不注入任何 token 或地址）；并复制 `packs/<pkg>/` 里的 `mcp/`、`skills/`；
-4. 打 zip（Windows）或 tar.gz（Linux），**随即打开归档逐项自校验**。
-
-旧 PowerShell / bash 脚本里用 heredoc 拼装的全部内容都在 `ops/product/` 下，
-脚本本身只负责找到 Python。设计目标是让「说 DONE 但文件不存在」不可能发生：
-归档写完后重新读一遍，关键条目缺一个就非零退出。
-
-用法：
-
-    python3 tools/make_bundle.py --kind client --platform linux-x86_64
-    python3 tools/make_bundle.py --kind edge --skip-build
-    python3 tools/make_bundle.py --kind client --platform auto
+Shell entry points use the same Edge builder and exporter as release workflows.
 """
 
 from __future__ import annotations
@@ -43,16 +26,10 @@ DIST: Final = ROOT / "dist"
 PACKS: Final = ROOT / "packs"
 PACKAGING: Final = ROOT / "ops" / "packaging"
 
-#: Windows 用 zip，Linux 用 tar.gz 保留权限位。
-PLATFORMS: Final[frozenset[str]] = frozenset({"windows-x86_64", "linux-x86_64"})
+#: Client 的 Linux 开发包仍使用 tar.gz。Edge 在各平台使用 ZIP。
+PLATFORMS: Final[frozenset[str]] = frozenset({"windows-x86_64", "linux-x86_64", "linux-arm64"})
 
 _KIND_TITLE: Final[dict[str, str]] = {"client": "Client", "edge": "Edge"}
-
-#: 不同 kind 额外带的静态文件；公共部分（安装器/README/协议）两者都有。
-_KIND_FILES: Final[dict[str, tuple[str, ...]]] = {
-    "client": ("try-client.sh", "try-client.cmd"),
-    "edge": ("start-edge.sh", "start-edge.cmd"),
-}
 
 #: 归档自校验清单（相对包根）。少一个就说明打包逻辑漏了东西。
 _REQUIRED_COMMON: Final[tuple[str, ...]] = (
@@ -92,6 +69,8 @@ def _resolve_platform(value: str) -> str:
             return "windows-x86_64"
         if sys.platform == "linux":
             return "linux-x86_64"
+    if sys.platform == "linux" and machine in {"aarch64", "arm64"}:
+        return "linux-arm64"
     raise SystemExit(f"auto 不支持当前平台：{sys.platform}/{machine}；请显式给 --platform")
 
 
@@ -121,21 +100,9 @@ def _run(label: str, command: list[str], env: dict[str, str]) -> None:
         raise SystemExit(f"{label} 失败（exit {result.returncode}）")
 
 
-def _ssh_payload(kind: str, platform: str) -> dict[str, Path]:
-    if kind != "edge" or platform != "windows-x86_64" or (ROOT / "openssh-skipped.txt").is_file():
-        return {}
-    openssh = ROOT / "build" / "openssh" / "win64"
-    askpass = ROOT / "build" / "askpass" / "win64" / "coglink-askpass.exe"
-    if not (openssh.is_dir() and askpass.is_file()):
-        return {}
-    names = ("ssh.exe", "libcrypto.dll", "LICENSE.txt", "NOTICE.txt")
-    return {**{name: openssh / name for name in names}, askpass.name: askpass}
-
-
 def _build(kind: str, platform: str, *, skip_build: bool) -> Path:
     env = os.environ.copy()
     env["COGLINK_BUILD_PLATFORM"] = platform
-    env["COGLINK_BUNDLED_SSH_DIR"] = "bin/ssh" if _ssh_payload(kind, platform) else ""
 
     if skip_build:
         # 复用已有二进制时只重装 packs/；`build.py --assemble-only` 在 Windows 上
@@ -151,8 +118,8 @@ def _build(kind: str, platform: str, *, skip_build: bool) -> Path:
     return binary
 
 
-def _product_files(kind: str) -> list[str]:
-    """公共静态文件 + 该 kind 的专属启动/自检脚本。"""
+def _product_files() -> list[str]:
+    """Client 安装包使用的静态文件。"""
     names = [
         "README-INSTALL.txt",
         "AGENT-INSTALL.md",
@@ -160,7 +127,8 @@ def _product_files(kind: str) -> list[str]:
         "install.ps1",
         "uninstall.sh",
         "uninstall.ps1",
-        *_KIND_FILES[kind],
+        "try-client.sh",
+        "try-client.cmd",
     ]
     missing = [name for name in names if not (PRODUCT / name).is_file()]
     if missing:
@@ -168,8 +136,8 @@ def _product_files(kind: str) -> list[str]:
     return names
 
 
-def _copy_static(kind: str, pkg: Path, version: str) -> None:
-    for name in _product_files(kind):
+def _copy_static(pkg: Path, version: str) -> None:
+    for name in _product_files():
         source = PRODUCT / name
         if name in ("install.sh", "install.ps1"):
             # 版本只在安装器里出现；显式 LF，避免 Windows 上被写成 CRLF 后 bash 拒跑。
@@ -181,7 +149,7 @@ def _copy_static(kind: str, pkg: Path, version: str) -> None:
             (pkg / name).write_text(text, encoding="ascii", newline="\r\n")
         else:
             shutil.copy2(source, pkg / name)
-    for name in ("install.sh", "uninstall.sh", "try-client.sh", "start-edge.sh"):
+    for name in ("install.sh", "uninstall.sh", "try-client.sh"):
         path = pkg / name
         if path.is_file():
             path.chmod(0o755)
@@ -194,22 +162,6 @@ def _client_yaml() -> str:
     直接改它；编译只负责原样带走。
     """
     return _packaging_yaml("client")
-
-
-def _edge_yaml() -> str:
-    """包内 `edge.yaml`：`ops/packaging/edge.yaml` 原文，**仅 token 行脱敏**。
-
-    真正的配置在编译期用 `--add-data` 内嵌进 onefile，二进制里是 yaml 原文；包内这份
-    只给人看。token 在文本面出现等于把登记令牌随包扩散，所以这一行写成空串 +
-    注释，其余逐字保留。
-    """
-    text = _packaging_yaml("edge")
-    return re.sub(
-        r'(?m)^([ \t]*)edge_token:[^\n]*$',
-        r'\1edge_token: ""   # 已内嵌进二进制，此处脱敏；改配置需重新编译',
-        text,
-        count=1,
-    )
 
 
 def _populate(kind: str, platform: str, version: str, binary: Path) -> Path:
@@ -225,37 +177,20 @@ def _populate(kind: str, platform: str, version: str, binary: Path) -> Path:
     shutil.copy2(binary, pkg / "bin" / binary.name)
     (pkg / "bin" / binary.name).chmod(0o755)
 
-    _copy_static(kind, pkg, version)
+    _copy_static(pkg, version)
 
     pack = PACKS / f"coglink-{kind}-{version}-{platform}"
     for name in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
         if (pack / name).is_file():
             shutil.copy2(pack / name, pkg / name)
 
-    if kind == "client":
-        for name in ("mcp", "skills"):
-            if (pack / name).is_dir():
-                shutil.copytree(pack / name, pkg / name)
-        (pkg / "client.yaml").write_text(_client_yaml(), encoding="utf-8")
-        workspace = pkg / "workspace"
-        workspace.mkdir(exist_ok=True)
-        (workspace / "README.txt").write_text("CogLink workspace\n", encoding="ascii")
-    else:
-        (pkg / "edge.yaml").write_text(_edge_yaml(), encoding="utf-8")
-        if platform == "windows-x86_64":
-            payload = _ssh_payload(kind, platform)
-            if payload:
-                ssh_dir = pkg / "bin" / "ssh"
-                ssh_dir.mkdir()
-                for name, source in payload.items():
-                    if not source.is_file():
-                        raise SystemExit(f"Windows edge SSH payload 缺少文件：{source}")
-                    shutil.copy2(source, ssh_dir / name)
-            else:
-                print(
-                    "[bundle] warning: v1 Windows edge 开发包未内置 OpenSSH/askpass",
-                    file=sys.stderr,
-                )
+    for name in ("mcp", "skills"):
+        if (pack / name).is_dir():
+            shutil.copytree(pack / name, pkg / name)
+    (pkg / "client.yaml").write_text(_client_yaml(), encoding="utf-8")
+    workspace = pkg / "workspace"
+    workspace.mkdir(exist_ok=True)
+    (workspace / "README.txt").write_text("CogLink workspace\n", encoding="ascii")
 
     return pkg
 
@@ -295,31 +230,22 @@ def _entries(archive: Path, folder: str) -> dict[str, int]:
         }
 
 
-def _required(kind: str, platform: str) -> tuple[str, ...]:
+def _required(platform: str) -> tuple[str, ...]:
     suffix = ".exe" if platform == "windows-x86_64" else ""
-    if kind == "client":
-        return (
-            *_REQUIRED_COMMON,
-            f"bin/coglink-client{suffix}",
-            "client.yaml",
-            "mcp/coglink.mcp.json",
-            "skills/coglink/SKILL.md",
-            "try-client.sh",
-            "try-client.cmd",
-        )
     return (
         *_REQUIRED_COMMON,
-        f"bin/coglink-edge{suffix}",
-        "edge.yaml",
-        "start-edge.sh",
-        "start-edge.cmd",
-        *(f"bin/ssh/{name}" for name in _ssh_payload(kind, platform)),
+        f"bin/coglink-client{suffix}",
+        "client.yaml",
+        "mcp/coglink.mcp.json",
+        "skills/coglink/SKILL.md",
+        "try-client.sh",
+        "try-client.cmd",
     )
 
 
-def _verify(archive: Path, folder: str, kind: str, platform: str) -> tuple[int, int]:
+def _verify(archive: Path, folder: str, platform: str) -> tuple[int, int]:
     entries = _entries(archive, folder)
-    required = _required(kind, platform)
+    required = _required(platform)
     missing = [name for name in required if name not in entries]
     empty = [name for name in required if name in entries and entries[name] == 0]
     if missing:
@@ -358,6 +284,46 @@ def _clean_pipeline_outputs(kind: str, keep: Path | None = None) -> None:
             stale.unlink(missing_ok=True)
 
 
+def _build_edge_bundle(args: argparse.Namespace, platform: str) -> int:
+    env = dict(os.environ)
+    site_keys = ("EDGE_ENROLL", "CONFIG", "CA_CRT")
+    edge_env = {key: env.pop(key) for key in site_keys if key in env}
+    version_command = [
+        *_runner(), "-c",
+        "from tools.verify_v2_packages import DEFAULT_RELEASE, load_release; "
+        "print(load_release(DEFAULT_RELEASE).group_version('edge'))",
+    ]
+    version = subprocess.check_output(version_command, cwd=ROOT, env=env, text=True).strip()
+    windows = platform == "windows-x86_64"
+    if not args.skip_build:
+        options = (
+            ["--edge-center-from-env"] if args.edge_center_from_env
+            else ["--edge-center-info", str(args.edge_center_info.resolve())]
+        )
+        if args.edge_center_version:
+            options.extend(["--edge-center-version", args.edge_center_version])
+        if windows:
+            options.extend(["--putty-dir", str(args.putty_dir.resolve())])
+        if platform == "linux-arm64" or args.no_gui:
+            options.append("--no-gui")
+        _run(
+            "build", [*_runner(), "tools/build.py", "--v2", "--only", "edge", *options],
+            {**env, **edge_env},
+        )
+    variants = [("coglink-edge", [])]
+    if windows:
+        variants = [
+            ("coglink-edge.exe", ["--windows-variant", "gui"]),
+            ("coglink-edge-console.exe", ["--windows-variant", "console"]),
+        ]
+    for name, variant in variants:
+        _run("export", [
+            *_runner(), "tools/export_edge_v2.py", "--version", version, "--platform", platform,
+            "--binary", str(DIST / name), "--out", str(DIST), "--force", *variant,
+        ], env)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="打 CogLink client/edge 安装包（跨平台，自带归档自校验）"
@@ -367,12 +333,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--platform",
         default="auto",
-        help="auto（默认）| windows-x86_64 | linux-x86_64",
+        help="auto（默认）| windows-x86_64 | linux-x86_64 | linux-arm64",
     )
+    site = parser.add_mutually_exclusive_group()
+    site.add_argument("--edge-center-info", type=Path)
+    site.add_argument("--edge-center-from-env", action="store_true")
+    parser.add_argument("--edge-center-version")
+    parser.add_argument("--no-gui", action="store_true")
+    parser.add_argument("--putty-dir", type=Path, default=ROOT / "build/putty/win64")
     args = parser.parse_args(argv)
 
     kind: str = args.kind
     platform = _resolve_platform(args.platform)
+    if kind == "edge":
+        if not args.skip_build and not (args.edge_center_from_env or args.edge_center_info):
+            parser.error("Edge 构建需要 --edge-center-from-env 或 --edge-center-info")
+        return _build_edge_bundle(args, platform)
+    if platform == "linux-arm64":
+        parser.error("Client 开发包暂不支持 linux-arm64")
     version = _version()
 
     binary = _build(kind, platform, skip_build=args.skip_build)
@@ -390,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
     if not archive.is_file():
         listing = ", ".join(sorted(p.name for p in DIST.iterdir())) or "(empty)"
         raise SystemExit(f"归档未生成：{archive}\ndist 现有：{listing}")
-    count, total = _verify(archive, folder, kind, platform)
+    count, total = _verify(archive, folder, platform)
     _clean_pipeline_outputs(kind)
     shutil.rmtree(pkg.parent, ignore_errors=True)
 

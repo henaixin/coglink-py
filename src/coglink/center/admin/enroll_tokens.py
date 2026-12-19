@@ -38,6 +38,7 @@ from coglink.center.http import (
 )
 from coglink.common.credentials import fingerprint_secret
 from coglink.common.db import SingleWriter
+from coglink.common.enrollment import DEFAULT_MAX_USES
 from coglink.common.errors import CogLinkError
 from coglink.common.ids import new_ulid
 from coglink.common.time import to_rfc3339, utc_now, utc_now_rfc3339
@@ -54,7 +55,6 @@ TOKEN_PURPOSE = "edge_enroll"
 
 #: 批次默认值：一次签发够用一个交付批次，365 天后自然过期，避免永久有效。
 DEFAULT_EXPIRES_DAYS = 365
-DEFAULT_MAX_USES = 1000
 
 
 def new_enroll_token() -> str:

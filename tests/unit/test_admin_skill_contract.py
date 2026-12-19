@@ -99,8 +99,8 @@ def test_minimal_device_bodies_validate() -> None:
 
 
 def test_minimal_enroll_token_body_validates() -> None:
-    parsed = EnrollTokenCreateRequest.model_validate({"batch": "site-a"})
-    assert parsed.max_uses == 1000
+    parsed = EnrollTokenCreateRequest.model_validate({"batch": "prod"})
+    assert parsed.max_uses == 5000
     assert parsed.expires_days is None
 
     with pytest.raises(ValidationError):
@@ -116,7 +116,7 @@ def test_skill_documents_required_token_and_page_contracts() -> None:
         "DELETE /admin/tokens/{token_id}",
         "/admin/edge/enroll-tokens",
         "只出现一次",
-        "timeout=30",
-        "urllib.error.HTTPError",
+        "scripts/admin.py",
+        "COGLINK_ADMIN_CONFIG",
     ):
         assert required in content

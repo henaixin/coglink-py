@@ -7,11 +7,15 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
+import os
 import random
 import sqlite3
+import subprocess
+import sys
 import warnings
 import zipfile
 from collections.abc import AsyncIterator, Sequence
@@ -22,6 +26,7 @@ import httpx
 import pytest
 
 from coglink.center.app import create_app
+from coglink.center.knowledge import bundle as bundle_module
 from coglink.center.knowledge.bundle import (
     BuiltBundle,
     BundleService,
@@ -30,13 +35,19 @@ from coglink.center.knowledge.bundle import (
 )
 from coglink.center.knowledge.draft import DraftService
 from coglink.center.knowledge.release import ReleaseRecord, ReleaseService
+from coglink.center.knowledge.submission import SubmissionChange, SubmissionService
 from coglink.center.knowledge.sync import NodeSyncService
+from coglink.center.runtime import CenterRuntime
 from coglink.client.kb_tools import KbTools
 from coglink.client.sync_tools import SyncTools
 from coglink.common.config import CenterConfig
 from coglink.common.db import Database, SingleWriter, default_migrations_dir
 from coglink.common.errors import CogLinkError
+from coglink.kb.index import KnowledgeIndex
+from coglink.kb.mirror import MirrorStore
+from coglink.kb.workspace import document_id
 from coglink.protocol.errors import ErrorCode
+from coglink.protocol.routes import CLIENT_NODE_HEADER, KB_SUBMISSIONS_PATH
 
 _BASE_FILES: tuple[tuple[str, bytes], ...] = (
     ("docs/a.md", b"a0"),
@@ -235,6 +246,7 @@ async def test_kb_006_delta_bundle_only_contains_changed_files(kb: Kb) -> None:
     assert set(entries) == {
         "manifest.json",
         "changes.json",
+        "search-index.json",
         "files/docs/b.md",
         "files/docs/g.md",
     }
@@ -250,6 +262,7 @@ async def test_kb_006_delta_bundle_only_contains_changed_files(kb: Kb) -> None:
     assert isinstance(verified, VerifiedBundle)
     assert verified.mode == "delta"
     assert set(verified.files) == {"docs/b.md", "docs/g.md"}
+    assert set(verified.index_terms) == set(verified.files)
     assert [(item.path, item.action) for item in verified.changes] == [
         ("docs/b.md", "modify"),
         ("docs/f.md", "delete"),
@@ -272,6 +285,19 @@ async def test_kb_006_delta_bundle_only_contains_changed_files(kb: Kb) -> None:
     }
 
 
+async def test_bundle_rejects_search_index_with_wrong_paths(kb: Kb) -> None:
+    built = await kb.bundle.build("V1.0", None)
+    entries = _read_zip(built.payload)
+    index = json.loads(entries["search-index.json"])
+    terms = index["entries"]
+    terms["docs/other.md"] = terms.pop("docs/a.md")
+    entries["search-index.json"] = json.dumps(index).encode()
+
+    with pytest.raises(CogLinkError) as exc:
+        verify_bundle(_write_zip(entries), expected_from=None, expected_to="V1.0")
+    assert exc.value.details["reason"] == "search_index_entries"
+
+
 async def test_kb_007_full_fallback_when_base_unavailable(kb: Kb) -> None:
     """KB-007：`from` 不在 `kb_release` → `mode=full`，完整替换镜像。"""
     await _publish_v1_1(kb)
@@ -289,6 +315,7 @@ async def test_kb_007_full_fallback_when_base_unavailable(kb: Kb) -> None:
     assert set(entries) == {
         "manifest.json",
         "changes.json",
+        "search-index.json",
         "files/docs/a.md",
         "files/docs/b.md",
         "files/docs/c.md",
@@ -805,10 +832,12 @@ async def test_sec_006_package_size_limit(kb: Kb) -> None:
 
 @dataclass(slots=True)
 class SyncFlow:
+    http: httpx.AsyncClient
     tools: SyncTools
     kb: KbTools
     release: ReleaseService
     draft: DraftService
+    submissions: SubmissionService
     workspace: Path
     state_dir: Path
     requests: list[str]
@@ -890,10 +919,12 @@ async def sync_flow(
             kb = KbTools(workspace=workspace, state_dir=state_dir)
             try:
                 yield SyncFlow(
+                    http=http,
                     tools=tools,
                     kb=kb,
                     release=release,
                     draft=draft,
+                    submissions=SubmissionService(writer, release, draft),
                     workspace=workspace,
                     state_dir=state_dir,
                     requests=requests,
@@ -924,6 +955,329 @@ async def _download_v1(flow: SyncFlow) -> None:
     assert "error" not in result, result
     assert result["version"] == "V1.0"
     await flow.kb.kb_reindex()
+
+
+async def test_uploaded_originals_follow_release_to_client(
+    sync_flow: SyncFlow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = "docs/操作指南.md"
+    attachment_path = "docs/图示.png"
+    text = "---\ntitle: 操作指南\n---\n端子校准\n![图示](图示.png)\n"
+    attachment = b"\x89PNG\r\n\x1a\n\x00\xff"
+    upload = await sync_flow.http.post(
+        KB_SUBMISSIONS_PATH,
+        headers={
+            CLIENT_NODE_HEADER: sync_flow.tools.node_id,
+            "Authorization": f"Bearer {sync_flow.tools.client_token}",
+        },
+        json={
+            "node_id": sync_flow.tools.node_id,
+            "changes": [
+                {"path": path, "action": "add", "content": text},
+                {
+                    "path": attachment_path,
+                    "action": "add",
+                    "content_base64": base64.b64encode(attachment).decode(),
+                },
+            ],
+        },
+    )
+    assert upload.status_code == 201, upload.text
+    originals = sync_flow.state_dir.parent / "kb" / "originals"
+    for name, raw in ((path, text.encode()), (attachment_path, attachment)):
+        doc_id = hashlib.md5(f"center\x00{name}".encode()).hexdigest()
+        assert (originals / doc_id / Path(name).name).read_bytes() == raw
+
+    submission_id = upload.json()["submission_id"]
+    await sync_flow.submissions.review(
+        submission_id, status="accepted", comment=None, reviewed_by="admin"
+    )
+    await sync_flow.submissions.apply_to_draft(submission_id, updated_by="admin")
+    await sync_flow.release.publish(summary="V1.1", created_by="admin")
+
+    # 更新磁盘上的同路径原文，但保留已发布版本的内容。
+    draft = await sync_flow.draft.get_draft()
+    await sync_flow.draft.put_file(
+        path=path, content=b"unpublished", expected_revision=draft.revision, updated_by="admin"
+    )
+    doc_id = hashlib.md5(f"center\x00{path}".encode()).hexdigest()
+    saved_path = originals / doc_id / Path(path).name
+    assert saved_path.read_bytes() == b"unpublished"
+    with pytest.raises(CogLinkError) as exc:
+        await sync_flow.draft.put_file(
+            path=path, content=b"stale", expected_revision=draft.revision, updated_by="admin"
+        )
+    assert exc.value.code is ErrorCode.E_KB_REVISION_CONFLICT
+    assert saved_path.read_bytes() == b"unpublished"
+
+    def refuse_local_rebuild(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Client tried rebuilding the published index from originals")
+
+    monkeypatch.setattr(KnowledgeIndex, "rebuild", refuse_local_rebuild)
+    monkeypatch.setattr(KnowledgeIndex, "_prepare", refuse_local_rebuild)
+    monkeypatch.setattr(MirrorStore, "iter_active_files", refuse_local_rebuild)
+    result = await sync_flow.tools.sync_download()
+    assert result.get("version") == "V1.1", result
+    requests = sync_flow.requests.copy()
+    hits = await sync_flow.kb.kb_search("端子校准")
+    assert [row[0] for row in hits["rows"]] == [path]
+    assert "text" not in hits
+    assert (await sync_flow.kb.kb_read(path))["text"] == text
+    assert MirrorStore(sync_flow.state_dir).read_active_file(attachment_path) == attachment
+    assert sync_flow.requests == requests
+
+    await sync_flow.release.publish(summary="V1.2", created_by="admin")
+    updated = await sync_flow.tools.sync_download()
+    assert updated.get("mode") == "delta", updated
+    assert (await sync_flow.kb.kb_search("端子校准"))["rows"] == []
+    assert (await sync_flow.kb.kb_search("unpublished"))["rows"][0][0] == path
+    assert (await sync_flow.kb.kb_search("旧版板卡"))["rows"][0][0] == "docs/a.md"
+    assert (await sync_flow.kb.kb_read(path))["text"] == "unpublished"
+
+
+async def test_submission_restores_originals_when_second_replace_fails(
+    sync_flow: SyncFlow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    originals = sync_flow.state_dir.parent / "kb" / "originals"
+    old_path = originals / document_id("center", "docs/a.md") / "a.md"
+    old_bytes = old_path.read_bytes()
+    new_path = originals / document_id("center", "docs/new.png") / "new.png"
+    replace = os.replace
+
+    def fail_second_replace(source: Path, target: Path) -> None:
+        if target == new_path:
+            assert old_path.read_bytes() == b"amended"
+            raise OSError("injected install error")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", fail_second_replace)
+    with pytest.raises(CogLinkError) as exc:
+        await sync_flow.submissions.create(
+            node_id=sync_flow.tools.node_id,
+            base_version="V1.0",
+            summary="atomic originals",
+            changes=[
+                SubmissionChange("docs/a.md", "modify", b"amended"),
+                SubmissionChange("docs/new.png", "add", b"new attachment"),
+            ],
+        )
+    assert exc.value.details["path"] == "docs/new.png"
+    assert old_path.read_bytes() == old_bytes
+    assert not new_path.exists()
+    assert list(originals.rglob(".upload-*")) == []
+    page = await sync_flow.submissions.list_submissions(node_id=sync_flow.tools.node_id)
+    assert page.submissions == ()
+
+
+@pytest.mark.parametrize("failure", ["restore", "discard"])
+async def test_same_path_retry_after_failed_rollback_survives_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    runtime = CenterRuntime(_sync_center_config(tmp_path))
+    release = ReleaseService(runtime.knowledge_writer)
+    draft = DraftService(runtime.knowledge_writer, release)
+    submissions = SubmissionService(runtime.knowledge_writer, release, draft)
+    await runtime.start()
+    try:
+        await _seed_bootstrap(release, draft)
+        originals = tmp_path / "kb" / "originals"
+        journals = tmp_path / "kb" / ".original-transactions"
+        existing = originals / document_id("center", "docs/a.md") / "a.md"
+        added = originals / document_id("center", "docs/new.png") / "new.png"
+        previous = existing.read_bytes()
+        install = release._install_originals
+
+        def fail_after_install(journal: Path, files: Sequence[tuple[str, bytes]]) -> None:
+            install(journal, files)
+            raise OSError("injected install failure")
+
+        def fail_rollback(_journal: Path) -> None:
+            raise OSError(f"injected {failure} failure")
+
+        async def upload(document: bytes, attachment: bytes) -> None:
+            await submissions.create(
+                node_id="test-node", base_version="V1.0", summary="upload",
+                changes=[SubmissionChange("docs/a.md", "modify", document),
+                         SubmissionChange("docs/new.png", "add", attachment)],
+            )
+
+        method = "_restore_originals" if failure == "restore" else "_discard_journal"
+        with monkeypatch.context() as rollback:
+            rollback.setattr(release, method, fail_rollback)
+            with monkeypatch.context() as first_attempt:
+                first_attempt.setattr(release, "_install_originals", fail_after_install)
+                with pytest.raises(OSError, match=f"injected {failure} failure"):
+                    await upload(b"aborted", b"aborted attachment")
+            assert len(list(journals.glob("pending-*"))) == 1
+            with pytest.raises(CogLinkError) as exc:
+                await upload(b"blocked", b"blocked attachment")
+            assert exc.value.details["reason"] == "original_recovery_failed"
+            expected = b"aborted" if failure == "restore" else previous
+            assert existing.read_bytes() == expected
+            assert added.exists() == (failure == "restore")
+            assert (await submissions.list_submissions(node_id="test-node")).submissions == ()
+
+        await upload(b"committed", b"committed attachment")
+        assert list(journals.iterdir()) == []
+    finally:
+        await runtime.close()
+
+    await runtime.start()
+    try:
+        assert existing.read_bytes() == b"committed"
+        assert added.read_bytes() == b"committed attachment"
+        assert len((await submissions.list_submissions(node_id="test-node")).submissions) == 1
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_center_restart_recovers_original_upload(tmp_path: Path, committed: bool) -> None:
+    config = _sync_center_config(tmp_path)
+    runtime = CenterRuntime(config)
+    await runtime.start()
+    try:
+        release = ReleaseService(runtime.knowledge_writer)
+        draft = DraftService(runtime.knowledge_writer, release)
+        await _seed_bootstrap(release, draft)
+    finally:
+        await runtime.close()
+
+    originals = tmp_path / "kb" / "originals"
+    existing = originals / document_id("center", "docs/a.md") / "a.md"
+    previous = existing.read_bytes()
+    added = originals / document_id("center", "docs/new.png") / "new.png"
+    child = """
+import asyncio
+import os
+import sys
+from pathlib import Path
+from coglink.center.knowledge.draft import DraftService
+from coglink.center.knowledge.release import ReleaseService
+from coglink.center.knowledge.submission import SubmissionChange, SubmissionService
+from coglink.common.db import Database, SingleWriter, default_migrations_dir
+
+class InterruptedRelease(ReleaseService):
+    def _install_originals(self, journal, files):
+        super()._install_originals(journal, files)
+        if sys.argv[2] == 'False':
+            os._exit(42)
+
+    def _discard_journal(self, journal):
+        os._exit(42)
+
+async def main():
+    writer = SingleWriter(Database(Path(sys.argv[1]), default_migrations_dir('center_knowledge')))
+    await writer.start()
+    release = InterruptedRelease(writer)
+    submissions = SubmissionService(writer, release, DraftService(writer, release))
+    await submissions.create(
+        node_id='test-node', base_version='V1.0', summary='interrupted',
+        changes=[SubmissionChange('docs/a.md', 'modify', b'replacement'),
+                 SubmissionChange('docs/new.png', 'add', b'attachment')],
+    )
+
+asyncio.run(main())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child, config.storage.knowledge_db, str(committed)],
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 42, result.stderr.decode()
+    assert existing.read_bytes() == b"replacement"
+    assert added.read_bytes() == b"attachment"
+
+    for _ in range(2):
+        await runtime.start()
+        try:
+            assert existing.read_bytes() == (b"replacement" if committed else previous)
+            if committed:
+                assert added.read_bytes() == b"attachment"
+            else:
+                assert not added.exists()
+            assert not list((tmp_path / "kb" / ".original-transactions").iterdir())
+            rows = await runtime.knowledge_writer.fetch_all("SELECT * FROM kb_submission")
+            assert len(rows) == int(committed)
+            markers = await runtime.knowledge_writer.fetch_all(
+                "SELECT * FROM kb_original_transaction"
+            )
+            assert markers == []
+        finally:
+            await runtime.close()
+
+
+async def test_search_index_has_separate_bundle_budget(kb: Kb, tmp_path: Path) -> None:
+    content = b"calibration " * 8192
+    await _publish(kb.release, kb.draft, [("docs/a.md", content)], summary="V1.1")
+    legacy = await kb.bundle.build("V1.1", "V1.0", include_index=False)
+    indexed = await kb.bundle.build("V1.1", "V1.0")
+    original_size = sum(len(data) for data in _read_zip(legacy.payload).values())
+    assert len(indexed.payload) > len(legacy.payload)
+    assert "search-index.json" not in _read_zip(legacy.payload)
+
+    path = tmp_path / "near-limit.zip"
+    path.write_bytes(indexed.payload)
+    verified = bundle_module.verify_bundle_file(
+        path,
+        expected_from="V1.0",
+        expected_to="V1.1",
+        max_bundle_bytes=len(legacy.payload),
+        max_unpacked_bytes=original_size,
+    )
+    assert "calibration" in verified.index_terms["docs/a.md"].tokens
+    with pytest.raises(CogLinkError) as exc:
+        bundle_module.verify_bundle_file(
+            path,
+            expected_from="V1.0",
+            expected_to="V1.1",
+            max_bundle_bytes=len(legacy.payload),
+            max_unpacked_bytes=original_size - 1,
+        )
+    assert exc.value.details["reason"] == "unpacked_size"
+
+
+async def test_client_syncs_near_unpacked_limit_without_rebuilding_index(
+    sync_flow: SyncFlow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 唯一词项使新增索引超过原文留下的容量余量。
+    words = " ".join(f"calibration{number}" for number in range(1024)).encode()
+    content = words + b" " * (1024 * 1024 - 4096 - len(words))
+    current = await sync_flow.draft.get_draft()
+    await sync_flow.draft.put_file(
+        path="docs/near-limit.md", content=content, expected_revision=current.revision,
+        updated_by="admin",
+    )
+    await sync_flow.release.publish(summary="V1.1", created_by="admin")
+    tools = SyncTools(
+        node_id=sync_flow.tools.node_id, workspace=sync_flow.workspace,
+        state_dir=sync_flow.state_dir, api_url=sync_flow.tools.api_url,
+        client_token=sync_flow.tools.client_token, http_client=sync_flow.http, max_bundle_mb=1,
+    )
+
+    def refuse_rebuild(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Client tried rebuilding the published index from originals")
+
+    monkeypatch.setattr(KnowledgeIndex, "rebuild", refuse_rebuild)
+    result = await tools.sync_download()
+    assert result.get("version") == "V1.1", result
+    found = await sync_flow.kb.kb_search("calibration1023")
+    assert found["rows"][0][0] == "docs/near-limit.md"
+    assert MirrorStore(sync_flow.state_dir).read_active_file("docs/near-limit.md") == content
+
+
+async def test_oversized_search_index_omitted_or_rejected(
+    kb: Kb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    indexed = await kb.bundle.build("V1.0", None)
+    monkeypatch.setattr(bundle_module, "MAX_SEARCH_INDEX_BYTES", 1)
+    with pytest.raises(CogLinkError) as exc:
+        kb.bundle.verify(indexed.payload, expected_from=None, expected_to="V1.0")
+    assert exc.value.details["reason"] == "search_index_size"
+    fallback = await kb.bundle.build("V1.0", None)
+    verified = kb.bundle.verify(fallback.payload, expected_from=None, expected_to="V1.0")
+    assert verified.index_terms == {}
 
 
 async def test_kb_012_already_latest_and_no_download(sync_flow: SyncFlow) -> None:

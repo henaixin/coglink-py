@@ -75,63 +75,6 @@ def test_fingerprint_never_contains_the_password() -> None:
 # --------------------------------------------------------------------- askpass 自检
 
 
-async def test_askpass_selfcheck_ok(tmp_path: Path) -> None:
-    helper = _script(tmp_path, 'printf "%s\\r\\n" "$COGLINK_SSH_PASSWORD"')
-    check = await ssh_diag.check_askpass(helper, "p@ss word")
-    assert check.status == "ok"
-    assert check.ok is True
-
-
-async def test_askpass_selfcheck_tolerates_lf_only(tmp_path: Path) -> None:
-    """ssh 取首行，LF 与 CRLF 都能用；自检不该因为行尾差异判死。"""
-    helper = _script(tmp_path, 'printf "%s\\n" "$COGLINK_SSH_PASSWORD"')
-    check = await ssh_diag.check_askpass(helper, "abc")
-    assert check.status == "ok"
-
-
-async def test_askpass_selfcheck_preserves_trailing_carriage_return(tmp_path: Path) -> None:
-    helper = _script(tmp_path, 'printf "%s\\r\\n" "$COGLINK_SSH_PASSWORD"')
-    check = await ssh_diag.check_askpass(helper, "secret\\r")
-    assert check.status == "ok"
-
-
-async def test_askpass_selfcheck_detects_empty_output(tmp_path: Path) -> None:
-    """这一条是「管道拿不到输出」那条根因的直接证据。"""
-    helper = _script(tmp_path, "exit 0")
-    check = await ssh_diag.check_askpass(helper, "abc")
-    assert check.status == "empty"
-    assert check.ok is False
-
-
-async def test_askpass_selfcheck_detects_mismatch(tmp_path: Path) -> None:
-    helper = _script(tmp_path, 'printf "something-else\\n"')
-    check = await ssh_diag.check_askpass(helper, "abc")
-    assert check.status == "mismatch"
-
-
-async def test_askpass_selfcheck_reports_nonzero_exit(tmp_path: Path) -> None:
-    helper = _script(tmp_path, 'echo "password is missing or empty" >&2; exit 2')
-    check = await ssh_diag.check_askpass(helper, "abc")
-    assert check.status == "exit_nonzero"
-    assert check.exit_code == 2
-    assert "missing" in check.detail
-
-
-async def test_askpass_selfcheck_reports_spawn_failure(tmp_path: Path) -> None:
-    """起不来的 helper：这正是「中文路径让 CreateProcess 失败」在现场的样子。"""
-    check = await ssh_diag.check_askpass(tmp_path / "missing-askpass.exe", "abc")
-    assert check.status == "spawn_failed"
-    assert check.exit_code is None
-
-
-def test_askpass_check_details_are_json_friendly() -> None:
-    payload = ssh_diag.AskpassCheck("empty", "no bytes", 0).as_details()
-    assert payload == {"status": "empty", "detail": "no bytes", "exit_code": 0}
-
-
-# --------------------------------------------------------------------- argv
-
-
 def test_argv_without_debug_keeps_error_level() -> None:
     argv = build_argv(_params(), ssh="ssh")
     assert "LogLevel=ERROR" in argv

@@ -5,13 +5,14 @@ description: 通过 CogLink center 的 /api/v1/admin 接口做中心端管理：
 
 # CogLink 中心端管理
 
-本 Skill 只调用 center 的管理 HTTP 接口。连接信息与凭据全部来自包根的
-`admin.yaml`；本文件位于 `skills/coglink-admin/`，所以配置路径是
-`../../admin.yaml`。不要在 Skill 或脚本里写死任何 center 地址。
+本 Skill 通过 `scripts/admin.py` 调用 center 的管理 HTTP 接口。包根的 `../../admin.yaml`
+是站点模板。先把它复制到包外的 `~/.config/coglink/admin.yaml`，填入 center 签发的管理令牌，
+并将文件权限限制为当前用户可读。也可通过 `--config` 或 `COGLINK_ADMIN_CONFIG` 指定文件路径，
+命令行路径优先。配置缺失或令牌仍为占位符时，脚本会在发出请求前退出并提示配置路径。
 
 ## 一、先读配置
 
-打开 `../../admin.yaml`，读取以下字段：
+读取以下字段：
 
 | 字段 | 用途 |
 |---|---|
@@ -40,52 +41,19 @@ description: 通过 CogLink center 的 /api/v1/admin 接口做中心端管理：
   `401 E_AUTH_UNAUTHORIZED`，不是权限不足。
 - 用 `GET /admin/tokens` 查看 `expires_at`；用 `DELETE /admin/tokens/{token_id}`
   立即撤销泄露或不再使用的令牌。
-- **在到期前重新导出 `admin.yaml`**（或在 center 上按现有部署流程重新签发并分发
-  新令牌）。不要等到 Agent 报 401 才处理，也不要签发永不过期的高权限令牌。
+- **在到期前重新签发并更新外置 `admin.yaml`**。不要等到 Agent 报 401 才处理，也不要签发永不过期的高权限令牌。
 - 创建响应里的明文 `token` 只出现一次；列表只返回 `prefix` 与元数据。
 
 ## 四、推荐调用方式
 
-下面的 Python 片段直接读取 `../../admin.yaml`，不会打印令牌或 CA：
+从 `skills/coglink-admin/` 目录运行脚本。运行环境需要 Python 3 和 PyYAML。
 
-```python
-import ssl
-import urllib.error
-import urllib.request
-from pathlib import Path
-
-import yaml
-
-cfg = yaml.safe_load(Path("../../admin.yaml").read_text(encoding="utf-8"))
-base = cfg["center"]["api_base"].rstrip("/")
-api_version = cfg["center"]["api_version"]
-token = cfg["credentials"]["admin_token"]
-context = ssl.create_default_context(cadata=cfg["center"]["ca_pem"])
-
-
-def call(method: str, path: str, body: bytes | None = None) -> bytes:
-    headers = {"Authorization": f"Bearer {token}"}
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(
-        f"{base}/api/{api_version}{path}",
-        data=body,
-        method=method,
-        headers=headers,
-    )
-    try:
-        with urllib.request.urlopen(request, context=context, timeout=30) as response:
-            return response.read()
-    except urllib.error.HTTPError as exc:
-        # 4xx/5xx 也是统一错误信封；交给调用方 json.loads 后按 code 处理。
-        return exc.read()
+```sh
+python scripts/admin.py GET /admin/overview
+python scripts/admin.py --config /path/to/admin.yaml POST /admin/kb/nodes --body-file node.json
 ```
 
-调用示例（路径省略 `/api/<api_version>` 前缀）：
-
-```python
-print(call("GET", "/admin/overview").decode())
-```
+脚本从同一份外置配置读取地址、CA 和令牌。HTTP 错误响应仍以 JSON 输出，退出码为非零。
 
 ## 五、常用操作
 
@@ -97,7 +65,7 @@ print(call("GET", "/admin/overview").decode())
 | 发布新版本 | `POST /admin/kb/releases` |
 | 列出提交 | `GET /admin/kb/submissions?status=pending` |
 | 审核提交 | `POST /admin/kb/submissions/<id>/review` |
-| 建知识库节点（拿 client_token） | `POST /admin/kb/nodes` |
+| 建知识库节点（获取客户端令牌） | `POST /admin/kb/nodes` |
 | 列被控端 | `GET /admin/devices` |
 | 列任务 | `GET /admin/tasks?limit=20&cursor=` |
 | 取消任务 | `POST /admin/tasks/<task_id>/cancel` |
@@ -130,7 +98,7 @@ print(call("GET", "/admin/overview").decode())
 | 签发批次 | `POST /admin/edge/enroll-tokens` |
 | 撤销批次 | `DELETE /admin/edge/enroll-tokens/{enroll_id}` |
 
-签发 body 示例：`{"batch":"site-a","max_uses":100,"expires_days":365}`。
+签发 body 示例：`{"batch":"prod","max_uses":100,"expires_days":365}`。
 `batch` 必填；`max_uses` 取 1~1000000（默认 1000）；`expires_days` 取 1~3650
 （默认 365），也可改用 `expires_at`。响应里的明文 `token` **只出现一次**，列表
 只返回批次元数据与用量。
@@ -144,7 +112,7 @@ print(call("GET", "/admin/overview").decode())
 4. **看不到 `device_secret`**：管理接口只返回 `device_code`，这是设计如此。
 5. **不能代替 edge 执行命令**：执行类操作属于控制端 MCP，不在本 Skill 范围。
 6. **删除类操作先 dry-run**：`purge` 一定带 `dry_run: true` 先看影响面。
-7. **令牌只从 `admin.yaml` 读取**：不得要求用户设置环境变量或把令牌贴到对话里。
+7. **令牌只从 `admin.yaml` 读取**：环境变量只用于指定文件路径。不要把令牌贴到对话里。
 
 ## 九、出错怎么读
 

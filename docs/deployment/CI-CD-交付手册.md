@@ -1,15 +1,17 @@
-# CogLink CI/CD 交付手册（site-first 双站点统一 Runbook）
+# CogLink CI/CD 交付手册（生产环境）
 
 > 适用范围：center 基础包发布、center 部署、按 center 导出通用 client MCP /
-> client skill / admin / edge，以及两个公网站点（site-a / site-b）的交付与排障。
+> client skill / admin / edge，以及生产环境的交付与排障。
+>
+> Edge 运行配置见[交付与部署手册](交付与部署手册.md#442-edge-单文件的构建与配置)。
 >
 > 事实来源：`.github/workflows/release-center.yml`、
-> `.github/workflows/export-center-bundles.yml`、`ops/docker/center/install.sh`、
-> `ops/docker/center/gen-center-info.sh`、`docs/delivery/package-contract-v2.md`。
+> `.github/workflows/client.yml`、`.github/workflows/edge-linux.yml`、`.github/workflows/edge-windows.yml`、`ops/docker/center/install.sh`、
+> `tools/prepare_release_center_info.py`、`docs/delivery/package-contract-v2.md`。
 >
 > 发布命名：`docs/delivery/发布命名规范.md`。
 >
-> 最后更新：2026-12-05。
+> 最后更新：2026-12-14。
 
 ## 1. 固定两段式模型
 
@@ -19,14 +21,14 @@ A、B、C 三个阶段。阶段边界不能交换：
 | 阶段 | 动作 | 入口 | 输出 | 关键约束 |
 |---|---|---|---|---|
 | A | 构建 center 基础包 | `release-center.yml` | `CogLink-Center-<version>-linux-<arch>.zip`、`SHA256SUMS`、`BUILD-REPORT.md` | 包内不含 token、admin 密码或 CA 私钥 |
-| B | 部署 center | 包内 `install.sh` | 运行中的 center、`data/center-info.yaml` | 部署时生成 token、admin、`center_id`；`center-info.yaml` 权限 `0600` |
-| C | 按 center 导出下游包 | `export-center-bundles.yml` | 通用 client MCP、client skill、admin、edge 的私有 Release | 只使用目标 center 的 `center-info.yaml`，不得跨 center 复用 |
+| B | 部署 center | 包内 `install.sh` | 运行中的 center | 部署机保存 `data/center.yaml` 和实例凭据 |
+| C | 按 center 导出下游包 | `client.yml`、`edge-linux.yml`、`edge-windows.yml`、`release-center.yml`（`arch=admin`） | 通用 client MCP、client skill、admin、edge 的 GitHub Release | Client 与 Admin 用公开 CA 和占位地址，Edge 用目标站点元数据及登记令牌 |
 
 **center 与下游组件独立验收。** 发布 center 时，同一站点的 center Release 必须
 齐备 `release.yaml` 定义的 `center-amd64` 与 `center-arm64` 两套 v2 资产，并按 §4.1
-校验。发布 edge、client 或 admin 时，在对应站点的 `clients` Release 中按本次发布
+校验。发布 edge、client 或 admin 时，在对应站点的 Release 中按本次发布
 组件核齐其在 `release.yaml` 中定义的平台和资产。下游发布可复用同站点已验收的
-center 及其 `center-info.yaml`，直接执行阶段 C。
+center，直接执行阶段 C。
 
 | 下游平台 | v2 组件 |
 |---|---|
@@ -38,46 +40,29 @@ center 及其 `center-info.yaml`，直接执行阶段 C。
 **构建期禁止预定义**：
 
 - client token
-- edge enroll token
 - admin token
 - admin password
 - CA private key
 
-这些值由 center 首次部署时的 `install.sh` / `gen-secrets.sh` 生成，随后由
-`gen-center-info.sh` 汇总到 `data/center-info.yaml`。构建工作流只接收公开证书，
-不接收任何令牌或私钥。
+站点管理员配置运行态令牌。Center 构建读取 `public_url`。Edge 构建另用 `EDGE_ENROLL`。
 
-**client MCP 已是通用包**：CI 用 `--enrollment-template` 导出，包内
+**Client MCP 是通用包。** `center.ws_url` 与 `center.api_url` 使用 `center.example.invalid`，包内
 `config/client.yaml` 的身份是 `__enroll__`、token 为空；同一个 center 的终端共用
 这个包。每台终端由管理员执行 `coglink-center create-client-enrollment --json`
-签发独立 code，再运行 `coglink-client init --enrollment-code-file code.txt` 兑换
+签发独立 code。编辑 `config/client.yaml` 填写目标域名及端口，再运行 `coglink-client init --enrollment-code-file code.txt` 兑换
 自己的 `node_id` 与 `client_token`。一个 code 只兑换一次，过期或重复使用返回 401。
-终端安装见 `docs/deployment/agent-client-install.md`，用户使用见 `docs/deployment/client-使用说明.md`。edge/admin 仍是按 center 导出、
-含各自凭据的包。
+终端安装见 `docs/deployment/agent-client-install.md`，用户使用见 `docs/deployment/client-使用说明.md`。
 
 旧的分工说明见 `docs/deployment/CI-CD-center.md` 与
-`docs/deployment/CI-CD-per-center.md`；本文是双站点统一操作入口。
+`docs/deployment/CI-CD-per-center.md`；本文是生产环境操作入口。
 
-## 2. 两站点拓扑与身份边界
+## 2. 生产环境拓扑与身份边界
 
-| site | center_id | public_url | arch | CA 来源 | release tag | owner |
-|---|---|---|---|---|---|---|
-| site-a | `<site-a-center-id>`（26 位 ULID） | `https://8.160.112.188:10083` | `amd64`（按实际主机确认） | 仓库默认 `ops/packaging/certs/coglink-center-ca.crt`（EdgeNginx 公开证书，`CN=172.19.21.110`，SAN 含 `8.160.112.188`） | `site-a-center-v1.4.0` / `site-a-clients-v1.4.0-<center-id>` | site-a 运维 |
-| site-b | `<site-b-center-id>`（26 位 ULID） | `<https://site-b-host:port>` | `<amd64/arm64>` | `<site-b 独立 Nginx 公开证书 PEM>` | `site-b-center-v1.4.0` / `site-b-clients-v1.4.0-<center-id>` | `<site-b-owner>` |
-
-两站点必须独立：
-
-- 独立 center 实例、独立 `center_id`、独立 CA/证书、独立 token 集合、独立 Release。
-- site-a 的 center 包、`center-info.yaml`、per-center 包不得用于 site-b，反之亦然。
-- 即使版本号相同，也必须使用不同 release tag，并分别构建、部署、导出。
-- 不同 Nginx 证书不得混用；CA 私钥只留在 Nginx 主机，不进入 CI、Release 或仓库。
-
-测试/预发布包统一使用 `test-v<version>-<arch>`，标题为
-`CogLink Test Center v<version> — linux-<arch>`（例如
-`test-v1.4.0-amd64`）；它只用于验证，不作为站点正式交付。
-
-当前环境的已知限制：两个站点的 IP 从 CI runner/本工作区不可达。CI 只负责构建、
-校验和发布；`/admin/login`、端到端连通性和业务冒烟由部署主机或站点运维执行。
+生产环境使用独立 center 实例、26 位 ULID、HTTPS 地址、Nginx 公开证书和 token 集合。
+center、client、Linux edge 和 Windows edge 分别使用 `center-v<version>`、`client-v<version>`、
+`edge-linux-v<version>` 和 `edge-windows-v<version>`。admin 使用 `center-v<version>-admin-<center_id>`。
+历史下游 tag `site-b-clients-v<version>-<center_id>` 用于旧资产对照。
+CA 私钥、部署脚本和站点凭据留在部署机。测试包只用于预发布验证。
 
 ## 3. 阶段 A：首次构建 center 包
 
@@ -88,18 +73,13 @@ tag 构建 `amd64` 和 `arm64`，工作流会聚合两个包的校验和与构�
 
 | 输入 | 必填 | 示例 | 说明 |
 |---|---|---|---|
-| `version` | 是 | `1.4.0` | center 版本；决定包名与输出目录 `dist/<version>` |
+| `version` | 是 | `2.0.0` | center 版本；决定包名与输出目录 `dist/<version>` |
 | `arch` | 是 | `amd64` | choice：`amd64` / `arm64` |
-| `public_url` | 是 | `https://8.160.112.188:10083` | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息 |
-| `ca_cert_b64` | 否 | `<base64 单行公开 PEM>` | 仅公开 CA/服务器证书 PEM；省略时使用仓库默认 CA |
-| `release_tag` | 否 | `site-a-center-v1.4.0` | 新发版必须显式传入 `<site>-center-v<version>`；双站点每站唯一 |
+| `public_url` | 是 | `https://center.example.com` | 必须是 `https://host[:port]`，不得带路径、查询串、片段或账号信息 |
+| `environment` | 否 | `site-b` | 默认 `site-b`，存放构建期输入的 GitHub Environment |
+| `release_tag` | 否 | `center-v2.0.0` | 默认 `center-v<version>` |
 
-`ca_cert_b64` 只能包含 `CERTIFICATE` 块，不能包含 `PRIVATE KEY`。生成 base64 时不要
-把私钥或中间文件放进仓库：
-
-```bash
-base64 -w0 /secure/site-b/coglink-center-ca.crt
-```
+`CA_CRT` 和 `ca_sha256` 仅适用于同一工作流的 Admin 构建与发布。
 
 ### 3.2 明确不是构建输入
 
@@ -113,48 +93,50 @@ base64 -w0 /secure/site-b/coglink-center-ca.crt
 
 ### 3.3 派发命令
 
-site-a（使用仓库默认公开证书）：
+将示例中的地址替换为生产环境地址。
 
 ```bash
-gh workflow run release-center.yml \
-  --ref master \
-  -f version=1.4.0 \
-  -f arch=amd64 \
-  -f public_url=https://8.160.112.188:10083 \
-  -f release_tag=site-a-center-v1.4.0
-```
-
-site-a 使用同一 tag 再构建 arm64：
-
-```bash
-gh workflow run release-center.yml \
-  --ref master \
-  -f version=1.4.0 \
-  -f arch=arm64 \
-  -f public_url=https://8.160.112.188:10083 \
-  -f release_tag=site-a-center-v1.4.0
-```
-
-site-b（独立公开证书；下方为占位符，不包含真实证书内容）：
-
-```bash
-SITE_B_PUBLIC_URL='https://<site-b-host>:<port>'
-SITE_B_CA_B64="$(base64 -w0 /secure/site-b/coglink-center-ca.crt)"
+ARCH=arm64  # 再用 amd64 运行一次以补齐两套资产
+PUBLIC_URL='https://<生产环境主机>:<端口>'
 
 gh workflow run release-center.yml \
   --ref master \
-  -f version=1.4.0 \
-  -f arch=<amd64-or-arm64> \
-  -f public_url="$SITE_B_PUBLIC_URL" \
-  -f ca_cert_b64="$SITE_B_CA_B64" \
-  -f release_tag=site-b-center-v1.4.0
+  -f version=2.0.0 \
+  -f arch="$ARCH" \
+  -f public_url="$PUBLIC_URL" \
+  -f release_tag=center-v2.0.0
 ```
 
-`release_tag` 必须在站点间唯一。site-a 和 site-b 必须分别使用
-`site-a-center-v1.4.0` / `site-b-center-v1.4.0`，不能共用不带站点和类型的裸版本
-tag，否则两个站点会写进同一个 Release。center zip 文件名本身不含站点，站点隔离
-依赖 release tag 和私有 Release 的归属；不要跨站点下载或分发。Release 标题格式为
-`CogLink Center v<version> — <site> — <platforms>`。
+两个架构使用同一 `center-v<version>` tag，下载时选择匹配架构的 ZIP。
+
+### 3.4 发版实操清单（2026-12-14 `2.3.0` 复盘补充）
+
+以下五步按顺序做，可以避免 `2.3.0` 那轮出现的全部返工。
+
+1. **版本号只能通过工具改**。`uv run python tools/version_bump.py --component center --impact minor`
+   会同步 `pyproject.toml`、`uv.lock`、`release.yaml`（顶层 + 10 个组件）。手改 `release.yaml`
+   会被两道断言挡住：`tests/unit/test_version.py` 的「三处版本同源」与
+   `tests/unit/test_verify_v2_packages.py:407` 的仓库清单版本断言；后者是硬编码的，必须随 bump 一起改。
+2. **Admin 发布需要 `ca_sha256`**。部署机上没有 CA 文件时，不要凭记忆填指纹：
+
+   ```bash
+   gh workflow run release-center.yml --ref master \
+     -f version=<client-version> -f arch=admin \
+     -f center_id=<center-id> \
+     -f validate_template_only=true
+   gh run view <run-id> --log | grep 'Release CA SHA-256'
+   ```
+
+   输出末尾那串 64 位十六进制就是 `ca_sha256`；`validate_template_only` 只校验输入并打印指纹，不发布。
+3. **`arch=admin` 还要 `center_id`**。admin 分支在 `prepare-admin` 阶段同时要求 `ca_sha256`
+   与 `center_id` 非空，缺任一个直接 `exit 1`（`CA_SHA256 is required to pin the bundled CA`）。
+4. **堆叠 PR 的分支不能先删**。若 B 的 base 是 A 的分支，`gh pr merge A --delete-branch`
+   会让 GitHub 静默 `CLOSED` 掉 B。删除前先把 B 的 base 改成 `master`，或先合 B。
+   分支含「已被 squash 合并的上游提交」时，rebase 需要 `git rebase --skip` 跳过这些重复提交，
+   否则会得到一堆同义冲突。
+5. **本地验包不要依赖 `gh release download`**。大资产在某些网络下会被截断（`unzip` 报
+   `End-of-central-directory signature not found`），此时用 `gh api /releases` 的 `size` 字段
+   对照，或直接在 runner 上验。
 
 查看运行结果：
 
@@ -163,18 +145,18 @@ gh run list --workflow release-center.yml
 gh run watch <run-id>
 ```
 
-## 4. 阶段 B：部署 center 并生成 center-info
+## 4. 阶段 B：部署 center
 
-1.4.x 的 v2 包使用本节流程。`tools/deploy_center.sh` 仅适用 v1 包布局。
+三段版本的 v2 包使用本节流程。`tools/deploy_center.sh` 仅适用 v1 包布局。
 
 ### 4.1 下载与校验
 
-私有仓库先认证：
+私有仓库先认证（public 仓库可跳过）：
 
 ```bash
 gh auth login
 REPO='<owner>/<repo>'
-tag=site-a-center-v1.4.0
+tag=center-v2.0.0
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
@@ -196,163 +178,36 @@ center 的 `SHA256SUMS` 覆盖该 tag 下全部 center zip 和 `BUILD-REPORT.md`
 
 ### 4.2 配置并安装
 
-```bash
-cd "release-$tag"
-unzip -q "CogLink-Center-1.4.0-linux-amd64.zip"
-cd "CogLink-Center-1.4.0-linux-amd64"
+按[交付与部署手册 §6.1](交付与部署手册.md#61-包与解压布局)填写实例 HTTPS 地址、准备凭据并运行安装。Release 的 `BUILD-REPORT.md` 记录真实站点地址，Center ZIP 仅含占位域名。升级前备份整个 `data/`。
 
-cp -n center.yaml.example center.yaml
-chmod 600 center.yaml
-```
+## 5. 阶段 C：按站点导出下游包
 
-把 `center.yaml` 的 `server.public_url` 改成该站点公网地址。必须是 HTTPS，且不带
-路径、查询串或片段：
+| 产物 | 构建输入 | 凭据来源 |
+|---|---|---|
+| Center 安装 ZIP | 版本、架构、`public_url` | 部署机 `data/center.yaml` |
+| Client MCP | 版本、`CA_CRT`、占位域名、清单用 `center_id` | 编辑地址后首次激活，兑换终端令牌 |
+| Client Skill | 版本、清单用 `center_id` | 无凭据 |
+| Edge | 版本，`CONFIG` 中的站点 URL 和 `center_id`，`CA_CRT` 与 `EDGE_ENROLL` | 登记令牌随配置编入可执行文件 |
+| Admin ZIP | 版本、`CA_CRT`、占位域名、清单用 `center_id` 与验收用的 `ca_sha256` | 部署时复制到外置 `admin.yaml`，填入 `center.api_base` 和实际管理令牌 |
 
-```yaml
-server:
-  public_url: "https://8.160.112.188:10083"
-```
+选定 GitHub Environment 后，按上表提供公开 CA 和站点输入。`CENTER_INFO_PUBLIC_B64` 已废弃。
+Edge 构建在内存中从 `CONFIG` 和 `CA_CRT` 派生站点配置。验收 Edge ZIP 内的可执行文件时，用
+`coglink-edge enroll` 验证首次登记。Edge 的全体单批次轮换见[交付与部署手册](交付与部署手册.md#53-edge-登记令牌轮换全体单批次)。
 
-admin 密码只在部署时设置，不能来自构建包、workflow input 或仓库：
+组合入口 `export-center-bundles.yml` 已弃用，只保留手动派发。Center、Client、Edge 的发布版本一致时可用该入口。
+Admin 仍只由私有仓库中运行的 Linux 组合出包作业导出。
 
-```bash
-read -r -s -p 'ADMIN_PASSWORD: ' ADMIN_PASSWORD; echo
-export ADMIN_USER=admin
-export ADMIN_PASSWORD
+各入口发布 ZIP、`SHA256SUMS` 和 `BUILD-REPORT.md`，Release 继承仓库可见性。
 
-./install.sh
+| 入口 | 仓库可见性 |
+|---|---|
+| `client.yml`、`release-center.yml` 的 Center 与 Admin 模板发布 | public 或 private。独立 Admin 模板必须传入 `ca_sha256`。 |
+| `edge-linux.yml`、`edge-windows.yml` | public 或 private。 |
+| 已弃用的 `export-center-bundles.yml` | CORE-82 已移除此入口的 private 门禁。公开 Release 资产可匿名下载，组合导出的 Edge ZIP 含登记令牌；组合入口仍只在私有仓库的 `linux` 和 `all` 派发中包含 Admin 模板。 |
 
-unset ADMIN_PASSWORD
-```
+派发参数参见 [Per-center v2 出包手册](CI-CD-per-center.md)，凭据输入以本节为准。
 
-`ADMIN_PASSWORD` 只在首次创建管理员时使用；已有管理员时安装脚本会跳过初始化。
-不要复用示例密码，不要把密码写入命令历史、工单、聊天或日志。
-
-安装成功后检查：
-
-```bash
-curl -sk -o /dev/null -w '%{http_code}\n' \
-  https://8.160.112.188:10083/admin/login
-# 期望：200
-
-stat -c '%a %n' data/center-info.yaml
-# 期望：600 data/center-info.yaml
-test "$(stat -c '%a' data/center-info.yaml)" = 600
-```
-
-`data/center-info.yaml` 由 `install.sh` 在首次安装成功后调用 `gen-center-info.sh`
-生成，内含 client、edge enroll、admin token 与 CA。不要手工伪造、改写或提交该文件。
-安装脚本还会生成 `center.yaml` 与 `data/credentials.txt`。v2 不再生成
-`client.yaml` / `edge.yaml`；client、admin、edge 的配置由 `center-info.yaml`
-通过导出器生成。以上文件均为敏感文件，权限 `0600`。
-
-升级时：
-
-- `install.sh` 保留已有 `center.yaml` 与 `data/`；不要把旧 `data/` 覆盖掉。
-- 已有 `center-info.yaml` 会校验 `center_id`、URL、token、CA，并只刷新版本。
-- 若 URL、CA 或 token 改变，必须重新生成 `center-info.yaml` 并重新执行阶段 C。
-- 若 `server.public_url` 退回 `http://`，首次安装会跳过 center-info；已有
-  `center-info.yaml` 时会直接失败。先恢复 HTTPS，再重跑安装。
-
-site-b 使用同样的步骤，只替换为 site-b 的包、公网地址、CA 与部署目录。
-
-## 5. 阶段 C：按 center 导出下游包
-
-工作流：`.github/workflows/export-center-bundles.yml`。每个站点、每个 center 单独导出，
-不得跨 center 复用 `CENTER_INFO_B64` 或产物。
-
-### 5.1 输入
-
-| 输入 | 必填 | 示例 | 说明 |
-|---|---|---|---|
-| `version` | 是 | `1.4.0` | 必须与 `center-info.yaml` 的 `version` 完全一致 |
-| `center_id` | 是 | `<26 位 ULID>` | 必须与 `center-info.yaml` 的 `center_id` 一致；工作流会转大写校验 |
-| `site` | 是 | `site-a` | 站点名，用于 Release 名称与默认 tag |
-| `platforms` | 是 | `all` | `all` / `linux` / `windows` |
-| `environment` | 是 | `center-site-a` | GitHub Environment，保存该站点的 `CENTER_INFO_B64` |
-| `release_tag` | 否 | `site-a-clients-v1.4.0-<center-id>` | 留空时默认 `<site>-clients-v<version>-<center_id>` |
-
-GitHub Environment 固定使用：
-
-- site-a：`center-site-a`
-- site-b：`center-site-b`
-
-### 5.2 写入 CENTER_INFO_B64
-
-`CENTER_INFO_B64` 是 `center-info.yaml` 全文的 base64。它只能放在 GitHub Environment
-secret 中，绝不能作为 workflow input、Release asset 或日志输出。
-
-```bash
-# 以 site-a 为例；在受控终端执行
-umask 077
-tmp="$(mktemp)"
-base64 -w0 /secure/site-a/center-info.yaml > "$tmp"
-gh secret set CENTER_INFO_B64 --env center-site-a < "$tmp"
-rm -f "$tmp"
-unset tmp
-```
-
-site-b 同理，将路径和 Environment 改为 `center-site-b`。仓库必须保持 private；
-工作流会在构建前拒绝 public repository。
-
-### 5.3 派发与 Release 命名
-
-site-a：
-
-```bash
-SITE_A_CENTER_ID='<site-a-center-id>'
-gh workflow run export-center-bundles.yml \
-  --ref master \
-  -f version=1.4.0 \
-  -f center_id="$SITE_A_CENTER_ID" \
-  -f site=site-a \
-  -f platforms=all \
-  -f environment=center-site-a \
-  -f release_tag="site-a-clients-v1.4.0-${SITE_A_CENTER_ID}"
-```
-
-site-b：
-
-```bash
-SITE_B_CENTER_ID='<site-b-center-id>'
-gh workflow run export-center-bundles.yml \
-  --ref master \
-  -f version=1.4.0 \
-  -f center_id="$SITE_B_CENTER_ID" \
-  -f site=site-b \
-  -f platforms=all \
-  -f environment=center-site-b \
-  -f release_tag="site-b-clients-v1.4.0-${SITE_B_CENTER_ID}"
-```
-
-默认 Release tag 为 `<site>-clients-v<version>-<center_id>`；Release 名称为
-`CogLink Clients v<version> — <site> — <center_id>`。`site`、`center_id` 或版本
-变化时必须使用新的 release tag；已分发过的包不要覆盖原 tag。
-
-`platforms=all` 时 Release assets：
-
-```text
-CogLink-Client-MCP-<version>-linux-x86_64.zip
-CogLink-Client-Skill-<version>.zip
-CogLink-Admin-<version>.zip
-CogLink-Edge-<version>-linux-x86_64.zip
-CogLink-Edge-<version>-linux-arm64.zip
-CogLink-Client-MCP-<version>-windows-x86_64.zip
-CogLink-Edge-<version>-windows-x86_64.zip
-SHA256SUMS
-BUILD-REPORT.md
-```
-
-注意：`admin` 和 `client-skill` 只由 Linux job 产出；`platforms=windows` 只产出
-Windows client MCP 与 edge。Windows 包必须在 Windows runner 原生构建，PyInstaller
-不能跨平台生成 `.exe`。Linux ARM64 edge ZIP 为可选资产，构建产出后才纳入发布。
-
-查看运行：
-
-```bash
-gh run list --workflow export-center-bundles.yml
-gh run watch <run-id>
-```
+> **风险声明（已接受）**：Edge 在可执行文件内以 Base64 携带配置与登记令牌，取得二进制即可还原令牌。登记令牌需要保密的站点应通过私有 Release 向获授权的部署人员分发，并控制二进制的访问。通过公开 Release 分发时，包内信息应视为已公开。
 
 ## 6. 下载与校验
 
@@ -360,7 +215,7 @@ gh run watch <run-id>
 
 ```bash
 REPO='<owner>/<repo>'
-tag=site-a-center-v1.4.0
+tag=center-v2.0.0
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
@@ -380,7 +235,7 @@ gh release download "$tag" \
 
 ```bash
 REPO='<owner>/<repo>'
-tag=site-a-clients-v1.4.2-<center-id>
+tag=client-v2.0.0
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
@@ -397,14 +252,15 @@ gh release download "$tag" \
 
 - `SHA256SUMS` 覆盖该 Release 全部的 zip 与 `BUILD-REPORT.md`；必须下载清单中的全部
   文件后再执行 `sha256sum -c`。
+- 公开 Release 可匿名下载，下载者可从 Edge 单文件中提取内嵌登记令牌（见第 5 节风险声明）。
 - 私有仓库的 Release asset 需要认证；未登录 `gh` 或缺少 `repo` 读权限时，下载会
-  失败或表现为 404。
+  失败或表现为 404。public 仓库的 Release asset 可匿名下载，凭据边界见第 5 节。
 - 解压后还必须校验包内清单：
 
 ```bash
-unzip -q "CogLink-Client-MCP-1.4.2-linux-x86_64.zip" -d unpacked
+unzip -q "CogLink-Client-MCP-2.0.0-linux-x86_64.zip" -d unpacked
 (
-  cd "unpacked/CogLink-Client-MCP-1.4.2-linux-x86_64"
+  cd "unpacked/CogLink-Client-MCP-2.0.0-linux-x86_64"
   sha256sum -c SHA256SUMS
 )
 ```
@@ -441,32 +297,49 @@ coglink-client doctor --config config/client.yaml
 | 规则 | 要求 |
 |---|---|
 | 证书边界 | 构建输入只允许公开证书 PEM；CA/Nginx 私钥只留在 Nginx 主机 |
-| 凭据边界 | client token、edge enroll token、admin token、admin password 一律不在构建期提供 |
-| Secret 边界 | `CENTER_INFO_B64` 只放在对应站点的 GitHub Environment |
-| 产物边界 | 通用 client MCP 含 center 地址/CA 但不含固定 client token；edge/admin 仍含各自凭据。整个 Release 只发布到 private GitHub Release |
+| 凭据边界 | Client 部署时填写地址并兑换令牌，Edge 构建读取 `EDGE_ENROLL`，Admin 运行时读取外置配置 |
+| Secret 边界 | `EDGE_ENROLL` 通过对应的 GitHub Environment 注入 |
+| 产物边界 | 通用 Client MCP 含占位地址和公开 CA，终端登记后才取得 client token；Edge 在可执行文件中以 Base64 携带配置及登记令牌；Admin 模板使用令牌占位符。各入口的可见性见第 5 节。 |
 | 站点边界 | 不共享 center、`center_id`、token、CA、Release 或 per-center 包 |
-| 轮换边界 | edge/admin 令牌、CA、URL 或版本变化后，对应旧包失效并重新导出；单个终端重置身份用新 code，不再重发 client 包 |
-| admin TTL | admin token 默认 90 天；记录签发/过期时间，在到期前重新签发并重新导出 |
+| 轮换边界 | Edge 令牌轮换后更新 `EDGE_ENROLL` 并重新构建；Admin 轮换更新外置 `admin.yaml`；CA、URL 或版本变化刷新元数据；终端重置使用新 code |
+| admin TTL | admin token 默认 90 天；记录签发和过期时间，在到期前重新签发并更新外置 `admin.yaml` |
 | 仓库边界 | 不提交 `center-info.yaml`、真实 `client.yaml`、`admin.yaml`、`credentials.txt` 或任何私钥 |
 
-admin token 由 `install.sh` 以 `--expires-days 90` 签发。到期前必须按受控流程轮换
-admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执行阶段 C；
-不要把已过期的 admin 包继续分发给现场。
+### 7.1 发版环境与 secret 矩阵
+
+| Environment | 必须提供 | 谁在用 |
+|---|---|---|
+| `site-b` | `CA_CRT`、`CONFIG`、`EDGE_ENROLL` | `release-center.yml`（center 与 `arch=admin`）、`client.yml`、`edge-linux.yml`、`edge-windows.yml` 的默认环境 |
+| `edge` | `EDGE_ENROLL` | 历史环境，缺 `CONFIG`/`CA_CRT`，不能用于 Edge 发版 |
+| `center-delivery` | — | 已弃用：没有任何 secret，也不再是任何工作流的默认值 |
+
+核对某个环境实际有哪些 secret（只列出名字，不显示值）：
+
+```bash
+gh api repos/<owner>/<repo>/environments/site-b/secrets --jq '.secrets[].name'
+```
+
+四个发版工作流在派发时先跑 `preflight`：所选 Environment 缺任何一项时，30 秒内以
+`Missing environment secrets` 失败并打印补法（`gh secret set <NAME> --env <env>`），不再等到构建阶段
+才报 `EDGE_ENROLL is required to build Edge` 或 `CA_CRT is required`。
 
 ## 8. 故障排查
 
 | 现象 | 常见原因 | 处理 |
 |---|---|---|
-| `CENTER_INFO_B64 missing` | Environment 选错、secret 名称错误或未配置 | 确认 `environment=center-site-a` / `center-site-b`，并在对应 Environment 写入 secret |
-| admin API 返回 401 / 包已过 TTL | admin token 过期（默认 90 天） | 重新签发 admin token，更新 center-info 与 Environment secret，使用新 tag 重新导出 |
-| `center-info center_id does not match` | 派发 `center_id` 与 secret 中的 center-info 不一致 | 从目标 center 的 `data/center-info.yaml` 读取准确 ULID；不要修改 secret 绕过校验 |
-| `center-info version does not match` | `version` 与 center-info 不一致 | 统一版本；升级 center 后重新生成/刷新 center-info 再导出 |
-| CA 不一致 / TLS 校验失败 | 用了另一站点的 CA、Nginx 证书轮换，或 center-info 未刷新 | 用该站点公开证书重建 center 包并更新 center-info，再重新导出全部下游包；不要长期关闭 TLS 校验 |
-| HTTP `public_url` 导致跳过 center-info | `server.public_url` 不是 HTTPS | 配置 HTTPS 反向代理并改成 `https://host[:port]`，再重跑 `install.sh` |
-| 已有 center-info 但 public_url 改成 HTTP，安装失败 | 防止导出信息与运行配置不一致 | 恢复 HTTPS；确认旧包不再使用后，才备份并移走 `data/center-info.yaml` |
-| Windows 构建失败或找不到 PySide6 | `uv sync` 失败、Windows runner 环境异常 | 查看 `windows-export` job；工作流会按需安装 PySide6，必要时用 `platforms=windows` 单独重跑 |
-| `private repository required` | 仓库被设为 public | 恢复 private；public 仓库不得导出含凭据的 per-center 包 |
-| Release 404 / 下载失败 | private 仓库未认证、tag 拼写错误或 Release 未创建 | 执行 `gh auth login`，检查 `gh release list` 与 release tag |
+| `Missing environment secrets` | 派发所选的 Environment 缺 secret（`preflight` 作业） | 按错误信息里的 `gh secret set <NAME> --env <env>` 补齐后重派 |
+| `Replacing draft release … left behind by an earlier run` | 上一次派发失败留下了同名 draft（tag 被占住） | 正常提示：`prepare` 会自动替换陈旧 draft 并继续，无需手工清理；「Re-run failed jobs」也不会被它卡住 |
+| `Release tag … is already used by the published release …` | 同名 release 已经正式发布，不能自动覆盖 | 按错误输出的 `gh api -X DELETE repos/<owner>/<repo>/releases/<id>` 确认后删除，或换一个 tag |
+| `CA_CRT is required` | 所选 Environment 缺少 CA | 在对应 Environment 设置站点公开 CA 的 PEM |
+| `EDGE_ENROLL is required to build Edge` | Edge 发布的 Environment 缺少登记令牌 | 在所选 Environment 设置有效的 `EDGE_ENROLL` |
+| `CONFIG and CA_CRT are required` | Edge 发布的 Environment 缺少站点输入 | 确认所选 Environment（默认 `site-b`）已设置 `CONFIG` 和 `CA_CRT` |
+| admin API 返回 401 / 令牌已过 TTL | admin token 过期（默认 90 天） | 重新签发 admin token，更新外置 `admin.yaml` |
+| `CONFIG center_id does not match CENTER_ID` | Edge 派发 `center_id` 与站点 `CONFIG` 不一致 | 核对目标站点的 ULID 和派发选用的 Environment |
+| Client 提示 `center.example.invalid` | 客户端仍使用占位地址 | 编辑 `config/client.yaml` 的两个 Center URL，再执行登记或启动 |
+| CA 不一致 / TLS 校验失败 | 使用了错误的 CA、Nginx 证书轮换，或 GitHub Environment 中的 CA 未更新 | 更新该站点 `CA_CRT`，重建受影响的包；不要长期关闭 TLS 校验 |
+| Windows 构建失败或找不到 PySide6 | `uv sync` 失败、Windows runner 环境异常 | 查看 `build-client-windows` 或 `build-edge-windows` job，按需重跑对应工作流 |
+| `CA_SHA256 is required to pin the bundled CA` | 派发时未提供 `ca_sha256` | 从站点公开 CA 证书计算 SHA-256 后重试；该输入与仓库可见性无关 |
+| Release 404 / 下载失败 | private 仓库未认证，或 tag 拼写错误、Release 未创建 | 执行 `gh auth login`（public 仓库可跳过），检查 `gh release list` 与 release tag |
 | `sha256sum -c` 缺文件 | 只下载了部分架构或部分 assets | 重新下载该 Release 全部 zip、`SHA256SUMS` 与 `BUILD-REPORT.md` 后再校验 |
 | 终端 `init` 返回 401 | 登记码已使用、过期，或被复制到第二台终端 | 为每台终端单独签发 code；必要时加 `--force` 重置该终端身份 |
 | 终端 `init` 返回 400 | client 包与 center 版本不匹配 | 下载该 center 对应版本的通用 client MCP 包后重试 |
@@ -477,44 +350,28 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 ### 首次 center 构建
 
 - [ ] 确认 `version`、`arch`、`public_url` 与站点对应关系
-- [ ] site-a 使用仓库默认公开证书；site-b 使用独立公开证书
-- [ ] `ca_cert_b64` 只含公开 PEM，不含 `PRIVATE KEY`
-- [ ] `release_tag` 按站点唯一（site-a / site-b 不共用）
+- [ ] 使用生产环境的公开证书
+- [ ] 所选 Environment 的 `CA_CRT` 与派发的 CA 指纹一致
+- [ ] `release_tag` 使用 `center-v<version>`
 - [ ] 同一站点的 center Release 含 amd64 与 arm64 两个 v2 zip、`SHA256SUMS` 和 `BUILD-REPORT.md`
 - [ ] `sha256sum -c SHA256SUMS` 通过
 
-### site-a
+### 生产环境
 
+- [ ] center 包使用生产环境的公开证书构建
 - [ ] center 包下载并校验通过
-- [ ] `center.yaml` 的 `server.public_url` 为 `https://8.160.112.188:10083`
+- [ ] `data/center.yaml` 的 `server.public_url` 为生产环境的实际 HTTPS 地址
 - [ ] `ADMIN_PASSWORD` 在部署时设置，未进入构建输入
 - [ ] `/admin/login` 返回 200
-- [ ] `data/center-info.yaml` 权限为 `0600`
-- [ ] `CENTER_INFO_B64` 写入 `center-site-a`
-- [ ] 使用独立 `center_id` 与 `site-a-center-v1.4.0` /
-  `site-a-clients-v1.4.0-<center-id>`
-- [ ] per-center Release 校验通过，旧 Release 已撤销或标记失效
-
-### site-b
-
-- [ ] center 包使用 site-b 独立公开证书构建
-- [ ] center 包下载并校验通过
-- [ ] `center.yaml` 的 `server.public_url` 为 site-b 实际 HTTPS 地址
-- [ ] `ADMIN_PASSWORD` 在部署时设置，未进入构建输入
-- [ ] `/admin/login` 返回 200
-- [ ] `data/center-info.yaml` 权限为 `0600`
-- [ ] `CENTER_INFO_B64` 写入 `center-site-b`
-- [ ] 使用独立 `center_id` 与 `site-b-center-v1.4.0` /
-  `site-b-clients-v1.4.0-<center-id>`
-- [ ] 未复用 site-a 的任何 token、CA、package 或 Release
+- [ ] 使用独立 `center_id` 与 [各组件的 Release tag](../delivery/发布命名规范.md)
 
 ### per-center 导出
 
-- [ ] `version`、`center_id` 与目标 `center-info.yaml` 完全一致
+- [ ] 下游派发的 `center_id` 与目标站点一致，`version` 与本组件清单一致
 - [ ] `environment` 与站点匹配
-- [ ] admin token 未过期，剩余有效期满足交付窗口
+- [ ] 独立 Admin 模板派发已填 `ca_sha256`。已准备外置 `admin.yaml` 并填入有效管理令牌
 - [ ] 已记录本次使用的同站点已验收 center 版本
-- [ ] `clients` Release 为 private，且本次发布组件在 `release.yaml` 中定义的平台和资产均齐备
+- [ ] 仓库可见性符合所用发布入口的要求，`release.yaml` 中该组件的平台和资产均齐备
 - [ ] client MCP 包内身份为 `__enroll__`、token 为空，manifest 为
   `secrets.embedded=false` / `secrets.rotation=enrollment`
 - [ ] 下载后 `sha256sum -c SHA256SUMS` 与包内 `SHA256SUMS` 均通过
@@ -522,10 +379,9 @@ admin token、更新 `center-info.yaml` 与 `CENTER_INFO_B64`，然后重新执�
 
 ## 10. 已知限制与残留风险
 
-- 两个站点的 IP 当前不可达，CI 无法覆盖真实 `/admin/login`、WebSocket 和业务链路；
+- CI 构建无法覆盖真实 `/admin/login`、WebSocket 和业务链路；
   交付时必须由部署主机与站点 owner 完成现场验收。
-- admin token 默认 90 天到期，轮换依赖人工重新签发、更新 secret 和重新导出。
-- center zip 与 per-center zip 的文件名不包含站点；站点隔离依赖 release tag、
-  `center_id` 和交付纪律，下载时仍可能误取另一站点的 Release。
-- 两个工作流均为 `workflow_dispatch`，发布由人工派发；tag 唯一性、站点归属和旧包
+- admin token 默认 90 天到期。重新签发后只需更新外置 `admin.yaml`。
+- center zip 与 per-center zip 的文件名不包含站点；下载时按 release tag 和 `center_id` 确认归属。
+- 三个工作流均为 `workflow_dispatch`，发布由人工派发；tag 唯一性、站点归属和旧包
   撤销需要发布人按本清单确认。

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -16,10 +17,6 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "9.9.9"
 PUBLIC_URL = "https://center.example.com:10443"
-CUSTOM_CA_PEM = """-----BEGIN CERTIFICATE-----
-MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAxDQYJKoZIhvcNAQEL
------END CERTIFICATE-----
-"""
 
 
 def _load_builder() -> ModuleType:
@@ -71,10 +68,7 @@ def _expected_names(stem: str) -> set[str]:
         "compose.yaml",
         "install.sh",
         "uninstall.sh",
-        "gen-secrets.sh",
-        "gen-center-info.sh",
         "center.yaml.example",
-        "certs/coglink-center-ca.crt",
         "manifest.json",
         "SHA256SUMS",
     }
@@ -102,23 +96,83 @@ def test_naming_and_compose_selection(
     assert all(name.startswith(f"{stem}/") for name in names)
 
     package = _extract(archive, tmp_path / arch)
+    assert {entry.name for entry in package.iterdir()} == {
+        "center.yaml.example", "compose.yaml", "data", "images", "install.sh",
+        "manifest.json", "SHA256SUMS", "uninstall.sh",
+    }
+    assert not list((package / "data").iterdir())
     compose = (package / "compose.yaml").read_text(encoding="utf-8")
     assert "@VERSION@" not in compose
     assert f"platform: {platform}" in compose
     assert f"image: {image_tag}" in compose
     assert "build:" not in compose
+    assert yaml.safe_load(compose)["services"]["center"]["volumes"] == [
+        "./data/center.yaml:/etc/coglink/center.yaml:ro",
+        "./data:/data",
+    ]
     assert (package / "images" / f"coglink-center-{VERSION}-linux-{arch}.tar").read_bytes() == (
         image_tar.read_bytes()
     )
 
     with zipfile.ZipFile(archive) as bundle:
-        for script in ("gen-secrets.sh", "gen-center-info.sh"):
+        for script in ("install.sh", "uninstall.sh"):
             mode = bundle.getinfo(f"{stem}/{script}").external_attr >> 16
             assert (mode & 0o777) == 0o755
     install = (package / "install.sh").read_text(encoding="utf-8")
     assert "@VERSION@" not in install
-    assert f'CENTER_VERSION="{VERSION}"' in install
-    assert "gen-center-info.sh" in install
+    assert "center-info" not in install
+    assert "gen-center-info.sh" not in install
+
+
+@pytest.mark.parametrize("change", ["extra", "missing"])
+def test_builder_rejects_package_tree_drift(
+    builder: ModuleType, tmp_path: Path, image_tar: Path, change: str
+) -> None:
+    archive = _build(builder, tmp_path, image_tar)
+    package = _extract(archive, tmp_path / "tree")
+    image_name = next((package / "images").iterdir()).name
+    if change == "extra":
+        (package / "extra.txt").touch()
+    else:
+        (package / "uninstall.sh").unlink()
+
+    with pytest.raises(builder.PackageError, match="包文件集不符合"):
+        builder._assert_exact_tree(package, package.name, image_name)
+
+
+def _key_paths(mapping: dict, prefix: str = "") -> set[str]:
+    paths = set()
+    for key, value in mapping.items():
+        path = f"{prefix}{key}"
+        paths.add(path)
+        if isinstance(value, dict):
+            paths.update(_key_paths(value, f"{path}."))
+    return paths
+
+
+def test_center_templates_have_the_same_keys_and_package_uses_placeholders(
+    builder: ModuleType, tmp_path: Path, image_tar: Path
+) -> None:
+    archive = _build(builder, tmp_path, image_tar)
+    docker = ROOT / "ops" / "docker"
+    templates = (
+        docker / "center.yaml",
+        docker / "center" / "center.yaml.example",
+        ROOT / "ops" / "examples" / "center.yaml",
+    )
+    sources = [yaml.safe_load(path.read_text(encoding="utf-8")) for path in templates]
+    source_keys = _key_paths(sources[0])
+    for source in sources[1:]:
+        assert _key_paths(source) == source_keys
+
+    with zipfile.ZipFile(archive) as bundle:
+        packaged = yaml.safe_load(bundle.read(f"{archive.stem}/center.yaml.example"))
+    assert _key_paths(packaged) == source_keys
+    for template in [*sources, packaged]:
+        tokens = template["tokens"]
+        assert set(tokens) == {"edge_enroll", "admin"}
+        for purpose in tokens:
+            assert re.fullmatch(rf"{purpose}-0{{32}}", tokens[purpose]), f"{purpose} 非占位符"
 
 
 def test_exact_tree_and_no_build_or_source_files(
@@ -164,7 +218,7 @@ def test_manifest_fields_and_file_hashes(
         assert entry["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
         assert entry["mode"] in {"0644", "0755"}
 
-    assert listed["gen-secrets.sh"]["mode"] == "0755"
+    assert listed["install.sh"]["mode"] == "0755"
 
 
 def test_sha256sums_cover_every_file_except_itself(
@@ -190,51 +244,16 @@ def test_sha256sums_cover_every_file_except_itself(
     }
     assert set(listed) == expected
     assert "manifest.json" in listed
-    assert "gen-secrets.sh" in listed
+    assert "uninstall.sh" in listed
     assert "images" in {Path(path).parts[0] for path in listed}
 
 
-def test_custom_ca_and_public_url_are_packaged_and_hashed(
-    builder: ModuleType, tmp_path: Path, image_tar: Path
-) -> None:
-    ca_file = tmp_path / "custom-ca.crt"
-    ca_file.write_text(CUSTOM_CA_PEM, encoding="utf-8")
-
-    archive = builder.build_center_package(
-        arch="amd64",
-        version=VERSION,
-        out=tmp_path / "out",
-        image_tar=image_tar,
-        ca_file=ca_file,
-        public_url=PUBLIC_URL,
-    )
-    package = _extract(archive, tmp_path / "custom")
-
-    assert (package / "certs" / "coglink-center-ca.crt").read_text(
-        encoding="utf-8"
-    ) == CUSTOM_CA_PEM
-    assert not (package / "center.yaml").exists()
-    example = yaml.safe_load((package / "center.yaml.example").read_text(encoding="utf-8"))
-    assert example["server"]["public_url"] == PUBLIC_URL
-
-    manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
-    listed = {entry["path"]: entry for entry in manifest["files"]}
-    ca_entry = listed["certs/coglink-center-ca.crt"]
-    assert ca_entry["sha256"] == hashlib.sha256(CUSTOM_CA_PEM.encode()).hexdigest()
-    assert f"{ca_entry['sha256']}  certs/coglink-center-ca.crt" in (
-        package / "SHA256SUMS"
-    ).read_text(encoding="utf-8")
-
-
-def test_default_ca_and_example_are_unchanged(
+def test_default_example_is_unchanged(
     builder: ModuleType, tmp_path: Path, image_tar: Path
 ) -> None:
     archive = _build(builder, tmp_path, image_tar)
     package = _extract(archive, tmp_path / "defaults")
 
-    assert (package / "certs" / "coglink-center-ca.crt").read_bytes() == (
-        ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
-    ).read_bytes()
     assert (package / "center.yaml.example").read_bytes() == (
         ROOT / "ops" / "docker" / "center" / "center.yaml.example"
     ).read_bytes()
@@ -269,36 +288,9 @@ def test_invalid_public_url_fails(
         )
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        "not a certificate\n",
-        "-----BEGIN CERTIFICATE-----\n",
-        "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
-        "-----BEGIN PRIVATE KEY-----\n",
-    ],
-)
-def test_invalid_ca_file_fails(
-    builder: ModuleType, tmp_path: Path, image_tar: Path, payload: str
-) -> None:
-    ca_file = tmp_path / "bad-ca.crt"
-    ca_file.write_text(payload, encoding="utf-8")
-
-    with pytest.raises(builder.PackageError, match="CA"):
-        builder.build_center_package(
-            arch="amd64",
-            version=VERSION,
-            out=tmp_path / "out",
-            image_tar=image_tar,
-            ca_file=ca_file,
-        )
-
-
-def test_cli_accepts_ca_file_and_public_url(
+def test_cli_accepts_public_url_without_packaging_it(
     builder: ModuleType, tmp_path: Path, image_tar: Path
 ) -> None:
-    ca_file = tmp_path / "cli-ca.crt"
-    ca_file.write_text(CUSTOM_CA_PEM, encoding="utf-8")
     out = tmp_path / "cli-out"
 
     code = builder.main(
@@ -309,8 +301,6 @@ def test_cli_accepts_ca_file_and_public_url(
             VERSION,
             "--image-tar",
             str(image_tar),
-            "--ca-file",
-            str(ca_file),
             "--public-url",
             PUBLIC_URL,
             "--out",
@@ -320,11 +310,8 @@ def test_cli_accepts_ca_file_and_public_url(
 
     assert code == 0
     package = _extract(out / f"CogLink-Center-{VERSION}-linux-amd64.zip", tmp_path / "cli")
-    assert (package / "certs" / "coglink-center-ca.crt").read_text(
-        encoding="utf-8"
-    ) == CUSTOM_CA_PEM
     example = yaml.safe_load((package / "center.yaml.example").read_text(encoding="utf-8"))
-    assert example["server"]["public_url"] == PUBLIC_URL
+    assert example["server"]["public_url"] == "https://center.example.invalid"
 
 
 @pytest.mark.parametrize(

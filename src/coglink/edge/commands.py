@@ -15,11 +15,11 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import platform
 import ssl
+import stat
 import sys
 import time
 from functools import partial
@@ -32,19 +32,31 @@ from websockets.exceptions import WebSocketException
 
 from coglink import __version__
 from coglink.common.certs import https_verify_for, ssl_context_for
-from coglink.common.config import EdgeConfig
+from coglink.common.config import EDGE_TOKEN_PLACEHOLDER, EdgeConfig
 from coglink.common.credentials import Secret
 from coglink.common.ids import new_request_id
+from coglink.common.redact import mask_center_url, mask_center_url_in_text
 from coglink.common.time import utc_now_rfc3339
-from coglink.edge import ssh_diag, ssh_fetch, ssh_resolve
+from coglink.edge import putty_resolve, ssh_diag, ssh_resolve
 from coglink.edge.state import (
     DEVICE_FILENAME,
+    INSTALL_ID_FILENAME,
+    PENDING_DEVICE_FILENAME,
+    RUNTIME_FILENAME,
+    STATE_DIR_MODE,
+    DeviceFileDamaged,
     DeviceIdentity,
+    DeviceKeyMismatch,
+    EnrollmentInProgress,
     StateError,
+    backup_device,
     file_mode,
     generate_local_password,
     load_or_create_install_id,
+    lock_enrollment,
+    lock_initialization,
     mask_device_code,
+    migrate_device_file,
     read_device,
     read_runtime,
     write_device,
@@ -62,18 +74,100 @@ DEVICE_FILE_MODE = 0o600
 
 
 def enroll(
-    config: EdgeConfig, *, token: str | None, center: str | None, as_json: bool, quiet: bool = False
+    config: EdgeConfig,
+    *,
+    token: str | None,
+    center: str | None,
+    as_json: bool,
+    quiet: bool = False,
+    replace: bool = False,
 ) -> int:
     """申领身份并写 `device.json`。
 
-    已有 `device.json` 时不发请求（`12` §4.2「已有 device.json 时不发请求」）。
-    自动登记使用 `quiet`，由启动入口统一显示运行信息。
+    已有身份时，仅在显式指定替换和令牌后发登记请求。
     """
     fail = partial(_fail, as_json, quiet=quiet)
     state_dir = Path(config.agent.state_dir)
+    if replace and not (token and token.strip()):
+        return fail("--replace 需要显式指定 --token", code="E_EDGE_TOKEN", next_action=None)
+    if replace and not state_dir.is_dir():
+        return fail(
+            "--replace 需要原设备的状态目录，请核对 --state-dir", code=None, next_action=None
+        )
+    try:
+        migrated = migrate_device_file(state_dir)
+    except StateError as exc:
+        return fail(str(exc), code=None, next_action="retry_later")
+    if migrated and not quiet and sys.stderr is not None:
+        print("[edge] 旧设备身份文件已加密", file=sys.stderr)
+    if not replace:
+        existing = _report_existing_identity(state_dir, as_json=as_json, quiet=quiet)
+        if existing is not None:
+            return existing
+    try:
+        with lock_enrollment(state_dir):
+            return _enroll_locked(
+                config,
+                state_dir,
+                token=token,
+                center=center,
+                as_json=as_json,
+                quiet=quiet,
+                replace=replace,
+            )
+    except (OSError, StateError) as exc:
+        return fail(f"无法完成登记操作：{exc}", code=None, next_action=None)
+
+
+def auto_enroll(config: EdgeConfig, state_dir: Path) -> bool:
+    """仅由成功创建状态目录的进程发起首次登记。"""
+    token = config.tokens.edge_token.get_secret_value() if config.tokens else ""
+    if not token or token == EDGE_TOKEN_PLACEHOLDER:
+        raise StateError("内嵌配置缺少有效的注册令牌")
+    try:
+        with lock_initialization(state_dir):
+            try:
+                state_dir.mkdir(mode=STATE_DIR_MODE)
+            except FileExistsError:
+                return False
+            with lock_enrollment(state_dir):
+                result = _enroll_locked(
+                    config,
+                    state_dir,
+                    token=token,
+                    center=None,
+                    as_json=False,
+                    quiet=True,
+                    replace=False,
+                )
+    except EnrollmentInProgress:
+        raise EnrollmentInProgress("另一个实例正在自动登记，请等待其完成后再启动。") from None
+    except OSError:
+        raise StateError("无法创建状态目录或初始化锁，请检查路径和权限") from None
+    except StateError:
+        raise StateError("自动登记失败，请检查状态目录和内嵌 TLS 配置") from None
+    if result != 0:
+        raise StateError("自动登记失败，请检查中心连通性和内嵌注册令牌")
+    return True
+
+
+def _report_existing_identity(state_dir: Path, *, as_json: bool, quiet: bool) -> int | None:
+    fail = partial(_fail, as_json, quiet=quiet)
+    if os.path.lexists(state_dir / PENDING_DEVICE_FILENAME):
+        return fail(
+            "存在待提交的设备身份，请使用原登记命令加 --replace 恢复",
+            code=None,
+            next_action=None,
+        )
     if os.path.lexists(state_dir / DEVICE_FILENAME):
         try:
             existing = read_device(state_dir)
+        except DeviceKeyMismatch as exc:
+            return fail(str(exc), code=None, next_action=None)
+        except DeviceFileDamaged as exc:
+            return fail(
+                str(exc) + "请先重命名为 .bak 备份，再重新 enroll", code=None, next_action=None
+            )
         except StateError:
             return fail(
                 "无法读取现有 device.json：请先重命名为 .bak 备份，再重新 enroll",
@@ -89,7 +183,9 @@ def enroll(
                 "registered": True,
                 "already_registered": True,
                 "device_code": existing.device_code,
-                "center_url": existing.center_url,
+                "center_url": (
+                    None if existing.center_url is None else mask_center_url(existing.center_url)
+                ),
                 "device_file": str(state_dir / DEVICE_FILENAME),
                 "next_action": None,
             },
@@ -101,6 +197,31 @@ def enroll(
         )
         return 0
 
+    return None
+
+
+def _enroll_locked(
+    config: EdgeConfig,
+    state_dir: Path,
+    *,
+    token: str | None,
+    center: str | None,
+    as_json: bool,
+    quiet: bool,
+    replace: bool,
+) -> int:
+    fail = partial(_fail, as_json, quiet=quiet)
+    if not replace:
+        existing = _report_existing_identity(state_dir, as_json=as_json, quiet=quiet)
+        if existing is not None:
+            return existing
+    elif os.path.lexists(state_dir / PENDING_DEVICE_FILENAME):
+        return _commit_replacement(state_dir, as_json=as_json, quiet=quiet)
+    replacing = replace and os.path.lexists(state_dir / DEVICE_FILENAME)
+    if replace and not replacing:
+        return fail(
+            "--replace 需要原设备的状态目录，请核对 --state-dir", code=None, next_action=None
+        )
     raw_token = token or ""
     if not raw_token and config.tokens is not None:
         raw_token = config.tokens.edge_token.get_secret_value()
@@ -114,6 +235,13 @@ def enroll(
         )
 
     try:
+        if replacing:
+            if not (state_dir / INSTALL_ID_FILENAME).is_file():
+                raise StateError("缺少原设备的 install_id，请核对 --state-dir")
+            runtime = state_dir / RUNTIME_FILENAME
+            if os.path.lexists(runtime) and not stat.S_ISREG(runtime.lstat().st_mode):
+                raise StateError("runtime.json 必须为普通文件，请修正路径后重试")
+            backup_device(state_dir)
         install_id = load_or_create_install_id(state_dir)
     except (OSError, StateError) as exc:
         return fail(f"无法准备 state_dir：{exc}", code=None, next_action="rerun_as_root")
@@ -123,7 +251,7 @@ def enroll(
         "edge_token": raw_token,
         "install_id": install_id,
         "client_version": __version__,
-        "rotate_identity": False,
+        "rotate_identity": replace,
     }
     try:
         with httpx.Client(
@@ -132,8 +260,9 @@ def enroll(
         ) as client:
             response = client.post(enroll_url, json=request)
     except httpx.HTTPError as exc:
+        detail = str(exc).replace(raw_token, "***")
         return fail(
-            f"无法连接 center：{exc}",
+            mask_center_url_in_text(f"无法连接 center：{detail}", enroll_url),
             code="E_EDGE_NET",
             next_action="open_outbound",
         )
@@ -141,7 +270,11 @@ def enroll(
     body = _json_object_or_none(response.text)
     if response.status_code not in (200, 201) or body is None:
         code, message = _error_from_body(body, fallback="center 拒绝了登记请求")
-        return fail(message, code=code, next_action=_next_action_for(code))
+        return fail(
+            mask_center_url_in_text(message.replace(raw_token, "***"), enroll_url),
+            code=code.replace(raw_token, "***") if code else None,
+            next_action=_next_action_for(code),
+        )
 
     try:
         device_id = _text_field(body, "device_id")
@@ -151,6 +284,8 @@ def enroll(
         return fail(f"center 响应缺少字段：{exc}", code=None, next_action="retry_later")
 
     enrolled_at = _optional_text(body, "center_time") or utc_now_rfc3339()
+    if any(raw_token in field for field in (device_id, device_code, raw_secret, enrolled_at)):
+        return fail("center 响应包含登记凭据", code=None, next_action="retry_later")
     local_password = generate_local_password()
     try:
         device_file = write_device(
@@ -161,12 +296,54 @@ def enroll(
             local_password=local_password,
             center_url=base,
             enrolled_at=enrolled_at,
+            filename=PENDING_DEVICE_FILENAME if replacing else DEVICE_FILENAME,
         )
     except OSError as exc:
-        return fail(f"写入 device.json 失败：{exc}", code=None, next_action="rerun_as_root")
+        return fail(
+            f"中心已完成登记，但写入新身份失败：{exc}。修复状态目录后用同一命令重试",
+            code=None,
+            next_action="retry_later",
+        )
+
+    if replacing:
+        return _commit_replacement(state_dir, as_json=as_json, quiet=quiet)
+    return _print_enrolled(device_file, device_code, local_password, base, as_json, quiet)
+
+
+def _commit_replacement(state_dir: Path, *, as_json: bool, quiet: bool) -> int:
+    pending_file = state_dir / PENDING_DEVICE_FILENAME
+    device_file = state_dir / DEVICE_FILENAME
+    try:
+        if not stat.S_ISREG(pending_file.lstat().st_mode):
+            raise StateError("待提交身份必须为普通文件")
+        device = read_device(state_dir, filename=PENDING_DEVICE_FILENAME, migrate=True)
+        (state_dir / RUNTIME_FILENAME).unlink(missing_ok=True)
+        pending_file.replace(device_file)
+    except (OSError, StateError) as exc:
+        return _fail(
+            as_json,
+            f"中心已完成登记，但本地提交失败：{exc}。修复状态目录后用同一命令恢复",
+            code=None,
+            next_action="retry_later",
+            quiet=quiet,
+        )
+    return _print_enrolled(
+        device_file, device.device_code, device.local_password, device.center_url, as_json, quiet
+    )
+
+
+def _print_enrolled(
+    device_file: Path,
+    device_code: str,
+    local_password: Secret | None,
+    base: str | None,
+    as_json: bool,
+    quiet: bool,
+) -> int:
 
     if quiet:
         return 0
+    displayed_base = None if base is None else mask_center_url(base)
     _print(
         as_json,
         {
@@ -174,64 +351,72 @@ def enroll(
             "registered": True,
             "already_registered": False,
             "device_code": device_code,
-            "center_url": base,
+            "center_url": displayed_base,
             "device_file": str(device_file),
             "next_action": None,
         },
         lines=[
             f"设备码：{device_code}",
-            f"本地密码：{local_password.reveal()}",
-            f"center: {base}",
+            f"本地密码：{local_password.reveal() if local_password else '（未设置）'}",
+            f"center: {displayed_base}",
             f"device.json: {device_file}（0600）",
         ],
     )
     return 0
 
 
-def _check_ssh(cache_root: Path, *, fix: bool) -> dict[str, object]:
-    started = time.monotonic()
-    options = ssh_resolve.candidates(cache_root=cache_root)
-    selected = next(ssh_resolve.usable(options), None)
-    repair: ssh_fetch.FetchResult | None = None
-    if fix and selected is None:
-        if ssh_resolve.IS_WINDOWS:
-            repair = asyncio.run(
-                ssh_fetch.fetch(
-                    cache_root,
-                    budget=ssh_fetch.REPAIR_BUDGET,
-                    helpers=[ssh_resolve.exe_dir() / "ssh" / "coglink-askpass.exe"],
-                    refresh=any(candidate.source == "cache" for candidate in options),
-                )
-            )
-            options = ssh_resolve.candidates(cache_root=cache_root)
-            selected = next(ssh_resolve.usable(options), None)
-        else:
-            repair = ssh_fetch.FetchResult(
-                False, "download_failed", detail="自动修复仅适用于 Windows"
-            )
+def _check_ssh(cache_root: Path) -> dict[str, object]:
+    """`doctor` 的 SSH 通道检查（只读；R28 起 Windows 不再按需下载 OpenSSH）。
 
-    source, path, version = "none", None, None
-    askpass = False
-    if selected is not None:
-        candidate, _version = selected
-        source = "bundled" if candidate.source == "meipass" else candidate.source
-        path, version = str(candidate.path), candidate.version
-        if ssh_resolve.IS_WINDOWS:
-            with contextlib.suppress(OSError):
-                askpass = ssh_resolve.askpass_for(ssh_resolve.exe_dir(), cache_root) is not None
+    Windows 先报包内 PuTTY：`plink` 可用即通过，并顺带报 `pscp`/`puttygen` 是否在包里；
+    `plink` 缺失或探测失败时回退系统 OpenSSH（PATH 上的 `ssh.exe`），并留下
+    `engine_fallback`，让人一眼看出走的是回退通道。Linux 报系统 OpenSSH 与 sshpass。
+    """
+    started = time.monotonic()
     check: dict[str, object] = {
         "id": "ssh_client",
-        "ok": selected is not None,
-        "source": source,
-        "path": path,
-        "version": version,
-        "askpass": askpass,
+        "ok": False,
+        # 三个字段恒定存在（缺失时为 None），JSON 消费方不必区分"没有这个键"和"没找到"。
+        "engine": "openssh",
+        "source": None,
+        "path": None,
+        "version": None,
         "fix_command": ssh_resolve.fix_command(),
     }
-    if selected is None:
-        check["reason"] = (
-            repair.reason if repair and not repair.ok else "unusable" if options else "missing"
+    if putty_resolve.engine_choice() == "plink":
+        tool, plink_failure = putty_resolve.plink_state()
+        check.update(
+            engine="plink" if tool is not None else "openssh",
+            source=tool.source if tool is not None else None,
+            path=str(tool.path) if tool is not None else None,
+            version=tool.version if tool is not None else None,
+            putty={
+                "plink": tool is not None,
+                "pscp": putty_resolve.pscp() is not None,
+                "puttygen": putty_resolve.puttygen() is not None,
+            },
         )
+        if tool is not None:
+            check["ok"] = True
+            check["duration_ms"] = int((time.monotonic() - started) * 1000)
+            return check
+        check["engine_fallback"] = plink_failure
+
+    options = ssh_resolve.candidates()
+    selected = next(ssh_resolve.usable(options), None)
+    check["candidates"] = [str(candidate.path) for candidate in options]
+    if selected is not None:
+        candidate, _version = selected
+        check.update(
+            ok=True,
+            engine=check["engine"],
+            source=candidate.source,
+            path=str(candidate.path),
+            version=candidate.version,
+        )
+    else:
+        # 回退通道也没有任何候选时，reason 要能区分"找到了但跑不起来"和"根本没有"。
+        check["reason"] = "unusable" if options else "missing"
     if not ssh_resolve.IS_WINDOWS:
         # POSIX 侧只有一条口令通道：sshpass。两种失败要分开报——没装和装了但容器
         # 没有 /dev/ptmx，修法完全不同（装包 vs 挂 devpts）。
@@ -240,39 +425,31 @@ def _check_ssh(cache_root: Path, *, fix: bool) -> dict[str, object]:
         check["password_channel"] = "sshpass" if found is not None and pty_ok else None
         check["sshpass"] = str(found) if found is not None else None
         check["sshpass_pty"] = pty_ok
-    if fix:
-        check["repair"] = {
-            "source": repair.source if repair else source,
-            "duration_ms": int((time.monotonic() - started) * 1000),
-            "path": str(repair.path) if repair and repair.path is not None else path,
-            "version": version,
-            "detail": repair.detail if repair else None,
-        }
+    check["duration_ms"] = int((time.monotonic() - started) * 1000)
     return check
 
 
 def _ssh_check_lines(check: dict[str, object]) -> list[str]:
-    repair = check.get("repair")
-    source = repair.get("source") if isinstance(repair, dict) else check["source"]
-    path = repair.get("path") if isinstance(repair, dict) else check["path"]
     head = (
-        f"    source={source or 'none'} path={path or '—'}"
-        f" version={check['version'] or '—'}"
+        f"    engine={check.get('engine') or 'openssh'}"
+        f" source={check.get('source') or 'none'} path={check.get('path') or '—'}"
+        f" version={check.get('version') or '—'}"
     )
-    if ssh_resolve.IS_WINDOWS:
-        # Windows 的口令通道是 askpass，缺它才是真问题。
-        lines = [f"{head} askpass={'ok' if check['askpass'] else 'missing'}"]
-    else:
-        # POSIX 走 sshpass，askpass 已不是这条链路的组件，不该再报缺失。
+    lines = [head]
+    putty = check.get("putty")
+    if isinstance(putty, dict):
+        tools = " ".join(
+            f"{name}={'ok' if present else 'missing'}" for name, present in putty.items()
+        )
+        lines.append(f"    {tools}")
+    if check.get("engine_fallback"):
+        lines.append(f"    engine_fallback={check['engine_fallback']}")
+    if not ssh_resolve.IS_WINDOWS:
         channel = check.get("password_channel") or "—"
         sshpass = check.get("sshpass") or "null"
         pty = "ok" if check.get("sshpass_pty") else "missing"
-        lines = [f"{head} password_channel={channel} sshpass={sshpass} pty={pty}"]
-    if isinstance(repair, dict):
-        lines.append(f"    duration_ms={repair['duration_ms']}")
-        if repair.get("detail"):
-            lines.append(f"    {repair['detail']}")
-    if not check["ok"] or (ssh_resolve.IS_WINDOWS and not check["askpass"]):
+        lines.append(f"    password_channel={channel} sshpass={sshpass} pty={pty}")
+    if not check["ok"]:
         lines.append(f"    {check['fix_command']}")
     return lines
 
@@ -280,10 +457,11 @@ def _ssh_check_lines(check: dict[str, object]) -> list[str]:
 def _ssh_diag_check(cache_root: Path) -> dict[str, object]:
     """`doctor --ssh-diag`：判断口令通道**是否具备工作条件**。
 
-    这里刻意**不做真实网络连接**——那需要口令，而口令不能进 argv。动态证据靠
-    `COGLINK_SSH_DEBUG=1` 在真实 `ssh_exec` 调用里采集（`ssh -E` 落到 `diag/`）。
-    本子命令负责把「不改代码、不连网就能查到的」那部分一次问清。
+    刻意**不做真实网络连接**——那需要口令，而口令不能进 argv。动态证据靠
+    `COGLINK_SSH_DEBUG=1` 在真实 `ssh_exec` 调用里采集（落到 `diag/`）。
+    本子命令只把「不改代码、不连网就能查到的」那部分一次问清。
     """
+    del cache_root  # 诊断只依赖包内布局与环境变量，state 目录不再参与
     findings: list[str] = []
     result: dict[str, object] = {
         "id": "ssh_password_diag",
@@ -293,56 +471,35 @@ def _ssh_diag_check(cache_root: Path) -> dict[str, object]:
         "findings": findings,
     }
     if not ssh_resolve.IS_WINDOWS:
+        # POSIX 侧只有一条口令通道：sshpass。
         result.update(ok=True, reason="not_applicable")
+        findings.append("密码通道诊断只针对 Windows：POSIX 侧通过 sshpass -e 提供口令。")
+        return result
+
+    tool, plink_failure = putty_resolve.plink_state()
+    if tool is None:
+        result["reason"] = plink_failure
         findings.append(
-            "密码通道诊断只针对 Windows：POSIX 侧通过 sshpass -e 提供口令。"
+            "包内没有可用的 plink。Windows 会回退系统 OpenSSH，但回退通道不接受口令"
+            "（askpass 已删除）——需要口令时请先修好 putty\\plink.exe。"
         )
         return result
 
-    selected = next(ssh_resolve.usable(ssh_resolve.candidates(cache_root=cache_root)), None)
-    if selected is None:
-        result["reason"] = "ssh_missing"
-        findings.append("没有可用的 ssh 客户端；先跑 doctor --fix-ssh。")
-        return result
-
-    candidate, _version = selected
-    result["ssh"] = {
-        "path": str(candidate.path),
-        "version": candidate.version,
-        "source": candidate.source,
-    }
-
-    askpass = ssh_resolve.askpass_for(ssh_resolve.exe_dir(), cache_root)
-    if askpass is None:
-        result["reason"] = "askpass_missing"
-        findings.append("找不到 coglink-askpass.exe；密码认证必然失败。")
-        return result
-
-    # 固定探测口令，绝不使用真实口令。
-    check = asyncio.run(ssh_diag.check_askpass(askpass, "coglink-diag-probe"))
-    non_ascii = ssh_diag.has_non_ascii(askpass)
-    result["askpass"] = {
-        "path": str(askpass),
+    non_ascii = ssh_diag.has_non_ascii(tool.path)
+    result["plink"] = {
+        "path": str(tool.path),
+        "version": tool.version,
+        "source": tool.source,
         "non_ascii": non_ascii,
-        "selfcheck": check.as_details(),
     }
-    if not check.ok:
-        result["reason"] = check.status
-        findings.append(f"askpass 自检失败（{check.status}）：{check.detail}")
     if non_ascii:
         findings.append(
-            "askpass 路径含非 ASCII 字符。Win32-OpenSSH 在部分版本用 ANSI 接口创建该子进程，"
-            "由 ssh 去起它必然失败，而从 Python（宽字符接口）起同一个文件是成功的——"
-            "与「口令从未送达」的现象一致，优先按这一条排查。"
+            "plink 路径含非 ASCII 字符。口令走 `-pwfile`，文件由 plink 自己打开；"
+            "若失败优先确认临时目录与包路径都不含中文。"
         )
     if ssh_diag.has_non_ascii(sys.executable):
         findings.append("edge 自身安装路径含非 ASCII 字符，同上。")
-    environment = ssh_diag.environment_snapshot()
-    # 只作为快照上报，不作结论：`_password_environment` 是从 `dict(os.environ)` 起手
-    # 再无条件覆盖这两个变量的，外面预设的值根本到不了 ssh。写成 finding 会把人
-    # 引到一个代码上不成立的方向。
-    result["environment"] = environment
-    result["ok"] = check.ok and not non_ascii
+    result["ok"] = bool(tool.version) and not non_ascii
     return result
 
 
@@ -354,21 +511,19 @@ def _ssh_diag_lines(check: dict[str, object]) -> list[str]:
     if isinstance(findings, list):
         for finding in findings:
             lines.append(f"    - {finding}")
-    askpass = check.get("askpass")
-    if isinstance(askpass, dict):
-        selfcheck = askpass.get("selfcheck")
-        status = selfcheck.get("status") if isinstance(selfcheck, dict) else "—"
+    plink = check.get("plink")
+    if isinstance(plink, dict):
         lines.append(
-            f"    askpass={askpass.get('path')} non_ascii={askpass.get('non_ascii')}"
-            f" selfcheck={status}"
+            f"    plink={plink.get('path')} version={plink.get('version') or '—'}"
+            f" non_ascii={plink.get('non_ascii')}"
         )
     return lines
 
 
 def doctor(
-    config: EdgeConfig, *, as_json: bool, fix_ssh: bool = False, diag: bool = False
+    config: EdgeConfig, *, as_json: bool, diag: bool = False, show_center_url: bool = False
 ) -> int:
-    """Report registration checks and optionally repair the Windows SSH client."""
+    """逐项自检：device.json、连通性、注册、SSH 通道（Windows 为 plink）。"""
     state_dir = Path(config.agent.state_dir)
     device, device_check = _device_check(state_dir)
     checks: list[dict[str, object]] = [device_check]
@@ -382,7 +537,7 @@ def doctor(
     checks.append(outbound)
     checks.append(_check_registered(config, device, outbound_ok=outbound["ok"] is True))
 
-    ssh_check = _check_ssh(ssh_resolve.cache_root_for(config.agent.state_dir), fix=fix_ssh)
+    ssh_check = _check_ssh(ssh_resolve.cache_root_for(config.agent.state_dir))
     checks.append(ssh_check)
     # 诊断结论**不进 `checks`**：它只回答「口令通道能不能工作」，不该影响
     # `verdict` 与 `next_action` 的注册链路判定。
@@ -400,11 +555,18 @@ def doctor(
     }
     if diag_check is not None:
         payload["ssh_diag"] = diag_check
+    displayed_base = base if show_center_url else mask_center_url(base)
+    if not show_center_url:
+        payload.update(center_url=displayed_base, center_url_masked=True)
+    elif as_json:
+        # The previous doctor JSON schema has no URL field. Keep stdout machine-readable.
+        print(f"中心地址：{displayed_base}", file=sys.stderr)
     _print(
         as_json,
         payload,
         lines=[
             f"自检：{verdict}",
+            f"中心地址：{displayed_base}",
             *(
                 f"  {item['id']}: {'ok' if item['ok'] else 'FAIL'}"
                 + (f"（{item['reason']}）" if item.get("reason") else "")
@@ -415,32 +577,40 @@ def doctor(
             *([f"next_action: {next_action}"] if next_action else []),
         ],
     )
-    return int(fix_ssh and ssh_check["ok"] is not True)
+    return 0
 
 
 def _config_sha256() -> str:
-    """内嵌 `edge.yaml` 的 sha256 前 12 位（`--version` 保持纯版本号，指纹放这里）。"""
+    """内嵌配置的 SHA-256 前 12 位，缺失时返回空串。"""
     from coglink.edge.__main__ import config_sha256
 
-    try:
-        return config_sha256()[:12]
-    except Exception:  # noqa: BLE001 - 指纹取不到不该让 status 失败
-        return ""
+    return config_sha256()[:12]
 
 
-def status(config: EdgeConfig, *, as_json: bool) -> int:
+def _status_center_url(url: str, show_center_url: bool) -> dict[str, object]:
+    if show_center_url:
+        return {"center_url": url}
+    return {"center_url": mask_center_url(url), "center_url_masked": True}
+
+
+def status(config: EdgeConfig, *, as_json: bool, show_center_url: bool = False) -> int:
     """只读状态：掩码 `device_code`、连接状态、最近一次错误。不输出 `device_secret`。"""
     state_dir = Path(config.agent.state_dir)
     device, device_check = _device_check(state_dir)
     if device is None:
-        reason = str(device_check.get("reason") or "device.json 不可用")
+        reason = mask_center_url_in_text(
+            str(device_check.get("reason") or "device.json 不可用"),
+            config.center.enroll_url,
+            config.center.ws_url,
+        )
         payload: dict[str, object] = {
             "status": "blocked",
             "version": __version__,
             "registered": False,
             "device_code": None,
             "config_sha256": _config_sha256(),
-            "center_url": _center_base(config.center.enroll_url),
+            **_status_center_url(_center_base(config.center.enroll_url), show_center_url),
+            "state_dir": str(state_dir),
             "connection": "unregistered",
             "last_error": reason,
             "next_action": "run_enroll",
@@ -450,6 +620,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             payload,
             lines=[
                 f"状态：blocked（{reason}）",
+                f"状态目录：{state_dir}",
                 "next_action: run_enroll",
             ],
         )
@@ -466,13 +637,20 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             connection = runtime.connection
             last_error = runtime.last_error
 
+    center_url = device.center_url or _center_base(config.center.enroll_url)
+    if last_error is not None:
+        last_error = mask_center_url_in_text(
+            last_error, center_url, config.center.enroll_url, config.center.ws_url
+        )
+
     verdict = "ok" if connection == "connected" else "degraded"
     payload = {
         "status": verdict,
         "version": __version__,
         "registered": True,
         "device_code": mask_device_code(device.device_code),
-        "center_url": device.center_url or _center_base(config.center.enroll_url),
+        **_status_center_url(center_url, show_center_url),
+        "state_dir": str(state_dir),
         "connection": connection,
         "last_error": last_error,
         "next_action": None,
@@ -484,6 +662,7 @@ def status(config: EdgeConfig, *, as_json: bool) -> int:
             f"状态：{verdict}",
             f"设备码：{payload['device_code']}",
             f"连接：{connection}",
+            f"状态目录：{state_dir}",
             f"最近错误：{last_error or '无'}",
         ],
     )
@@ -535,7 +714,11 @@ def _check_outbound(base: str, config: EdgeConfig) -> dict[str, object]:
         ) as client:
             client.get(base)
     except httpx.HTTPError as exc:
-        return {"id": "outbound_center", "ok": False, "reason": str(exc)}
+        return {
+            "id": "outbound_center",
+            "ok": False,
+            "reason": mask_center_url_in_text(str(exc), base),
+        }
     latency_ms = int((time.monotonic() - started) * 1000)
     return {"id": "outbound_center", "ok": True, "latency_ms": latency_ms}
 
@@ -561,7 +744,7 @@ def _check_registered(
         "device_code": mask_device_code(device.device_code),
     }
     if not ok:
-        payload["reason"] = code or "注册被拒绝"
+        payload["reason"] = mask_center_url_in_text(code or "注册被拒绝", config.center.ws_url)
     return payload
 
 

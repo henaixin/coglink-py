@@ -250,7 +250,12 @@ class SubmissionService:
                 duplicates=duplicates,
             )
 
-        return cast(SubmissionReceipt, await self._writer.transaction(work))
+        originals = [
+            (change.path, change.content) for change in changes if change.content is not None
+        ]
+        return await self._writer.transaction(
+            work, commit_context=lambda conn: self._release.originals(conn, originals)
+        )
 
     # ------------------------------------------------------------------ 审核
 

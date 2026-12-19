@@ -1,4 +1,8 @@
-"""Resolve OpenSSH and its independent Windows askpass helper."""
+"""发现本机的 OpenSSH 客户端（Linux 默认通道；Windows 上作为 plink 的回退）。
+
+Windows edge 包不再内置 OpenSSH，也不再需要 askpass（`specs/R28-windows-plink.md`）：
+包内只有 PuTTY，plink 不可用时退到 PATH 上的系统 `ssh.exe`。
+"""
 
 from __future__ import annotations
 
@@ -14,7 +18,6 @@ from pathlib import Path
 
 from coglink.edge.process import CREATE_NO_WINDOW
 from coglink.edge.process import IS_WINDOWS as IS_WINDOWS
-from coglink.edge.ssh_fetch import CACHE_NAME
 
 SSH_BINARY_ENV = "COGLINK_SSH_BIN"
 SSHPASS_BINARY_ENV = "COGLINK_SSHPASS_BIN"
@@ -44,17 +47,20 @@ def _default_exe_dir() -> Path:
 
 
 def cache_root_for(state_dir: str) -> Path:
+    """`ssh_exec` 的工作目录（口头文件、PPK 缓存、诊断日志都落在它下面）。
+
+    包内不再有 OpenSSH，这个目录与"下载缓存"无关，只是运行期临时材料。
+    """
     return Path(state_dir).parent / "ssh"
 
 
 def fix_command() -> str:
     executable = f'"{sys.executable}"' if getattr(sys, "frozen", False) else "coglink-edge"
-    return f"{executable} doctor --fix-ssh"
+    return f"{executable} doctor --json"
 
 
 def candidates(
     *,
-    cache_root: Path | None,
     exe_dir: Path | None = None,
     which: Callable[[str], str | None] = shutil.which,
     windows: bool | None = None,
@@ -63,7 +69,7 @@ def candidates(
     program_dir = exe_dir if exe_dir is not None else _default_exe_dir()
     result = []
     seen: set[Path] = set()
-    for path, source in _locations(cache_root, program_dir, which, windows=windows):
+    for path, source in _locations(program_dir, which, windows=windows):
         try:
             if not path.is_file():
                 continue
@@ -77,7 +83,7 @@ def candidates(
 
 
 def _locations(
-    cache_root: Path | None, program_dir: Path, which: Callable[[str], str | None], *, windows: bool
+    program_dir: Path, which: Callable[[str], str | None], *, windows: bool
 ) -> Iterator[tuple[Path, str]]:
     if override := os.environ.get(SSH_BINARY_ENV):
         yield Path(override), "env"
@@ -87,8 +93,6 @@ def _locations(
     for name in ("ssh", "ssh.exe") if windows else ("ssh",):
         if found := which(name):
             yield Path(found), "path"
-    if cache_root is not None:
-        yield cache_root / CACHE_NAME / "ssh.exe", "cache"
 
 
 def _run_version(path: Path) -> subprocess.CompletedProcess[str]:
@@ -138,22 +142,7 @@ def usable(options: list[Candidate]) -> Iterator[tuple[Candidate, tuple[int, int
             yield replace(candidate, version=match[0] if match else result.raw), result.version
 
 
-def askpass_for(
-    exe_dir: Path, cache_root: Path | None, *, windows: bool | None = None
-) -> Path | None:
-    if not (IS_WINDOWS if windows is None else windows):
-        return None
-    roots = [exe_dir / "ssh"]
-    if cache_root is not None:
-        roots.append(cache_root / CACHE_NAME)
-    for root in roots:
-        helper = root / "coglink-askpass.exe"
-        if helper.is_file():
-            return helper.absolute()
-    return None
-
-
-def legacy_profile(version: tuple[int, int]) -> tuple[str, ...]:
+def compat_profile(version: tuple[int, int]) -> tuple[str, ...]:
     if version >= (8, 8):
         return ("HostKeyAlgorithms=+ssh-rsa", "PubkeyAcceptedAlgorithms=+ssh-rsa")
     return ()

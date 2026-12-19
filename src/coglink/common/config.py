@@ -237,7 +237,13 @@ def _mask(value: object, *, key: str) -> object:
     if key in SENSITIVE_KEYS:
         return MASK
     if isinstance(value, Mapping):
-        return {str(k): _mask(v, key=str(k)) for k, v in value.items()}
+        return {
+            str(k): (
+                MASK if key == "tokens" and k in {"admin", "client", "edge_enroll"}
+                else _mask(v, key=str(k))
+            )
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [_mask(item, key=key) for item in value]
     if isinstance(value, SecretStr):
@@ -366,10 +372,9 @@ class CenterLogging(_Section):
 
 
 class CenterTokens(_Section):
-    """内嵌进被控端构建配置的令牌（只有 center 有这个段）。
+    """Center 启动时同步的登记与管理 API 令牌。
 
-    `edge_enroll` 的格式固定为 `<purpose>-<32 hex>`，purpose 恒为 `edge_enroll`；
-    管理页不走这里，登录用会话，因此没有 `admin_ui` 之类的子键。
+    `edge_enroll` 与 `admin` 的格式固定为 `<purpose>-<32 hex>`。
 
     R20：`client_id` 让部署脚本能签发**随机身份**的控制端——它同时是
     `principal.role='client'.entity_id` 与 `kb_node.node_id`。不写则沿用旧行为
@@ -377,6 +382,7 @@ class CenterTokens(_Section):
     """
 
     edge_enroll: str
+    admin: str | None = Field(default=None, repr=False)
     #: 客户端令牌；center 启动时同步进库。不限前缀，兼容存量 43 字符 base64url。
     client: str | None = None
     #: 该令牌对应的控制端身份；为空时用 `config-client`。
@@ -389,9 +395,18 @@ class CenterTokens(_Section):
             raise ValueError("tokens.edge_enroll 必须是 edge_enroll-<32 位小写十六进制>")
         return value
 
+    @field_validator("admin")
+    @classmethod
+    def _check_admin(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"admin-[0-9a-f]{32}", value):
+            raise ValueError("tokens.admin 必须是 admin-<32 位小写十六进制>")
+        return value
+
     @field_validator("client")
     @classmethod
     def _check_client(cls, value: str | None) -> str | None:
+        if value == "":
+            return None
         if value is not None and len(value) < 20:
             raise ValueError("tokens.client 长度至少 20 个字符")
         return value
@@ -408,6 +423,11 @@ class CenterTokens(_Section):
         return value
 
 
+class CenterAdmin(_Section):
+    username: str = Field(default="admin", min_length=1)
+    password: SecretStr
+
+
 class CenterConfig(_Config):
     server: CenterServer
     storage: CenterStorage
@@ -418,6 +438,7 @@ class CenterConfig(_Config):
     logging: CenterLogging
     #: 没有内嵌令牌的存量配置仍可加载；生成器总会写出该段。
     tokens: CenterTokens | None = None
+    admin: CenterAdmin | None = None
 
 
 # -------------------------------------------------------------------- edge-agent
@@ -481,8 +502,14 @@ class EdgeLogging(_Section):
     dir: str = Field(min_length=1)
 
 
+ADMIN_TOKEN_PLACEHOLDER: Final = "admin-" + "0" * 32
+
+
+EDGE_TOKEN_PLACEHOLDER: Final = "edge_enroll-" + "0" * 32
+
+
 class EdgeTokens(_Section):
-    """构建期内嵌进 edge 二进制的注册令牌（`tokens.edge_token`）。
+    """外部或内嵌 edge 配置的注册令牌（`tokens.edge_token`）。
 
     与 center 的 `tokens.edge_enroll` 同形：`edge_enroll-<32 位小写十六进制>`。
     只用于首启登记，设备身份仍落在 `device.json`。
@@ -533,10 +560,19 @@ def _read_raw(path: Path) -> dict[str, object]:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise ConfigError([("path", f"无法读取配置文件 {path}：{exc}")], source=str(path)) from exc
+    except UnicodeDecodeError:
+        raise ConfigError([("path", f"{path} 必须使用 UTF-8 编码")], source=str(path)) from None
+    return _parse_yaml(text, str(path))
+
+
+def _parse_yaml(text: str, path: str) -> dict[str, object]:
     try:
         loaded = yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        raise ConfigError([("path", f"{path} 不是合法 YAML：{exc}")], source=str(path)) from exc
+        # PyYAML 的异常文本会包含原始行，其中可能有明文凭据。
+        mark = exc.problem_mark if isinstance(exc, yaml.MarkedYAMLError) else None
+        location = f"（第 {mark.line + 1} 行、第 {mark.column + 1} 列）" if mark else ""
+        raise ConfigError([("path", f"{path} 不是合法 YAML{location}")], source=str(path)) from None
     if loaded is None:
         raise ConfigError([("path", f"{path} 是空配置")], source=str(path))
     if not isinstance(loaded, dict):
@@ -821,6 +857,16 @@ def load_edge_config(path: str | Path, *, env: Mapping[str, str] | None = None) 
     return load_edge_layers(path, env=env).config
 
 
+def load_embedded_edge_config(payload: bytes, executable: Path) -> EdgeConfig:
+    source = "内嵌 Edge 配置"
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError([("path", "内嵌配置必须使用 UTF-8 编码")], source=source) from None
+    config = _validate(EdgeConfig, _parse_yaml(text, source), source=source, target="edge")
+    return _resolve_edge_paths(config, executable)
+
+
 def load_client_layers(
     path: str | Path, *, env: Mapping[str, str] | None = None
 ) -> LoadedConfig[ClientConfig]:
@@ -836,7 +882,19 @@ def load_client_layers(
 def load_center_layers(
     path: str | Path, *, env: Mapping[str, str] | None = None
 ) -> LoadedConfig[CenterConfig]:
-    return _load_layers(CenterConfig, path, env=env, target="center")
+    file_only = {
+        ("tokens", "edge_enroll"),
+        ("tokens", "admin"),
+        ("admin", "username"),
+        ("admin", "password"),
+    }
+    overrides = {
+        name: value
+        for name, value in _environ(env).items()
+        if not name.startswith(f"{ENV_PREFIX}{ENV_SEPARATOR}")
+        or tuple(name.lower().split(ENV_SEPARATOR)[1:]) not in file_only
+    }
+    return _load_layers(CenterConfig, path, env=overrides, target="center")
 
 
 def load_edge_layers(

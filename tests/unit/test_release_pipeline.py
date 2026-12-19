@@ -20,8 +20,6 @@ from types import ModuleType
 
 import pytest
 
-from coglink import __version__
-
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -41,6 +39,14 @@ def _release_version() -> str:
 
 
 _PACK_VERSION = _release_version()
+
+
+def test_workflows_do_not_use_actions_artifacts() -> None:
+    for workflow in (ROOT / ".github/workflows").glob("*.yml"):
+        source = workflow.read_text(encoding="utf-8")
+        assert "upload-artifact" not in source, workflow
+        assert "download-artifact" not in source, workflow
+
 
 FAKE_BINARY = (
     f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo {_PACK_VERSION}; exit 0; fi\nexit 0\n'
@@ -116,12 +122,12 @@ def test_default_manifest_is_release_v1(release_common: ModuleType) -> None:
     assert release_common.RELEASE_PATH == ROOT / "release-v1.yaml"
     release = release_common.load_release()
     assert tuple(release.packs) == PACK_NAMES
-    assert release.version == __version__
+    assert release.version == _PACK_VERSION
 
 
 def test_release_v1_yaml_is_the_single_source_of_four_packs(release_common: ModuleType) -> None:
     release = release_common.load_release()
-    assert release.version == __version__
+    assert release.version == _PACK_VERSION
     assert tuple(release.packs) == PACK_NAMES
     for name, spec in release.packs.items():
         expected_platforms = (
@@ -184,7 +190,7 @@ def test_assemble_pack_has_required_metadata(
     manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema"] == "coglink.manifest/v1"
     assert manifest["pack"] == f"coglink-{kind}"
-    assert manifest["version"] == __version__
+    assert manifest["version"] == _PACK_VERSION
     assert manifest["reproducible"] is False
     listed = {item["path"]: item for item in manifest["files"]}
     assert "manifest.json" not in listed
@@ -195,7 +201,7 @@ def test_assemble_pack_has_required_metadata(
 
     install = json.loads((package / "install.json").read_text(encoding="utf-8"))
     assert install["kind"] == kind
-    assert install["version"] == __version__
+    assert install["version"] == _PACK_VERSION
 
     for line in (package / "checksums.txt").read_text(encoding="utf-8").splitlines():
         digest, relative = line.split("  ", 1)
@@ -260,17 +266,17 @@ def test_windows_edge_assembles_both_binaries(
         assert f"{_md5(source)}  {relative}" in checksums
 
 
-def test_v1_assembly_renders_bundled_ssh_notices(
+def test_v1_assembly_renders_bundled_putty_notices(
     assemble_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(assemble_module.rc, "BUILD", tmp_path)
-    monkeypatch.delenv("COGLINK_BUNDLED_SSH_DIR", raising=False)
+    monkeypatch.delenv("COGLINK_BUNDLED_PUTTY_DIR", raising=False)
     assert "随包分发的非 Python 组件" not in assemble_module._notices_source().read_text()
-    monkeypatch.setenv("COGLINK_BUNDLED_SSH_DIR", "bin/ssh")
+    monkeypatch.setenv("COGLINK_BUNDLED_PUTTY_DIR", "bin/putty")
     notice = assemble_module._notices_source().read_text(encoding="utf-8")
     for expected in (
-        "随包分发的非 Python 组件", "OpenSSH `10.4.0.0p1-Preview`（BSD）", "OpenSSL/libcrypto",
-        "bin/ssh/LICENSE.txt", "bin/ssh/NOTICE.txt",
+        "随包分发的非 Python 组件", "PuTTY `0.85`（MIT）", "plink", "pscp", "puttygen",
+        "bin/putty/LICENSE.txt",
     ):
         assert expected in notice
 
@@ -355,7 +361,7 @@ def test_package_writes_zip_md5_and_index(
 
     index = json.loads((dist / "coglink-index.json").read_text(encoding="utf-8"))
     assert index["schema"] == "coglink.index/v1"
-    assert index["latest"] == __version__
+    assert index["latest"] == _PACK_VERSION
     assert index["signature"] is None
     artifacts = index["releases"][0]["artifacts"]
     assert {item["kind"] for item in artifacts} == {"client", "edge", "center", "admin"}

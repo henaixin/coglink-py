@@ -1,6 +1,6 @@
 # CogLink Admin API 速查
 
-基址与版本来自 `../../admin.yaml`：
+基址与版本来自外置 `admin.yaml`：
 
 - `center.api_base`：含 scheme、主机与端口；
 - `center.api_version`：当前为 `v1`。
@@ -113,7 +113,7 @@
 | POST | `/admin/edge/enroll-tokens` | 签发一批，明文只返回一次 |
 | DELETE | `/admin/edge/enroll-tokens/{enroll_id}` | 吊销整批 |
 
-签发 body：`{"batch":"site-a","max_uses":100,"expires_days":365}`。
+签发 body：`{"batch":"prod","max_uses":100,"expires_days":365}`。
 `batch` 必填；`max_uses` 取 1~1000000，缺省 1000；`expires_days` 取 1~3650，
 缺省 365；`expires_days` 与 `expires_at`（RFC 3339）二选一。响应里的明文
 `token` 只出现一次，之后只能看到 `used_count` 等元数据。
