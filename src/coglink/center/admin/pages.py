@@ -641,8 +641,7 @@ def _render_releases(payload: object, *, role: str, csrf: str) -> str:
     if role == _ROLE_ADMIN:
         publish = (
             "<h2>发布草稿</h2>"
-            f'<form method="post" action="{PAGE_KB_PUBLISH_CONFIRM_PATH}">'
-            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            f'<form method="get" action="{PAGE_KB_PUBLISH_CONFIRM_PATH}">'
             '<p><input name="summary" placeholder="版本说明" size="60"></p>'
             '<p><button type="submit">发布草稿</button></p>'
             "</form>"
@@ -751,6 +750,7 @@ def _render_documents(payload: object, *, role: str) -> str:
     if next_cursor:
         href = (
             f"{PAGE_KB_DOCUMENTS_PATH}?version={_quote_segment(version)}"
+            f"&limit={_e(data.get('limit'))}"
             f"&cursor={_quote_segment(next_cursor)}"
         )
         body += f"<p>{_link(href, '下一页')}</p>"
@@ -1051,23 +1051,24 @@ def _render_draft(
     if role == _ROLE_ADMIN:
         publish = (
             "<h2>发布草稿</h2>"
-            f'<form method="post" action="{PAGE_KB_PUBLISH_CONFIRM_PATH}">'
-            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            f'<form method="get" action="{PAGE_KB_PUBLISH_CONFIRM_PATH}">'
             '<p><input name="summary" placeholder="版本说明" size="60"></p>'
             '<p><button type="submit">发布该草稿为正式版本</button></p>'
             "</form>"
         )
 
-    create = (
-        "<h2>新建文件</h2>"
-        f'<form method="post" action="{PAGE_DRAFT_CREATE_PATH}">'
-        f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
-        f'<input type="hidden" name="expected_revision" value="{_e(revision)}">'
-        '<p><input name="path" placeholder="docs/example.md" size="60" required></p>'
-        '<p><textarea name="content" placeholder="文件内容"></textarea></p>'
-        '<p><button type="submit">新建文件</button></p>'
-        "</form>"
-    )
+    create = ""
+    if role == _ROLE_ADMIN:
+        create = (
+            "<h2>新建文件</h2>"
+            f'<form method="post" action="{PAGE_DRAFT_CREATE_PATH}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            f'<input type="hidden" name="expected_revision" value="{_e(revision)}">'
+            '<p><input name="path" placeholder="docs/example.md" size="60" required></p>'
+            '<p><textarea name="content" placeholder="文件内容"></textarea></p>'
+            '<p><button type="submit">新建文件</button></p>'
+            "</form>"
+        )
     staged_rows: list[str] = []
     for item in staged_submissions or []:
         submission = _as_mapping(item)
@@ -2116,6 +2117,7 @@ def build_pages_router() -> APIRouter:
     async def documents_page(
         request: Request,
         version: str | None = None,
+        limit: int | None = None,
         cursor: str | None = None,
     ) -> Response:
         client = AdminPageClient(cast(ASGIApp, request.app))
@@ -2128,7 +2130,9 @@ def build_pages_router() -> APIRouter:
             ADMIN_KB_DOCUMENTS_PATH,
             headers=_forward_headers(request),
             params={
-                key: value for key, value in (("version", version), ("cursor", cursor)) if value
+                **({"version": version} if version is not None else {}),
+                **({"limit": str(limit)} if limit is not None else {}),
+                **({"cursor": cursor} if cursor is not None else {}),
             },
         )
         if data_status != 200:
@@ -2274,14 +2278,35 @@ def build_pages_router() -> APIRouter:
             and _text(_as_mapping(_as_mapping(api_payload).get("error")).get("code"))
             == "E_KB_REVISION_CONFLICT"
         ):
-            return _revision_conflict_page(
-                api_payload, content=summary, reload_href=PAGE_DRAFT_PATH, role=role
+            error = _as_mapping(_as_mapping(api_payload).get("error"))
+            details = _as_mapping(error.get("details"))
+            conflict_message = (
+                f"{_text(error.get('message'))}。确认页 revision "
+                f"{_text(details.get('expected_revision'))}，当前 revision "
+                f"{_text(details.get('actual_revision'))}。"
             )
+            if draft_status == 200:
+                return HTMLResponse(
+                    _render_publish_confirm(
+                        draft,
+                        summary=summary,
+                        csrf=_csrf_token(request),
+                        role=role,
+                        error=conflict_message,
+                    ),
+                    status_code=409,
+                )
         if draft_status == 200:
-            error = _text(_as_mapping(_as_mapping(api_payload).get("error")).get("message"))
+            error_message = _text(
+                _as_mapping(_as_mapping(api_payload).get("error")).get("message")
+            )
             return HTMLResponse(
                 _render_publish_confirm(
-                    draft, summary=summary, csrf=_csrf_token(request), role=role, error=error
+                    draft,
+                    summary=summary,
+                    csrf=_csrf_token(request),
+                    role=role,
+                    error=error_message,
                 ),
                 status_code=api_status,
             )

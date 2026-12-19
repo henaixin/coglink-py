@@ -420,6 +420,7 @@ def test_operator_sees_no_write_buttons(
     assert draft.status_code == 200, draft.text
     assert _LABEL_SAVE not in draft.text
     assert _LABEL_DELETE not in draft.text
+    assert "新建文件" not in draft.text
 
 
 def test_kb_document_pages_preserve_version_and_search_links(
@@ -441,6 +442,62 @@ def test_kb_document_pages_preserve_version_and_search_links(
     )
     assert search.status_code == 200, search.text
     assert "/admin/kb/documents/docs/base.md?version=V1.0" in search.text
+
+
+def test_documents_page_preserves_limit_in_next_page_link(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    first = _put_file(
+        center,
+        admin_headers,
+        path="docs/second.md",
+        content="# second\n",
+        revision=1,
+    )
+    assert first.status_code == 200
+    published = _publish(center, admin_headers, summary="second")
+    assert published.status_code == 201
+    page = center.get("/admin/kb/documents", headers=admin_headers, params={"limit": 1})
+    assert page.status_code == 200, page.text
+    assert "limit=1" in page.text
+
+
+def test_publish_forms_open_confirmation_and_keep_conflict_summary(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    changed = _put_file(
+        center,
+        admin_headers,
+        path="docs/changed.md",
+        content="# changed\n",
+        revision=1,
+    )
+    assert changed.status_code == 200
+    releases = center.get(PAGE_RELEASES, headers=admin_headers)
+    draft = center.get(PAGE_DRAFT, headers=admin_headers)
+    assert 'method="get" action="/admin/kb/release-confirm"' in releases.text
+    assert 'method="get" action="/admin/kb/release-confirm"' in draft.text
+
+    revision = center.get(f"{KB}/draft", headers=admin_headers).json()["revision"]
+    confirm = center.get(
+        "/admin/kb/release-confirm", headers=admin_headers, params={"summary": "旧摘要"}
+    )
+    assert confirm.status_code == 200
+    changed_again = _put_file(
+        center, admin_headers, path="docs/other.md", content="# other\n", revision=revision
+    )
+    assert changed_again.status_code == 200
+    conflict = center.post(
+        "/admin/kb/release-confirm",
+        headers=admin_headers,
+        data={"summary": "旧摘要", "expected_revision": str(revision)},
+        follow_redirects=False,
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert "旧摘要" in conflict.text
+    assert "确认页 revision" in conflict.text
 
 
 def test_delete_draft_page_is_read_only_and_publish_has_confirmation_summary(
