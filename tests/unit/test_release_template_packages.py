@@ -91,8 +91,9 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
             assert all(Path(name).name != "center-info.yaml" for name in bundle.namelist())
 
     for step in ("client-skill", "admin"):
+        step_version = client_version if step == "client-skill" else admin_version
         assert export_skills_v2.main([
-            "--center-id", CENTER_ID, "--ca-file", str(ca_file), "--version", client_version,
+            "--center-id", CENTER_ID, "--ca-file", str(ca_file), "--version", step_version,
             "--out", str(packages), "--step", step,
         ]) == 0
     admin = packages / f"CogLink-Admin-{admin_version}.zip"
