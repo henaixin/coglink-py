@@ -447,9 +447,9 @@ class AdminKbService:
         else:
             draft = await self._draft.get_draft()
             for draft_item in draft.files:
-                if draft_item.action == "delete" or draft_item.blob_md5 is None:
+                if draft_item.action == "delete":
                     candidates.append((draft_item.path, draft_item.action, ""))
-                else:
+                elif draft_item.blob_md5 is not None:
                     content = await self._release.blob_content(draft_item.blob_md5)
                     candidates.append(
                         (
@@ -463,7 +463,10 @@ class AdminKbService:
         hits: list[dict[str, object]] = []
         for path, action, text in candidates:
             haystack = text.casefold()
-            count = haystack.count(needle) if text else 1
+            if action == "delete" and not text:
+                count = path.casefold().count(needle)
+            else:
+                count = haystack.count(needle)
             if count == 0:
                 continue
             if text:

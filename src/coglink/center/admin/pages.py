@@ -2260,7 +2260,9 @@ def build_pages_router() -> APIRouter:
                 back_label="返回待发布页",
             )
         summary = form.get("summary", "")
-        expected_base_version = form.get("expected_base_version") or None
+        expected_base_version = (
+            form.get("expected_base_version") if "expected_base_version" in form else None
+        )
         api_status, api_payload = await client.request(
             "POST",
             ADMIN_KB_RELEASES_PATH,

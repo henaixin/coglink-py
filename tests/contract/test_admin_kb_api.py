@@ -784,6 +784,35 @@ def test_draft_search_includes_delete_and_viewer_is_denied(
     assert denied.json()["error"]["code"] == "E_AUTH_FORBIDDEN"
 
 
+def test_draft_delete_search_requires_path_match(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    created = _put_file(
+        center,
+        admin_headers,
+        path="docs/remove.md",
+        content="# remove\n",
+        expected_revision=1,
+    )
+    assert created.status_code == 200
+    deleted = center.request(
+        "DELETE",
+        f"{KB}/draft/files/docs/remove.md",
+        headers=admin_headers,
+        json={"expected_revision": 2},
+    )
+    assert deleted.status_code == 200
+    search = center.get(
+        f"{KB}/search",
+        headers=admin_headers,
+        params={"q": "unrelated-query", "scope": "draft"},
+    )
+    assert search.status_code == 200
+    assert search.json()["total"] == 0
+    assert search.json()["hits"] == []
+
+
 def test_publish_rechecks_confirmation_revision(
     center: TestClient, admin_headers: dict[str, str]
 ) -> None:
@@ -856,3 +885,30 @@ def test_old_publish_confirmation_cannot_match_after_a_new_release_cycle(
     assert center.get(f"{KB}/releases", headers=admin_headers).json()["releases"][-1][
         "version"
     ] == "V1.0"
+
+
+def test_empty_base_publish_confirmation_cannot_match_after_bootstrap(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _put_file(center, admin_headers, path="docs/first.md", content="# first\n", expected_revision=1)
+    stale = center.get(f"{KB}/draft", headers=admin_headers).json()
+    first = _publish(center, admin_headers, summary="first")
+    assert first.status_code == 201
+    _put_file(
+        center,
+        admin_headers,
+        path="docs/second.md",
+        content="# second\n",
+        expected_revision=1,
+    )
+    old_confirmation = center.post(
+        f"{KB}/releases",
+        headers=admin_headers,
+        json={
+            "summary": "stale empty base",
+            "expected_revision": stale["revision"],
+            "expected_base_version": "",
+        },
+    )
+    assert old_confirmation.status_code == 409
+    assert old_confirmation.json()["error"]["code"] == "E_KB_REVISION_CONFLICT"
