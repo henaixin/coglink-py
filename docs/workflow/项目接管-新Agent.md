@@ -158,13 +158,16 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/unit/test_edge_gui_st
 
 ### 4.5 交付 / 发版
 
+以下为历史构建流程。当前 Client 由 [CI/CD 交付流程](../deployment/CI-CD-交付手册.md)出包。
+复现旧编译包时，参照[旧版 Client 编译包复现](../deployment/交付与部署手册.md#旧版-client-编译包复现)，
+使用待复现版本的源码。
+
 版本号四处一致：`pyproject.toml`、`release.yaml`（v2 主清单）、`release-v1.yaml`（v1 流水线）、`src/coglink/__init__.py`。
 
 ```bash
 V=1.3.4   # 示例
 
-# 1) client / edge 编译包（按 ops/packaging/*.yaml 原样打包，不接受任何 token 参数）
-.venv/bin/python tools/make_build_kit.py --kind client --version $V
+# 1) edge 编译包（按 ops/packaging/*.yaml 原样打包，不接受任何 token 参数）
 .venv/bin/python tools/make_build_kit.py --kind edge --version $V
 # 编译不接 token：凭据在 center 部署时由 ops/docker/center/gen-secrets.sh 生成，
 # 写进部署目录的 center.yaml / client.yaml / edge.yaml；编译只把打包目录里的 yaml 原样塞进去（R20）。
@@ -235,7 +238,7 @@ bash tools/deploy_center.sh $V
 | center amd64 | 部署包存在，`sha256sum -c` OK，容器 healthy，`/admin/login=200` |
 | center arm64 | 部署包存在，`sha256sum -c` OK，镜像 `arm64`，QEMU/真机 `login=200` |
 | admin | 包存在，token 已注入，`/api/v1/admin/me=200` |
-| 回归 | `tc-crip-003-client-checks.py` FAIL=0；`pytest -k crip` 全绿；`ruff`/`mypy` 全绿 |
+| 回归 | `archive/tc-crip-003/tc-crip-003-client-checks.py` FAIL=0；`pytest -k crip` 全绿；`ruff`/`mypy` 全绿 |
 | 文档 | `RELEASE.md`、`SHA256SUMS`、测试记录、状态页同步 |
 
 历史值：当时现场验收 58 项（PASS 53 / FAIL 0 / BLOCKED 4 / SKIP 1），`pytest -k crip` 149 passed。项目状态 R20 章节中的单测 1137 passed 也是历史值。当前基线见[项目状态](项目状态.md)。

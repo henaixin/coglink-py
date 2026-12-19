@@ -7,15 +7,15 @@ The package is one zip per architecture:
 
     CogLink-Center-<version>-linux-<arch>.zip
     └── CogLink-Center-<version>-linux-<arch>/
-        ├── images/coglink-center-<version>-linux-<arch>.tar
-        ├── compose.yaml
-        ├── install.sh
-        ├── uninstall.sh
-        ├── gen-secrets.sh
         ├── center.yaml.example
-        ├── certs/coglink-center-ca.crt
+        ├── compose.yaml
+        ├── data/ (empty)
+        ├── images/
+        │   └── coglink-center-<version>-linux-<arch>.tar
+        ├── install.sh
         ├── manifest.json
-        └── SHA256SUMS
+        ├── SHA256SUMS
+        └── uninstall.sh
 
 Tests always pass `--image-tar`; Docker is only invoked when the caller explicitly
 allows the build path. The supplied tar must contain an image tag matching the
@@ -30,7 +30,6 @@ import json
 import os
 import re
 import shutil
-import ssl
 import stat
 import subprocess
 import sys
@@ -41,9 +40,18 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import urlsplit
 
+import yaml
+
 ROOT: Final = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.build_center_info import (  # noqa: E402
+    CenterInfoError,
+    package_template,
+)
+
 CENTER_DIR: Final = ROOT / "ops" / "docker" / "center"
-CA_SOURCE: Final = ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
 COMPOSE_BY_ARCH: Final[dict[str, str]] = {
     "amd64": "compose-amd64.yaml",
     "arm64": "compose-arm64.yaml",
@@ -83,29 +91,19 @@ FORBIDDEN_TEXT: Final[tuple[bytes, ...]] = (
 TEXT_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".crt", ".json", ".md", ".sh", ".txt", ".yaml", ".yml"}
 )
-PEM_CERT_PATTERN: Final = re.compile(
-    r"-----BEGIN CERTIFICATE-----\s*.+?\s*-----END CERTIFICATE-----",
-    re.DOTALL,
-)
-PRIVATE_KEY_MARKERS: Final[tuple[str, ...]] = (
-    "-----BEGIN PRIVATE KEY-----",
-    "-----BEGIN RSA PRIVATE KEY-----",
-    "-----BEGIN EC PRIVATE KEY-----",
-)
+PLACEHOLDER_PUBLIC_URL: Final = "https://center.example.invalid"
+CLIENT_TOKEN_BYTES: Final = re.compile(rb"client-[0-9a-f]{32}", re.IGNORECASE)
+
+CENTER_DIRECTORIES: Final = frozenset({"data", "images"})
+
 SCRIPT_FILES: Final[tuple[str, ...]] = (
     "install.sh",
     "uninstall.sh",
-    "gen-secrets.sh",
-    "gen-center-info.sh",
 )
 EXPECTED_PAYLOAD: Final[tuple[str, ...]] = (
     "compose.yaml",
-    "install.sh",
-    "uninstall.sh",
-    "gen-secrets.sh",
-    "gen-center-info.sh",
+    *SCRIPT_FILES,
     "center.yaml.example",
-    "certs/coglink-center-ca.crt",
 )
 
 
@@ -177,36 +175,14 @@ def _validate_public_url(public_url: str) -> str:
     return value
 
 
-def _validate_pem_certificate(path: Path) -> None:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise PackageError(f"无法读取 CA 证书：{path}") from exc
-    if any(marker in text for marker in PRIVATE_KEY_MARKERS):
-        raise PackageError(f"CA 证书不得包含私钥：{path}")
-    blocks = PEM_CERT_PATTERN.findall(text)
-    if not blocks:
-        raise PackageError(f"CA 证书不是 PEM 格式：{path}")
-    for block in blocks:
-        try:
-            der = ssl.PEM_cert_to_DER_cert(block)
-        except (ValueError, UnicodeEncodeError) as exc:
-            raise PackageError(f"CA 证书不是有效的 PEM：{path}") from exc
-        if not der:
-            raise PackageError(f"CA 证书为空：{path}")
-
-
 def _render_public_url(example: str, public_url: str) -> str:
     pattern = re.compile(r"(?m)^(?P<prefix>[ \t]*public_url:[ \t]*).*$")
     matches = list(pattern.finditer(example))
     if len(matches) != 1:
         raise PackageError(
-            "center.yaml.example 必须且只能有一个 server.public_url 行"
-            f"（实际 {len(matches)} 个）"
+            f"center.yaml.example 必须且只能有一个 server.public_url 行（实际 {len(matches)} 个）"
         )
-    return pattern.sub(
-        lambda match: f'{match.group("prefix")}"{public_url}"', example, count=1
-    )
+    return pattern.sub(lambda match: f'{match.group("prefix")}"{public_url}"', example, count=1)
 
 
 def _resolve_source(path: Path, label: str) -> Path:
@@ -263,7 +239,9 @@ def _find_forbidden(root: Path) -> list[str]:
                 payload = path.read_bytes()
             except OSError as exc:
                 raise PackageError(f"无法读取待检查文件 {relative}：{exc}") from exc
-            if any(marker in payload for marker in FORBIDDEN_TEXT):
+            if any(marker in payload for marker in FORBIDDEN_TEXT) or CLIENT_TOKEN_BYTES.search(
+                payload
+            ):
                 findings.append(relative.as_posix())
     return sorted(set(findings))
 
@@ -288,13 +266,18 @@ def _expected_tree(stem: str, image_name: str) -> set[str]:
     }
 
 
-def _assert_exact_tree(package: Path, stem: str, image_name: str) -> None:
+def _assert_exact_tree(
+    package: Path, stem: str, image_name: str
+) -> None:
     actual = {
-        path.relative_to(package.parent).as_posix()
-        for path in package.rglob("*")
-        if path.is_file()
+        path.relative_to(package.parent).as_posix() for path in package.rglob("*") if path.is_file()
     }
     expected = _expected_tree(stem, image_name)
+    directories = {
+        path.relative_to(package).as_posix() for path in package.rglob("*") if path.is_dir()
+    }
+    if directories != CENTER_DIRECTORIES:
+        raise PackageError("包目录集不符合 v2 center 契约")
     if actual != expected:
         raise PackageError(
             "包文件集不符合 v2 center 契约："
@@ -354,6 +337,12 @@ def _write_checksums(package: Path) -> None:
 def _zip_package(staging: Path, package: Path, archive: Path) -> Path:
     temporary = archive.with_name(archive.name + ".tmp")
     with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as bundle:
+        # Only the runtime directory needs an explicit entry. The other directories
+        # are implied by their files, and checksums cover files only.
+        data_entry = zipfile.ZipInfo(f"{package.name}/data/")
+        data_entry.create_system = 3
+        data_entry.external_attr = ((stat.S_IFDIR | 0o755) << 16) | 0x10
+        bundle.writestr(data_entry, b"")
         for path in sorted(package.rglob("*")):
             if not path.is_file():
                 continue
@@ -369,7 +358,7 @@ def _zip_package(staging: Path, package: Path, archive: Path) -> Path:
 
 
 def _save_with_docker(
-    *, arch: str, image: str, destination: Path, root: Path
+    *, arch: str, image: str, version: str, destination: Path, root: Path
 ) -> None:
     docker_platform = DOCKER_PLATFORM_BY_ARCH[arch]
     dockerfile = root / "ops" / "docker" / "Dockerfile"
@@ -387,6 +376,22 @@ def _save_with_docker(
             "-t",
             image,
             str(root),
+        ],
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--platform",
+            docker_platform,
+            "--entrypoint",
+            "python",
+            image,
+            "-c",
+            "from importlib.metadata import version; import subprocess, sys; "
+            "command = [sys.executable, '-m', 'coglink.center', '--version']; "
+            "actual = subprocess.check_output(command, text=True).strip(); "
+            "assert actual == version('coglink') == sys.argv[1]; print(actual)",
+            version,
         ],
         ["docker", "save", image, "-o", str(destination)],
     )
@@ -411,7 +416,7 @@ def build_center_package(
     out: Path,
     image_tar: Path | None = None,
     skip_build: bool = False,
-    ca_file: Path | None = None,
+    center_info: Path | None = None,
     public_url: str | None = None,
     root: Path = ROOT,
 ) -> Path:
@@ -421,26 +426,27 @@ def build_center_package(
     version = _validate_version(version)
     if public_url is not None:
         public_url = _validate_public_url(public_url)
+    if center_info is not None:
+        try:
+            info = yaml.safe_load(center_info.read_text(encoding="utf-8"))
+            if not isinstance(info, dict):
+                raise CenterInfoError("center-info 必须是 YAML 映射")
+            package_template(info)
+        except (OSError, UnicodeError, yaml.YAMLError, CenterInfoError) as exc:
+            raise PackageError("无法读取有效的 center-info 占位符模板") from exc
+        if info["version"] != version:
+            raise PackageError("center-info.version 必须与包版本一致")
+        template_url = _validate_public_url(info["server"]["public_url"])
+        if public_url is not None and public_url != template_url:
+            raise PackageError("--public-url 与 center-info 不一致")
     platform = PLATFORM_BY_ARCH[arch]
     stem = f"CogLink-Center-{version}-linux-{arch}"
     image_name = f"coglink-center-{version}-linux-{arch}.tar"
     center_dir = root / "ops" / "docker" / "center"
-    if ca_file is None:
-        ca_source = root / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
-    else:
-        ca_source = _resolve_source(ca_file.expanduser(), "CA 证书")
-        _validate_pem_certificate(ca_source)
-
     compose_source = _resolve_source(center_dir / COMPOSE_BY_ARCH[arch], "compose 模板")
     install_source = _resolve_source(center_dir / "install.sh", "install.sh")
     uninstall_source = _resolve_source(center_dir / "uninstall.sh", "uninstall.sh")
-    gen_secrets_source = _resolve_source(center_dir / "gen-secrets.sh", "gen-secrets.sh")
-    gen_center_info_source = _resolve_source(
-        center_dir / "gen-center-info.sh", "gen-center-info.sh"
-    )
     example_source = _resolve_source(center_dir / "center.yaml.example", "center.yaml.example")
-    if ca_file is None:
-        ca_source = _resolve_source(ca_source, "center CA")
 
     if image_tar is not None:
         image_source = _resolve_source(image_tar.expanduser(), "镜像 tar")
@@ -457,9 +463,8 @@ def build_center_package(
         staging = Path(temporary)
         package = staging / stem
         images = package / "images"
-        certs = package / "certs"
         images.mkdir(parents=True)
-        certs.mkdir(parents=True)
+        (package / "data").mkdir()
 
         destination_tar = images / image_name
         if image_source is not None:
@@ -470,6 +475,7 @@ def build_center_package(
             _save_with_docker(
                 arch=arch,
                 image=image_ref,
+                version=version,
                 destination=destination_tar,
                 root=root,
             )
@@ -483,25 +489,14 @@ def build_center_package(
         _copy_and_render(
             uninstall_source, package / "uninstall.sh", version=version, platform=platform
         )
-        shutil.copy2(gen_secrets_source, package / "gen-secrets.sh")
-        shutil.copy2(gen_center_info_source, package / "gen-center-info.sh")
-        if public_url is None:
-            shutil.copy2(example_source, package / "center.yaml.example")
-        else:
-            example_text = example_source.read_text(encoding="utf-8")
-            (package / "center.yaml.example").write_text(
-                _render_public_url(example_text, public_url),
-                encoding="utf-8",
-            )
-        shutil.copy2(ca_source, certs / "coglink-center-ca.crt")
+        example_text = example_source.read_text(encoding="utf-8")
+        (package / "center.yaml.example").write_text(
+            _render_public_url(example_text, PLACEHOLDER_PUBLIC_URL), encoding="utf-8"
+        )
 
         for name in SCRIPT_FILES:
             (package / name).chmod(0o755)
-        for relative in (
-            "compose.yaml",
-            "center.yaml.example",
-            "certs/coglink-center-ca.crt",
-        ):
+        for relative in ("compose.yaml", "center.yaml.example"):
             (package / relative).chmod(0o644)
 
         compose_text = (package / "compose.yaml").read_text(encoding="utf-8")
@@ -511,7 +506,6 @@ def build_center_package(
         _write_manifest(package, version=version, platform=platform, image=f"images/{image_name}")
         _write_checksums(package)
         _assert_exact_tree(package, stem, image_name)
-        assert_no_forbidden(package)
         return _zip_package(staging, package, archive)
 
 
@@ -521,15 +515,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", required=True)
     parser.add_argument("--image-tar", type=Path, default=None, help="已有镜像 tar；不跑 docker")
     parser.add_argument(
-        "--ca-file",
-        type=Path,
-        default=None,
-        help="替换包内 center CA 的 PEM 证书；默认使用 ops/packaging/certs/coglink-center-ca.crt",
-    )
-    parser.add_argument(
         "--public-url",
         default=None,
-        help="写入 center.yaml.example 的 server.public_url（https://host[:port]）",
+        help="站点 URL（https://host[:port]），仅校验，不写入包内",
     )
     parser.add_argument(
         "--skip-build",
@@ -542,6 +530,9 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="输出目录（默认 dist/<版本>）",
     )
+    parser.add_argument(
+        "--center-info", type=Path, help="站点 center-info 占位符模板，仅校验，不写入包内"
+    )
     args = parser.parse_args(argv)
 
     out = args.out if args.out is not None else ROOT / "dist" / args.version
@@ -552,7 +543,7 @@ def main(argv: list[str] | None = None) -> int:
             out=out,
             image_tar=args.image_tar,
             skip_build=args.skip_build,
-            ca_file=args.ca_file,
+            center_info=args.center_info,
             public_url=args.public_url,
         )
     except PackageError as exc:

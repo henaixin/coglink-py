@@ -13,6 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from coglink.center.forward.registry import ConnectionRegistry
+from coglink.center.knowledge.release import ReleaseService
 from coglink.common.config import CenterConfig
 from coglink.common.db import Database, SingleWriter, default_migrations_dir
 from coglink.common.log import configure_logging
@@ -52,9 +53,14 @@ class CenterRuntime:
         self.forward.migrate()
         self.admin.migrate()
         self.knowledge.migrate()
-        await self.forward_writer.start()
-        await self.admin_writer.start()
         await self.knowledge_writer.start()
+        try:
+            await ReleaseService(self.knowledge_writer).recover_originals()
+            await self.forward_writer.start()
+            await self.admin_writer.start()
+        except BaseException:
+            await self.close()
+            raise
 
     async def close(self) -> None:
         await self.forward_writer.close()

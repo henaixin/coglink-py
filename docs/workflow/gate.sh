@@ -27,6 +27,9 @@ root="$(git rev-parse --show-toplevel 2>/dev/null)" || {
 }
 cd "$root" || exit 2
 
+active_dir=specs
+archive_dir=archive/specs-r1-r6
+
 fail=0
 ok()   { printf '  \033[32m✓\033[0m %s\n' "$1"; }
 bad()  { printf '  \033[31m✗\033[0m %s\n' "$1"; fail=$((fail + 1)); }
@@ -39,6 +42,16 @@ latest() { # latest <glob...> -> 按修改时间取最后一个
     if [[ -z "$best" || "$f" -nt "$best" ]]; then best="$f"; fi
   done
   printf '%s' "$best"
+}
+
+latest_impl() {
+  local dir="$1" f
+  local -a reviews=()
+  for f in "$dir"/.review-impl-R"$n"-*.md; do
+    [[ "$f" == *-tests.md ]] && continue
+    [[ -f "$f" ]] && reviews+=("$f")
+  done
+  latest "${reviews[@]}"
 }
 
 echo "== R$n 出口检查 (spec: $spec)"
@@ -65,9 +78,12 @@ else
 fi
 
 # 3 规格评审
-rev="$(latest specs/.review-R"$n".md specs/R"$n".review*.md)"
+rev="$(latest "$active_dir"/.review-R"$n".md "$active_dir"/R"$n".review*.md)"
 if [[ -z "$rev" ]]; then
-  bad "没有规格评审问题单（specs/.review-R$n.md）"
+  rev="$(latest "$archive_dir"/.review-R"$n".md "$archive_dir"/R"$n".review*.md)"
+fi
+if [[ -z "$rev" ]]; then
+  bad "没有规格评审问题单（$active_dir 或 $archive_dir 中的 R$n 评审）"
 elif grep -qE '结论(：|:)?[[:space:]]*(可开工|通过)' "$rev"; then
   ok "规格评审可开工: $rev"
 elif grep -qE '^SIGNED:' "$spec" 2>/dev/null; then
@@ -78,14 +94,12 @@ else
 fi
 
 # 4 代码审核（最后一轮必须修 0）
-impl=()
-for f in specs/.review-impl-R"$n"-*.md; do
-  [[ "$f" == *-tests.md ]] && continue
-  [[ -e "$f" ]] && impl+=("$f")
-done
-impl_last="$(latest "${impl[@]:-}")"
+impl_last="$(latest_impl "$active_dir")"
 if [[ -z "$impl_last" ]]; then
-  bad "没有代码审核问题单（specs/.review-impl-R$n-1.md）"
+  impl_last="$(latest_impl "$archive_dir")"
+fi
+if [[ -z "$impl_last" ]]; then
+  bad "没有代码审核问题单（$active_dir 或 $archive_dir 中的 R$n 审核）"
 else
   # 取文件里所有「必须修 N」的最大值；用 grep -q 会对正文里任何一句「必须修…0」误判
   mfix=$(grep -oE '必须修[[:space:]]*[0-9]+' "$impl_last" | grep -oE '[0-9]+' | sort -n | tail -1)
@@ -97,9 +111,12 @@ else
 fi
 
 # 5 空测试抽查
-t="specs/.review-impl-R$n-tests.md"
+t="$active_dir/.review-impl-R$n-tests.md"
 if [[ ! -f "$t" ]]; then
-  bad "没有空测试抽查（$t）"
+  t="$archive_dir/.review-impl-R$n-tests.md"
+fi
+if [[ ! -f "$t" ]]; then
+  bad "没有空测试抽查（$active_dir 或 $archive_dir 中的 R$n 抽查）"
 elif grep -qE '空测试[^0-9]*[1-9]|改坏仍绿|未定位' "$t"; then
   bad "空测试抽查有问题: $t"
 else
@@ -107,9 +124,13 @@ else
 fi
 
 # 6 验收报告
-tr_="$(latest specs/.test-report-R"$n".md specs/.test-report-R"$n"b.md specs/.test-report-R"$n"c.md)"
+report=".test-report-R$n"
+tr_="$(latest "$active_dir/$report.md" "$active_dir/${report}b.md" "$active_dir/${report}c.md")"
 if [[ -z "$tr_" ]]; then
-  bad "没有验收报告（specs/.test-report-R$n.md）"
+  tr_="$(latest "$archive_dir/$report.md" "$archive_dir/${report}b.md" "$archive_dir/${report}c.md")"
+fi
+if [[ -z "$tr_" ]]; then
+  bad "没有验收报告（$active_dir 或 $archive_dir 中的 R$n 报告）"
 else
   # 兼容两种写法：「失败 0 / 未验证 0」与表格「| 失败 | 0 |」
   if grep -qE '失败[[:space:]|]*0([^0-9]|$)' "$tr_"; then

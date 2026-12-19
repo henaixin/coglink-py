@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Export a v2 Client MCP package for one center and one platform.
+"""Export a v2 Client MCP package for one platform.
 
 Contract: `docs/delivery/package-contract-v2.md` §2, §3.3, §5.1, §6, §7, §10.
 
 The tool takes a prebuilt client binary; it never builds or cross-compiles one.
-It renders `config/client.yaml` from `center-info.yaml` and writes:
+It renders `config/client.yaml` with a reserved Center hostname and a public CA and writes:
 
     CogLink-Client-MCP-<version>-<platform>.zip
     └── CogLink-Client-MCP-<version>-<platform>/
         ├── bin/coglink-client[.exe]
         ├── config/client.yaml
-        ├── certs/coglink-center-ca.crt
         ├── manifest.json
         └── SHA256SUMS
 """
@@ -28,22 +27,22 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
-from urllib.parse import urlsplit
+from typing import Final
 
 import yaml
 
+from coglink.client.enroll import ENROLL_PLACEHOLDER
 from coglink.common.time import utc_now_rfc3339
+from coglink.protocol.routes import WS_CLIENT_PATH
 
 ROOT: Final = Path(__file__).resolve().parents[1]
+DEFAULT_CA_FILE: Final = ROOT / "ops/packaging/certs/coglink-center-ca.crt"
+CENTER_HOST: Final = "center.example.invalid"
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
-CENTER_INFO_SCHEMA: Final = "coglink.center-info/v1"
 PLATFORM_LINUX: Final = "linux-x86_64"
 PLATFORM_WINDOWS: Final = "windows-x86_64"
 PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_WINDOWS)
-ENROLL_PLACEHOLDER: Final = "__enroll__"
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
@@ -55,6 +54,10 @@ _PRIVATE_KEY_MARKERS: Final = (
     "-----BEGIN PRIVATE KEY-----",
     "-----BEGIN RSA PRIVATE KEY-----",
     "-----BEGIN EC PRIVATE KEY-----",
+)
+_SECRET_PATTERN: Final = re.compile(
+    rb"edge_enroll-|admin-[0-9a-f]{32}|client(?:_enroll)?-[0-9a-f]{32}|client_token|"
+    rb"-----BEGIN [^\r\n]*PRIVATE KEY-----"
 )
 
 _PLATFORM_PATHS: Final = {
@@ -75,20 +78,6 @@ _PLATFORM_PATHS: Final = {
 
 class ExportError(RuntimeError):
     """An input or resulting package violates the v2 client MCP contract."""
-
-
-@dataclass(frozen=True)
-class CenterInfo:
-    center_id: str
-    version: str
-    api_version: str
-    public_url: str
-    client_ws_url: str
-    api_url: str
-    ca_pem: str
-    client_id: str
-    client_token: str
-    token_values: tuple[str, ...]
 
 
 class _BlockDumper(yaml.SafeDumper):
@@ -114,16 +103,11 @@ def _read_text(path: Path, label: str) -> str:
         raise ExportError(f"无法读取{label}：{path}（{exc.strerror or exc}）") from None
 
 
-def _require_mapping(value: object, label: str) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        raise ExportError(f"{label}必须是映射")
-    return value
-
-
-def _require_text(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ExportError(f"{label}必须是非空字符串")
-    return value.strip()
+def validate_center_id(value: str) -> str:
+    center_id = value.strip()
+    if _ULID_RE.fullmatch(center_id.upper()) is None:
+        raise ExportError("center_id 必须是 26 字符 ULID")
+    return center_id
 
 
 def _validate_version(value: str) -> str:
@@ -133,100 +117,13 @@ def _validate_version(value: str) -> str:
     return version
 
 
-def _validate_https_url(value: str, label: str) -> str:
-    url = value.strip()
-    if not url or any(char.isspace() for char in url):
-        raise ExportError(f"{label} 必须是非空绝对 https URL")
-    try:
-        split = urlsplit(url)
-        _ = split.port
-    except ValueError:
-        raise ExportError(f"{label} 端口无效") from None
-    if split.scheme != "https" or not split.netloc:
-        raise ExportError(f"{label} 必须是绝对 https URL")
-    if split.username is not None or split.password is not None:
-        raise ExportError(f"{label} 不得包含用户名或密码")
-    if split.query or split.fragment:
-        raise ExportError(f"{label} 不得包含 query 或 fragment")
-    return url
-
-
-def _validate_ws_url(value: str) -> str:
-    url = value.strip()
-    if not url or any(char.isspace() for char in url):
-        raise ExportError("center-info.server.client_ws_url 必须是非空绝对 wss URL")
-    try:
-        split = urlsplit(url)
-        _ = split.port
-    except ValueError:
-        raise ExportError("center-info.server.client_ws_url 端口无效") from None
-    if split.scheme != "wss" or not split.netloc:
-        raise ExportError("center-info.server.client_ws_url 必须是绝对 wss URL")
-    return url
-
-
-def _canonical_pem(value: str) -> str:
+def load_public_ca(path: Path) -> str:
+    value = _read_text(path.expanduser(), "CA 文件")
     if _PEM_CERT_RE.search(value) is None:
-        raise ExportError("center-info.tls.ca_pem 缺少 PEM CERTIFICATE 块")
+        raise ExportError("CA 文件缺少 PEM CERTIFICATE 块")
     if any(marker in value for marker in _PRIVATE_KEY_MARKERS):
-        raise ExportError("center-info.tls.ca_pem 不得包含私钥")
+        raise ExportError("CA 文件不得包含私钥")
     return value.rstrip("\n") + "\n"
-
-
-def _load_center_info(path: Path, version: str) -> CenterInfo:
-    text = _read_text(path.expanduser(), "center-info.yaml")
-    try:
-        loaded = yaml.safe_load(text)
-    except yaml.YAMLError:
-        raise ExportError(f"center-info.yaml 解析失败：{path}") from None
-    data = _require_mapping(loaded, "center-info.yaml")
-
-    if data.get("schema") != CENTER_INFO_SCHEMA:
-        raise ExportError(f"center-info.schema 必须是 {CENTER_INFO_SCHEMA}")
-    center_id = _require_text(data.get("center_id"), "center-info.center_id")
-    if _ULID_RE.fullmatch(center_id.upper()) is None:
-        raise ExportError("center-info.center_id 必须是 26 字符 ULID")
-    info_version = _require_text(data.get("version"), "center-info.version")
-    if info_version != version:
-        raise ExportError("center-info.version 与 --version 不一致")
-    api_version = _require_text(data.get("api_version"), "center-info.api_version")
-
-    server = _require_mapping(data.get("server"), "center-info.server")
-    public_url = _validate_https_url(
-        _require_text(server.get("public_url"), "server.public_url"), "server.public_url"
-    )
-    client_ws_url = _validate_ws_url(
-        _require_text(server.get("client_ws_url"), "server.client_ws_url")
-    )
-    api_url = _validate_https_url(
-        _require_text(server.get("api_url"), "server.api_url"), "server.api_url"
-    )
-
-    tls = _require_mapping(data.get("tls"), "center-info.tls")
-    if tls.get("verify") is not True:
-        raise ExportError("center-info.tls.verify 必须为 true")
-    ca_pem = _canonical_pem(_require_text(tls.get("ca_pem"), "center-info.tls.ca_pem"))
-
-    tokens = _require_mapping(data.get("tokens"), "center-info.tokens")
-    client_id = _require_text(tokens.get("client_id"), "center-info.tokens.client_id")
-    client_token = _require_text(tokens.get("client_token"), "center-info.tokens.client_token")
-    token_values: list[str] = []
-    for key in ("client_token", "edge_enroll_token", "admin_token"):
-        raw = tokens.get(key)
-        if isinstance(raw, str) and len(raw.strip()) >= 8:
-            token_values.append(raw.strip())
-    return CenterInfo(
-        center_id=center_id,
-        version=info_version,
-        api_version=api_version,
-        public_url=public_url,
-        client_ws_url=client_ws_url,
-        api_url=api_url,
-        ca_pem=ca_pem,
-        client_id=client_id,
-        client_token=client_token,
-        token_values=tuple(token_values),
-    )
 
 
 def _validate_binary(binary: Path, platform: str) -> None:
@@ -246,37 +143,23 @@ def _validate_binary(binary: Path, platform: str) -> None:
         raise ExportError("windows-x86_64 包需要 PE/MZ 二进制")
 
 
-def _render_client_yaml(
-    info: CenterInfo,
-    *,
-    client_name: str,
-    platform: str,
-    enrollment_template: bool,
-) -> str:
+def _render_client_yaml(ca_pem: str, *, platform: str) -> str:
     paths = _PLATFORM_PATHS[platform]
-    if enrollment_template:
-        client = {"id": ENROLL_PLACEHOLDER, "name": ENROLL_PLACEHOLDER}
-        node_id = ENROLL_PLACEHOLDER
-        credentials = {"token_store": "inline", "token": ""}
-    else:
-        client = {"id": info.client_id, "name": client_name}
-        node_id = info.client_id
-        credentials = {"token_store": "inline", "token": info.client_token}
     payload: dict[str, object] = {
         "version": 1,
-        "client": client,
+        "client": {"id": ENROLL_PLACEHOLDER, "name": ENROLL_PLACEHOLDER},
         "center": {
-            "ws_url": info.client_ws_url,
-            "api_url": info.api_url,
+            "ws_url": f"wss://{CENTER_HOST}{WS_CLIENT_PATH}",
+            "api_url": f"https://{CENTER_HOST}/api/v1",
             "tls_verify": True,
-            "ca_pem": info.ca_pem,
+            "ca_pem": ca_pem,
             "connect_timeout_ms": 10000,
             "reconnect_min_ms": 1000,
             "reconnect_max_ms": 60000,
         },
-        "credentials": credentials,
+        "credentials": {"token_store": "inline", "token": ""},
         "knowledge": {
-            "node_id": node_id,
+            "node_id": ENROLL_PLACEHOLDER,
             "workspace": paths["workspace"],
             "state_dir": paths["state_dir"],
             "ignore_file": ".coglinkignore",
@@ -378,23 +261,19 @@ def _manifest_files(package: Path, platform: str) -> list[dict[str, object]]:
 
 
 def _write_manifest(
-    package: Path, *, info: CenterInfo, platform: str, enrollment_template: bool
+    package: Path, *, center_id: str, version: str, platform: str
 ) -> None:
     payload = {
         "schema": PACKAGE_SCHEMA,
         "component": "client-mcp",
-        "version": info.version,
-        "center_id": info.center_id,
-        "api_version": info.api_version,
+        "version": version,
+        "center_id": center_id,
+        "api_version": "v1",
         "platform": platform,
         "built_at": utc_now_rfc3339(),
         "commit": _commit(),
         "reproducible": False,
-        "secrets": (
-            {"embedded": False, "rotation": "enrollment"}
-            if enrollment_template
-            else {"embedded": True, "rotation": "edit-yaml"}
-        ),
+        "secrets": {"embedded": False, "rotation": "enrollment"},
         "files": _manifest_files(package, platform),
     }
     _write_text(
@@ -422,24 +301,14 @@ def _assert_exact_tree(package: Path, expected: set[str]) -> None:
         )
 
 
-def _assert_no_private_keys(package: Path) -> None:
-    for path in _files_under(package):
-        if path.suffix.lower() not in {".yaml", ".crt", ".json", ".txt", ".md"}:
-            continue
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if any(marker in text for marker in _PRIVATE_KEY_MARKERS):
-            relative = path.relative_to(package).as_posix()
-            raise ExportError(f"包内不得包含私钥：{relative}")
-
-
 def _build_package(
     package: Path,
     *,
-    info: CenterInfo,
+    ca_pem: str,
+    center_id: str,
     platform: str,
     binary: Path,
-    client_name: str,
-    enrollment_template: bool,
+    version: str,
 ) -> None:
     paths = _PLATFORM_PATHS[platform]
     binary_relative = paths["binary"]
@@ -450,34 +319,15 @@ def _build_package(
 
     config_target = package / "config" / "client.yaml"
     config_target.parent.mkdir(parents=True)
-    _write_private(
-        config_target,
-        _render_client_yaml(
-            info,
-            client_name=client_name,
-            platform=platform,
-            enrollment_template=enrollment_template,
-        ),
-    )
+    _write_private(config_target, _render_client_yaml(ca_pem, platform=platform))
 
-    cert_target = package / "certs" / "coglink-center-ca.crt"
-    cert_target.parent.mkdir(parents=True)
-    _write_text(cert_target, info.ca_pem, 0o644)
-
-    _assert_no_private_keys(package)
-    _write_manifest(
-        package,
-        info=info,
-        platform=platform,
-        enrollment_template=enrollment_template,
-    )
+    _write_manifest(package, center_id=center_id, version=version, platform=platform)
     _write_checksums(package)
     _assert_exact_tree(
         package,
         {
             binary_relative,
             "config/client.yaml",
-            "certs/coglink-center-ca.crt",
             "manifest.json",
             "SHA256SUMS",
         },
@@ -502,9 +352,7 @@ def _zip_package(package: Path, archive: Path, platform: str) -> Path:
                 entry = zipfile.ZipInfo(f"{prefix}{relative}", date_time=(1980, 1, 1, 0, 0, 0))
                 entry.compress_type = zipfile.ZIP_DEFLATED
                 entry.create_system = 3
-                entry.external_attr = (
-                    stat.S_IFREG | _package_mode(relative, platform)
-                ) << 16
+                entry.external_attr = (stat.S_IFREG | _package_mode(relative, platform)) << 16
                 with path.open("rb") as source, bundle.open(entry, "w") as destination:
                     shutil.copyfileobj(source, destination, 1024 * 1024)
         with zipfile.ZipFile(temporary) as bundle:
@@ -527,7 +375,8 @@ def _zip_package(package: Path, archive: Path, platform: str) -> Path:
 
 def export_client_mcp(
     *,
-    center_info: Path,
+    center_id: str,
+    ca_file: Path = DEFAULT_CA_FILE,
     version: str,
     platform: str,
     binary: Path,
@@ -536,14 +385,16 @@ def export_client_mcp(
     force: bool = False,
     enrollment_template: bool = False,
 ) -> Path:
-    """Build one client MCP zip archive and return its path."""
+    """Build a client MCP enrollment archive and return its path.
+
+    `client_name` and `enrollment_template` remain accepted for existing callers.
+    The center assigns the client name when issuing the enrollment code.
+    """
     version = _validate_version(version)
     if platform not in PLATFORMS:
         raise ExportError(f"不支持的平台：{platform}")
-    name = client_name.strip()
-    if not name:
-        raise ExportError("--client-name 必须是非空字符串")
-    info = _load_center_info(center_info, version)
+    center_id = validate_center_id(center_id)
+    ca_pem = load_public_ca(ca_file)
     _validate_binary(binary, platform)
 
     destination_root = out.expanduser()
@@ -558,12 +409,15 @@ def export_client_mcp(
         package = staging / stem
         _build_package(
             package,
-            info=info,
+            center_id=center_id,
+            ca_pem=ca_pem,
             platform=platform,
             binary=binary,
-            client_name=name,
-            enrollment_template=enrollment_template,
+            version=version,
         )
+        for path in _files_under(package):
+            if _SECRET_PATTERN.search(path.read_bytes()):
+                raise ExportError(f"包内不得包含令牌或私钥：{path.relative_to(package)}")
         archive = _zip_package(package, staging / final.name, platform)
         if final.exists() or final.is_symlink():
             _remove_existing(final)
@@ -573,23 +427,25 @@ def export_client_mcp(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="导出 v2 Client MCP 包")
-    parser.add_argument("--center-info", type=Path, required=True)
+    parser.add_argument("--center-id", required=True, help="发布清单的站点 ULID")
+    parser.add_argument("--ca-file", type=Path, default=DEFAULT_CA_FILE)
     parser.add_argument("--version", required=True)
     parser.add_argument("--platform", choices=PLATFORMS, required=True)
     parser.add_argument("--binary", type=Path, required=True, help="预编译的 client 可执行文件")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--client-name", default="client")
+    parser.add_argument("--client-name", default="client", help="兼容参数，名称由登记码决定")
     parser.add_argument("--force", action="store_true", help="允许覆盖已有输出文件")
     parser.add_argument(
         "--enrollment-template",
         action="store_true",
-        help="生成一次性登记码模板包（不嵌入 client_id/client_token）",
+        help="兼容参数，默认生成一次性登记码模板包",
     )
     args = parser.parse_args(argv)
 
     try:
         archive = export_client_mcp(
-            center_info=args.center_info,
+            center_id=args.center_id,
+            ca_file=args.ca_file,
             version=args.version,
             platform=args.platform,
             binary=args.binary,

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 已弃用，勿改（2026-12-11）。正式 ARM64 包由 release-center.yml 构建。
 # 构建并打包 CogLink center 的 linux/arm64 部署包。
 #
 # 产物：

@@ -28,6 +28,7 @@ class Route:
 #: 客户端 HTTP 鉴权的第二个因子：`client_token` 只证明“持有令牌”，
 #: `node_id` 才说明“是哪一台终端”。所有 `/api/v1/kb/*` 请求都应带这个头。
 CLIENT_NODE_HEADER = "X-CogLink-Node-Id"
+KB_SEARCH_INDEX_HEADER = "X-CogLink-KB-Search-Index"
 
 #: `04` §五 local-client 同步 HTTP API（7 条）
 #: P3-04 实现 7 条；`nodes/{node_id}/status` 的读取面留给 P3-06，因此这里保留常量但

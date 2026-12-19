@@ -41,3 +41,9 @@ state/
 specs/.review-*.md
 .aider*
 site/
+
+# Deployment credentials
+deploy/
+secrets/
+*.pem
+*.key

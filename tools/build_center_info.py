@@ -3,8 +3,8 @@
 
 Contract: `docs/delivery/package-contract-v2.md` §4.
 
-The file is the single input for the later per-center export tool. It contains
-the center identity, URLs, CA and tokens, so it is written with mode 0600 inside
+The deployment template records the center identity, URLs and CA.
+It is written with mode 0600 inside
 a 0700 parent directory (when this tool creates the parent).
 """
 
@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import tomllib
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import SplitResult, urlsplit
@@ -29,6 +30,13 @@ ROOT: Final = Path(__file__).resolve().parents[1]
 DEFAULT_OUT: Final = ROOT / "data" / "center-info.yaml"
 SCHEMA: Final = "coglink.center-info/v1"
 API_VERSION: Final = "v1"
+TOKEN_TEMPLATE: Final = {
+    "edge_enroll": "__EDGE_ENROLL_TOKEN__",
+    "admin_token": "__ADMIN_TOKEN__",
+    "admin_passwd": "coglink",
+}
+
+TEMPLATE_FILENAME: Final = DEFAULT_OUT.name
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
@@ -59,7 +67,7 @@ def _read_text(path: Path, label: str) -> str:
     return text
 
 
-def _load_center_yaml(path: Path) -> dict[str, Any]:
+def _validate_center_yaml(path: Path) -> None:
     text = _read_text(path, "center.yaml")
     try:
         loaded = yaml.safe_load(text)
@@ -67,14 +75,6 @@ def _load_center_yaml(path: Path) -> dict[str, Any]:
         raise CenterInfoError(f"center.yaml 解析失败：{path}") from None
     if not isinstance(loaded, dict):
         raise CenterInfoError(f"center.yaml 必须是映射：{path}")
-    return loaded
-
-
-def _token(tokens: dict[str, Any], key: str) -> str:
-    value = tokens.get(key)
-    if not isinstance(value, str) or not value.strip():
-        raise CenterInfoError(f"center.yaml 缺少非空 tokens.{key}")
-    return value.strip()
 
 
 def _parse_public_url(value: str) -> SplitResult:
@@ -88,7 +88,7 @@ def _parse_public_url(value: str) -> SplitResult:
     except ValueError:
         raise CenterInfoError("public URL 不合法：端口无效") from None
     if split.scheme != "https" or not split.netloc:
-        raise CenterInfoError(f"public URL 必须是绝对 https://：{url!r}")
+        raise CenterInfoError("public URL 必须是绝对 https://")
     if split.username is not None or split.password is not None:
         raise CenterInfoError("public URL 不得包含用户名或密码")
     if split.query or split.fragment:
@@ -107,16 +107,6 @@ def _read_ca_pem(path: Path) -> str:
     return text.rstrip("\n") + "\n"
 
 
-def _read_admin_token(path: Path) -> str:
-    text = _read_text(path, "admin token 文件")
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if not lines:
-        raise CenterInfoError(f"admin token 文件为空：{path}")
-    if len(lines) != 1:
-        raise CenterInfoError(f"admin token 文件必须只包含一行：{path}")
-    return lines[0]
-
-
 def _center_id(value: str | None) -> str:
     if value is None:
         return new_ulid()
@@ -133,7 +123,9 @@ def _validate_version(value: str) -> str:
     return version
 
 
-def pyproject_version(root: Path = ROOT) -> str:
+def pyproject_version(root: Path | None = None) -> str:
+    if root is None:
+        root = ROOT
     path = root / "pyproject.toml"
     try:
         with path.open("rb") as handle:
@@ -158,6 +150,49 @@ def _derived_server(split: SplitResult) -> dict[str, str]:
         "api_url": f"https://{netloc}/api/v1",
         "edge_enroll_url": f"https://{netloc}/api/v1/edge/enroll",
     }
+
+
+def package_template(data: dict[str, Any]) -> str:
+    """Serialize only the deployment template fields approved for distribution."""
+    try:
+        server = _derived_server(_parse_public_url(data["server"]["public_url"]))
+        tls = data["tls"]
+        pem = tls["ca_pem"]
+        version = _validate_version(data["version"])
+        center_id = _center_id(data["center_id"])
+        generated_at = data["generated_at"]
+    except (KeyError, TypeError, AttributeError):
+        raise CenterInfoError("center-info 模板缺少必填字段") from None
+    if (
+        data.get("schema") != SCHEMA
+        or data.get("api_version") != API_VERSION
+        or data.get("tokens") != TOKEN_TEMPLATE
+        or data.get("server") != server
+        or data.get("center_id") is None
+        or not isinstance(generated_at, str)
+        or re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", generated_at) is None
+        or tls.get("verify") is not True
+        or not isinstance(pem, str)
+        or re.fullmatch(
+            r"(?:\s*-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+"
+            r"-----END CERTIFICATE-----\s*)+", pem
+        ) is None
+    ):
+        raise CenterInfoError("center-info 必须使用占位符模板、派生地址及 PEM CA")
+    return yaml.safe_dump(
+        {
+            "schema": SCHEMA,
+            "center_id": center_id,
+            "version": version,
+            "api_version": API_VERSION,
+            "generated_at": generated_at,
+            "server": server,
+            "tls": {"verify": True, "ca_pem": pem},
+            "tokens": TOKEN_TEMPLATE,
+        },
+        allow_unicode=True,
+        sort_keys=False,
+    )
 
 
 def _ensure_parent(path: Path) -> None:
@@ -194,7 +229,6 @@ def build_center_info(
     center_yaml: Path,
     public_url: str,
     ca_file: Path,
-    admin_token_file: Path,
     out: Path = DEFAULT_OUT,
     version: str | None = None,
     center_id: str | None = None,
@@ -202,10 +236,22 @@ def build_center_info(
 ) -> Path:
     """Validate inputs, write `center-info.yaml`, and return its path."""
     split = _parse_public_url(public_url)
-    center = _load_center_yaml(center_yaml.expanduser())
-    tokens = center.get("tokens")
-    if not isinstance(tokens, dict):
-        raise CenterInfoError("center.yaml 缺少 tokens 映射")
+    _validate_center_yaml(center_yaml.expanduser())
+
+    destination = out.expanduser()
+    existing = None
+    if destination.exists() or destination.is_symlink():
+        if destination.is_dir():
+            raise CenterInfoError(f"输出路径是目录：{destination}")
+        if not force:
+            raise CenterInfoError(f"center-info.yaml 已存在；如需覆盖请加 --force：{destination}")
+        if destination.is_file() and not destination.is_symlink():
+            with suppress(OSError, UnicodeError, yaml.YAMLError):
+                existing = yaml.safe_load(destination.read_text(encoding="utf-8"))
+    if isinstance(existing, dict) and existing.get("schema") == SCHEMA:
+        existing_id = existing.get("center_id")
+        if center_id is None and isinstance(existing_id, str) and _ULID_RE.fullmatch(existing_id):
+            center_id = existing_id
 
     payload: dict[str, Any] = {
         "schema": SCHEMA,
@@ -218,20 +264,13 @@ def build_center_info(
             "verify": True,
             "ca_pem": _read_ca_pem(ca_file.expanduser()),
         },
-        "tokens": {
-            "client_id": _token(tokens, "client_id"),
-            "client_token": _token(tokens, "client"),
-            "edge_enroll_token": _token(tokens, "edge_enroll"),
-            "admin_token": _read_admin_token(admin_token_file.expanduser()),
-        },
+        "tokens": TOKEN_TEMPLATE,
     }
 
-    destination = out.expanduser()
-    if destination.exists() or destination.is_symlink():
-        if destination.is_dir():
-            raise CenterInfoError(f"输出路径是目录：{destination}")
-        if not force:
-            raise CenterInfoError(f"center-info.yaml 已存在；如需覆盖请加 --force：{destination}")
+    if isinstance(existing, dict) and isinstance(existing.get("generated_at"), str):
+        previous = {**payload, "generated_at": existing["generated_at"]}
+        if existing == previous:
+            payload = previous
 
     try:
         _ensure_parent(destination)
@@ -246,14 +285,8 @@ def build_center_info(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="生成 v2 center-info.yaml 导出清单")
     parser.add_argument("--center-yaml", type=Path, required=True)
-    parser.add_argument("--public-url", required=True, help="例如 https://host:10083")
+    parser.add_argument("--public-url", required=True, help="例如 https://host:8083")
     parser.add_argument("--ca-file", type=Path, required=True)
-    parser.add_argument(
-        "--admin-token-file",
-        type=Path,
-        required=True,
-        help="0600 文件，内容为 admin Bearer token；不在命令行传令牌",
-    )
     parser.add_argument(
         "--version", default=None, help="默认读取 pyproject.toml 的 project.version"
     )
@@ -267,7 +300,6 @@ def main(argv: list[str] | None = None) -> int:
             center_yaml=args.center_yaml,
             public_url=args.public_url,
             ca_file=args.ca_file,
-            admin_token_file=args.admin_token_file,
             out=args.out,
             version=args.version,
             center_id=args.center_id,

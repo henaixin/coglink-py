@@ -48,7 +48,7 @@ from coglink.center.http import (
 from coglink.center.knowledge.api import build_kb_router
 from coglink.center.openapi import install_openapi
 from coglink.center.runtime import CenterRuntime
-from coglink.center.tokens_sync import sync_tokens
+from coglink.center.tokens_sync import sync_admin, sync_tokens, validate_startup_credentials
 from coglink.common.config import CenterConfig
 from coglink.common.log import bind_context
 from coglink.common.secret_key import load_secret_key
@@ -83,6 +83,7 @@ def create_app(config: CenterConfig) -> FastAPI:
     （`specs/R4-P4.md` 注 11）。CLI 的 `serve` 会把它转成一句可直接照做的提示。
     """
     # `08` §九：secret_key 只用于会话签名；缺它时启动失败，已登录会话不会无声失效。
+    validate_startup_credentials(config)
     signer = SessionSigner(load_secret_key(config.security.secret_key_file))
     runtime = CenterRuntime(config)
     enroll = EnrollService(
@@ -159,6 +160,7 @@ def create_app(config: CenterConfig) -> FastAPI:
         except Exception:  # noqa: BLE001 - tokens 配错不应阻断启动
             logging.getLogger("coglink.center").exception("同步 tokens 失败，继续启动")
         try:
+            await sync_admin(config, runtime.admin_writer)
             # 重启恢复先于扫描循环：上一进程留下的在飞任务必须先收敛成 unknown，
             # 否则第一轮 sweep 会把它们当成「刚静默」的任务重新计时。
             await watchdog.recover_after_restart()
@@ -224,7 +226,7 @@ def create_app(config: CenterConfig) -> FastAPI:
 
         不注册这个处理器时，FastAPI 会返回自己的 422 `{"detail": [...]}`——
         与「所有错误都是统一错误对象」直接冲突，而且**连 `X-Request-ID` 响应头都没有**
-        （盲验收在真 center 上实测到，见 `specs/.test-report-R2.md` ADMIN-014）。
+        （盲验收在真 center 上实测到，见 `archive/specs-r1-r6/.test-report-R2.md` ADMIN-014）。
 
         状态码取 400 而不是沿用 422：`03` §1 把「参数错误」定为 400，
         调用方按 body 的 `code` 分派（ERR-005），但状态码也不该自相矛盾。

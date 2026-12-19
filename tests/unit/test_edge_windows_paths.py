@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -146,6 +149,9 @@ def portable_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[P
     )
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(executable))
+    encoded = base64.b64encode(config_path.read_bytes()).decode()
+    monkeypatch.setattr(edge.bundled, "EMBEDDED_CONFIG", ("", "", "", "", encoded))
+    monkeypatch.delenv("COGLINK_EDGE_CONFIG", raising=False)
     monkeypatch.delenv("COGLINK__AGENT__STATE_DIR", raising=False)
     monkeypatch.delenv("COGLINK__LOGGING__DIR", raising=False)
     return config_path, program
@@ -212,45 +218,48 @@ def test_portable_defaults_handle_inaccessible_legacy_directory(
     assert effective.logging.dir == str(program / "logs")
 
 
-def test_portable_defaults_keep_loaded_paths_and_leave_old_identity_untouched(
-    portable_install: tuple[Path, Path],
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("source", ["cli", "env"])
+def test_packaged_run_uses_explicit_site_identity_and_logs(
+    source: str, portable_install: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config_path, program = portable_install
-    config_path.write_text(EDGE_YAML, encoding="utf-8")
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setenv("LOCALAPPDATA", str(program.parent / "appdata"))
-    config = cfg.load_edge_config(config_path)
-    old_state = Path(config.agent.state_dir)
-    old_state.mkdir(parents=True)
-    identity = old_state / "device.json"
-    payload = b'{"device_secret": "test-device-value", "local_password": "test-local-value"}'
-    identity.write_bytes(payload)
-    mtime = identity.stat().st_mtime_ns
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace("example.test", "site.example.invalid"),
+        encoding="utf-8",
+    )
+    site_state = config_path.parent / "configured-state"
+    for state_dir, identity in ((program / "state", "portable"), (site_state, "explicit")):
+        state_dir.mkdir()
+        path = state_dir / "device.json"
+        path.write_text(
+            json.dumps({"device_id": identity, "device_secret": f"test-{identity}"}),
+            encoding="utf-8",
+        )
+        path.chmod(0o600)
 
-    caplog.clear()
-    assert edge.apply_portable_defaults(config) is config
+    connections = []
 
-    assert old_state == program.parent / "appdata" / "CogLink" / "edge" / "state"
-    assert identity.read_bytes() == payload
-    assert identity.stat().st_mtime_ns == mtime
-    assert not (program / "state").exists()
-    assert not (program / "logs").exists()
-    assert len(caplog.records) == 1
-    assert caplog.records[0].levelname == "WARNING"
-    for path in (old_state, config.logging.dir, program / "state"):
-        assert str(path) in caplog.text
-    assert config.tokens is not None
-    for private_text in (
-        "token",
-        "device_secret",
-        "local_password",
-        "test-device-value",
-        "test-local-value",
-        config.tokens.edge_token.get_secret_value(),
-    ):
-        assert private_text not in caplog.text
+    async def serve_once(config: cfg.EdgeConfig, **_kwargs: object) -> None:
+        connections.append((config.center.ws_url, edge.agent_credentials(config)))
+        raise KeyboardInterrupt
+
+    log_dirs = []
+    monkeypatch.setattr(edge, "serve_once", serve_once)
+    monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
+    monkeypatch.setattr(
+        edge, "configure_logging", lambda **kwargs: log_dirs.append(kwargs["log_dir"])
+    )
+    args = ["run", "--no-gui"]
+    if source == "cli":
+        args.extend(["--config", str(config_path)])
+    else:
+        monkeypatch.setenv("COGLINK_EDGE_CONFIG", str(config_path))
+
+    assert edge.main(args) == 0
+    assert connections == [
+        ("wss://site.example.invalid:10083/ws/v1/edge", ("explicit", "test-explicit"))
+    ]
+    assert log_dirs == [str(config_path.parent / "configured-logs")]
 
 
 @pytest.mark.parametrize(
@@ -287,7 +296,8 @@ def test_portable_defaults_respect_each_environment_override(
 def test_edge_entry_points_share_portable_paths(
     entry: str, portable_install: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config_path, program = portable_install
+    _, program = portable_install
+    (program / "state").mkdir()
     received: list[cfg.EdgeConfig] = []
     log_dirs: list[str] = []
 
@@ -295,8 +305,9 @@ def test_edge_entry_points_share_portable_paths(
         received.append(config)
         return 0
 
-    async def run_forever(config: cfg.EdgeConfig) -> None:
+    async def run_forever(config: cfg.EdgeConfig) -> int:
         received.append(config)
+        return 0
 
     def configure_logging(*, log_dir: str, **kwargs: object) -> None:
         log_dirs.append(log_dir)
@@ -304,7 +315,6 @@ def test_edge_entry_points_share_portable_paths(
     monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
     monkeypatch.setattr(edge, "configure_logging", configure_logging)
     monkeypatch.setattr(gui, "has_display", lambda: True)
-    monkeypatch.setenv("COGLINK_CONFIG", str(config_path))
 
     if entry == "gui":
         # `main()` 会在进窗口前探测 Qt；本用例只验证路径一致性，直接放行探测。
@@ -326,3 +336,97 @@ def test_edge_entry_points_share_portable_paths(
     assert effective.agent.state_dir == str(program / "state")
     assert effective.logging.dir == str(program / "logs")
     assert log_dirs == ([effective.logging.dir] if entry in {"cli", "gui"} else [])
+
+
+@pytest.mark.parametrize("mode", ["copy", "exe-only", "upgrade", "override"])
+def test_packaged_startup_uses_existing_identity(
+    mode: str,
+    portable_install: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path, program = portable_install
+    monkeypatch.setattr(sys, "_MEIPASS", str(config_path.parent), raising=False)
+    original = program / "state"
+    original.mkdir()
+    (original / "device.json").write_text(
+        json.dumps(
+            {
+                "device_id": "original-id",
+                "device_secret": "original-secret",
+                "device_code": "OLD1-2222-3333",
+                "local_password": "000013",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (original / "device.json").chmod(0o600)
+    new_program = program if mode == "upgrade" else program.parent / "new folder"
+    new_program.mkdir(exist_ok=True)
+    executable = new_program / "edge.exe"
+    executable.write_bytes(b"upgrade" if mode == "upgrade" else b"edge")
+    monkeypatch.setattr(sys, "executable", str(executable))
+    if mode == "copy":
+        shutil.copytree(original, new_program / "state")
+    elif mode == "exe-only":
+        (new_program / "state").mkdir()
+
+    async def serve_once(config: cfg.EdgeConfig, **_kwargs: object) -> None:
+        assert edge.agent_credentials(config) == ("original-id", "original-secret")
+        device = edge.read_device(Path(config.agent.state_dir))
+        assert device.device_code == "OLD1-2222-3333"
+        assert device.local_password is not None and device.local_password.reveal() == "000013"
+        raise KeyboardInterrupt
+
+    def unexpected_enroll(*args: object, **kwargs: object) -> None:
+        pytest.fail("run must not send enroll requests")
+
+    monkeypatch.setattr("httpx.Client.post", unexpected_enroll)
+    monkeypatch.setattr(edge, "serve_once", serve_once)
+    monkeypatch.setattr(edge, "install_bundled_ca", lambda: None)
+    monkeypatch.setattr(edge, "configure_logging", lambda **kwargs: None)
+    args = []
+    if mode == "override":
+        monkeypatch.setenv("COGLINK__AGENT__STATE_DIR", str(new_program / "unused"))
+        args.extend(["--state-dir", str(original)])
+    for _ in range(3):
+        if mode == "exe-only":
+            assert edge.main(["run", "--no-gui", *args]) == 3
+            output = capsys.readouterr().err
+            assert "缺少 device.json" in output and "人工重新登记" in output
+        else:
+            assert edge.main(["run", "--no-gui", *args]) == 0
+    assert edge.main(["status", "--json", *args]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["state_dir"] == str(original if mode == "override" else new_program / "state")
+    assert status["registered"] == (mode != "exe-only")
+
+
+def test_explicit_state_path_must_exist_before_enroll(
+    portable_install: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, program = portable_install
+    missing = program / "missing-state"
+    assert edge.main(["enroll", "--state-dir", str(missing)]) == 3
+    assert "状态目录不存在或不可写" in capsys.readouterr().err
+    assert not missing.exists()
+
+
+@pytest.mark.parametrize("state_dir", ["", "  "])
+def test_empty_state_dir_is_rejected_before_enroll(
+    state_dir: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def fail_if_called(*args: object, **kwargs: object) -> None:
+        pytest.fail("空状态目录必须在登记前拒绝")
+
+    monkeypatch.setattr(edge, "enroll_command", fail_if_called)
+    with pytest.raises(SystemExit) as exc:
+        edge.main(["enroll", "--state-dir", state_dir, "--token", "test-token"])
+    assert exc.value.code == 2
+    assert "状态目录不能为空" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())

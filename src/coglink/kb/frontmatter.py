@@ -7,6 +7,7 @@ frontmatter **全可选**：缺整个块、缺 `title`、`tags` 类型不对，�
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -22,6 +23,7 @@ __all__ = [
     "parse_metadata",
     "split_frontmatter",
     "stem_of",
+    "wiki_links",
 ]
 
 WARNING_FRONTMATTER_MISSING = "frontmatter_missing"
@@ -29,6 +31,7 @@ WARNING_FRONTMATTER_INVALID = "frontmatter_invalid"
 WARNING_TITLE_MISSING = "title_missing"
 WARNING_TAGS_INVALID = "tags_invalid"
 
+_WIKI_LINK = re.compile(r"(?<!!)\[\[([^\]]+)\]\]")
 _BOM = "\ufeff"
 _DELIMITERS = frozenset({"---", "..."})
 
@@ -176,3 +179,16 @@ def _dedupe(values: list[str]) -> list[str]:
 def stem_of(path: str) -> str:
     """文件名 stem；`notes/a.md` → `a`，附件也按同一规则兜底。"""
     return PurePosixPath(path).stem
+
+
+def wiki_links(text: str) -> list[tuple[int, str, str | None]]:
+    links: list[tuple[int, str, str | None]] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        for matched in _WIKI_LINK.finditer(line):
+            raw = matched.group(1)
+            target, _, alias = raw.partition("|")
+            target = target.split("#", 1)[0].strip()
+            if not target:
+                continue
+            links.append((line_no, target, alias.strip() or None))
+    return links

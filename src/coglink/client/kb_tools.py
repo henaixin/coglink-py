@@ -2,8 +2,8 @@
 
 **零网络**是本文件的硬约束：除 `kb_extract` 的 `http(s)` URL 源外，任何方法都
 不得构造 socket、解析远端域名或发起 HTTP 请求。`kb_status` 只读本地
-`index.db` / `*.json` / `sync-audit.log`；`kb_reindex` 只从本地工作区与受管镜像
-的正文重建索引，不自行下载或「补齐」镜像。
+`index.db` / `*.json` / `sync-audit.log`；`kb_reindex` 合并本地工作区和受管镜像
+中的发布索引。旧镜像从本地原文补齐索引。
 
 两个区域（工作区 / 受管镜像）同时存在同一路径时，读取与检索都以工作区优先；
 `kb_search` 的冲突事实写进 `warnings`，不扩 `keys`（`03` §7.3 的固定五列）。
@@ -24,6 +24,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
@@ -31,7 +32,9 @@ from coglink.common.config import ClientConfig
 from coglink.common.db import Database, default_migrations_dir
 from coglink.common.errors import CogLinkError
 from coglink.common.ids import new_request_id
-from coglink.kb.index import INDEX_SCHEMA, IndexDocument, KnowledgeIndex
+from coglink.common.time import to_rfc3339
+from coglink.kb.frontmatter import wiki_links
+from coglink.kb.index import INDEX_SCHEMA, IndexDocument, IndexedDocument, KnowledgeIndex
 from coglink.kb.mirror import MirrorStore
 from coglink.kb.paths import (
     ensure_within_root,
@@ -71,7 +74,6 @@ _SUPPORTED_SUFFIXES: Final = {
 }
 _IMAGE_LINK = re.compile(r"!\[[^\]]*\]\(\s*([^)\s]+)(?:\s+[^)]*)?\)")
 _HTML_IMAGE = re.compile(r"""<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
-_WIKI_LINK = re.compile(r"(?<!!)\[\[([^\]]+)\]\]")
 _BLOCK_TAGS: Final = frozenset(
     {
         "p",
@@ -291,7 +293,7 @@ class KbTools:
         rows: list[list[object]] = []
         seen: set[tuple[object, object, object]] = set()
         for doc in docs:
-            links = _wiki_links(doc.text)
+            links = wiki_links(doc.text)
             if direction in {"in", "both"}:
                 for line_no, target, alias in links:
                     if _link_matches(name, target, alias, doc):
@@ -466,6 +468,9 @@ class KbTools:
     # ---------------------------------------------------------------- reindex
 
     async def kb_reindex(self) -> dict[str, object]:
+        return self.refresh_index()
+
+    def refresh_index(self) -> dict[str, object]:
         # 空目录不是错误状态：安装后工作区/状态目录还没建出来时，reindex 自己补齐。
         try:
             self.workspace.mkdir(parents=True, exist_ok=True)
@@ -488,8 +493,29 @@ class KbTools:
                 )
             )
 
-        markdown_files = 0
-        links = 0
+        active = self._mirror.active()
+        mirror_files = () if active is None else active.files
+        terms = {} if active is None else self._mirror.index_terms(active)
+        mirror_mtime = (
+            to_rfc3339(datetime.fromtimestamp(active.root.stat().st_mtime, tz=UTC))
+            if active is not None and terms
+            else ""
+        )
+        indexed = [
+            IndexedDocument(
+                origin="center",
+                path=item.path,
+                md5=item.md5,
+                size=item.size,
+                mtime=mirror_mtime,
+                terms=terms[item.path],
+            )
+            for item in mirror_files
+            if item.path in terms
+        ]
+        indexed_paths = frozenset(terms)
+        markdown_files = sum(is_markdown(item.path) for item in indexed)
+        links = sum(item.terms.links for item in indexed)
 
         def _documents() -> Iterator[IndexDocument]:
             nonlocal markdown_files, links
@@ -500,7 +526,7 @@ class KbTools:
                     continue
                 if is_markdown(item.path):
                     markdown_files += 1
-                    links += len(_wiki_links(content.decode("utf-8", errors="replace")))
+                    links += len(wiki_links(content.decode("utf-8", errors="replace")))
                 yield IndexDocument(
                     origin="local",
                     path=item.path,
@@ -508,10 +534,12 @@ class KbTools:
                     mtime=item.mtime,
                 )
 
-            for mirror_file in self._mirror.iter_active_files():
+            if len(indexed) == len(mirror_files):
+                return
+            for mirror_file in self._mirror.iter_active_files(excluding=indexed_paths):
                 if is_markdown(mirror_file.path):
                     markdown_files += 1
-                    links += len(_wiki_links(mirror_file.content.decode("utf-8", errors="replace")))
+                    links += len(wiki_links(mirror_file.content.decode("utf-8", errors="replace")))
                 yield IndexDocument(
                     origin="center",
                     path=mirror_file.path,
@@ -519,7 +547,10 @@ class KbTools:
                     mtime=mirror_file.mtime,
                 )
 
-        self._index.rebuild(_documents())
+        if indexed:
+            self._index.install(_documents(), indexed)
+        else:
+            self._index.rebuild(_documents())
         return {
             "status": "ok",
             "version": self._local_version(),
@@ -767,19 +798,6 @@ def _conflict_warnings(hits: tuple[object, ...]) -> list[str]:
         if conflict and path not in paths:
             paths.append(path)
     return [f"{path}: 工作区与受管镜像同时存在，检索结果已优先 local" for path in paths]
-
-
-def _wiki_links(text: str) -> list[tuple[int, str, str | None]]:
-    links: list[tuple[int, str, str | None]] = []
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        for matched in _WIKI_LINK.finditer(line):
-            raw = matched.group(1)
-            target, _, alias = raw.partition("|")
-            target = target.split("#", 1)[0].strip()
-            if not target:
-                continue
-            links.append((line_no, target, alias.strip() or None))
-    return links
 
 
 def _doc_matches(name: str, doc: _Doc) -> bool:
