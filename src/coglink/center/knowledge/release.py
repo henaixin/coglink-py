@@ -147,12 +147,10 @@ class ReleaseService:
         `before_commit` 在发布事务提交前执行（管理面用它写审计）；抛错则整体回滚，
         不会留下半个版本，也不会清空草稿。
         """
-        snapshot = await self._read_draft()
-
         def work(conn: sqlite3.Connection) -> ReleaseRecord:
+            snapshot = self._read_draft_in_transaction(conn)
             if expected_revision is not None:
-                row = conn.execute("SELECT revision FROM kb_draft WHERE draft_id = 1").fetchone()
-                actual_revision = 1 if row is None else int(row["revision"])
+                actual_revision = snapshot.revision
                 if actual_revision != expected_revision:
                     raise CogLinkError(
                         ErrorCode.E_KB_REVISION_CONFLICT,
@@ -275,6 +273,23 @@ class ReleaseService:
             " LEFT JOIN kb_draft_file AS f ON 1 = 1"
             " ORDER BY f.path"
         )
+        return self._draft_snapshot_from_rows(rows)
+
+    @staticmethod
+    def _read_draft_in_transaction(conn: sqlite3.Connection) -> _DraftSnapshot:
+        """在发布事务内读取草稿，确保 revision 与发布清单来自同一数据库快照。"""
+        rows = conn.execute(
+            "SELECT (SELECT base_version FROM kb_draft WHERE draft_id = 1) AS base_version,"
+            " (SELECT revision FROM kb_draft WHERE draft_id = 1) AS revision,"
+            " f.path AS path, f.action AS action, f.blob_md5 AS blob_md5, f.size AS size"
+            " FROM (SELECT 1 AS one) AS dummy"
+            " LEFT JOIN kb_draft_file AS f ON 1 = 1"
+            " ORDER BY f.path"
+        ).fetchall()
+        return ReleaseService._draft_snapshot_from_rows(rows)
+
+    @staticmethod
+    def _draft_snapshot_from_rows(rows: Sequence[sqlite3.Row]) -> _DraftSnapshot:
         if not rows:  # pragma: no cover - 子查询保证至少一行
             return _DraftSnapshot(base_version=None, revision=1, files=())
         head = rows[0]
