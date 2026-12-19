@@ -241,7 +241,7 @@ jobs:
           set -euo pipefail
           uv run --frozen python tools/verify_v2_packages.py \
             --component center --entry "center-$ARCH" --packages "dist/$VERSION" \
-            --expect-center-url https://center.example.invalid
+            --expect-center-url https://center.example.invalid:443
 
       - name: Upload center ZIP to Release
         env:
@@ -393,7 +393,7 @@ jobs:
           fi
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
             --entry center-amd64 --entry center-arm64 --packages "$release_dir" \
-            --expect-center-url https://center.example.invalid
+            --expect-center-url https://center.example.invalid:443
           (
             cd "$release_dir"
             sha256sum -- CogLink-Center-*.zip BUILD-REPORT.md | LC_ALL=C sort -k2,2 > actual.sums

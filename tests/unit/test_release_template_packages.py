@@ -54,7 +54,11 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
     windows_binary.write_bytes(b"MZfixture")
     for platform, binary in (("linux-x86_64", linux_binary), ("windows-x86_64", windows_binary)):
         export_client_mcp_v2.export_client_mcp(
-            center_id=CENTER_ID, ca_file=ca_file, version=client_version, platform=platform, binary=binary,
+            center_id=CENTER_ID,
+            ca_file=ca_file,
+            version=client_version,
+            platform=platform,
+            binary=binary,
             out=packages,
         )
     putty = tmp_path / "putty"
@@ -73,8 +77,13 @@ def test_release_workflow_exporters_with_direct_ca_and_site_inputs(
         ("windows-x86_64", "console"),
     ):
         metadata = export_edge_v2.build_constant(
-            None, center_version=center_version, from_env=True, platform=platform, version=edge_version,
-            variant=variant or "", edge_name="edge",
+            None,
+            center_version=center_version,
+            from_env=True,
+            platform=platform,
+            version=edge_version,
+            variant=variant or "",
+            edge_name="edge",
         )
         hook.write_text(f"from coglink.edge import bundled\nbundled.EMBEDDED_CONFIG = {metadata!r}")
         entries = [("edge_embedded", str(hook), True, "s")]

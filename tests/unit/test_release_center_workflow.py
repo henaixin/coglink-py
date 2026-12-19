@@ -533,7 +533,7 @@ uv() { [[ "$1 $2 $3" == 'run --frozen --no-sync' ]] && "$TEST_PYTHON" "${@:5}"; 
             "TEST_PYTHON": sys.executable,
             "RELEASE_TAG": f"center-v{version}",
             "VERSION": version,
-            "PUBLIC_URL": "https://center.example.com",
+            "PUBLIC_URL": "https://center.example.com:443",
         },
         text=True,
         capture_output=True,
