@@ -439,6 +439,7 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-22.04
+    environment: ${{ inputs.environment || 'site-b' }}
     outputs:
       tag: ${{ steps.inputs.outputs.tag }}
       center_id: ${{ steps.inputs.outputs.center_id }}
