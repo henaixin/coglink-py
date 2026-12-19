@@ -14,18 +14,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
+import os
+import shutil
 import sqlite3
-from collections.abc import Awaitable, Callable, Sequence
+import tempfile
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final, cast
 
 from coglink.center.knowledge.manifest import ManifestFile, manifest_md5
+from coglink.center.knowledge.paths import validate_relative_path
+from coglink.common.atomic_write import atomic_write_bytes
 from coglink.common.db import SingleWriter
 from coglink.common.errors import CogLinkError
 from coglink.common.ids import new_release_id
 from coglink.common.time import utc_now_rfc3339
+from coglink.kb.paths import ensure_within_root
 from coglink.kb.version import next_version, parse_version
+from coglink.kb.workspace import document_id
 from coglink.protocol.errors import ErrorCode
 
 __all__ = [
@@ -117,6 +128,143 @@ class ReleaseService:
 
     def __init__(self, writer: SingleWriter) -> None:
         self._writer = writer
+        self._data_dir = writer.database_path.parent.resolve()
+
+    def _original_path(self, path: str) -> Path:
+        filename = validate_relative_path(path).rsplit("/", 1)[-1]
+        root = ensure_within_root(self._data_dir, "kb/originals")
+        return ensure_within_root(root, f"{document_id('center', path)}/{filename}")
+
+    def _original_journals(self) -> Path:
+        return ensure_within_root(self._data_dir, "kb/.original-transactions")
+
+    async def recover_originals(self) -> None:
+        """启动时在同一个 knowledge 写锁下恢复未提交的原文。"""
+        await self._writer.transaction(self._recover_originals)
+
+    def _recover_originals(self, conn: sqlite3.Connection) -> None:
+        root = self._original_journals()
+        if root.exists():
+            committed = {
+                row[0] for row in conn.execute("SELECT transaction_id FROM kb_original_transaction")
+            }
+            for journal in sorted(root.iterdir()):
+                if journal.name.startswith(("staging-", "done-")):
+                    shutil.rmtree(journal, ignore_errors=True)
+                elif journal.name.startswith("pending-"):
+                    if journal.name not in committed:
+                        self._restore_originals(journal)
+                    self._discard_journal(journal)
+        conn.execute("DELETE FROM kb_original_transaction")
+
+    @asynccontextmanager
+    async def originals(
+        self, conn: sqlite3.Connection, files: Sequence[tuple[str, bytes]]
+    ) -> AsyncIterator[None]:
+        """暂存原文，并让决定恢复方向的标记与业务记录一起提交。"""
+        if not files:
+            yield
+            return
+        # 持有 BEGIN IMMEDIATE 写锁。必须先清除遗留的回滚日志，否则重启时
+        # 旧日志可能覆盖或删除这次写入的同路径原文。
+        try:
+            await asyncio.to_thread(self._recover_originals, conn)
+        except OSError as exc:
+            raise CogLinkError(
+                ErrorCode.E_INTERNAL,
+                "知识库原文恢复失败，请稍后重试上传",
+                details={"reason": "original_recovery_failed"},
+            ) from exc
+        staging = await asyncio.to_thread(self._stage_originals, files)
+        journal = staging.with_name(staging.name.replace("staging-", "pending-", 1))
+        try:
+            conn.execute("INSERT INTO kb_original_transaction VALUES (?)", (journal.name,))
+            staging.rename(journal)
+            await asyncio.to_thread(self._install_originals, journal, files)
+            yield
+        except BaseException:
+            if journal.exists():
+                await asyncio.to_thread(self._restore_originals, journal)
+                await asyncio.to_thread(self._discard_journal, journal)
+            else:
+                await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
+            raise
+        else:
+            # 此处 COMMIT 已成功。保留清理失败的日志和提交标记，交给重启恢复。
+            with suppress(OSError, sqlite3.Error):
+                await asyncio.to_thread(self._discard_journal, journal)
+                conn.execute(
+                    "DELETE FROM kb_original_transaction WHERE transaction_id = ?", (journal.name,)
+                )
+
+    def _stage_originals(self, files: Sequence[tuple[str, bytes]]) -> Path:
+        root = self._original_journals()
+        staging: Path | None = None
+        path = files[0][0]
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix="staging-", dir=root))
+            entries = []
+            for index, (path, content) in enumerate(files):
+                target = self._original_path(path)
+                atomic_write_bytes(staging / f"{index}.new", content, mode=0o600)
+                previous = staging / f"{index}.old"
+                try:
+                    os.link(target, previous, follow_symlinks=False)
+                except FileNotFoundError:
+                    had_original = False
+                else:
+                    had_original = True
+                entries.append((path, had_original))
+            atomic_write_bytes(staging / "entries.json", json.dumps(entries).encode(), mode=0o600)
+        except BaseException as exc:
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
+            if isinstance(exc, OSError):
+                raise self._original_write_error(path) from exc
+            raise
+        return staging
+
+    def _install_originals(self, journal: Path, files: Sequence[tuple[str, bytes]]) -> None:
+        for index, (path, _) in enumerate(files):
+            target = self._original_path(path)
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(journal / f"{index}.new", target)
+            except OSError as exc:
+                raise self._original_write_error(path) from exc
+
+    def _restore_originals(self, journal: Path) -> None:
+        entries: list[tuple[str, bool]] = json.loads((journal / "entries.json").read_bytes())
+        for index, (path, had_original) in reversed(list(enumerate(entries))):
+            # 存在暂存文件意味着该原文从未替换，回滚时无需触碰目标。
+            if (journal / f"{index}.new").exists():
+                continue
+            target = self._original_path(path)
+            if had_original:
+                restore = journal / f"{index}.restore"
+                restore.unlink(missing_ok=True)
+                os.link(journal / f"{index}.old", restore, follow_symlinks=False)
+                os.replace(restore, target)
+            else:
+                target.unlink(missing_ok=True)
+                with suppress(OSError):
+                    target.parent.rmdir()
+
+    @staticmethod
+    def _discard_journal(journal: Path) -> None:
+        # 删除到一半时可凭目录名识别，无需再读已删除的日志内容。
+        done = journal.with_name(journal.name.replace("pending-", "done-", 1))
+        journal.rename(done)
+        shutil.rmtree(done, ignore_errors=True)
+
+    @staticmethod
+    def _original_write_error(path: str) -> CogLinkError:
+        return CogLinkError(
+            ErrorCode.E_INTERNAL,
+            "保存知识库原文失败",
+            details={"path": path, "reason": "original_write_failed"},
+        )
 
     # ------------------------------------------------------------------ 写
 
@@ -139,6 +287,7 @@ class ReleaseService:
         *,
         summary: str,
         created_by: str,
+        expected_revision: int | None = None,
         before_commit: Callable[[ReleaseRecord], Awaitable[None]] | None = None,
     ) -> ReleaseRecord:
         """把当前草稿发布成一个新版本；失败时库内状态不变。
@@ -146,9 +295,20 @@ class ReleaseService:
         `before_commit` 在发布事务提交前执行（管理面用它写审计）；抛错则整体回滚，
         不会留下半个版本，也不会清空草稿。
         """
-        snapshot = await self._read_draft()
-
         def work(conn: sqlite3.Connection) -> ReleaseRecord:
+            snapshot = self._read_draft_in_transaction(conn)
+            if expected_revision is not None:
+                actual_revision = snapshot.revision
+                if actual_revision != expected_revision:
+                    raise CogLinkError(
+                        ErrorCode.E_KB_REVISION_CONFLICT,
+                        "草稿已被其他修改更新，revision 不匹配",
+                        hint="重新读取草稿后基于最新 revision 重试",
+                        details={
+                            "expected_revision": expected_revision,
+                            "actual_revision": actual_revision,
+                        },
+                    )
             return self._publish_in_transaction(conn, snapshot, summary, created_by)
 
         return cast(
@@ -222,6 +382,17 @@ class ReleaseService:
                 )
         return tuple(changes)
 
+    async def released_original(self, path: str, md5: str) -> bytes:
+        """用清单哈希确认磁盘原文，兼容旧版本、备份恢复和后续上传。"""
+        try:
+            original = self._original_path(path).read_bytes()
+        except (OSError, CogLinkError):
+            pass
+        else:
+            if hashlib.md5(original).hexdigest() == md5:
+                return original
+        return await self.blob_content(md5)
+
     async def blob_content(self, md5: str) -> bytes:
         """按内容哈希取正文；发布清单里的引用必须存在，缺失即内部不一致。"""
 
@@ -261,6 +432,23 @@ class ReleaseService:
             " LEFT JOIN kb_draft_file AS f ON 1 = 1"
             " ORDER BY f.path"
         )
+        return self._draft_snapshot_from_rows(rows)
+
+    @staticmethod
+    def _read_draft_in_transaction(conn: sqlite3.Connection) -> _DraftSnapshot:
+        """在发布事务内读取草稿，确保 revision 与发布清单来自同一数据库快照。"""
+        rows = conn.execute(
+            "SELECT (SELECT base_version FROM kb_draft WHERE draft_id = 1) AS base_version,"
+            " (SELECT revision FROM kb_draft WHERE draft_id = 1) AS revision,"
+            " f.path AS path, f.action AS action, f.blob_md5 AS blob_md5, f.size AS size"
+            " FROM (SELECT 1 AS one) AS dummy"
+            " LEFT JOIN kb_draft_file AS f ON 1 = 1"
+            " ORDER BY f.path"
+        ).fetchall()
+        return ReleaseService._draft_snapshot_from_rows(rows)
+
+    @staticmethod
+    def _draft_snapshot_from_rows(rows: Sequence[sqlite3.Row]) -> _DraftSnapshot:
         if not rows:  # pragma: no cover - 子查询保证至少一行
             return _DraftSnapshot(base_version=None, revision=1, files=())
         head = rows[0]

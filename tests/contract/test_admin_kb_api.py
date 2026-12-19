@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote
@@ -24,6 +25,7 @@ from starlette.testclient import TestClient
 
 from coglink.center.admin.audit import AdminAudit
 from coglink.common.credentials import verify_secret
+from coglink.kb.workspace import document_id
 
 KB = "/api/v1/admin/kb"
 
@@ -288,6 +290,53 @@ def test_publish_rolls_back_business_when_audit_fails(
     assert [row[0] for row in versions] == ["V1.0"]
     draft_files = query_db(knowledge_db, "SELECT path FROM kb_draft_file ORDER BY path")
     assert draft_files == [("docs/rollback.md",)]
+
+
+@pytest.mark.parametrize("failure", ["disk", "audit"])
+def test_draft_put_rolls_back_original_and_audit(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    knowledge_db: Path,
+    query_db: Callable[..., list[tuple[object, ...]]],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    path = "docs/a.md"
+    original = knowledge_db.parent / "kb" / "originals" / document_id("center", path) / "a.md"
+    added = _put_file(center, admin_headers, path=path, content="original", expected_revision=1)
+    assert added.status_code == 200, added.text
+    before = query_db(knowledge_db, "SELECT * FROM kb_draft_file")
+    record = AdminAudit.record
+    successful_audits = []
+
+    async def check_audit(self: AdminAudit, **kwargs: object) -> None:
+        if kwargs.get("result") == "ok":
+            assert original.read_bytes() == b"update"
+            successful_audits.append(kwargs)
+            raise RuntimeError("injected audit error")
+        await record(self, **kwargs)
+
+    monkeypatch.setattr(AdminAudit, "record", check_audit)
+    if failure == "disk":
+        replace = os.replace
+
+        def fail_replace(source: Path, target: Path) -> None:
+            if target == original:
+                raise OSError("injected install error")
+            replace(source, target)
+
+        monkeypatch.setattr(os, "replace", fail_replace)
+        rejected = _put_file(
+            center, admin_headers, path=path, content="update", expected_revision=2
+        )
+        assert rejected.status_code == 500, rejected.text
+        assert successful_audits == []
+    else:
+        with pytest.raises(RuntimeError, match="injected audit error"):
+            _put_file(center, admin_headers, path=path, content="update", expected_revision=2)
+        assert len(successful_audits) == 1
+    assert original.read_bytes() == b"original"
+    assert query_db(knowledge_db, "SELECT * FROM kb_draft_file") == before
 
 
 # ------------------------------------------ ADMIN-012：查询-审核-草稿-发布闭环
@@ -705,9 +754,117 @@ def test_stage_review_base_conflict_returns_200_with_stage_error(
     assert body["staged"] is False
     assert body["stage_error"]["code"] == "E_KB_BASE_VERSION_CONFLICT"
 
-    review_rows = _audit_rows(
-        query_db, admin_db, action="admin.kb.submission.review"
-    )
+    review_rows = _audit_rows(query_db, admin_db, action="admin.kb.submission.review")
     assert all(row[7] == "ok" for row in review_rows if row[4] == stale_id)
     apply_rows = _audit_rows(query_db, admin_db, action="admin.kb.submission.apply")
     assert any(row[4] == stale_id and row[7] == "error" for row in apply_rows)
+
+
+def test_documents_are_paginated_and_keep_historical_version(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _put_file(center, admin_headers, path="docs/a.md", content="# a1\n", expected_revision=1)
+    _put_file(center, admin_headers, path="docs/b.md", content="# b1\n", expected_revision=2)
+    first = _publish(center, admin_headers, summary="v1")
+    assert first.status_code == 201
+    _put_file(center, admin_headers, path="docs/a.md", content="# a2\n", expected_revision=1)
+    second = _publish(center, admin_headers, summary="v2")
+    assert second.status_code == 201
+
+    page = center.get(
+        f"{KB}/documents", headers=admin_headers, params={"version": "V1.0", "limit": 1}
+    )
+    assert page.status_code == 200, page.text
+    body = page.json()
+    assert body["version"] == "V1.0"
+    assert body["limit"] == 1
+    assert body["total"] == 2
+    assert body["next_cursor"]
+    next_page = center.get(
+        f"{KB}/documents",
+        headers=admin_headers,
+        params={"version": "V1.0", "limit": 1, "cursor": body["next_cursor"]},
+    )
+    assert next_page.status_code == 200
+    assert next_page.json()["documents"][0]["path"] == "docs/b.md"
+    historical = center.get(
+        f"{KB}/documents/docs/a.md", headers=admin_headers, params={"version": "V1.0"}
+    )
+    assert historical.status_code == 200
+    assert historical.json()["content"] == "# a1\n"
+
+
+def test_document_pagination_rejects_invalid_limit_and_cursor(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    invalid_limit = center.get(f"{KB}/documents", headers=admin_headers, params={"limit": 0})
+    assert invalid_limit.status_code == 400
+    assert invalid_limit.json()["error"]["code"] == "E_INVALID_PARAMS"
+    invalid_cursor = center.get(
+        f"{KB}/documents", headers=admin_headers, params={"cursor": "bad-cursor"}
+    )
+    assert invalid_cursor.status_code == 400
+    assert invalid_cursor.json()["error"]["code"] == "E_INVALID_PARAMS"
+
+
+def test_draft_search_includes_delete_and_viewer_is_denied(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+) -> None:
+    _bootstrap(center, admin_headers)
+    deleted = center.request(
+        "DELETE",
+        f"{KB}/draft/files/docs/base.md",
+        headers=admin_headers,
+        json={"expected_revision": 1},
+    )
+    assert deleted.status_code == 200
+    search = center.get(
+        f"{KB}/search", headers=admin_headers, params={"q": "base", "scope": "draft"}
+    )
+    assert search.status_code == 200
+    assert search.json()["hits"][0]["action"] == "delete"
+    no_match = center.get(
+        f"{KB}/search",
+        headers=admin_headers,
+        params={"q": "absolutely-no-such-text-xyz", "scope": "draft"},
+    )
+    assert no_match.status_code == 200
+    assert no_match.json()["total"] == 0
+    assert no_match.json()["hits"] == []
+    denied = center.get(
+        f"{KB}/search", headers=viewer_headers, params={"q": "base", "scope": "draft"}
+    )
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "E_AUTH_FORBIDDEN"
+
+
+def test_publish_rechecks_confirmation_revision(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    changed = _put_file(
+        center,
+        admin_headers,
+        path="docs/confirm.md",
+        content="# one\n",
+        expected_revision=1,
+    )
+    assert changed.status_code == 200
+    revision = center.get(f"{KB}/draft", headers=admin_headers).json()["revision"]
+    _put_file(
+        center,
+        admin_headers,
+        path="docs/other.md",
+        content="# two\n",
+        expected_revision=revision,
+    )
+    stale = center.post(
+        f"{KB}/releases",
+        headers=admin_headers,
+        json={"summary": "stale", "expected_revision": revision},
+    )
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "E_KB_REVISION_CONFLICT"
