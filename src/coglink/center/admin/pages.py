@@ -669,11 +669,13 @@ def _render_documents(payload: object, *, role: str, version: str, cursor: str |
     if not rows:
         rows.append('<tr><td colspan="3" class="muted">没有文件</td></tr>')
     next_cursor = _text(data.get("next_cursor"))
+    page_limit = _text(data.get("limit"))
     next_link = ""
     if next_cursor:
+        limit_query = f"&limit={quote(page_limit, safe='')}" if page_limit else ""
         next_link = _link(
             f"{PAGE_KB_DOCUMENTS_PATH}?version={quote(version, safe='')}"
-            f"&cursor={quote(next_cursor, safe='')}",
+            f"&cursor={quote(next_cursor, safe='')}{limit_query}",
             "下一页",
         )
     previous = _link(
@@ -1084,16 +1086,18 @@ def _render_draft(
             "</form>"
         )
 
-    create = (
-        "<h2>新建文件</h2>"
-        f'<form method="post" action="{PAGE_DRAFT_CREATE_PATH}">'
-        f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
-        f'<input type="hidden" name="expected_revision" value="{_e(revision)}">'
-        '<p><input name="path" placeholder="docs/example.md" size="60" required></p>'
-        '<p><textarea name="content" placeholder="文件内容"></textarea></p>'
-        '<p><button type="submit">新建文件</button></p>'
-        "</form>"
-    )
+    create = ""
+    if role == _ROLE_ADMIN:
+        create = (
+            "<h2>新建文件</h2>"
+            f'<form method="post" action="{PAGE_DRAFT_CREATE_PATH}">'
+            f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            f'<input type="hidden" name="expected_revision" value="{_e(revision)}">'
+            '<p><input name="path" placeholder="docs/example.md" size="60" required></p>'
+            '<p><textarea name="content" placeholder="文件内容"></textarea></p>'
+            '<p><button type="submit">新建文件</button></p>'
+            "</form>"
+        )
     staged_rows: list[str] = []
     for item in staged_submissions or []:
         submission = _as_mapping(item)
@@ -2279,7 +2283,7 @@ def build_pages_router() -> APIRouter:
             version = _text(_as_mapping(payload).get("version"))
             return RedirectResponse(
                 PAGE_KB_RELEASE_DETAIL_PATH.replace("{version}", _quote_segment(version)),
-                status_code=303,
+                status_code=302,
             )
         draft_status, draft = await client.get(
             ADMIN_KB_DRAFT_PATH, headers=_forward_headers(request)

@@ -420,6 +420,7 @@ def test_operator_sees_no_write_buttons(
     assert draft.status_code == 200, draft.text
     assert _LABEL_SAVE not in draft.text
     assert _LABEL_DELETE not in draft.text
+    assert "新建文件" not in draft.text
 
 
 # ------------------------------------------------------------- 分发状态页
@@ -597,6 +598,7 @@ def test_release_pages_link_versioned_documents_and_search(
     assert documents.status_code == 200, documents.text
     assert "正式文件列表" in documents.text
     assert "下一页" in documents.text
+    assert "limit=1" in documents.text
 
     search = center.get(
         "/admin/kb/search",
@@ -619,6 +621,29 @@ def test_publish_requires_confirmation_revision(
     assert confirm.status_code == 200, confirm.text
     assert "确认发布知识库" in confirm.text
     assert 'name="expected_revision"' in confirm.text
+
+    changed = _put_file(
+        center,
+        admin_headers,
+        path="docs/confirm.md",
+        content="# confirm\n",
+        revision=1,
+    )
+    assert changed.status_code == 200, changed.text
+    published = center.post(
+        "/admin/kb/release-confirm",
+        headers={**admin_headers, "Content-Type": "application/x-www-form-urlencoded"},
+        content=urlencode(
+            {
+                "csrf_token": admin_headers.get("X-CSRF-Token", ""),
+                "expected_revision": "2",
+                "summary": "confirmed",
+            }
+        ),
+        follow_redirects=False,
+    )
+    assert published.status_code == 302, published.text
+    assert published.headers["location"].endswith("/admin/kb/releases/V1.1")
 
     stale = center.post(
         "/admin/kb/release-confirm",
