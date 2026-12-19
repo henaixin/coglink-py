@@ -92,7 +92,7 @@ TEXT_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".crt", ".json", ".md", ".sh", ".txt", ".yaml", ".yml"}
 )
 PLACEHOLDER_PUBLIC_URL: Final = "https://center.example.invalid"
-DEFAULT_BASE_IMAGE: Final = "docker.m.daocloud.io/library/python:3.12-slim"
+DEFAULT_BASE_IMAGE: Final = "python:3.12-slim"
 CLIENT_TOKEN_BYTES: Final = re.compile(rb"client-[0-9a-f]{32}", re.IGNORECASE)
 
 CENTER_DIRECTORIES: Final = frozenset({"data", "images"})

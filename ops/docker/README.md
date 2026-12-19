@@ -29,10 +29,10 @@ Center 首次启动时创建配置指定的管理员。打开 `http://<宿主机
 
 **现象**：`docker pull python:3.12-slim` 超时；`docker build` 报 `DeadlineExceeded`。
 
-**解法**：基础镜像走加速地址（Dockerfile 里的 `BASE_IMAGE` 默认值）：
+**解法**：基础镜像默认使用 Docker 官方镜像，Dockerfile 里的 `BASE_IMAGE` 可覆盖：
 
 ```dockerfile
-ARG BASE_IMAGE=docker.m.daocloud.io/library/python:3.12-slim
+ARG BASE_IMAGE=python:3.12-slim
 ```
 
 本机实测可用：`docker.m.daocloud.io`、`docker.1ms.run`。

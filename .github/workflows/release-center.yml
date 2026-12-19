@@ -58,7 +58,7 @@ on:
       base_image:
         description: "Optional Docker base image override for Center builds"
         required: false
-        default: docker.m.daocloud.io/library/python:3.12-slim
+        default: python:3.12-slim
         type: string
       center_version:
         description: Deprecated compatibility input

@@ -75,7 +75,7 @@ def test_release_center_workflow_inputs_and_job() -> None:
     assert inputs["base_image"] == {
         "description": "Optional Docker base image override for Center builds",
         "required": False,
-        "default": "docker.m.daocloud.io/library/python:3.12-slim",
+        "default": "python:3.12-slim",
         "type": "string",
     }
     assert inputs["release_tag"]["required"] is False
