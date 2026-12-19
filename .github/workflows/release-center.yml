@@ -52,8 +52,9 @@ on:
           - arm64
           - admin
       public_url:
-        description: "Public center URL: https://host[:port], no path/query/fragment (required for Center releases, optional for validate_template_only)"
+        description: "Center URL embedded in the package (defaults to the local listener)"
         required: false
+        default: "https://127.0.0.1:8080"
         type: string
       base_image:
         description: "Optional Docker base image override for Center builds"
@@ -65,7 +66,7 @@ on:
         required: false
         type: string
       center_id:
-        description: Target Center ULID used in Admin release metadata
+        description: Optional Center ULID override; defaults to CONFIG.center_id
         required: false
         type: string
       environment:
@@ -73,7 +74,7 @@ on:
         required: false
         type: string
       ca_sha256:
-        description: Expected site CA SHA256 fingerprint (required for Admin packages)
+        description: Optional site CA SHA256 fingerprint override
         required: false
         type: string
       release_tag:
@@ -135,16 +136,18 @@ jobs:
         env:
           ARCH: ${{ inputs.arch }}
           CA_CRT: ${{ secrets.CA_CRT }}
-          CA_SHA256: ${{ inputs.ca_sha256 }}
+          CONFIG: ${{ secrets.CONFIG }}
+          CA_SHA256_INPUT: ${{ inputs.ca_sha256 }}
           VERSION: ${{ inputs.version }}
-          CENTER_ID: ${{ inputs.center_id }}
-          PUBLIC_URL: ${{ inputs.public_url }}
+          CENTER_ID_INPUT: ${{ inputs.center_id }}
+          PUBLIC_URL: ${{ inputs.public_url || 'https://127.0.0.1:8080' }}
         run: |
           set -euo pipefail
           uv run --frozen python - <<'PY'
           import hashlib
           import os
           import ssl
+          import yaml
 
           from tools.build_center_package import _validate_public_url
           from tools.export_client_mcp_v2 import validate_center_id
@@ -156,14 +159,18 @@ jobs:
               if not pem:
                   raise SystemExit("CA_CRT is required")
               fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
-              expected = os.environ["CA_SHA256"].replace(":", "").lower() or fingerprint
+              config = yaml.safe_load(os.environ["CONFIG"])
+              config_id = config.get("center_id") if isinstance(config, dict) else None
+              center_id = os.environ["CENTER_ID_INPUT"].strip() or str(config_id or "")
+              if os.environ["CENTER_ID_INPUT"].strip() and center_id.upper() != str(config_id).upper():
+                  raise SystemExit("center_id does not match CONFIG.center_id")
+              expected = os.environ["CA_SHA256_INPUT"].replace(":", "").lower() or fingerprint
+              if expected != fingerprint:
+                  raise SystemExit("ca_sha256 does not match CA_CRT")
               _validate_pinned_ca(pem, True, expected, "Release CA")
-              validate_center_id(os.environ["CENTER_ID"])
-          elif os.environ["PUBLIC_URL"].strip():
-              _validate_public_url(os.environ["PUBLIC_URL"])
+              validate_center_id(center_id)
           else:
-              print("public_url not provided: skipping URL validation, which only "
-                    "applies to Center releases")
+              _validate_public_url(os.environ["PUBLIC_URL"])
           release = load_release(DEFAULT_RELEASE)
           if os.environ["VERSION"] != release.group_version("center"):
               raise SystemExit("Version does not match release.yaml")
@@ -223,7 +230,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
-          PUBLIC_URL: ${{ inputs.public_url }}
+          PUBLIC_URL: ${{ inputs.public_url || 'https://127.0.0.1:8080' }}
           BASE_IMAGE: ${{ inputs.base_image }}
         run: |
           set -euo pipefail
@@ -411,10 +418,12 @@ jobs:
         env:
           ENVIRONMENT: ${{ inputs.environment || 'site-b' }}
           CA_CRT: ${{ secrets.CA_CRT }}
+          CONFIG: ${{ secrets.CONFIG }}
         run: |
           set -euo pipefail
           missing=()
           [[ -n "${CA_CRT:-}" ]] || missing+=(CA_CRT)
+          [[ -n "${CONFIG:-}" ]] || missing+=(CONFIG)
           if (( ${#missing[@]} )); then
             printf '::error title=Missing environment secrets::Environment %s is missing: %s\n' \
               "$ENVIRONMENT" "${missing[*]}" >&2
@@ -422,7 +431,7 @@ jobs:
               "$ENVIRONMENT" "$GITHUB_REPOSITORY" >&2
             exit 1
           fi
-          printf 'Environment %s provides the required secrets: CA_CRT\n' "$ENVIRONMENT"
+          printf 'Environment %s provides the required secrets: CA_CRT CONFIG\n' "$ENVIRONMENT"
 
   prepare-admin:
     needs: preflight
@@ -433,6 +442,7 @@ jobs:
     outputs:
       tag: ${{ steps.inputs.outputs.tag }}
       center_id: ${{ steps.inputs.outputs.center_id }}
+      ca_sha256: ${{ steps.inputs.outputs.ca_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -445,21 +455,40 @@ jobs:
         env:
           CA_SHA256: ${{ inputs.ca_sha256 }}
           VERSION: ${{ inputs.version }}
-          CENTER_ID: ${{ inputs.center_id }}
+          CENTER_ID_INPUT: ${{ inputs.center_id }}
+          CONFIG: ${{ secrets.CONFIG }}
+          CA_CRT: ${{ secrets.CA_CRT }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          if [[ -z "${CA_SHA256:-}" ]]; then
-            echo 'CA_SHA256 is required to pin the bundled CA' >&2
-            exit 1
-          fi
+          : "${CONFIG:?CONFIG is required to derive the Center ID}"
+          : "${CA_CRT:?CA_CRT is required to derive the CA fingerprint}"
+          read -r center_id ca_sha256 < <(uv run --frozen python - <<'PY'
+          import hashlib
+          import os
+          import ssl
+          import yaml
+
+          config = yaml.safe_load(os.environ["CONFIG"])
+          if not isinstance(config, dict) or not isinstance(config.get("center_id"), str):
+              raise SystemExit("CONFIG.center_id is required")
+          center_id = config["center_id"].strip().upper()
+          pem = os.environ["CA_CRT"].strip()
+          fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+          supplied_id = os.environ.get("CENTER_ID_INPUT", "").strip().upper()
+          supplied_sha = os.environ.get("CA_SHA256", "").replace(":", "").lower()
+          if supplied_id and supplied_id != center_id:
+              raise SystemExit("center_id does not match CONFIG.center_id")
+          if supplied_sha and supplied_sha != fingerprint:
+              raise SystemExit("ca_sha256 does not match CA_CRT")
+          print(center_id, fingerprint)
+          PY
+          )
           uv run --frozen python tools/verify_v2_packages.py --component center --check-version "$VERSION"
-          center_id="${CENTER_ID^^}"
-          [[ "$center_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || { echo 'Invalid center_id ULID' >&2; exit 1; }
           tag="${RELEASE_TAG:-center-v${VERSION}-admin-${center_id}}"
           [[ "$tag" == "center-v$VERSION-admin-$center_id" || "$tag" == "center-v$VERSION-admin-$center_id-"?* ]]
           [[ "$tag" != -* ]] && git check-ref-format "refs/tags/$tag" || { echo 'Invalid release tag' >&2; exit 1; }
-          printf 'tag=%s\ncenter_id=%s\n' "$tag" "$center_id" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\ncenter_id=%s\nca_sha256=%s\n' "$tag" "$center_id" "$ca_sha256" >> "$GITHUB_OUTPUT"
 
       - name: Prepare draft release
         env:
@@ -526,8 +555,8 @@ jobs:
       - name: Export admin
         env:
           CA_CRT: ${{ secrets.CA_CRT }}
-          CA_SHA256: ${{ inputs.ca_sha256 }}
-          CENTER_ID: ${{ inputs.center_id }}
+          CA_SHA256: ${{ needs.prepare-admin.outputs.ca_sha256 }}
+          CENTER_ID: ${{ needs.prepare-admin.outputs.center_id }}
         run: |
           set -euo pipefail
           : "${CA_CRT:?CA_CRT is required for Admin packages}"
@@ -575,6 +604,7 @@ jobs:
       contents: write
     env:
       CENTER_ID: ${{ needs.prepare-admin.outputs.center_id }}
+      CA_SHA256: ${{ needs.prepare-admin.outputs.ca_sha256 }}
       RELEASE_TAG: ${{ needs.prepare-admin.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
@@ -587,7 +617,7 @@ jobs:
       - run: uv sync --frozen
       - name: Verify draft release assets and publish
         env:
-          CA_SHA256: ${{ inputs.ca_sha256 }}
+          CA_SHA256: ${{ needs.prepare-admin.outputs.ca_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
