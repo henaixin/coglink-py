@@ -38,13 +38,15 @@ state/
 .r20t/
 .r20v2/
 *.bak
+/.agent-flow/
 specs/.review-*.md
 .aider*
-/.agent-flow/
-/site/
 
 # Deployment credentials
 deploy/
 secrets/
 *.pem
 *.key
+
+# 本地站点私有数据（含真实地址与凭据，只在本机存在，不入库）
+/site/
