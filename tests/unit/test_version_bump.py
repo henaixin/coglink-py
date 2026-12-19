@@ -83,7 +83,7 @@ def repo(tmp_path: Path) -> Path:
             "center": "2.4.3",
             "client-mcp": "2.4.6",
             "client-skill": "2.4.6",
-            "admin": "2.4.6",
+            "admin": "2.4.3",
             "edge": "2.4.2",
         }[entry["component"]]
     release_text = yaml.safe_dump(manifest, sort_keys=False)

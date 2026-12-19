@@ -392,7 +392,7 @@ jobs:
             exit 1
           fi
           uv run --frozen --no-sync python tools/verify_v2_packages.py \
-            --component center --packages "$release_dir" \
+            --entry center-amd64 --entry center-arm64 --packages "$release_dir" \
             --expect-center-url https://center.example.invalid
           (
             cd "$release_dir"
