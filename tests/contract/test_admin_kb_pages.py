@@ -31,6 +31,7 @@ PAGE_RELEASE_DETAIL = "/admin/kb/releases/{version}"
 PAGE_SUBMISSIONS = "/admin/kb/submissions"
 PAGE_SUBMISSION_DETAIL = "/admin/kb/submissions/{submission_id}"
 PAGE_DRAFT = "/admin/kb/draft"
+PAGE_DRAFT_CREATE = "/admin/kb/draft/create"
 PAGE_DRAFT_FILE = "/admin/kb/draft/files/{path:path}"
 PAGE_DRAFT_DELETE = "/admin/kb/draft/delete/{path:path}"
 PAGE_NODES = "/admin/kb/nodes"
@@ -422,6 +423,141 @@ def test_operator_sees_no_write_buttons(
     assert _LABEL_DELETE not in draft.text
     assert "新建文件" not in draft.text
 
+    create = center.get(PAGE_DRAFT_CREATE, headers=operator_headers)
+    assert create.status_code == 403, create.text
+    assert "<form" not in create.text
+
+
+def test_kb_document_pages_preserve_version_and_search_links(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    listing = center.get("/admin/kb/documents", headers=admin_headers, params={"version": "V1.0"})
+    assert listing.status_code == 200, listing.text
+    assert "version=V1.0" in listing.text
+    detail = center.get(
+        "/admin/kb/documents/docs/base.md", headers=admin_headers, params={"version": "V1.0"}
+    )
+    assert detail.status_code == 200, detail.text
+    assert "# base" in detail.text
+    search = center.get(
+        "/admin/kb/search",
+        headers=admin_headers,
+        params={"q": "base", "scope": "release", "version": "V1.0"},
+    )
+    assert search.status_code == 200, search.text
+    assert "/admin/kb/documents/docs/base.md?version=V1.0" in search.text
+
+
+def test_documents_page_preserves_limit_in_next_page_link(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    first = _put_file(
+        center,
+        admin_headers,
+        path="docs/second.md",
+        content="# second\n",
+        revision=1,
+    )
+    assert first.status_code == 200
+    published = _publish(center, admin_headers, summary="second")
+    assert published.status_code == 201
+    page = center.get("/admin/kb/documents", headers=admin_headers, params={"limit": 1})
+    assert page.status_code == 200, page.text
+    assert "limit=1" in page.text
+
+
+def test_publish_forms_open_confirmation_and_keep_conflict_summary(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    changed = _put_file(
+        center,
+        admin_headers,
+        path="docs/changed.md",
+        content="# changed\n",
+        revision=1,
+    )
+    assert changed.status_code == 200
+    releases = center.get(PAGE_RELEASES, headers=admin_headers)
+    draft = center.get(PAGE_DRAFT, headers=admin_headers)
+    assert 'method="get" action="/admin/kb/release-confirm"' in releases.text
+    assert 'method="get" action="/admin/kb/release-confirm"' in draft.text
+
+    revision = center.get(f"{KB}/draft", headers=admin_headers).json()["revision"]
+    confirm = center.get(
+        "/admin/kb/release-confirm", headers=admin_headers, params={"summary": "旧摘要"}
+    )
+    assert confirm.status_code == 200
+    changed_again = _put_file(
+        center, admin_headers, path="docs/other.md", content="# other\n", revision=revision
+    )
+    assert changed_again.status_code == 200
+    conflict = center.post(
+        "/admin/kb/release-confirm",
+        headers=admin_headers,
+        data={"summary": "旧摘要", "expected_revision": str(revision)},
+        follow_redirects=False,
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert "旧摘要" in conflict.text
+    assert "确认页 revision" in conflict.text
+
+
+def test_delete_draft_page_is_read_only_and_publish_has_confirmation_summary(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    deleted = center.request(
+        "DELETE",
+        f"{KB}/draft/files/docs/base.md",
+        headers=admin_headers,
+        json={"expected_revision": 1},
+    )
+    assert deleted.status_code == 200
+    page = center.get("/admin/kb/draft/files/docs/base.md", headers=admin_headers)
+    assert page.status_code == 200, page.text
+    assert "已标记删除" in page.text
+    assert _LABEL_SAVE not in page.text
+    confirm = center.get(
+        "/admin/kb/release-confirm", headers=admin_headers, params={"summary": "确认说明"}
+    )
+    assert confirm.status_code == 200, confirm.text
+    assert "确认说明" in confirm.text
+    assert "delete" in confirm.text
+    revision = center.get(f"{KB}/draft", headers=admin_headers).json()["revision"]
+    published = center.post(
+        "/admin/kb/release-confirm",
+        headers=admin_headers,
+        data={"summary": "确认说明", "expected_revision": str(revision)},
+        follow_redirects=False,
+    )
+    assert published.status_code == 302, published.text
+    assert "/admin/kb/releases/V1.1" in published.headers["location"]
+
+
+def test_page_revision_conflict_keeps_submitted_content(
+    https_center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(https_center, admin_headers)
+    csrf = _login(https_center, username=ADMIN_USERNAME, password=ADMIN_PASSWORD)
+    first = https_center.post(
+        _page_draft_file("docs/base.md"),
+        data={"content": "# first\n", "expected_revision": "1", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert first.status_code == 303
+    conflict = https_center.post(
+        _page_draft_file("docs/base.md"),
+        data={"content": "<script>keep me</script>", "expected_revision": "1", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert "keep me" in conflict.text
+    assert "expected_revision" in conflict.text
+    assert "actual_revision" in conflict.text
+
 
 # ------------------------------------------------------------- 分发状态页
 
@@ -572,92 +708,6 @@ def test_admin_010_kb_pages_only_hit_admin_api(
             paths.append(str(fields["path"]))
     assert paths
     assert all(path.startswith("/api/v1/admin/") for path in paths), paths
-
-
-def test_release_pages_link_versioned_documents_and_search(
-    center: TestClient, admin_headers: dict[str, str]
-) -> None:
-    _bootstrap(center, admin_headers)
-    response = _put_file(
-        center,
-        admin_headers,
-        path="docs/page.md",
-        content="# page\n",
-        revision=1,
-    )
-    assert response.status_code == 200, response.text
-    assert _publish(center, admin_headers, summary="页面").status_code == 201
-
-    detail = center.get(PAGE_RELEASE_DETAIL.format(version="V1.1"), headers=admin_headers)
-    assert detail.status_code == 200, detail.text
-    assert "/admin/kb/documents/docs/page.md?version=V1.1" in detail.text
-
-    documents = center.get(
-        "/admin/kb/documents", headers=admin_headers, params={"version": "V1.1", "limit": 1}
-    )
-    assert documents.status_code == 200, documents.text
-    assert "正式文件列表" in documents.text
-    assert "下一页" in documents.text
-    assert "limit=1" in documents.text
-
-    search = center.get(
-        "/admin/kb/search",
-        headers=admin_headers,
-        params={"q": "page", "scope": "release", "version": "V1.1"},
-    )
-    assert search.status_code == 200, search.text
-    assert "/admin/kb/documents/docs/page.md?version=V1.1" in search.text
-
-
-def test_publish_requires_confirmation_revision(
-    center: TestClient, admin_headers: dict[str, str]
-) -> None:
-    _bootstrap(center, admin_headers)
-    draft = center.get(PAGE_DRAFT, headers=admin_headers)
-    assert draft.status_code == 200, draft.text
-    assert "发布草稿" in draft.text
-
-    confirm = center.get("/admin/kb/release-confirm", headers=admin_headers)
-    assert confirm.status_code == 200, confirm.text
-    assert "确认发布知识库" in confirm.text
-    assert 'name="expected_revision"' in confirm.text
-
-    changed = _put_file(
-        center,
-        admin_headers,
-        path="docs/confirm.md",
-        content="# confirm\n",
-        revision=1,
-    )
-    assert changed.status_code == 200, changed.text
-    published = center.post(
-        "/admin/kb/release-confirm",
-        headers={**admin_headers, "Content-Type": "application/x-www-form-urlencoded"},
-        content=urlencode(
-            {
-                "csrf_token": admin_headers.get("X-CSRF-Token", ""),
-                "expected_revision": "2",
-                "summary": "confirmed",
-            }
-        ),
-        follow_redirects=False,
-    )
-    assert published.status_code == 302, published.text
-    assert published.headers["location"].endswith("/admin/kb/releases/V1.1")
-
-    stale = center.post(
-        "/admin/kb/release-confirm",
-        headers={**admin_headers, "Content-Type": "application/x-www-form-urlencoded"},
-        content=urlencode(
-            {
-                "csrf_token": admin_headers.get("X-CSRF-Token", ""),
-                "expected_revision": "1",
-                "summary": "stale",
-            }
-        ),
-        follow_redirects=False,
-    )
-    assert stale.status_code in (400, 409), stale.text
 
 
 def test_batch_accept_stages_submissions_and_draft_shows_them(
