@@ -71,7 +71,12 @@ def test_release_center_workflow_inputs_and_job() -> None:
         "type": "choice",
         "options": ["amd64", "arm64", "admin"],
     }
-    assert inputs["public_url"]["required"] is False
+    assert inputs["public_url"] == {
+        "description": "Center URL embedded in the package (defaults to the local listener)",
+        "required": False,
+        "default": "https://127.0.0.1:8080",
+        "type": "string",
+    }
     assert inputs["base_image"] == {
         "description": "Optional Docker base image override for Center builds",
         "required": False,
@@ -90,7 +95,8 @@ def test_release_center_workflow_inputs_and_job() -> None:
     ]:
         assert release_job["environment"] == "${{ inputs.environment || 'site-b' }}"
         step = _step_named(release_job, step_name)
-        assert "CONFIG" not in step["env"]
+        if release_job is validate:
+            assert "CONFIG" in step["env"]
         assert "--center-info" not in step["run"]
     assert "--base-image \"$BASE_IMAGE\"" in _step_named(job, "Build center package")["run"]
 
@@ -105,6 +111,8 @@ def test_release_center_workflow_inputs_and_job() -> None:
     assert "gh release upload" in text
     assert "tools/export_skills_v2.py" not in text
     assert "--step admin" in str(workflow["jobs"]["build-admin"])
+    assert "CONFIG.center_id" in str(validate["steps"])
+    assert "CA_CRT" in str(validate["steps"])
 
 
 @pytest.mark.parametrize("case", ["ok", "wrong-url", "no-url"])
@@ -122,7 +130,7 @@ def test_validate_center_dispatch_inputs(tmp_path, case):
             "PUBLIC_URL": (
                 "http://example.com"
                 if case == "wrong-url"
-                else "" if case == "no-url" else "https://example.com"
+                else "https://127.0.0.1:8080" if case == "no-url" else "https://example.com"
             ),
             "TEST_PYTHON": sys.executable,
             "VERSION": load_release(DEFAULT_RELEASE).group_version("center"),
@@ -133,8 +141,6 @@ def test_validate_center_dispatch_inputs(tmp_path, case):
         timeout=20,
     )
     assert (result.returncode == 0) == (case in {"ok", "no-url"}), result.stderr
-    if case == "no-url":
-        assert "skipping URL validation" in result.stdout
     assert "BEGIN CERTIFICATE" not in result.stdout + result.stderr
     assert not list(tmp_path.iterdir())
 
@@ -373,7 +379,7 @@ def test_embedded_bash_blocks_parse() -> None:
             assert result.returncode == 0, f"{job_id} step {index}: {result.stderr}"
 
 
-def test_admin_dispatch_requires_ca_sha256_on_any_repository(tmp_path: Path) -> None:
+def test_admin_dispatch_derives_center_metadata_from_environment(tmp_path: Path) -> None:
     workflow = _load_workflow()
     step = next(
         step
@@ -387,9 +393,10 @@ def test_admin_dispatch_requires_ca_sha256_on_any_repository(tmp_path: Path) -> 
         env={
             **os.environ,
             "CA_SHA256": "",
-            "VERSION": "2.0.0",
-            "CENTER_ID": "01M8BRG6CXZ1GEE5CCFVXZQ3V8",
-            "CENTER_VERSION": "2.0.0",
+            "VERSION": load_release(DEFAULT_RELEASE).group_version("center"),
+            "CENTER_ID_INPUT": "",
+            "CONFIG": "center_id: 01M8BRG6CXZ1GEE5CCFVXZQ3V8\n",
+            "CA_CRT": (ROOT / "ops/packaging/certs/coglink-center-ca.crt").read_text(),
             "RELEASE_TAG": "",
             "GITHUB_OUTPUT": str(tmp_path / "github-output"),
         },
@@ -397,8 +404,10 @@ def test_admin_dispatch_requires_ca_sha256_on_any_repository(tmp_path: Path) -> 
         capture_output=True,
         check=False,
     )
-    assert result.returncode != 0
-    assert "CA_SHA256 is required to pin the bundled CA" in result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
+    output = (tmp_path / "github-output").read_text()
+    assert "center_id=01M8BRG6CXZ1GEE5CCFVXZQ3V8" in output
+    assert "ca_sha256=" in output
 
 
 def test_delivery_doc_covers_combined_download_and_verification() -> None:
