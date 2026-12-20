@@ -599,6 +599,9 @@ def test_batch_accept_stages_submissions_and_draft_shows_them(
     )
     assert batch.status_code == 200, batch.text
     assert "接受并加入待发布：2" in batch.text
+    assert "逐条结果" in batch.text
+    assert str(first["submission_id"]) in batch.text
+    assert str(second["submission_id"]) in batch.text
 
     draft = center.get(PAGE_DRAFT, headers=admin_headers)
     assert draft.status_code == 200, draft.text
