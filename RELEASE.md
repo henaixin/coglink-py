@@ -53,8 +53,8 @@ sed -n '1,90p' release.yaml
 
 本次项目的目标版本口径是：
 
-- Center：`2.3.2`
-- Admin：`2.3.2`
+- Center：`2.3.3`
+- Admin：`2.3.3`
 - Client：`2.3.0`
 - Edge：`2.3.0`
 
@@ -108,7 +108,7 @@ https://127.0.0.1:8080
 gh workflow run release-center.yml \
   --repo henaixin/coglink-py \
   --ref master \
-  -f version=2.3.2 \
+  -f version=2.3.3 \
   -f arch=amd64 \
   -f environment=site-b
 ```
@@ -119,7 +119,7 @@ gh workflow run release-center.yml \
 gh workflow run release-center.yml \
   --repo henaixin/coglink-py \
   --ref master \
-  -f version=2.3.2 \
+  -f version=2.3.3 \
   -f arch=arm64 \
   -f environment=site-b
 ```
@@ -143,7 +143,7 @@ gh workflow run release-center.yml \
 gh workflow run release-center.yml \
   --repo henaixin/coglink-py \
   --ref master \
-  -f version=2.3.2 \
+  -f version=2.3.3 \
   -f arch=amd64 \
   -f environment=site-b \
   -f base_image=python:3.12-slim
@@ -184,7 +184,7 @@ PR #130 合并后，`prepare-admin` 会绑定 `inputs.environment || site-b`，�
 gh workflow run release-center.yml \
   --repo henaixin/coglink-py \
   --ref master \
-  -f version=2.3.2 \
+  -f version=2.3.3 \
   -f arch=admin \
   -f environment=site-b
 ```
@@ -252,7 +252,7 @@ gh workflow run client.yml \
   --repo henaixin/coglink-py \
   --ref master \
   -f version=2.3.0 \
-  -f center_version=2.3.2 \
+  -f center_version=2.3.3 \
   -f center_id=<CENTER_ID> \
   -f environment=site-b
 ```
@@ -273,7 +273,7 @@ gh workflow run client.yml \
   --repo henaixin/coglink-py \
   --ref master \
   -f version=2.3.0 \
-  -f center_version=2.3.2 \
+  -f center_version=2.3.3 \
   -f center_id=<CENTER_ID> \
   -f environment=site-b \
   -f ca_sha256=<CA_SHA256>
@@ -308,7 +308,7 @@ gh workflow run edge-linux.yml \
   --repo henaixin/coglink-py \
   --ref master \
   -f version=2.3.0 \
-  -f center_version=2.3.2 \
+  -f center_version=2.3.3 \
   -f center_id=<CENTER_ID> \
   -f environment=site-b
 ```
@@ -331,7 +331,7 @@ gh workflow run edge-linux.yml \
   --repo henaixin/coglink-py \
   --ref master \
   -f version=2.3.0 \
-  -f center_version=2.3.2 \
+  -f center_version=2.3.3 \
   -f center_id=<CENTER_ID> \
   -f environment=site-b \
   -f ca_sha256=<CA_SHA256>
@@ -367,7 +367,7 @@ gh workflow run edge-windows.yml \
   --repo henaixin/coglink-py \
   --ref master \
   -f version=2.3.0 \
-  -f center_version=2.3.2 \
+  -f center_version=2.3.3 \
   -f center_id=<CENTER_ID> \
   -f environment=site-b
 ```
@@ -435,7 +435,7 @@ gh release view <TAG> --repo henaixin/coglink-py
 ### 8.2 下载并校验 SHA256
 
 ```bash
-TAG='center-v2.3.2'
+TAG='center-v2.3.3'
 mkdir -p "release-$TAG"
 gh release download "$TAG" \
   --repo henaixin/coglink-py \
@@ -450,7 +450,7 @@ gh release download "$TAG" \
 Admin 示例：
 
 ```bash
-TAG='center-v2.3.2-admin-<CENTER_ID>'
+TAG='center-v2.3.3-admin-<CENTER_ID>'
 mkdir -p "release-$TAG"
 gh release download "$TAG" \
   --repo henaixin/coglink-py \
@@ -539,10 +539,10 @@ gh release delete <TAG> \
 gh workflow run release-center.yml \
   --repo henaixin/coglink-py \
   --ref master \
-  -f version=2.3.2 \
+  -f version=2.3.3 \
   -f arch=admin \
   -f environment=site-b \
-  -f release_tag=center-v2.3.2-admin-<CENTER_ID>-retry1
+  -f release_tag=center-v2.3.3-admin-<CENTER_ID>-retry1
 ```
 
 ## 10. 推荐的完整顺序
