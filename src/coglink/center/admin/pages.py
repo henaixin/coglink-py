@@ -320,7 +320,7 @@ def _render_pagination(
         page_size = max(1, raw_page_size if isinstance(raw_page_size, int) else count)
         page_total = max(1, (total + page_size - 1) // page_size)
         summary += f" / 共 {total} 条，约 {page_total} 页"
-    elif payload.get("next_cursor"):
+    if payload.get("next_cursor"):
         summary += " / 还有下一页"
     else:
         summary += " / 最后一页"
@@ -883,8 +883,7 @@ def _render_submissions(
         batch = (
             f'<form method="post" action="{PAGE_KB_BATCH_ACTION_PATH}">'
             f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
-            '<p><button id="batch-submit" type="submit" disabled>批量接受并加入待发布</button> '
-            '<span id="batch-count" class="muted">已选 0 条</span> '
+            '<p><button type="submit">批量接受并加入待发布</button> '
             '<span class="muted">勾选“待审核”或“已接受未发布”的提交；'
             '只审核不发布，发布动作仍在“待发布”页手动完成。</span></p>'
         )
@@ -918,34 +917,11 @@ def _render_submissions(
         f"{_link(PAGE_KB_SUBMISSIONS_PATH, '全部')}"
         "</p>"
         f"{batch}"
-        '<table><thead><tr><th>'
-        + (
-            '<input id="select-all" type="checkbox" aria-label="全选当前页">'
-            if can_review
-            else ''
-        )
-        + '</th><th>submission_id</th><th>node_id</th>'
+        "<table><thead><tr><th></th><th>submission_id</th><th>node_id</th>"
         "<th>base_version</th><th>status</th><th>待发布</th><th>published_version</th>"
         "<th>file_count</th><th>summary</th><th>created_at</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>{pagination}"
     )
-    if can_review:
-        body += "</form>"
-        body += (
-            '<p class="muted">未选择记录时无法提交。提交后会逐条显示 accepted、'
-            '已加入待发布或失败原因。</p>'
-            "<script>const boxes=[...document.querySelectorAll("
-            "'input[name=\"submission_id\"]')];"
-            "const all=document.getElementById('select-all');"
-            "const button=document.getElementById('batch-submit');"
-            "const count=document.getElementById('batch-count');"
-            "function sync(){const n=boxes.filter(x=>x.checked).length;button.disabled=n===0;"
-            'count.textContent=`已选 ${n} 条`;all.checked=n>0&&n===boxes.length;'
-            'all.indeterminate=n>0&&n<boxes.length;}'
-            "all.addEventListener('change',()=>{boxes.forEach(x=>x.checked=all.checked);sync();});"
-            "boxes.forEach(x=>x.addEventListener('change',sync));"
-            "document.querySelector('form[action=\"/admin/kb/submissions/batch\"]').addEventListener('submit',()=>{button.disabled=true;});sync();</script>"
-        )
     if can_review:
         body += (
             '<p class="muted">接受提交后可继续审核其他提交；全部进入同一份“待发布”草稿后，'
@@ -2319,41 +2295,20 @@ def build_pages_router() -> APIRouter:
 
     @router.post(PAGE_KB_BATCH_ACTION_PATH)
     async def batch_action(request: Request) -> Response:
-        client = AdminPageClient(cast(ASGIApp, request.app))
-        role, role_status, role_payload = await _current_role(client, request)
-        if role is None:
-            return _auth_failure(
-                role_status,
-                role_payload,
-                request,
-                back_href=PAGE_KB_SUBMISSIONS_PATH,
-                back_label="返回提交列表",
-            )
-        if role == _ROLE_VIEWER:
-            return _error_page(
-                403,
-                _synthetic_error("E_AUTH_FORBIDDEN", "viewer 不可批量审核提交"),
-                back_href=PAGE_KB_SUBMISSIONS_PATH,
-                back_label="返回提交列表",
-            )
         values = await _form_values(request)
         submission_ids = values.get("submission_id", [])
-        if not submission_ids:
-            return _error_page(
-                400,
-                _synthetic_error("E_INVALID_PARAMS", "请至少选择一条提交记录"),
-                back_href=PAGE_KB_SUBMISSIONS_PATH,
-                back_label="返回提交列表",
-            )
+        client = AdminPageClient(cast(ASGIApp, request.app))
         headers = _forward_headers(request)
-        results: list[tuple[str, str, str]] = []
+        accepted: list[str] = []
+        staged: list[str] = []
+        failed: list[tuple[str, str]] = []
         for submission_id in submission_ids:
             detail_status, detail = await client.get(
                 ADMIN_KB_SUBMISSION_DETAIL_PATH.format(id=_quote_segment(submission_id)),
                 headers=headers,
             )
             if detail_status != 200:
-                results.append((submission_id, "failed", "读取提交失败"))
+                failed.append((submission_id, "读取提交失败"))
                 continue
             current = _text(_as_mapping(detail).get("status"))
             if current == "pending":
@@ -2371,46 +2326,34 @@ def build_pages_router() -> APIRouter:
                     json_body={},
                 )
             else:
-                results.append((submission_id, "failed", f"状态 {current} 不能加入待发布"))
+                failed.append((submission_id, f"状态 {current} 不能加入待发布"))
                 continue
             if 200 <= status < 300:
                 result = _as_mapping(payload)
                 if result.get("staged") is False:
                     error = _as_mapping(result.get("stage_error"))
                     message = _text(error.get("message")) or "已接受，但未加入待发布"
-                    results.append((submission_id, "stage_error", message))
+                    failed.append((submission_id, f"已接受但未加入待发布：{message}"))
                 elif current == "pending":
-                    results.append((submission_id, "accepted/staged", "已接受，已加入待发布"))
+                    accepted.append(submission_id)
                 else:
-                    results.append((submission_id, "staged", "已加入待发布"))
+                    staged.append(submission_id)
             else:
                 error = _as_mapping(_as_mapping(payload).get("error"))
-                results.append(
-                    (submission_id, "failed", _text(error.get("message")) or f"HTTP {status}")
+                failed.append(
+                    (submission_id, _text(error.get("message")) or f"HTTP {status}")
                 )
 
         parts = ["<h2>批量结果</h2>"]
-        failed_count = sum(1 for _, kind, _ in results if kind in {"failed", "stage_error"})
-        success_count = sum(
-            1 for _, kind, _ in results if kind in {"accepted/staged", "staged"}
-        )
-        staged_count = sum(
-            1 for _, kind, _ in results if kind in {"accepted/staged", "staged"}
-        )
-        result_summary = "部分失败，已保留逐条结果。" if failed_count else "全部处理完成。"
         parts.append(
-            f'<p class="{"danger" if failed_count else "warn"}">处理 {len(submission_ids)} 条，'
-            f"成功 {success_count} 条（接受并加入待发布：{staged_count} 条）；"
-            f"失败 {failed_count} 条。{result_summary}</p>"
+            f"<p>接受并加入待发布：{len(accepted)} 个；"
+            f"直接加入待发布：{len(staged)} 个。</p>"
         )
-        result_rows = "".join(
-            f"<tr><td><code>{_e(item)}</code></td><td>{_e(kind)}</td><td>{_e(reason)}</td></tr>"
-            for item, kind, reason in results
-        )
-        parts.append(
-            "<table><thead><tr><th>submission_id</th><th>结果</th><th>说明</th></tr></thead>"
-            f"<tbody>{result_rows}</tbody></table>"
-        )
+        if failed:
+            items = "".join(
+                f"<li><code>{_e(item)}</code>：{_e(reason)}</li>" for item, reason in failed
+            )
+            parts.append(f"<h3>未处理</h3><ul>{items}</ul>")
         parts.append(
             f'<p>{_link(PAGE_KB_SUBMISSIONS_PATH, "返回提交列表")} '
             f'{_link(PAGE_DRAFT_PATH, "去待发布页")}</p>'

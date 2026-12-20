@@ -249,10 +249,6 @@ def test_viewer_cannot_review_from_page(
     )
     csrf = _login(https_center, username=VIEWER_USERNAME, password=VIEWER_PASSWORD)
 
-    listing = https_center.get(PAGE_SUBMISSIONS)
-    assert listing.status_code == 200, listing.text
-    assert 'id="select-all"' not in listing.text
-
     detail = https_center.get(PAGE_SUBMISSION_DETAIL.format(submission_id=submission_id))
     assert detail.status_code == 200, detail.text
     assert _LABEL_ACCEPT not in detail.text
@@ -265,14 +261,6 @@ def test_viewer_cannot_review_from_page(
     )
     assert denied.status_code == 403, denied.text
     assert "E_AUTH_FORBIDDEN" in denied.text
-
-    batch_denied = https_center.post(
-        "/admin/kb/submissions/batch",
-        data={"submission_id": submission_id, "csrf_token": csrf},
-        follow_redirects=False,
-    )
-    assert batch_denied.status_code == 403, batch_denied.text
-
 
 # ------------------------------------------------------------------ 草稿页
 

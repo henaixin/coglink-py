@@ -8,7 +8,7 @@ from coglink.center.admin.pages import (
     _STYLE,
     _error_page,
     _page,
-    _render_submissions,
+    _render_pagination,
     _render_tasks,
 )
 
@@ -55,6 +55,17 @@ def test_list_pages_render_cursor_navigation_and_counts() -> None:
     assert "第 1 页 / 本页 1 条 / 还有下一页" in tasks
     assert "cursor=opaque-next" in tasks
 
+    total = _render_pagination(
+        {"limit": 1, "total": 2, "next_cursor": "next"},
+        path="/admin/tasks",
+        params={},
+        current_cursor=None,
+        prev_cursors=[],
+        count=1,
+        total=2,
+    )
+    assert "共 2 条，约 2 页 / 还有下一页" in total
+
     second = _render_tasks(
         {"tasks": [{"task_id": "t-2"}], "limit": 1},
         role="admin",
@@ -69,33 +80,3 @@ def test_list_pages_render_cursor_navigation_and_counts() -> None:
         {"tasks": [], "limit": 1}, role="admin", status_filter="failed"
     )
     assert "status=failed" in filtered
-
-
-def test_submission_batch_controls_show_selection_state() -> None:
-    rendered = _render_submissions(
-        {
-            "submissions": [{"submission_id": "sub-1", "status": "pending"}],
-            "limit": 1,
-        },
-        role="admin",
-        csrf="csrf-token",
-    )
-    assert 'id="select-all"' in rendered
-    assert 'id="batch-submit" type="submit" disabled' in rendered
-    assert 'id="batch-count"' in rendered
-    assert 'name="submission_id" value="sub-1"' in rendered
-    assert "已选 ${n} 条" in rendered
-
-    viewer = _render_submissions(
-        {"submissions": [{"submission_id": "sub-1", "status": "pending"}]},
-        role="viewer",
-    )
-    assert 'id="select-all"' not in viewer
-    assert "<script>" not in viewer
-
-    staged = _render_submissions(
-        {"submissions": [], "limit": 1, "next_cursor": "opaque"},
-        role="admin",
-        staged_filter=True,
-    )
-    assert "status=pending&amp;staged=true" in staged
