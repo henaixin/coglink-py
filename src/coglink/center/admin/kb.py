@@ -424,8 +424,27 @@ class AdminKbService:
             "hits": hits,
         }
 
-    async def get_draft(self) -> dict[str, object]:
-        return (await self._draft.get_draft()).to_wire()
+    async def get_draft(
+        self, *, limit: int | None = None, cursor: str | None = None
+    ) -> dict[str, object]:
+        payload = (await self._draft.get_draft()).to_wire()
+        files = cast(list[dict[str, object]], payload["files"])
+        size = len(files) if limit is None else normalize_limit(limit)
+        start = 0
+        if cursor is not None:
+            matches = [index for index, item in enumerate(files) if item.get("path") == cursor]
+            if not matches:
+                raise CogLinkError(
+                    ErrorCode.E_INVALID_PARAMS,
+                    "cursor 不是已存在的草稿文件",
+                    details={"field": "cursor"},
+                )
+            start = matches[0] + 1
+        page = files[start : start + size]
+        payload["files"] = page
+        payload["limit"] = size
+        payload["next_cursor"] = page[-1]["path"] if start + size < len(files) and page else None
+        return payload
 
     async def get_draft_file(self, path: str) -> dict[str, object]:
         draft = await self._draft.get_draft()
@@ -1020,7 +1039,9 @@ class AdminKbService:
 
     # ---------------------------------------------------------- R22 客户端管理
 
-    async def list_clients(self) -> dict[str, object]:
+    async def list_clients(
+        self, *, limit: int | None = None, cursor: str | None = None
+    ) -> dict[str, object]:
         """合并 forward 身份、knowledge 节点、分发状态与在线连接。
 
         以 `principal(role='client')` 为主表排序；只有 `kb_node` 没有 principal 的
@@ -1109,7 +1130,27 @@ class AdminKbService:
                     ),
                 }
             )
-        return {"clients": clients, "total": len(clients), "latest_version": latest}
+        size = len(clients) if limit is None else normalize_limit(limit)
+        start = 0
+        if cursor is not None:
+            matches = [index for index, item in enumerate(clients) if item["node_id"] == cursor]
+            if not matches:
+                raise CogLinkError(
+                    ErrorCode.E_INVALID_PARAMS,
+                    "cursor 不是已存在的客户端",
+                    details={"field": "cursor"},
+                )
+            start = matches[0] + 1
+        page = clients[start : start + size]
+        return {
+            "clients": page,
+            "total": len(clients),
+            "limit": size,
+            "next_cursor": page[-1]["node_id"]
+            if start + size < len(clients) and page
+            else None,
+            "latest_version": latest,
+        }
 
     async def get_client(self, node_id: str) -> dict[str, object]:
         listing = await self.list_clients()
@@ -1569,12 +1610,14 @@ def build_admin_kb_router(
             return error_response(exc, request_id=request_id)
 
     @router.get(ADMIN_KB_DRAFT_PATH)
-    async def get_draft(request: Request) -> JSONResponse:
+    async def get_draft(
+        request: Request, limit: int | None = None, cursor: str | None = None
+    ) -> JSONResponse:
         request_id = request_id_of(request)
         try:
             # 注 9：viewer 不可读草稿；operator/admin 可读。
             await gate.require(request, OPERATOR_ROLES, action="admin.kb.draft.view")
-            payload = await service.get_draft()
+            payload = await service.get_draft(limit=limit, cursor=cursor)
             return json_response(payload, status_code=200, request_id=request_id)
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)
@@ -1803,11 +1846,13 @@ def build_admin_kb_router(
     # ---------------------------------------------------------- R22 客户端管理
 
     @router.get(ADMIN_CLIENTS_PATH)
-    async def list_clients(request: Request) -> JSONResponse:
+    async def list_clients(
+        request: Request, limit: int | None = None, cursor: str | None = None
+    ) -> JSONResponse:
         request_id = request_id_of(request)
         try:
             await gate.require(request, ALL_ADMIN_ROLES, action="admin.clients.list")
-            payload = await service.list_clients()
+            payload = await service.list_clients(limit=limit, cursor=cursor)
             return json_response(payload, status_code=200, request_id=request_id)
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)
