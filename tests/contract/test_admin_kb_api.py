@@ -754,9 +754,117 @@ def test_stage_review_base_conflict_returns_200_with_stage_error(
     assert body["staged"] is False
     assert body["stage_error"]["code"] == "E_KB_BASE_VERSION_CONFLICT"
 
-    review_rows = _audit_rows(
-        query_db, admin_db, action="admin.kb.submission.review"
-    )
+    review_rows = _audit_rows(query_db, admin_db, action="admin.kb.submission.review")
     assert all(row[7] == "ok" for row in review_rows if row[4] == stale_id)
     apply_rows = _audit_rows(query_db, admin_db, action="admin.kb.submission.apply")
     assert any(row[4] == stale_id and row[7] == "error" for row in apply_rows)
+
+
+def test_documents_are_paginated_and_keep_historical_version(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _put_file(center, admin_headers, path="docs/a.md", content="# a1\n", expected_revision=1)
+    _put_file(center, admin_headers, path="docs/b.md", content="# b1\n", expected_revision=2)
+    first = _publish(center, admin_headers, summary="v1")
+    assert first.status_code == 201
+    _put_file(center, admin_headers, path="docs/a.md", content="# a2\n", expected_revision=1)
+    second = _publish(center, admin_headers, summary="v2")
+    assert second.status_code == 201
+
+    page = center.get(
+        f"{KB}/documents", headers=admin_headers, params={"version": "V1.0", "limit": 1}
+    )
+    assert page.status_code == 200, page.text
+    body = page.json()
+    assert body["version"] == "V1.0"
+    assert body["limit"] == 1
+    assert body["total"] == 2
+    assert body["next_cursor"]
+    next_page = center.get(
+        f"{KB}/documents",
+        headers=admin_headers,
+        params={"version": "V1.0", "limit": 1, "cursor": body["next_cursor"]},
+    )
+    assert next_page.status_code == 200
+    assert next_page.json()["documents"][0]["path"] == "docs/b.md"
+    historical = center.get(
+        f"{KB}/documents/docs/a.md", headers=admin_headers, params={"version": "V1.0"}
+    )
+    assert historical.status_code == 200
+    assert historical.json()["content"] == "# a1\n"
+
+
+def test_document_pagination_rejects_invalid_limit_and_cursor(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    invalid_limit = center.get(f"{KB}/documents", headers=admin_headers, params={"limit": 0})
+    assert invalid_limit.status_code == 400
+    assert invalid_limit.json()["error"]["code"] == "E_INVALID_PARAMS"
+    invalid_cursor = center.get(
+        f"{KB}/documents", headers=admin_headers, params={"cursor": "bad-cursor"}
+    )
+    assert invalid_cursor.status_code == 400
+    assert invalid_cursor.json()["error"]["code"] == "E_INVALID_PARAMS"
+
+
+def test_draft_search_includes_delete_and_viewer_is_denied(
+    center: TestClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+) -> None:
+    _bootstrap(center, admin_headers)
+    deleted = center.request(
+        "DELETE",
+        f"{KB}/draft/files/docs/base.md",
+        headers=admin_headers,
+        json={"expected_revision": 1},
+    )
+    assert deleted.status_code == 200
+    search = center.get(
+        f"{KB}/search", headers=admin_headers, params={"q": "base", "scope": "draft"}
+    )
+    assert search.status_code == 200
+    assert search.json()["hits"][0]["action"] == "delete"
+    no_match = center.get(
+        f"{KB}/search",
+        headers=admin_headers,
+        params={"q": "absolutely-no-such-text-xyz", "scope": "draft"},
+    )
+    assert no_match.status_code == 200
+    assert no_match.json()["total"] == 0
+    assert no_match.json()["hits"] == []
+    denied = center.get(
+        f"{KB}/search", headers=viewer_headers, params={"q": "base", "scope": "draft"}
+    )
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "E_AUTH_FORBIDDEN"
+
+
+def test_publish_rechecks_confirmation_revision(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    changed = _put_file(
+        center,
+        admin_headers,
+        path="docs/confirm.md",
+        content="# one\n",
+        expected_revision=1,
+    )
+    assert changed.status_code == 200
+    revision = center.get(f"{KB}/draft", headers=admin_headers).json()["revision"]
+    _put_file(
+        center,
+        admin_headers,
+        path="docs/other.md",
+        content="# two\n",
+        expected_revision=revision,
+    )
+    stale = center.post(
+        f"{KB}/releases",
+        headers=admin_headers,
+        json={"summary": "stale", "expected_revision": revision},
+    )
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "E_KB_REVISION_CONFLICT"

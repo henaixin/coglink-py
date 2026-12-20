@@ -1004,11 +1004,13 @@ def test_install_configured_admin_token(tmp_path: Path, prebuilt: bool) -> None:
     token = ADMIN_TOKEN
     info = pkg / "data" / "center-info.yaml"
     if prebuilt:
-        version = load_release(ROOT / "release.yaml").group_version("client")
+        release = load_release(ROOT / "release.yaml")
+        client_version = release.group_version("client")
+        admin_version = release.group_version("center")
         ca = pkg / "images" / "certs" / "coglink-center-ca.crt"
         args = (
             "--center-yaml", config, "--ca-file", ca,
-            "--center-id", CENTER_ID, "--version", version, "--out", info,
+             "--center-id", CENTER_ID, "--version", admin_version, "--out", info,
         )
         assert _run(*args, "--validate").returncode == 0
         assert not info.exists()
@@ -1020,11 +1022,11 @@ def test_install_configured_admin_token(tmp_path: Path, prebuilt: bool) -> None:
         assert yaml.safe_load(info.read_text())["tokens"] == {"client_id": "config-client"}
         packages = tmp_path / "packages"
         commands = (
-            ["export_skills_v2.py", "--center-id", CENTER_ID, "--ca-file", str(ca),
-             "--version", version,
+             ["export_skills_v2.py", "--center-id", CENTER_ID, "--ca-file", str(ca),
+             "--version", client_version,
              "--out", str(packages), "--step", "client-skill"],
             ["export_skills_v2.py", "--center-id", CENTER_ID, "--ca-file", str(ca),
-             "--version", version,
+             "--version", admin_version,
              "--out", str(packages), "--step", "admin"],
             ["verify_v2_packages.py", "--packages", str(packages), "--expect-center-id",
              CENTER_ID, "--entry", "client-skill", "--entry", "admin"],
