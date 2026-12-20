@@ -109,7 +109,33 @@ gh workflow run release-center.yml \
 
 两个架构使用同一 `center-v<version>` tag，下载时选择匹配架构的 ZIP。
 
-### 3.4 发版实操清单（2026-12-14 `2.3.0` 复盘补充）
+### 3.4 Center 2.3.3 发布示例
+
+派发前先同步并核对版本清单。`release.yaml` 的顶层 `version`、
+`center-amd64.version` 与 `center-arm64.version` 必须都是 `2.3.3`。client 和 edge 的版本项保留各自当前版本，不能随 Center 发布一起改动。admin
+与 Center 共享版本组，必须与 Center 保持一致。
+
+`site-b` 是本轮 Center 构建使用的 GitHub Environment。两个架构必须在同一个
+`center-v2.3.3` tag 下分别构建，且每次都提供生产环境的 `public_url`：
+
+```bash
+PUBLIC_URL='https://<生产环境主机>:<端口>'
+
+gh workflow run release-center.yml --ref master \
+  -f version=2.3.3 -f arch=amd64 \
+  -f public_url="$PUBLIC_URL" -f environment=site-b \
+  -f release_tag=center-v2.3.3
+
+gh workflow run release-center.yml --ref master \
+  -f version=2.3.3 -f arch=arm64 \
+  -f public_url="$PUBLIC_URL" -f environment=site-b \
+  -f release_tag=center-v2.3.3
+```
+
+两次运行完成后，先按 §4.1 下载并校验同一 tag 下的两个 Center ZIP，再继续部署。
+只生成其中一个架构的资产不满足 Center 完整发布门禁。
+
+### 3.5 发版实操清单（2026-12-14 `2.3.0` 复盘补充）
 
 以下五步按顺序做，可以避免 `2.3.0` 那轮出现的全部返工。
 
