@@ -777,6 +777,21 @@ def test_batch_accept_stages_submissions_and_draft_shows_them(
     )
     assert batch.status_code == 200, batch.text
     assert "接受并加入待发布：2" in batch.text
+    assert "逐条结果" in batch.text
+    assert str(first["submission_id"]) in batch.text
+    assert str(second["submission_id"]) in batch.text
+
+    repeated = center.post(
+        "/admin/kb/submissions/batch",
+        headers={
+            **admin_headers,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        data={"submission_id": str(first["submission_id"])},
+    )
+    assert repeated.status_code == 200, repeated.text
+    assert "跳过" in repeated.text
+    assert "部分失败" not in repeated.text
 
     draft = center.get(PAGE_DRAFT, headers=admin_headers)
     assert draft.status_code == 200, draft.text
@@ -785,6 +800,23 @@ def test_batch_accept_stages_submissions_and_draft_shows_them(
     assert str(second["submission_id"]) in draft.text
     assert "docs/one.md" in draft.text and "docs/two.md" in draft.text
     assert _LABEL_PUBLISH in draft.text
+
+
+def test_batch_empty_selection_reports_feedback_and_preserves_filter(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    batch = center.post(
+        "/admin/kb/submissions/batch",
+        headers={
+            **admin_headers,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        data={"status": "accepted"},
+    )
+    assert batch.status_code == 200, batch.text
+    assert "未选择任何提交，未执行审核" in batch.text
+    assert 'href="/admin/kb/submissions?status=accepted"' in batch.text
+    assert "接受并加入待发布：0" not in batch.text
 
 
 def test_review_page_shows_warning_when_staging_fails(
