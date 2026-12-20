@@ -263,7 +263,6 @@ def test_viewer_cannot_review_from_page(
     assert denied.status_code == 403, denied.text
     assert "E_AUTH_FORBIDDEN" in denied.text
 
-
 # ------------------------------------------------------------------ 草稿页
 
 
@@ -354,6 +353,48 @@ def test_draft_file_named_delete_can_be_saved_and_deleted(
         follow_redirects=False,
     )
     assert removed.status_code == 303, removed.text
+
+
+def test_draft_cursor_is_bound_to_revision_and_page_recovers(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    saved = _put_file(
+        center, admin_headers, path="docs/second.md", content="# second\n", revision=1
+    )
+    assert saved.status_code == 200, saved.text
+    saved = _put_file(
+        center, admin_headers, path="docs/third.md", content="# third\n", revision=2
+    )
+    assert saved.status_code == 200, saved.text
+
+    first_page = center.get(f"{KB}/draft?limit=1", headers=admin_headers)
+    assert first_page.status_code == 200, first_page.text
+    cursor = first_page.json()["next_cursor"]
+    revision = first_page.json()["revision"]
+    assert cursor
+
+    changed = _put_file(
+        center,
+        admin_headers,
+        path="docs/fourth.md",
+        content="# fourth\n",
+        revision=revision,
+    )
+    assert changed.status_code == 200, changed.text
+
+    stale = center.get(f"{KB}/draft", headers=admin_headers, params={"limit": 1, "cursor": cursor})
+    assert stale.status_code == 400, stale.text
+    assert stale.json()["error"]["details"]["reason"] == "stale_revision"
+
+    recovered = center.get(
+        PAGE_DRAFT,
+        headers=admin_headers,
+        params={"limit": 1, "cursor": cursor},
+    )
+    assert recovered.status_code == 200, recovered.text
+    assert "草稿已更新，已返回第 1 页" in recovered.text
+    assert "第 1 页" in recovered.text
 
 
 def test_viewer_cannot_write_draft_from_page(

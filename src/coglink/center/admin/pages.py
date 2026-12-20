@@ -19,8 +19,8 @@ import json
 import secrets
 import time
 from collections.abc import Mapping
-from typing import cast
-from urllib.parse import parse_qs, quote
+from typing import Annotated, cast
+from urllib.parse import parse_qs, quote, urlencode
 
 import httpx
 from fastapi import APIRouter, Query, Request
@@ -185,6 +185,8 @@ _STYLE = (
     "font-family:ui-monospace,monospace}"
     "pre{overflow:auto;padding:.75rem}"
     "form.inline{display:inline-block;margin-right:.5rem}"
+    ".pagination{display:flex;align-items:center;gap:1rem;margin:1rem 0;flex-wrap:wrap}"
+    ".pagination a{font-weight:600}"
     ".warn{background:#fff8c5;border:1px solid #d4a72c;padding:.75rem 1rem;border-radius:6px}"
     ".danger{background:#ffebe9;border:1px solid #cf222e;color:#82071e;"
     "padding:.75rem 1rem;border-radius:6px}"
@@ -296,7 +298,88 @@ def _field_rows(fields: tuple[tuple[str, object], ...]) -> str:
     return f"<table><tbody>{rows}</tbody></table>"
 
 
-def _render_tasks(payload: object, *, role: str) -> str:
+def _page_query(
+    *,
+    path: str,
+    params: Mapping[str, object],
+    cursor: str | None = None,
+    prev_cursors: list[str] | None = None,
+) -> str:
+    values: list[tuple[str, str]] = [
+        (key, _text(value)) for key, value in params.items() if _text(value) != ""
+    ]
+    if cursor:
+        values.append(("cursor", cursor))
+    for previous in prev_cursors or []:
+        values.append(("prev_cursor", previous))
+    query = urlencode(values)
+    return f"{path}?{query}" if query else path
+
+
+def _render_pagination(
+    payload: Mapping[str, object],
+    *,
+    path: str,
+    params: Mapping[str, object],
+    current_cursor: str | None,
+    prev_cursors: list[str],
+    count: int,
+    total: int | None = None,
+) -> str:
+    page_number = len(prev_cursors) + (2 if current_cursor else 1)
+    summary = f"第 {page_number} 页 / 本页 {count} 条"
+    if total is not None:
+        raw_page_size = payload.get("limit")
+        page_size = max(1, raw_page_size if isinstance(raw_page_size, int) else count)
+        page_total = max(1, (total + page_size - 1) // page_size)
+        summary += f" / 共 {total} 条，约 {page_total} 页"
+    if payload.get("next_cursor"):
+        summary += " / 还有下一页"
+    else:
+        summary += " / 最后一页"
+
+    links: list[str] = []
+    if current_cursor or prev_cursors:
+        previous_cursor = prev_cursors[-1] if prev_cursors else None
+        previous_stack = prev_cursors[:-1] if prev_cursors else []
+        links.append(
+            _link(
+                _page_query(
+                    path=path,
+                    params=params,
+                    cursor=previous_cursor,
+                    prev_cursors=previous_stack,
+                ),
+                "上一页",
+            )
+        )
+    next_cursor = _text(payload.get("next_cursor")) or None
+    if next_cursor:
+        next_stack = [*prev_cursors]
+        if current_cursor:
+            next_stack.append(current_cursor)
+        links.append(
+            _link(
+                _page_query(
+                    path=path,
+                    params=params,
+                    cursor=next_cursor,
+                    prev_cursors=next_stack,
+                ),
+                "下一页",
+            )
+        )
+    return f'<nav class="pagination"><span>{_e(summary)}</span>{" ".join(links)}</nav>'
+
+
+def _render_tasks(
+    payload: object,
+    *,
+    role: str,
+    status_filter: str | None = None,
+    cursor: str | None = None,
+    prev_cursors: list[str] | None = None,
+) -> str:
     data = _as_mapping(payload)
     rows: list[str] = []
     for item in _items(data, "tasks"):
@@ -319,9 +402,22 @@ def _render_tasks(payload: object, *, role: str) -> str:
             '<tr><td colspan="7" class="muted">'
             "暂无任务。下一步：点击“刷新列表”，或确认设备已连接。</td></tr>"
         )
+    previous = prev_cursors or []
+    page_params = {"status": status_filter or ""}
+    refresh_href = _page_query(
+        path=PAGE_TASKS_PATH, params=page_params, cursor=cursor, prev_cursors=previous
+    )
     body = (
-        '<p><a href="/admin/tasks">刷新列表</a></p>'
-        "<table><thead><tr><th>task_id</th><th>action</th><th>device_id</th>"
+        f'<p>{_link(refresh_href, "刷新列表")}</p>'
+        + _render_pagination(
+            data,
+            path=PAGE_TASKS_PATH,
+            params=page_params,
+            current_cursor=cursor,
+            prev_cursors=previous,
+            count=len(_items(data, "tasks")),
+        )
+        + "<table><thead><tr><th>task_id</th><th>action</th><th>device_id</th>"
         "<th>status</th><th>error_code</th><th>created_at</th><th>duration_ms</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
     )
@@ -421,6 +517,13 @@ def _error_page(
 
 def _synthetic_error(code: str, message: str) -> dict[str, object]:
     return {"error": {"code": code, "message": message}}
+
+
+def _is_stale_draft_cursor(payload: object) -> bool:
+    data = _as_mapping(payload)
+    error = _as_mapping(data.get("error"))
+    details = _as_mapping(error.get("details"))
+    return details.get("reason") == "stale_revision"
 
 
 def _login_url(request: Request) -> str:
@@ -616,7 +719,14 @@ def _quote_segment(value: str) -> str:
 # ------------------------------------------------------------------ 知识库页面
 
 
-def _render_releases(payload: object, *, role: str, csrf: str) -> str:
+def _render_releases(
+    payload: object,
+    *,
+    role: str,
+    csrf: str,
+    cursor: str | None = None,
+    prev_cursors: list[str] | None = None,
+) -> str:
     data = _as_mapping(payload)
     rows: list[str] = []
     for item in _items(data, "releases"):
@@ -646,12 +756,24 @@ def _render_releases(payload: object, *, role: str, csrf: str) -> str:
             '<p><button type="submit">发布草稿</button></p>'
             "</form>"
         )
+    previous = prev_cursors or []
+    refresh_href = _page_query(
+        path=PAGE_KB_RELEASES_PATH, params={}, cursor=cursor, prev_cursors=previous
+    )
     body = (
-        '<p><a href="/admin/kb/releases">刷新列表</a></p>'
+        f"<p>{_link(refresh_href, '刷新列表')}</p>"
         f"{publish}"
         "<table><thead><tr><th>version</th><th>base_version</th><th>summary</th>"
         "<th>file_count</th><th>size</th><th>created_by</th><th>created_at</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        + _render_pagination(
+            data,
+            path=PAGE_KB_RELEASES_PATH,
+            params={},
+            current_cursor=cursor,
+            prev_cursors=previous,
+            count=len(_items(data, "releases")),
+        )
     )
     return _page("知识库版本", body, role=role)
 
@@ -841,7 +963,16 @@ def _render_publish_confirm(
     return _page("确认发布知识库", body, role=role)
 
 
-def _render_submissions(payload: object, *, role: str, csrf: str = "") -> str:
+def _render_submissions(
+    payload: object,
+    *,
+    role: str,
+    csrf: str = "",
+    status_filter: str = "pending",
+    staged_filter: bool | None = None,
+    cursor: str | None = None,
+    prev_cursors: list[str] | None = None,
+) -> str:
     data = _as_mapping(payload)
     rows: list[str] = []
     can_review = role in (_ROLE_ADMIN, _ROLE_OPERATOR)
@@ -894,8 +1025,29 @@ def _render_submissions(payload: object, *, role: str, csrf: str = "") -> str:
             '<p><button type="submit">批量接受并加入待发布</button> '
             '<span class="muted">勾选“待审核”或“已接受未发布”的提交；'
             '只审核不发布，发布动作仍在“待发布”页手动完成。</span></p>'
-            "</form>"
         )
+    previous = prev_cursors or []
+    pending_total = data.get("pending_total")
+    pagination = _render_pagination(
+        data,
+        path=PAGE_KB_SUBMISSIONS_PATH,
+        params={
+            "status": status_filter,
+            "staged": (
+                "true" if staged_filter is True else "false" if staged_filter is False else ""
+            ),
+        },
+        current_cursor=cursor,
+        prev_cursors=previous,
+        count=len(_items(data, "submissions")),
+        total=(
+            pending_total
+            if status_filter == "pending"
+            and staged_filter is None
+            and isinstance(pending_total, int)
+            else None
+        ),
+    )
     body = (
         "<p>"
         f"{_link(f'{PAGE_KB_SUBMISSIONS_PATH}?status=pending', '待审核')} "
@@ -907,7 +1059,7 @@ def _render_submissions(payload: object, *, role: str, csrf: str = "") -> str:
         "<table><thead><tr><th></th><th>submission_id</th><th>node_id</th>"
         "<th>base_version</th><th>status</th><th>待发布</th><th>published_version</th>"
         "<th>file_count</th><th>summary</th><th>created_at</th>"
-        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>{pagination}"
     )
     if can_review:
         body += (
@@ -1019,6 +1171,9 @@ def _render_draft(
     role: str,
     csrf: str,
     staged_submissions: list[object] | None = None,
+    cursor: str | None = None,
+    prev_cursors: list[str] | None = None,
+    notice: str = "",
 ) -> str:
     draft = _as_mapping(payload)
     revision = _text(draft.get("revision"))
@@ -1091,8 +1246,10 @@ def _render_draft(
             f'去{_link(PAGE_KB_SUBMISSIONS_PATH, "提交审核")}接受提交。</td></tr>'
         )
 
+    previous = prev_cursors or []
     body = (
-        "<p>这里就是“待发布”版本：可以连续审核多个提交，全部并入同一份草稿；"
+        (f'<p class="warn">{_e(notice)}</p>' if notice else "")
+        + "<p>这里就是“待发布”版本：可以连续审核多个提交，全部并入同一份草稿；"
         "确认无误后再点发布。</p>"
         '<p><a href="/admin/kb/draft">刷新草稿</a></p>'
         f"{overview}"
@@ -1105,6 +1262,14 @@ def _render_draft(
         "<h2>草稿文件</h2>"
         "<table><thead><tr><th>path</th><th>action</th><th>size</th><th>updated_at</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        + _render_pagination(
+            draft,
+            path=PAGE_DRAFT_PATH,
+            params={},
+            current_cursor=cursor,
+            prev_cursors=previous,
+            count=len(_items(draft, "files")),
+        )
     )
     return _page("待发布", body, role=role)
 
@@ -1247,6 +1412,8 @@ def _render_clients(
     csrf: str,
     code: str | None = None,
     created_name: str | None = None,
+    cursor: str | None = None,
+    prev_cursors: list[str] | None = None,
 ) -> str:
     data = _as_mapping(payload)
     rows: list[str] = []
@@ -1308,6 +1475,8 @@ def _render_clients(
             '<p class="muted">把激活码安全发给终端用户；不要放进群聊、仓库或普通邮件。</p>'
         )
 
+    previous = prev_cursors or []
+    total_value = data.get("total")
     body = (
         f"{code_block}"
         f"{create}"
@@ -1316,6 +1485,15 @@ def _render_clients(
         "<th>客户端版本</th><th>最近连接</th><th>知识库版本</th><th>中心最新</th>"
         "<th>最近同步</th><th>操作</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        + _render_pagination(
+            data,
+            path=PAGE_CLIENTS_PATH,
+            params={},
+            current_cursor=cursor,
+            prev_cursors=previous,
+            count=len(_items(data, "clients")),
+            total=total_value if isinstance(total_value, int) else None,
+        )
     )
     return _page("客户端", body, role=role)
 
@@ -1436,6 +1614,8 @@ def _render_devices(
     sort: str,
     order: str,
     state: str,
+    cursor: str | None = None,
+    prev_cursors: list[str] | None = None,
 ) -> str:
     data = _as_mapping(payload)
     rows: list[str] = []
@@ -1472,6 +1652,9 @@ def _render_devices(
     purge = ""
     if role == _ROLE_ADMIN:
         purge = f"<p>{_link(PAGE_DEVICE_PURGE_PATH, '清理设备（两步：先看清单再执行）')}</p>"
+    previous = prev_cursors or []
+    page_params = {"sort": sort, "order": order, "state": state}
+    total_value = data.get("total")
     body = (
         f"{_render_quota(quota)}"
         "<p>排序："
@@ -1482,6 +1665,15 @@ def _render_devices(
         "<th>state</th><th>在线</th><th>days_since_seen</th><th>last_seen_at</th>"
         "<th>created_at</th><th>操作</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        + _render_pagination(
+            data,
+            path=PAGE_DEVICES_PATH,
+            params=page_params,
+            current_cursor=cursor,
+            prev_cursors=previous,
+            count=len(_items(data, "devices")),
+            total=total_value if isinstance(total_value, int) else None,
+        )
     )
     return _page("设备管理", body, role=role)
 
@@ -1760,7 +1952,12 @@ def build_pages_router() -> APIRouter:
         return response
 
     @router.get(PAGE_TASKS_PATH, response_class=HTMLResponse)
-    async def tasks_page(request: Request) -> Response:
+    async def tasks_page(
+        request: Request,
+        task_status: str | None = Query(None, alias="status"),
+        cursor: str | None = None,
+        prev_cursor: Annotated[list[str] | None, Query()] = None,
+    ) -> Response:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, role_status, role_payload = await _current_role(client, request)
         if role is None:
@@ -1774,7 +1971,11 @@ def build_pages_router() -> APIRouter:
         status, payload = await client.get(
             ADMIN_TASKS_PATH,
             headers=_forward_headers(request),
-            params={"limit": "100"},
+            params={
+                "limit": "50",
+                **({"status": task_status} if task_status else {}),
+                **({"cursor": cursor} if cursor else {}),
+            },
         )
         if status != 200:
             return _auth_failure(
@@ -1784,7 +1985,15 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_TASKS_PATH,
                 back_label="返回任务列表",
             )
-        return HTMLResponse(_render_tasks(payload, role=role))
+        return HTMLResponse(
+            _render_tasks(
+                payload,
+                role=role,
+                status_filter=task_status,
+                cursor=cursor,
+                prev_cursors=prev_cursor or [],
+            )
+        )
 
     @router.get(PAGE_TASK_DETAIL_PATH, response_class=HTMLResponse)
     async def task_detail(task_id: str, request: Request) -> Response:
@@ -1820,6 +2029,8 @@ def build_pages_router() -> APIRouter:
         sort: str = "last_seen_at",
         order: str = "desc",
         state: str | None = None,
+        cursor: str | None = None,
+        prev_cursor: Annotated[list[str] | None, Query()] = None,
     ) -> Response:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, status, payload = await _current_role(client, request)
@@ -1831,9 +2042,11 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_DEVICES_PATH,
                 back_label="返回设备列表",
             )
-        params = {"sort": sort, "order": order, "limit": "200"}
+        params = {"sort": sort, "order": order, "limit": "50"}
         if state:
             params["state"] = state
+        if cursor:
+            params["cursor"] = cursor
         data_status, data = await client.get(
             ADMIN_DEVICES_PATH,
             headers=_forward_headers(request),
@@ -1861,6 +2074,8 @@ def build_pages_router() -> APIRouter:
                 sort=sort,
                 order=order,
                 state=state or "",
+                cursor=cursor,
+                prev_cursors=prev_cursor or [],
             )
         )
 
@@ -2026,7 +2241,11 @@ def build_pages_router() -> APIRouter:
     # ------------------------------------------------------------ 版本页面
 
     @router.get(PAGE_KB_RELEASES_PATH, response_class=HTMLResponse)
-    async def releases_page(request: Request) -> Response:
+    async def releases_page(
+        request: Request,
+        cursor: str | None = None,
+        prev_cursor: Annotated[list[str] | None, Query()] = None,
+    ) -> Response:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, status, payload = await _current_role(client, request)
         if role is None:
@@ -2040,7 +2259,7 @@ def build_pages_router() -> APIRouter:
         data_status, data = await client.get(
             ADMIN_KB_RELEASES_PATH,
             headers=_forward_headers(request),
-            params={"limit": "100"},
+            params={"limit": "50", **({"cursor": cursor} if cursor else {})},
         )
         if data_status != 200:
             return _auth_failure(
@@ -2050,7 +2269,15 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_KB_RELEASES_PATH,
                 back_label="返回版本列表",
             )
-        return HTMLResponse(_render_releases(data, role=role, csrf=_csrf_token(request)))
+        return HTMLResponse(
+            _render_releases(
+                data,
+                role=role,
+                csrf=_csrf_token(request),
+                cursor=cursor,
+                prev_cursors=prev_cursor or [],
+            )
+        )
 
     @router.get(PAGE_KB_RELEASE_DETAIL_PATH, response_class=HTMLResponse)
     async def release_detail(
@@ -2317,7 +2544,13 @@ def build_pages_router() -> APIRouter:
     # ------------------------------------------------------------ 审核页面
 
     @router.get(PAGE_KB_SUBMISSIONS_PATH, response_class=HTMLResponse)
-    async def submissions_page(request: Request, status: str = "pending") -> Response:
+    async def submissions_page(
+        request: Request,
+        status: str = "pending",
+        staged: bool | None = None,
+        cursor: str | None = None,
+        prev_cursor: Annotated[list[str] | None, Query()] = None,
+    ) -> Response:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, me_status, me_payload = await _current_role(client, request)
         if role is None:
@@ -2331,7 +2564,12 @@ def build_pages_router() -> APIRouter:
         data_status, data = await client.get(
             ADMIN_KB_SUBMISSIONS_PATH,
             headers=_forward_headers(request),
-            params={"status": status, "limit": "100"},
+            params={
+                "status": status,
+                "limit": "50",
+                **({"staged": str(staged).lower()} if staged is not None else {}),
+                **({"cursor": cursor} if cursor else {}),
+            },
         )
         if data_status != 200:
             return _auth_failure(
@@ -2341,7 +2579,17 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_KB_SUBMISSIONS_PATH,
                 back_label="返回提交列表",
             )
-        return HTMLResponse(_render_submissions(data, role=role, csrf=_csrf_token(request)))
+        return HTMLResponse(
+            _render_submissions(
+                data,
+                role=role,
+                csrf=_csrf_token(request),
+                status_filter=status,
+                staged_filter=staged,
+                cursor=cursor,
+                prev_cursors=prev_cursor or [],
+            )
+        )
 
     @router.get(PAGE_KB_SUBMISSION_DETAIL_PATH, response_class=HTMLResponse)
     async def submission_detail(submission_id: str, request: Request) -> Response:
@@ -2487,7 +2735,11 @@ def build_pages_router() -> APIRouter:
     # ------------------------------------------------------------ 草稿页面
 
     @router.get(PAGE_DRAFT_PATH, response_class=HTMLResponse)
-    async def draft_page(request: Request) -> Response:
+    async def draft_page(
+        request: Request,
+        cursor: str | None = None,
+        prev_cursor: Annotated[list[str] | None, Query()] = None,
+    ) -> Response:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, me_status, me_payload = await _current_role(client, request)
         if role is None:
@@ -2506,15 +2758,41 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_KB_RELEASES_PATH,
                 back_label="返回版本列表",
             )
-        data_status, data = await client.get(ADMIN_KB_DRAFT_PATH, headers=_forward_headers(request))
+        data_status, data = await client.get(
+            ADMIN_KB_DRAFT_PATH,
+            headers=_forward_headers(request),
+            params={"limit": "50", **({"cursor": cursor} if cursor else {})},
+        )
         if data_status != 200:
-            return _auth_failure(
-                data_status,
-                data,
-                request,
-                back_href=PAGE_KB_RELEASES_PATH,
-                back_label="返回版本列表",
-            )
+            if _is_stale_draft_cursor(data):
+                first_status, first_page = await client.get(
+                    ADMIN_KB_DRAFT_PATH,
+                    headers=_forward_headers(request),
+                    params={"limit": "50"},
+                )
+                if first_status == 200:
+                    data = first_page
+                    cursor = None
+                    prev_cursor = []
+                    stale_notice = "草稿已更新，已返回第 1 页。当前筛选条件已保留。"
+                else:
+                    return _auth_failure(
+                        first_status,
+                        first_page,
+                        request,
+                        back_href=PAGE_DRAFT_PATH,
+                        back_label="返回草稿",
+                    )
+            else:
+                return _auth_failure(
+                    data_status,
+                    data,
+                    request,
+                    back_href=PAGE_KB_RELEASES_PATH,
+                    back_label="返回版本列表",
+                )
+        else:
+            stale_notice = ""
         staged: list[object] = []
         submissions_status, submissions = await client.get(
             ADMIN_KB_SUBMISSIONS_PATH,
@@ -2534,6 +2812,9 @@ def build_pages_router() -> APIRouter:
                 role=role,
                 csrf=_csrf_token(request),
                 staged_submissions=staged,
+                cursor=cursor,
+                prev_cursors=prev_cursor or [],
+                notice=stale_notice,
             )
         )
 
@@ -2726,7 +3007,11 @@ def build_pages_router() -> APIRouter:
     # ------------------------------------------------------------ 客户端页面
 
     @router.get(PAGE_CLIENTS_PATH, response_class=HTMLResponse)
-    async def clients_page(request: Request) -> Response:
+    async def clients_page(
+        request: Request,
+        cursor: str | None = None,
+        prev_cursor: Annotated[list[str] | None, Query()] = None,
+    ) -> Response:
         client = AdminPageClient(cast(ASGIApp, request.app))
         role, status, payload = await _current_role(client, request)
         if role is None:
@@ -2737,7 +3022,11 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_CLIENTS_PATH,
                 back_label="返回客户端列表",
             )
-        data_status, data = await client.get(ADMIN_CLIENTS_PATH, headers=_forward_headers(request))
+        data_status, data = await client.get(
+            ADMIN_CLIENTS_PATH,
+            headers=_forward_headers(request),
+            params={"limit": "50", **({"cursor": cursor} if cursor else {})},
+        )
         if data_status != 200:
             return _auth_failure(
                 data_status,
@@ -2746,7 +3035,15 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_CLIENTS_PATH,
                 back_label="返回客户端列表",
             )
-        return HTMLResponse(_render_clients(data, role=role, csrf=_csrf_token(request)))
+        return HTMLResponse(
+            _render_clients(
+                data,
+                role=role,
+                csrf=_csrf_token(request),
+                cursor=cursor,
+                prev_cursors=prev_cursor or [],
+            )
+        )
 
     @router.post(PAGE_CLIENTS_PATH)
     async def clients_create(request: Request) -> Response:

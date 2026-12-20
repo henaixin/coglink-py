@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import re
 
-from coglink.center.admin.pages import _STYLE, _error_page, _page
+from coglink.center.admin.pages import (
+    _STYLE,
+    _error_page,
+    _page,
+    _render_pagination,
+    _render_tasks,
+)
 
 _EXTERNAL_ASSET = re.compile(
     r"<(?:link|script)\b[^>]*(?:href|src)\s*=\s*[\"']?https?://",
@@ -39,3 +45,38 @@ def test_table_and_error_page() -> None:
     assert "请" in body
     assert "<h1>500</h1>" not in body
     assert "E_INTERNAL" in body
+
+
+def test_list_pages_render_cursor_navigation_and_counts() -> None:
+    tasks = _render_tasks(
+        {"tasks": [{"task_id": "t-1"}], "limit": 1, "next_cursor": "opaque-next"},
+        role="admin",
+    )
+    assert "第 1 页 / 本页 1 条 / 还有下一页" in tasks
+    assert "cursor=opaque-next" in tasks
+
+    total = _render_pagination(
+        {"limit": 1, "total": 2, "next_cursor": "next"},
+        path="/admin/tasks",
+        params={},
+        current_cursor=None,
+        prev_cursors=[],
+        count=1,
+        total=2,
+    )
+    assert "共 2 条，约 2 页 / 还有下一页" in total
+
+    second = _render_tasks(
+        {"tasks": [{"task_id": "t-2"}], "limit": 1},
+        role="admin",
+        cursor="opaque-next",
+        prev_cursors=[],
+    )
+    assert "第 2 页 / 本页 1 条 / 最后一页" in second
+    assert "上一页" in second
+    assert 'href="/admin/tasks">上一页' in second
+
+    filtered = _render_tasks(
+        {"tasks": [], "limit": 1}, role="admin", status_filter="failed"
+    )
+    assert "status=failed" in filtered
