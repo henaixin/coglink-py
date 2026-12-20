@@ -313,7 +313,7 @@ def _render_pagination(
     count: int,
     total: int | None = None,
 ) -> str:
-    page_number = len(prev_cursors) + 1
+    page_number = len(prev_cursors) + (2 if current_cursor else 1)
     summary = f"第 {page_number} 页 / 本页 {count} 条"
     if total is not None:
         raw_page_size = payload.get("limit")
@@ -502,6 +502,13 @@ def _error_page(
 
 def _synthetic_error(code: str, message: str) -> dict[str, object]:
     return {"error": {"code": code, "message": message}}
+
+
+def _is_stale_draft_cursor(payload: object) -> bool:
+    data = _as_mapping(payload)
+    error = _as_mapping(data.get("error"))
+    details = _as_mapping(error.get("details"))
+    return details.get("reason") == "stale_revision"
 
 
 def _login_url(request: Request) -> str:
@@ -901,8 +908,13 @@ def _render_submissions(
         f"{_link(PAGE_KB_SUBMISSIONS_PATH, '全部')}"
         "</p>"
         f"{batch}"
-        '<table><thead><tr><th><input id="select-all" type="checkbox" '
-        'aria-label="全选当前页"></th><th>submission_id</th><th>node_id</th>'
+        '<table><thead><tr><th>'
+        + (
+            '<input id="select-all" type="checkbox" aria-label="全选当前页">'
+            if can_review
+            else ''
+        )
+        + '</th><th>submission_id</th><th>node_id</th>'
         "<th>base_version</th><th>status</th><th>待发布</th><th>published_version</th>"
         "<th>file_count</th><th>summary</th><th>created_at</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>{pagination}"
@@ -1036,6 +1048,7 @@ def _render_draft(
     staged_submissions: list[object] | None = None,
     cursor: str | None = None,
     prev_cursors: list[str] | None = None,
+    notice: str = "",
 ) -> str:
     draft = _as_mapping(payload)
     revision = _text(draft.get("revision"))
@@ -1109,7 +1122,8 @@ def _render_draft(
 
     previous = prev_cursors or []
     body = (
-        "<p>这里就是“待发布”版本：可以连续审核多个提交，全部并入同一份草稿；"
+        (f'<p class="warn">{_e(notice)}</p>' if notice else "")
+        + "<p>这里就是“待发布”版本：可以连续审核多个提交，全部并入同一份草稿；"
         "确认无误后再点发布。</p>"
         '<p><a href="/admin/kb/draft">刷新草稿</a></p>'
         f"{overview}"
@@ -2281,6 +2295,23 @@ def build_pages_router() -> APIRouter:
 
     @router.post(PAGE_KB_BATCH_ACTION_PATH)
     async def batch_action(request: Request) -> Response:
+        client = AdminPageClient(cast(ASGIApp, request.app))
+        role, role_status, role_payload = await _current_role(client, request)
+        if role is None:
+            return _auth_failure(
+                role_status,
+                role_payload,
+                request,
+                back_href=PAGE_KB_SUBMISSIONS_PATH,
+                back_label="返回提交列表",
+            )
+        if role == _ROLE_VIEWER:
+            return _error_page(
+                403,
+                _synthetic_error("E_AUTH_FORBIDDEN", "viewer 不可批量审核提交"),
+                back_href=PAGE_KB_SUBMISSIONS_PATH,
+                back_label="返回提交列表",
+            )
         values = await _form_values(request)
         submission_ids = values.get("submission_id", [])
         if not submission_ids:
@@ -2290,7 +2321,6 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_KB_SUBMISSIONS_PATH,
                 back_label="返回提交列表",
             )
-        client = AdminPageClient(cast(ASGIApp, request.app))
         headers = _forward_headers(request)
         results: list[tuple[str, str, str]] = []
         for submission_id in submission_ids:
@@ -2326,8 +2356,7 @@ def build_pages_router() -> APIRouter:
                     message = _text(error.get("message")) or "已接受，但未加入待发布"
                     results.append((submission_id, "stage_error", message))
                 elif current == "pending":
-                    results.append((submission_id, "accepted", "已接受"))
-                    results.append((submission_id, "staged", "已加入待发布"))
+                    results.append((submission_id, "accepted/staged", "已接受，已加入待发布"))
                 else:
                     results.append((submission_id, "staged", "已加入待发布"))
             else:
@@ -2338,12 +2367,16 @@ def build_pages_router() -> APIRouter:
 
         parts = ["<h2>批量结果</h2>"]
         failed_count = sum(1 for _, kind, _ in results if kind in {"failed", "stage_error"})
-        accepted_count = sum(1 for _, kind, _ in results if kind == "accepted")
-        staged_count = sum(1 for _, kind, _ in results if kind == "staged")
+        success_count = sum(
+            1 for _, kind, _ in results if kind in {"accepted/staged", "staged"}
+        )
+        staged_count = sum(
+            1 for _, kind, _ in results if kind in {"accepted/staged", "staged"}
+        )
         result_summary = "部分失败，已保留逐条结果。" if failed_count else "全部处理完成。"
         parts.append(
             f'<p class="{"danger" if failed_count else "warn"}">处理 {len(submission_ids)} 条，'
-            f"接受并加入待发布：{accepted_count}；已加入待发布：{staged_count}；"
+            f"成功 {success_count} 条（接受并加入待发布：{staged_count} 条）；"
             f"失败 {failed_count} 条。{result_summary}</p>"
         )
         result_rows = "".join(
@@ -2407,13 +2440,35 @@ def build_pages_router() -> APIRouter:
             params={"limit": "50", **({"cursor": cursor} if cursor else {})},
         )
         if data_status != 200:
-            return _auth_failure(
-                data_status,
-                data,
-                request,
-                back_href=PAGE_KB_RELEASES_PATH,
-                back_label="返回版本列表",
-            )
+            if _is_stale_draft_cursor(data):
+                first_status, first_page = await client.get(
+                    ADMIN_KB_DRAFT_PATH,
+                    headers=_forward_headers(request),
+                    params={"limit": "50"},
+                )
+                if first_status == 200:
+                    data = first_page
+                    cursor = None
+                    prev_cursor = []
+                    stale_notice = "草稿已更新，已返回第 1 页。当前筛选条件已保留。"
+                else:
+                    return _auth_failure(
+                        first_status,
+                        first_page,
+                        request,
+                        back_href=PAGE_DRAFT_PATH,
+                        back_label="返回草稿",
+                    )
+            else:
+                return _auth_failure(
+                    data_status,
+                    data,
+                    request,
+                    back_href=PAGE_KB_RELEASES_PATH,
+                    back_label="返回版本列表",
+                )
+        else:
+            stale_notice = ""
         staged: list[object] = []
         submissions_status, submissions = await client.get(
             ADMIN_KB_SUBMISSIONS_PATH,
@@ -2435,6 +2490,7 @@ def build_pages_router() -> APIRouter:
                 staged_submissions=staged,
                 cursor=cursor,
                 prev_cursors=prev_cursor or [],
+                notice=stale_notice,
             )
         )
 

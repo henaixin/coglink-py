@@ -116,6 +116,27 @@ SCOPE_KB_RELEASE = "admin.kb.release"
 #: `GET /submissions` 的状态值域（`11` §3.3 的 CHECK）。
 SUBMISSION_STATUSES = frozenset({"pending", "accepted", "rejected"})
 
+
+def _encode_draft_cursor(revision: int, path: str) -> str:
+    raw = f"{revision}\0{path}".encode()
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_draft_cursor(cursor: str) -> tuple[int, str]:
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        revision, separator, path = raw.partition("\0")
+        if not separator or not revision or not path:
+            raise ValueError
+        return int(revision), path
+    except (ValueError, UnicodeDecodeError, binascii.Error) as exc:
+        raise CogLinkError(
+            ErrorCode.E_INVALID_PARAMS,
+            "cursor 不是合法的草稿文件 cursor",
+            details={"field": "cursor"},
+        ) from exc
+
 #: 搜索返回上限。`04` 只写 `q` / `scope`，没给分页；这里用固定的小上限，避免把
 #: 整库正文一次倒给页面。
 _SEARCH_LIMIT = 50
@@ -431,16 +452,30 @@ class AdminKbService:
         if limit is None and cursor is None:
             return payload
         size = normalize_limit(limit)
+        raw_revision = payload.get("revision")
+        revision = raw_revision if isinstance(raw_revision, int) else 0
         raw_files = payload.get("files")
         files = list(raw_files) if isinstance(raw_files, list) else []
         start = 0
         if cursor is not None:
+            cursor_revision, cursor_path = _decode_draft_cursor(cursor)
+            if cursor_revision != revision:
+                raise CogLinkError(
+                    ErrorCode.E_INVALID_PARAMS,
+                    "草稿已更新，分页 cursor 已过期",
+                    details={
+                        "field": "cursor",
+                        "reason": "stale_revision",
+                        "cursor_revision": cursor_revision,
+                        "current_revision": revision,
+                    },
+                )
             paths = [
                 str(item.get("path", "")) if isinstance(item, Mapping) else ""
                 for item in files
             ]
             try:
-                start = paths.index(cursor) + 1
+                start = paths.index(cursor_path) + 1
             except ValueError as exc:
                 raise CogLinkError(
                     ErrorCode.E_INVALID_PARAMS,
@@ -453,7 +488,7 @@ class AdminKbService:
         payload["limit"] = size
         payload["next_cursor"] = (
             (
-                str(page[size - 1].get("path", ""))
+                _encode_draft_cursor(revision, str(page[size - 1].get("path", "")))
                 if isinstance(page[size - 1], Mapping)
                 else ""
             )

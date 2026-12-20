@@ -61,6 +61,7 @@ def test_list_pages_render_cursor_navigation_and_counts() -> None:
         cursor="opaque-next",
         prev_cursors=[],
     )
+    assert "第 2 页 / 本页 1 条 / 最后一页" in second
     assert "上一页" in second
     assert 'href="/admin/tasks">上一页' in second
 
@@ -79,3 +80,10 @@ def test_submission_batch_controls_show_selection_state() -> None:
     assert 'id="batch-count"' in rendered
     assert 'name="submission_id" value="sub-1"' in rendered
     assert "已选 ${n} 条" in rendered
+
+    viewer = _render_submissions(
+        {"submissions": [{"submission_id": "sub-1", "status": "pending"}]},
+        role="viewer",
+    )
+    assert 'id="select-all"' not in viewer
+    assert "<script>" not in viewer
