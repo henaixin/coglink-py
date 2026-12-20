@@ -73,6 +73,16 @@ def test_staged_submission_is_not_selectable_again() -> None:
     assert "待发布" in html
 
 
+def test_submission_batch_form_preserves_status_filter() -> None:
+    html = _render_submissions(
+        {"submissions": [{"submission_id": "sub-accepted", "status": "accepted"}]},
+        role="admin",
+        csrf="csrf",
+        status="accepted",
+    )
+    assert 'name="status" value="accepted"' in html
+
+
 def test_task_page_reports_last_page_without_inventing_total() -> None:
     html = _render_tasks(
         {"tasks": [{"task_id": "task-1", "status": "succeeded"}]},

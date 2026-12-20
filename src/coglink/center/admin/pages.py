@@ -757,7 +757,12 @@ def _render_release_detail(
 
 
 def _render_submissions(
-    payload: object, *, role: str, csrf: str = "", pagination: str = ""
+    payload: object,
+    *,
+    role: str,
+    csrf: str = "",
+    pagination: str = "",
+    status: str = "pending",
 ) -> str:
     data = _as_mapping(payload)
     rows: list[str] = []
@@ -808,6 +813,7 @@ def _render_submissions(
         batch = (
             f'<form method="post" action="{PAGE_KB_BATCH_ACTION_PATH}">'
             f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{_e(csrf)}">'
+            f'<input type="hidden" name="status" value="{_e(status)}">'
             '<p><label><input type="checkbox" id="submission-select-all"> 全选当前页</label> '
             '<span id="submission-selected-count">已选 0 个</span> '
             '<button id="submission-batch-submit" type="submit" disabled>'
@@ -2093,6 +2099,7 @@ def build_pages_router() -> APIRouter:
         mapped = _as_mapping(data)
         return HTMLResponse(_render_submissions(
             data, role=role, csrf=_csrf_token(request),
+            status=status,
             pagination=_pagination(mapped, path=PAGE_KB_SUBMISSIONS_PATH, query=query,
                                    cursor=cursor, previous=previous,
                                    count=len(_items(mapped, "submissions")),
@@ -2171,8 +2178,19 @@ def build_pages_router() -> APIRouter:
     async def batch_action(request: Request) -> Response:
         values = await _form_values(request)
         submission_ids = values.get("submission_id", [])
+        status_filter = _text(values.get("status", ["pending"])[0]) or "pending"
+        return_href = f"{PAGE_KB_SUBMISSIONS_PATH}?{urlencode({'status': status_filter})}"
         client = AdminPageClient(cast(ASGIApp, request.app))
         headers = _forward_headers(request)
+        if not submission_ids:
+            role, _, _ = await _current_role(client, request)
+            empty_parts = (
+                '<h2>批量结果</h2>'
+                '<p class="warn">未选择任何提交，未执行审核。</p>'
+                f'<p>{_link(return_href, "返回提交列表")} '
+                f'{_link(PAGE_DRAFT_PATH, "去待发布页")}</p>'
+            )
+            return HTMLResponse(_page("批量审核", empty_parts, role=role))
         accepted: list[str] = []
         staged: list[str] = []
         failed: list[tuple[str, str]] = []
@@ -2191,7 +2209,6 @@ def build_pages_router() -> APIRouter:
             already_staged = bool(_text(_as_mapping(detail).get("staged_at")))
             if current == "accepted" and already_staged:
                 reason = "已在待发布，无需重复操作"
-                failed.append((submission_id, reason))
                 results.append((submission_id, "跳过", reason))
                 continue
             if current == "pending":
@@ -2247,7 +2264,7 @@ def build_pages_router() -> APIRouter:
         )
         parts.append(f"<h3>逐条结果</h3><ul>{result_items}</ul>")
         parts.append(
-            f'<p>{_link(PAGE_KB_SUBMISSIONS_PATH, "返回提交列表")} '
+            f'<p>{_link(return_href, "返回提交列表")} '
             f'{_link(PAGE_DRAFT_PATH, "去待发布页")}</p>'
         )
         role, _, _ = await _current_role(client, request)
