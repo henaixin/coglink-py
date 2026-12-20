@@ -773,7 +773,7 @@ def _render_submissions(
         published = _text(submission.get("published_version"))
         staged = _text(submission.get("staged_at"))
         selectable = can_review and (
-            status == "pending" or (status == "accepted" and not published)
+            status == "pending" or (status == "accepted" and not published and not staged)
         )
         checkbox = (
             f'<input type="checkbox" name="submission_id" value="{_e(submission_id)}">'
@@ -837,11 +837,15 @@ def _render_submissions(
             "const all=document.getElementById('submission-select-all');"
             "const count=document.getElementById('submission-selected-count');"
             "const submit=document.getElementById('submission-batch-submit');"
+            "const form=submit.form;"
             "function sync(){const n=boxes.filter(x=>x.checked).length;"
             "count.textContent=`已选 ${n} 个`;submit.disabled=n===0;"
             "all.checked=boxes.length>0&&n===boxes.length;all.indeterminate=n>0&&n<boxes.length;}"
             "all.addEventListener('change',()=>{boxes.forEach(x=>x.checked=all.checked);sync()});"
             "boxes.forEach(x=>x.addEventListener('change',sync));sync();"
+            "form.addEventListener('submit',event=>{"
+            "if(form.dataset.submitting==='true'){event.preventDefault();return;}"
+            "form.dataset.submitting='true';submit.disabled=true;submit.textContent='提交中…';});"
             "</script>"
         )
     if can_review:
@@ -2172,15 +2176,24 @@ def build_pages_router() -> APIRouter:
         accepted: list[str] = []
         staged: list[str] = []
         failed: list[tuple[str, str]] = []
+        results: list[tuple[str, str, str]] = []
         for submission_id in submission_ids:
             detail_status, detail = await client.get(
                 ADMIN_KB_SUBMISSION_DETAIL_PATH.format(id=_quote_segment(submission_id)),
                 headers=headers,
             )
             if detail_status != 200:
-                failed.append((submission_id, "读取提交失败"))
+                reason = "读取提交失败"
+                failed.append((submission_id, reason))
+                results.append((submission_id, "失败", reason))
                 continue
             current = _text(_as_mapping(detail).get("status"))
+            already_staged = bool(_text(_as_mapping(detail).get("staged_at")))
+            if current == "accepted" and already_staged:
+                reason = "已在待发布，无需重复操作"
+                failed.append((submission_id, reason))
+                results.append((submission_id, "跳过", reason))
+                continue
             if current == "pending":
                 status, payload = await client.request(
                     "POST",
@@ -2196,34 +2209,43 @@ def build_pages_router() -> APIRouter:
                     json_body={},
                 )
             else:
-                failed.append((submission_id, f"状态 {current} 不能加入待发布"))
+                reason = f"状态 {current} 不能加入待发布"
+                failed.append((submission_id, reason))
+                results.append((submission_id, "失败", reason))
                 continue
             if 200 <= status < 300:
                 result = _as_mapping(payload)
                 if result.get("staged") is False:
                     error = _as_mapping(result.get("stage_error"))
                     message = _text(error.get("message")) or "已接受，但未加入待发布"
-                    failed.append((submission_id, f"已接受但未加入待发布：{message}"))
+                    reason = f"已接受但未加入待发布：{message}"
+                    failed.append((submission_id, reason))
+                    results.append((submission_id, "失败", reason))
                 elif current == "pending":
                     accepted.append(submission_id)
+                    results.append((submission_id, "已接受并加入待发布", ""))
                 else:
                     staged.append(submission_id)
+                    results.append((submission_id, "已加入待发布", ""))
             else:
                 error = _as_mapping(_as_mapping(payload).get("error"))
-                failed.append(
-                    (submission_id, _text(error.get("message")) or f"HTTP {status}")
-                )
+                reason = _text(error.get("message")) or f"HTTP {status}"
+                failed.append((submission_id, reason))
+                results.append((submission_id, "失败", reason))
 
         parts = ["<h2>批量结果</h2>"]
+        if failed and (accepted or staged):
+            parts.append('<p class="warn">部分失败：成功项已保留，失败项请按逐条结果处理。</p>')
         parts.append(
             f"<p>接受并加入待发布：{len(accepted)} 个；"
             f"直接加入待发布：{len(staged)} 个。</p>"
         )
-        if failed:
-            items = "".join(
-                f"<li><code>{_e(item)}</code>：{_e(reason)}</li>" for item, reason in failed
-            )
-            parts.append(f"<h3>未处理</h3><ul>{items}</ul>")
+        result_items = "".join(
+            f"<li><code>{_e(item)}</code>：{_e(outcome)}"
+            f"{f'，{_e(reason)}' if reason else ''}</li>"
+            for item, outcome, reason in results
+        )
+        parts.append(f"<h3>逐条结果</h3><ul>{result_items}</ul>")
         parts.append(
             f'<p>{_link(PAGE_KB_SUBMISSIONS_PATH, "返回提交列表")} '
             f'{_link(PAGE_DRAFT_PATH, "去待发布页")}</p>'

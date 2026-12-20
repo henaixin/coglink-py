@@ -47,10 +47,30 @@ def test_submission_batch_controls_are_bound_to_current_page_rows() -> None:
     assert 'id="submission-selected-count">已选 0 个' in html
     assert 'id="submission-batch-submit" type="submit" disabled' in html
     assert 'name="submission_id" value="sub-1"' in html
+    assert "form.addEventListener('submit'" in html
+    assert "submit.textContent='提交中…'" in html
     assert html.index('name="submission_id" value="sub-1"') > html.index(
         '<form method="post" action="/admin/kb/submissions/batch">'
     )
     assert "const boxes=[...document.querySelectorAll" in html
+
+
+def test_staged_submission_is_not_selectable_again() -> None:
+    html = _render_submissions(
+        {
+            "submissions": [
+                {
+                    "submission_id": "sub-staged",
+                    "status": "accepted",
+                    "staged_at": "2026-12-20T01:00:00Z",
+                }
+            ]
+        },
+        role="admin",
+        csrf="csrf",
+    )
+    assert 'value="sub-staged"' not in html
+    assert "待发布" in html
 
 
 def test_task_page_reports_last_page_without_inventing_total() -> None:
