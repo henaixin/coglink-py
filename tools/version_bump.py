@@ -17,14 +17,14 @@ GROUPS = {
     "center": "center",
     "client-mcp": "client",
     "client-skill": "client",
-    "admin": "client",
+    "admin": "center",
     "edge": "edge",
 }
 TARGETS = {
     "center": "center",
     "client": "client",
     "edge": "edge",
-    "admin": "client",
+    "admin": "center",
     "skill": "client",
 }
 IMPACTS = {"patch": 2, "minor": 1, "major": 0}

@@ -467,7 +467,7 @@ Admin 导出始终写全零占位符。Edge 的无令牌导出需要占位符模
 
 | 字段 | 规则 |
 |---|---|
-| `version` | 包所属组件的三段版本。`release.yaml` 的顶层值等于 center 版本，admin 和 client-skill 跟随 client |
+| `version` | 包所属组件的三段版本。`release.yaml` 的顶层值等于 center 版本，admin 跟随 center，client-skill 跟随 client |
 | `api_version` | 协议与管理 API 版本，当前固定 `v1` |
 | `center_id` | per-center 导出包的绑定身份；center 基础包为 `null` |
 | `component` | `center` / `edge` / `client-mcp` / `client-skill` / `admin` |

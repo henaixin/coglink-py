@@ -83,7 +83,7 @@ def repo(tmp_path: Path) -> Path:
             "center": "2.4.3",
             "client-mcp": "2.4.6",
             "client-skill": "2.4.6",
-            "admin": "2.4.6",
+            "admin": "2.4.3",
             "edge": "2.4.2",
         }[entry["component"]]
     release_text = yaml.safe_dump(manifest, sort_keys=False)
@@ -107,7 +107,7 @@ def repo(tmp_path: Path) -> Path:
     [
         ("center", "patch", "2.4.4", "2.4.6", "2.4.2"),
         ("client", "patch", "2.4.3", "2.4.7", "2.4.2"),
-        ("admin", "patch", "2.4.3", "2.4.7", "2.4.2"),
+        ("admin", "patch", "2.4.4", "2.4.6", "2.4.2"),
         ("skill", "patch", "2.4.3", "2.4.7", "2.4.2"),
         ("edge", "patch", "2.4.3", "2.4.6", "2.4.3"),
         ("client", "minor", "2.5.0", "2.5.0", "2.5.0"),
@@ -134,7 +134,7 @@ def test_bump_updates_delivery_and_center_metadata(
         "client-mcp-linux": client,
         "client-mcp-windows": client,
         "client-skill": client,
-        "admin": client,
+        "admin": center,
         "edge-linux": edge,
         "edge-linux-arm64": edge,
         "edge-windows": edge,
