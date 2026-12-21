@@ -4,19 +4,19 @@
 # verifier substitutes each component's version when resolving its ZIP.
 # The top-level version mirrors the center components.
 schema: coglink.release/v2
-version: "2.3.3"
+version: "2.3.4"
 api_version: v1
 
 components:
   center-amd64:
-    version: "2.3.3"
+    version: "2.3.4"
     component: center
     platform: linux-amd64
     artifact: CogLink-Center-<version>-linux-amd64.zip
     center_bound: false
 
   center-arm64:
-    version: "2.3.3"
+    version: "2.3.4"
     component: center
     platform: linux-arm64
     artifact: CogLink-Center-<version>-linux-arm64.zip
@@ -44,7 +44,7 @@ components:
     center_bound: true
 
   admin:
-    version: "2.3.3"
+    version: "2.3.4"
     component: admin
     platform: any
     artifact: CogLink-Admin-<version>.zip
