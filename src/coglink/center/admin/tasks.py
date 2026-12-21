@@ -275,6 +275,8 @@ class TaskAudit:
             where.append("created_at <= ?")
             params.append(end)
 
+        filter_where = list(where)
+        filter_params = list(params)
         if cursor is not None:
             try:
                 bound_at, bound_id = decode_cursor(cursor)
@@ -285,6 +287,7 @@ class TaskAudit:
             params.extend([bound_at, bound_at, bound_id])
 
         clause = f" WHERE {' AND '.join(where)}" if where else ""
+        count_clause = f" WHERE {' AND '.join(filter_where)}" if filter_where else ""
         # 多取一行用来判断还有没有下一页，避免额外 COUNT。
         rows = await self._writer.fetch_all(
             "SELECT task_id, request_id, client_id, device_id, conn_id, action, status, outcome,"
@@ -292,6 +295,9 @@ class TaskAudit:
             " started_at, last_progress_at, expires_at, finished_at"
             f" FROM task{clause} ORDER BY created_at DESC, task_id DESC LIMIT ?",
             (*params, size + 1),
+        )
+        count_row = await self._writer.fetch_one(
+            f"SELECT COUNT(*) AS total FROM task{count_clause}", tuple(filter_params)
         )
 
         has_more = len(rows) > size
@@ -303,6 +309,7 @@ class TaskAudit:
 
         return {
             "tasks": [_row_to_record(row).to_wire() for row in page],
+            "total": int(count_row["total"]) if count_row is not None else 0,
             "next_cursor": next_cursor,
             "limit": size,
         }

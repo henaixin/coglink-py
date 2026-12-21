@@ -166,6 +166,48 @@ def _decode_document_cursor(cursor: str) -> tuple[str, str]:
     return version, path
 
 
+def _encode_search_cursor(path: str, action: str | None) -> str:
+    raw = json.dumps({"path": path, "action": action}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_search_cursor(cursor: str) -> tuple[str, str | None]:
+    if not cursor:
+        raise CogLinkError(
+            ErrorCode.E_INVALID_PARAMS,
+            "cursor 不能为空",
+            details={"field": "cursor"},
+        )
+    padded = cursor + "=" * (-len(cursor) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise CogLinkError(
+            ErrorCode.E_INVALID_PARAMS,
+            "cursor 不是合法的搜索 cursor",
+            details={"field": "cursor"},
+        ) from exc
+    if not isinstance(payload, dict):
+        raise CogLinkError(
+            ErrorCode.E_INVALID_PARAMS,
+            "cursor 内容必须是对象",
+            details={"field": "cursor"},
+        )
+    path = payload.get("path")
+    action = payload.get("action")
+    if (
+        not isinstance(path, str)
+        or not path
+        or (action is not None and not isinstance(action, str))
+    ):
+        raise CogLinkError(
+            ErrorCode.E_INVALID_PARAMS,
+            "cursor 缺少 path 或 action 非法",
+            details={"field": "cursor"},
+        )
+    return path, action
+
+
 def _actor_id(actor: AdminPrincipal) -> str:
     """审计与 `updated_by` 里的操作者：页面会话用用户名，Bearer 用 token_id。"""
     return actor.username or actor.token_id
@@ -339,8 +381,10 @@ class AdminKbService:
         ]
         next_cursor = str(page[-1]["version"]) if has_more and page else None
         latest = releases[0]["version"] if releases and cursor is None else None
+        count_row = await self._knowledge.fetch_one("SELECT COUNT(*) AS total FROM kb_release")
         return {
             "releases": releases,
+            "total": int(count_row["total"]) if count_row is not None else 0,
             "latest_version": latest,
             "next_cursor": next_cursor,
             "limit": size,
@@ -445,6 +489,8 @@ class AdminKbService:
         query: str,
         scope: str,
         version: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
     ) -> dict[str, object]:
         if not query:
             raise CogLinkError(ErrorCode.E_INVALID_PARAMS, "q 不能为空")
@@ -457,6 +503,7 @@ class AdminKbService:
                 details={"field": "scope", "value": scope},
             )
 
+        size = normalize_limit(limit)
         candidates: list[tuple[str, str | None, str]] = []
         resolved: str | None = None
         if scope == "release":
@@ -506,14 +553,34 @@ class AdminKbService:
                     "snippet": snippet,
                 }
             )
-            if len(hits) >= _SEARCH_LIMIT:
-                break
+        total = len(hits)
+        start = 0
+        if cursor is not None:
+            cursor_path, cursor_action = _decode_search_cursor(cursor)
+            for index, hit in enumerate(hits):
+                if hit["path"] == cursor_path and hit["action"] == cursor_action:
+                    start = index + 1
+                    break
+            else:
+                raise CogLinkError(
+                    ErrorCode.E_INVALID_PARAMS,
+                    "cursor 不是当前搜索结果中的项目",
+                    details={"field": "cursor"},
+                )
+        page = hits[start : start + size]
+        has_more = start + size < total
         return {
             "query": query,
             "scope": scope,
             "version": resolved,
-            "total": len(hits),
-            "hits": hits,
+            "total": total,
+            "hits": page,
+            "limit": size,
+            "next_cursor": (
+                _encode_search_cursor(str(page[-1]["path"]), cast(str | None, page[-1]["action"]))
+                if has_more and page
+                else None
+            ),
         }
 
     async def get_draft(
@@ -521,6 +588,8 @@ class AdminKbService:
     ) -> dict[str, object]:
         payload = (await self._draft.get_draft()).to_wire()
         if limit is None and cursor is None:
+            raw_files = payload.get("files")
+            payload["total"] = len(raw_files) if isinstance(raw_files, list) else 0
             return payload
         size = normalize_limit(limit)
         raw_revision = payload.get("revision")
@@ -556,6 +625,7 @@ class AdminKbService:
         page = files[start : start + size + 1]
         has_more = len(page) > size
         payload["files"] = page[:size]
+        payload["total"] = len(files)
         payload["limit"] = size
         payload["next_cursor"] = (
             (
@@ -602,7 +672,7 @@ class AdminKbService:
                 details={"field": "status", "value": status},
             )
 
-        def read(conn: sqlite3.Connection) -> tuple[list[str], str | None, int]:
+        def read(conn: sqlite3.Connection) -> tuple[list[str], str | None, int, int]:
             clauses: list[str] = []
             params: list[object] = []
             if status is not None:
@@ -612,6 +682,10 @@ class AdminKbService:
                 clauses.append("staged_at IS NOT NULL AND published_version IS NULL")
             elif staged is False:
                 clauses.append("staged_at IS NULL")
+            count_clause = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+            count = conn.execute(
+                "SELECT COUNT(*) FROM kb_submission" + count_clause, tuple(params)
+            ).fetchone()
             if cursor is not None:
                 anchor = conn.execute(
                     "SELECT created_at FROM kb_submission WHERE submission_id = ?", (cursor,)
@@ -636,14 +710,20 @@ class AdminKbService:
             pending = conn.execute(
                 "SELECT COUNT(*) FROM kb_submission WHERE status = 'pending'"
             ).fetchone()
-            return page, next_cursor, 0 if pending is None else int(pending[0])
+            return (
+                page,
+                next_cursor,
+                0 if pending is None else int(pending[0]),
+                0 if count is None else int(count[0]),
+            )
 
-        ids, next_cursor, pending_total = await self._knowledge.transaction(read)
+        ids, next_cursor, pending_total, total = await self._knowledge.transaction(read)
         submissions: list[dict[str, object]] = []
         for submission_id in ids:
             submissions.append((await self._submissions.get(submission_id)).to_wire())
         return {
             "submissions": submissions,
+            "total": total,
             "next_cursor": next_cursor,
             "pending_total": pending_total,
             "limit": size,
@@ -1734,12 +1814,16 @@ def build_admin_kb_router(
         q: str = Query(..., min_length=1, max_length=200),
         scope: str = "release",
         version: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
     ) -> JSONResponse:
         request_id = request_id_of(request)
         try:
             roles = OPERATOR_ROLES if scope == "draft" else ALL_ADMIN_ROLES
             await gate.require(request, roles, action="admin.kb.search")
-            payload = await service.search(query=q, scope=scope, version=version)
+            payload = await service.search(
+                query=q, scope=scope, version=version, limit=limit, cursor=cursor
+            )
             return json_response(payload, status_code=200, request_id=request_id)
         except CogLinkError as exc:
             return error_response(exc, request_id=request_id)
@@ -1781,7 +1865,10 @@ def build_admin_kb_router(
         try:
             await gate.require(request, ALL_ADMIN_ROLES, action="admin.kb.submissions.list")
             payload = await service.list_submissions(
-                status=status, staged=staged, limit=limit, cursor=cursor
+                status=None if status == "all" else status,
+                staged=staged,
+                limit=limit,
+                cursor=cursor,
             )
             return json_response(payload, status_code=200, request_id=request_id)
         except CogLinkError as exc:
