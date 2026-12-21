@@ -44,34 +44,34 @@ BUILD-REPORT.md
 生成可用的单包清单。第二个架构上传并通过校验后，工作流正式发布 Release。聚合清单按文件名排序，报告包含版本、release tag、public URL、
 commit、全部 platform 以及每个 zip 的 SHA-256，不包含 CA 或 token 内容。
 
-### Center 2.3.3 发布示例
+### Center 2.3.4 发布示例
 
 发布前先确认 `release.yaml` 的顶层 `version`、`center-amd64.version` 与
-`center-arm64.version` 都是 `2.3.3`。client 和 edge 的版本项按各自的发布范围保留，admin 与 Center 共享版本组，
+`center-arm64.version` 都是 `2.3.4`。client 和 edge 的版本项按各自的发布范围保留，admin 与 Center 共享版本组，
 版本清单以 `release.yaml` 为准。
 
-两个架构使用 `site-b` Environment 和同一个 `center-v2.3.3` tag，分别派发一次：
+两个架构使用 `site-b` Environment 和同一个 `center-v2.3.4` tag，分别派发一次：
 
 ```bash
 PUBLIC_URL='https://<生产环境主机>:<端口>'
 
 gh workflow run release-center.yml --ref master \
-  -f version=2.3.3 \
+  -f version=2.3.4 \
   -f arch=amd64 \
   -f public_url="$PUBLIC_URL" \
   -f environment=site-b \
-  -f release_tag=center-v2.3.3
+  -f release_tag=center-v2.3.4
 
 gh workflow run release-center.yml --ref master \
-  -f version=2.3.3 \
+  -f version=2.3.4 \
   -f arch=arm64 \
   -f public_url="$PUBLIC_URL" \
   -f environment=site-b \
-  -f release_tag=center-v2.3.3
+  -f release_tag=center-v2.3.4
 ```
 
 先完成 amd64 或 arm64 均可。第二次运行会将另一套 ZIP 合并到同一个 Release，
-最终 `center-v2.3.3` 必须同时包含 amd64 与 arm64 资产后再进入部署验收。
+最终 `center-v2.3.4` 必须同时包含 amd64 与 arm64 资产后再进入部署验收。
 
 zip 内另有 center 包自己的 `manifest.json` 和 `SHA256SUMS`，并保持
 `package-contract-v2.md` §3.1 的精确文件树：
