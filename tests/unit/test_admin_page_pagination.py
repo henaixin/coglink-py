@@ -3,6 +3,7 @@
 from coglink.center.admin.pages import (
     _render_devices,
     _render_draft,
+    _render_releases,
     _render_submissions,
     _render_tasks,
     _requested_page_size,
@@ -110,3 +111,43 @@ def test_stale_draft_notice_is_rendered_once() -> None:
     )
 
     assert html.count("草稿已更新，已返回第 1 页。") == 1
+
+
+def test_refresh_links_keep_page_state() -> None:
+    tasks = _render_tasks(
+        {"tasks": [], "limit": 10, "total": 40},
+        role="admin",
+        status_filter="failed",
+        cursor="opaque-current",
+        prev_cursors=["opaque-previous"],
+        page=2,
+    )
+    releases = _render_releases(
+        {"releases": [], "limit": 20, "total": 40},
+        role="admin",
+        csrf="csrf",
+        cursor="opaque-current",
+        prev_cursors=["opaque-previous"],
+        page=2,
+    )
+
+    assert (
+        'href="/admin/tasks?status=failed&amp;limit=10&amp;page=2&amp;cursor=opaque-current'
+        in tasks
+    )
+    assert (
+        'href="/admin/kb/releases?limit=20&amp;page=2&amp;cursor=opaque-current'
+        in releases
+    )
+
+
+def test_cursor_history_has_home_and_keeps_page_size() -> None:
+    html = _render_tasks(
+        {"tasks": [], "limit": 10, "total": 40},
+        role="admin",
+        status_filter="failed",
+        cursor="opaque-current",
+    )
+
+    assert 'href="/admin/tasks?status=failed&amp;limit=10"' in html
+    assert 'href="/admin/tasks?status=failed&amp;limit=10">上一页' in html

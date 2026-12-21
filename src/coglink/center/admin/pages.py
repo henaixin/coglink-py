@@ -415,13 +415,19 @@ def _render_pagination(
     link_params = {**params, "limit": page_size}
     if page_number > 1:
         if cursor_history_mode:
+            controls.append(_link(_page_query(path=path, params=link_params, page=1), "首页"))
             previous_cursor = prev_cursors[-1] if prev_cursors else None
             previous_stack = prev_cursors[:-1] if prev_cursors else []
+            previous_params = (
+                {key: value for key, value in params.items() if key != "limit"}
+                if page_size == 1
+                else link_params
+            )
             controls.append(
                 _link(
                     _page_query(
                         path=path,
-                        params=params,
+                        params=previous_params,
                         cursor=previous_cursor,
                         prev_cursors=previous_stack,
                     ),
@@ -538,7 +544,9 @@ def _render_tasks(
             "暂无任务。下一步：点击“刷新列表”，或确认设备已连接。</td></tr>"
         )
     previous = prev_cursors or []
-    page_params = {"status": status_filter or ""}
+    raw_page_size = data.get("limit")
+    page_size = _page_size(raw_page_size if isinstance(raw_page_size, int) else None)
+    page_params = {"status": status_filter or "", "limit": page_size}
     refresh_href = _page_query(
         path=PAGE_TASKS_PATH,
         params=page_params,
@@ -901,9 +909,11 @@ def _render_releases(
             "</form>"
         )
     previous = prev_cursors or []
+    raw_page_size = data.get("limit")
+    page_size = _page_size(raw_page_size if isinstance(raw_page_size, int) else None)
     refresh_href = _page_query(
         path=PAGE_KB_RELEASES_PATH,
-        params={},
+        params={"limit": page_size},
         page=page,
         cursor=cursor,
         prev_cursors=previous,
@@ -917,7 +927,7 @@ def _render_releases(
         + _render_pagination(
             data,
             path=PAGE_KB_RELEASES_PATH,
-            params={},
+            params={"limit": page_size},
             current_cursor=cursor,
             prev_cursors=previous,
             count=len(_items(data, "releases")),
