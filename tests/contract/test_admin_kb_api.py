@@ -560,6 +560,7 @@ def test_release_document_and_search_reads(
     releases = center.get(f"{KB}/releases", headers=admin_headers)
     assert releases.status_code == 200, releases.text
     assert [item["version"] for item in releases.json()["releases"]] == ["V1.1", "V1.0"]
+    assert releases.json()["total"] == 2
 
     detail = center.get(f"{KB}/releases/V1.1", headers=admin_headers)
     assert detail.status_code == 200, detail.text
@@ -586,6 +587,50 @@ def test_release_document_and_search_reads(
     search = center.get(f"{KB}/search", headers=admin_headers, params={"q": "网络"})
     assert search.status_code == 200, search.text
     assert [hit["path"] for hit in search.json()["hits"]] == ["docs/b.md"]
+
+
+def test_search_results_support_cursor_pagination(
+    center: TestClient, admin_headers: dict[str, str]
+) -> None:
+    _bootstrap(center, admin_headers)
+    _put_file(
+        center,
+        admin_headers,
+        path="docs/a.md",
+        content="# needle a\n",
+        expected_revision=1,
+    )
+    _put_file(
+        center,
+        admin_headers,
+        path="docs/b.md",
+        content="# needle b\n",
+        expected_revision=2,
+    )
+    assert _publish(center, admin_headers, summary="search pages").status_code == 201
+
+    first = center.get(
+        f"{KB}/search",
+        headers=admin_headers,
+        params={"q": "needle", "limit": 1},
+    )
+    assert first.status_code == 200, first.text
+    first_body = first.json()
+    assert first_body["total"] == 2
+    assert first_body["limit"] == 1
+    assert len(first_body["hits"]) == 1
+    assert first_body["next_cursor"]
+
+    second = center.get(
+        f"{KB}/search",
+        headers=admin_headers,
+        params={"q": "needle", "limit": 1, "cursor": first_body["next_cursor"]},
+    )
+    assert second.status_code == 200, second.text
+    second_body = second.json()
+    assert len(second_body["hits"]) == 1
+    assert second_body["hits"][0]["path"] != first_body["hits"][0]["path"]
+    assert second_body["next_cursor"] is None
 
 
 def test_draft_file_roundtrip_and_publish_idempotency(

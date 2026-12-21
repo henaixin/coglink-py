@@ -1,6 +1,28 @@
 """Admin pagination and batch-selection rendering contracts."""
 
-from coglink.center.admin.pages import _render_submissions
+from coglink.center.admin.pages import _render_submissions, _render_tasks
+
+
+def test_pagination_renders_numbered_controls_and_page_size_selector() -> None:
+    html = _render_tasks(
+        {
+            "tasks": [{"task_id": "task-51", "status": "succeeded"}],
+            "total": 120,
+            "limit": 10,
+            "next_cursor": "next",
+        },
+        role="admin",
+        page=6,
+    )
+
+    assert "第 6 页 / 本页 1 条 / 共 120 条，约 12 页" in html
+    assert 'href="/admin/tasks?limit=10"' in html
+    assert 'href="/admin/tasks?limit=10&amp;page=12"' in html
+    assert 'name="limit"' in html
+    assert '<option value="10" selected>10</option>' in html
+    assert '<option value="100">100</option>' in html
+    assert "…" in html
+    assert 'name="page" type="number"' in html
 
 
 def test_submission_batch_controls_keep_final_pagination_filters() -> None:
