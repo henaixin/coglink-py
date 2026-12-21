@@ -329,6 +329,11 @@ def _page_size(value: int | None) -> int:
     return value if value is not None and 1 <= value <= 200 else 50
 
 
+def _requested_page_size(value: int | None) -> int:
+    # Keep the historical one-row contract used by document-page callers.
+    return value if value == 1 or value in _PAGE_SIZES else 50
+
+
 async def _paged_get(
     client: AdminPageClient,
     path: str,
@@ -1225,6 +1230,8 @@ def _render_submissions(
             '只审核不发布，发布动作仍在“待发布”页手动完成。</span></p>'
         )
     previous = prev_cursors or []
+    raw_page_size = data.get("limit")
+    page_size = _page_size(raw_page_size if isinstance(raw_page_size, int) else None)
     total = data.get("total")
     pagination = _render_pagination(
         data,
@@ -1242,22 +1249,35 @@ def _render_submissions(
         page=page,
         notice=notice,
     )
+    staged_value = (
+        "true" if staged_filter is True else "false" if staged_filter is False else ""
+    )
+    status_links = " ".join(
+        _link(
+            _page_query(
+                path=PAGE_KB_SUBMISSIONS_PATH,
+                params={"status": candidate, "staged": staged_value, "limit": page_size},
+            ),
+            label,
+        )
+        for candidate, label in (
+            ("pending", "待审核"),
+            ("accepted", "已接受"),
+            ("rejected", "已拒绝"),
+            ("all", "全部"),
+        )
+    )
     body = (
-        "<p>"
-        f"{_link(f'{PAGE_KB_SUBMISSIONS_PATH}?status=pending', '待审核')} "
-        f"{_link(f'{PAGE_KB_SUBMISSIONS_PATH}?status=accepted', '已接受')} "
-        f"{_link(f'{PAGE_KB_SUBMISSIONS_PATH}?status=rejected', '已拒绝')} "
-        f"{_link(f'{PAGE_KB_SUBMISSIONS_PATH}?status=all', '全部')}"
-        "</p>"
+        f"<p>{status_links}</p>"
         f"{batch}"
         "<table><thead><tr><th></th><th>submission_id</th><th>node_id</th>"
         "<th>base_version</th><th>status</th><th>待发布</th><th>published_version</th>"
         "<th>file_count</th><th>summary</th><th>created_at</th>"
-        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>{pagination}"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        f"{'</form>' if can_review else ''}{pagination}"
     )
     if can_review:
         body += (
-            "</form>"
             "<script>"
             'const boxes=[...document.querySelectorAll(\'input[name="submission_id"]\')];'
             "const all=document.getElementById('submission-select-all');"
@@ -1462,8 +1482,7 @@ def _render_draft(
         path=PAGE_DRAFT_PATH, params={"limit": draft.get("limit")}, page=page
     )
     body = (
-        (f'<p class="warn">{_e(notice)}</p>' if notice else "")
-        + "<p>这里就是“待发布”版本：可以连续审核多个提交，全部并入同一份草稿；"
+        "<p>这里就是“待发布”版本：可以连续审核多个提交，全部并入同一份草稿；"
         "确认无误后再点发布。</p>"
         f'<p>{_link(refresh_href, "刷新草稿")}</p>'
         f"{overview}"
@@ -1810,8 +1829,8 @@ def _days_text(value: object) -> str:
     return "从未连接" if value is None else f"{_text(value)} 天"
 
 
-def _devices_url(*, sort: str, order: str, state: str) -> str:
-    query = f"sort={quote(sort, safe='')}&order={quote(order, safe='')}"
+def _devices_url(*, sort: str, order: str, state: str, limit: int) -> str:
+    query = f"sort={quote(sort, safe='')}&order={quote(order, safe='')}&limit={limit}"
     if state:
         query += f"&state={quote(state, safe='')}"
     return f"{PAGE_DEVICES_PATH}?{query}"
@@ -1865,9 +1884,11 @@ def _render_devices(
     if not rows:
         rows.append('<tr><td colspan="9" class="muted">暂无设备</td></tr>')
 
+    raw_page_size = data.get("limit")
+    page_size = _page_size(raw_page_size if isinstance(raw_page_size, int) else None)
     filters = " ".join(
         _link(
-            _devices_url(sort=sort, order=order, state=candidate),
+            _devices_url(sort=sort, order=order, state=candidate, limit=page_size),
             "全部" if candidate == "" else candidate,
         )
         for candidate in ("", *_DEVICE_STATES)
@@ -1878,11 +1899,18 @@ def _render_devices(
     previous = prev_cursors or []
     page_params = {"sort": sort, "order": order, "state": state}
     total_value = data.get("total")
+    oldest_first = _link(
+        _devices_url(sort="last_seen_at", order="asc", state=state, limit=page_size),
+        "最久未连在前",
+    )
+    newest_first = _link(
+        _devices_url(sort="last_seen_at", order="desc", state=state, limit=page_size),
+        "最近连接在前",
+    )
     body = (
         f"{_render_quota(quota)}"
         "<p>排序："
-        f"{_link(_devices_url(sort='last_seen_at', order='asc', state=state), '最久未连在前')} "
-        f"{_link(_devices_url(sort='last_seen_at', order='desc', state=state), '最近连接在前')}"
+        f"{oldest_first} {newest_first}"
         f"</p><p>状态过滤：{filters}</p>{purge}"
         "<table><thead><tr><th>device_id</th><th>device_code</th><th>name</th>"
         "<th>state</th><th>在线</th><th>days_since_seen</th><th>last_seen_at</th>"
@@ -2195,7 +2223,7 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_TASKS_PATH,
                 back_label="返回任务列表",
             )
-        page_size = _page_size(limit)
+        page_size = _requested_page_size(limit)
         status, payload, actual_page, actual_cursor, history, notice = await _paged_get(
             client,
             ADMIN_TASKS_PATH,
@@ -2276,7 +2304,7 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_DEVICES_PATH,
                 back_label="返回设备列表",
             )
-        page_size = _page_size(limit)
+        page_size = _requested_page_size(limit)
         params = {"sort": sort, "order": order, "limit": str(page_size)}
         if state:
             params["state"] = state
@@ -2496,7 +2524,7 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_KB_RELEASES_PATH,
                 back_label="返回版本列表",
             )
-        page_size = _page_size(limit)
+        page_size = _requested_page_size(limit)
         data_status, data, actual_page, actual_cursor, history, notice = await _paged_get(
             client,
             ADMIN_KB_RELEASES_PATH,
@@ -2601,7 +2629,7 @@ def build_pages_router() -> APIRouter:
             return _auth_failure(
                 status, payload, request, back_href=PAGE_KB_RELEASES_PATH, back_label="返回版本列表"
             )
-        page_size = _page_size(limit)
+        page_size = _requested_page_size(limit)
         request_params = {
             **({"version": version} if version is not None else {}),
             "limit": str(page_size),
@@ -2676,7 +2704,7 @@ def build_pages_router() -> APIRouter:
         if not q:
             return HTMLResponse(
                 _render_search(
-                    {"hits": [], "total": 0, "limit": _page_size(limit)},
+                    {"hits": [], "total": 0, "limit": _requested_page_size(limit)},
                     role=role,
                     query=q,
                     scope=scope,
@@ -2684,7 +2712,7 @@ def build_pages_router() -> APIRouter:
                     page=1,
                 )
             )
-        page_size = _page_size(limit)
+        page_size = _requested_page_size(limit)
         data_status, data, actual_page, actual_cursor, history, notice = await _paged_get(
             client,
             ADMIN_KB_SEARCH_PATH,
@@ -2852,7 +2880,7 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_KB_SUBMISSIONS_PATH,
                 back_label="返回提交列表",
             )
-        page_size = _page_size(limit)
+        page_size = _requested_page_size(limit)
         data_status, data, actual_page, actual_cursor, history, notice = await _paged_get(
             client,
             ADMIN_KB_SUBMISSIONS_PATH,
@@ -3100,7 +3128,7 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_KB_RELEASES_PATH,
                 back_label="返回版本列表",
             )
-        page_size = _page_size(limit)
+        page_size = _requested_page_size(limit)
         data_status, data, actual_page, actual_cursor, history, notice = await _paged_get(
             client,
             ADMIN_KB_DRAFT_PATH,
@@ -3370,7 +3398,7 @@ def build_pages_router() -> APIRouter:
                 back_href=PAGE_CLIENTS_PATH,
                 back_label="返回客户端列表",
             )
-        page_size = _page_size(limit)
+        page_size = _requested_page_size(limit)
         data_status, data, actual_page, actual_cursor, history, notice = await _paged_get(
             client,
             ADMIN_CLIENTS_PATH,

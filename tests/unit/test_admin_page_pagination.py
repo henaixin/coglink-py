@@ -1,6 +1,12 @@
 """Admin pagination and batch-selection rendering contracts."""
 
-from coglink.center.admin.pages import _render_submissions, _render_tasks
+from coglink.center.admin.pages import (
+    _render_devices,
+    _render_draft,
+    _render_submissions,
+    _render_tasks,
+    _requested_page_size,
+)
 
 
 def test_pagination_renders_numbered_controls_and_page_size_selector() -> None:
@@ -56,3 +62,51 @@ def test_submission_batch_controls_keep_final_pagination_filters() -> None:
     assert 'name="prev_cursor" value="opaque-previous"' in html
     assert "form.addEventListener('submit'" in html
     assert "submit.textContent='提交中…'" in html
+
+
+def test_submission_pagination_is_outside_batch_form_and_status_links_keep_limit() -> None:
+    html = _render_submissions(
+        {"submissions": [{"submission_id": "sub-1", "status": "pending"}], "limit": 10},
+        role="admin",
+        csrf="csrf",
+    )
+
+    batch_end = html.index("</form>")
+    pagination_size = html.index('<form class="pagination-size"')
+    assert batch_end < pagination_size
+    assert 'href="/admin/kb/submissions?status=pending&amp;limit=10"' in html
+
+
+def test_device_filter_links_keep_page_size() -> None:
+    html = _render_devices(
+        {"devices": [], "limit": 20},
+        role="admin",
+        quota={},
+        sort="last_seen_at",
+        order="desc",
+        state="",
+    )
+
+    assert (
+        'href="/admin/devices?sort=last_seen_at&amp;order=desc&amp;limit=20&amp;state=active"'
+        in html
+    )
+
+
+def test_invalid_page_size_uses_default_selected_option() -> None:
+    html = _render_tasks({"tasks": [], "total": 0, "limit": 50}, role="admin")
+
+    assert _requested_page_size(30) == 50
+    assert '<option value="50" selected>50</option>' in html
+    assert 'value="30"' not in html
+
+
+def test_stale_draft_notice_is_rendered_once() -> None:
+    html = _render_draft(
+        {"files": [], "limit": 10, "total": 0},
+        role="admin",
+        csrf="csrf",
+        notice="草稿已更新，已返回第 1 页。",
+    )
+
+    assert html.count("草稿已更新，已返回第 1 页。") == 1
