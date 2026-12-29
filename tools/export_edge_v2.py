@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
 import marshal
 import os
 import re
 import shutil
-import ssl
 import stat
 import sys
 import tempfile
@@ -35,6 +33,7 @@ from tools.build_center_info import (  # noqa: E402
     _derived_server,
     _parse_public_url,
 )
+from tools.ca import normalize_ca_pem, validate_ca_fingerprint  # noqa: E402
 
 PLATFORM_LINUX: Final = "linux-x86_64"
 PLATFORM_LINUX_ARM: Final = "linux-arm64"
@@ -46,15 +45,6 @@ PUTTY_FILES: Final = ("plink.exe", "pscp.exe", "puttygen.exe", "LICENSE.txt")
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 _EDGE_ENROLL_TOKEN_RE: Final = re.compile(r"edge_enroll-[0-9a-f]{32}")
-_PEM_CERT_RE: Final = re.compile(
-    r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----",
-)
-_PRIVATE_KEY_MARKERS: Final = (
-    "-----BEGIN PRIVATE KEY-----",
-    "-----BEGIN RSA PRIVATE KEY-----",
-    "-----BEGIN EC PRIVATE KEY-----",
-)
-
 #: 2.1.0 起所有产物只写**程序目录**（`./state`、`./logs`、`./releases`），
 #: 不再使用 `/var/lib`、`/opt`、`C:\ProgramData` 等全局目录。
 _LINUX_SETTINGS: Final = {
@@ -91,7 +81,7 @@ class CenterInfo:
     center_id: str
     edge_ws_url: str
     edge_enroll_url: str
-    ca_pem: str
+    ca_pem: str | None
 
 
 class _BlockDumper(yaml.SafeDumper):
@@ -168,15 +158,6 @@ def _validate_ws_url(value: str, label: str) -> str:
     return url
 
 
-def _validate_ca_pem(value: str) -> str:
-    """校验内联 PEM CA；返回原值以保持与站点元数据逐字节一致。"""
-    if _PEM_CERT_RE.search(value) is None:
-        raise ExportError("站点元数据.tls.ca_pem 缺少 PEM CERTIFICATE 块")
-    if any(marker in value for marker in _PRIVATE_KEY_MARKERS):
-        raise ExportError("站点元数据.tls.ca_pem 不得包含私钥")
-    return value
-
-
 def _load_center_info(path: Path, version: str | None) -> CenterInfo:
     text = _read_text(path.expanduser(), "站点元数据")
     try:
@@ -210,10 +191,17 @@ def _load_center_info(path: Path, version: str | None) -> CenterInfo:
     tls = _require_mapping(data.get("tls"), "站点元数据.tls")
     if tls.get("verify") is not True:
         raise ExportError("站点元数据.tls.verify 必须为 true")
-    raw_ca_pem = tls.get("ca_pem")
-    if not isinstance(raw_ca_pem, str) or not raw_ca_pem.strip():
-        raise ExportError("站点元数据.tls.ca_pem 必须是非空字符串")
-    ca_pem = _validate_ca_pem(raw_ca_pem)
+    try:
+        raw_ca_pem = tls.get("ca_pem")
+        ca_pem = (
+            None
+            if raw_ca_pem is None
+            else normalize_ca_pem(
+                raw_ca_pem, label="站点元数据.tls.ca_pem", allow_empty=False
+            )
+        )
+    except ValueError as exc:
+        raise ExportError(str(exc)) from None
 
     return CenterInfo(
         center_id=center_id.upper(),
@@ -226,9 +214,9 @@ def _load_center_info(path: Path, version: str | None) -> CenterInfo:
 def load_site_from_env(center_version: str | None) -> CenterInfo:
     """Derive the Edge configuration from the selected release environment."""
     config = os.environ.get("CONFIG", "")
-    ca_pem = os.environ.get("CA_CRT", "").strip().replace("\r\n", "\n").replace("\r", "\n")
-    if not config.strip() or not ca_pem:
-        raise ExportError("CONFIG and CA_CRT are required")
+    ca_input = os.environ.get("CA_CRT", "")
+    if not config.strip():
+        raise ExportError("CONFIG is required")
     if center_version is None:
         raise ExportError("--edge-center-version is required with --edge-center-from-env")
     _validate_version(center_version)
@@ -250,16 +238,11 @@ def load_site_from_env(center_version: str | None) -> CenterInfo:
     except CenterInfoError as exc:
         raise ExportError(str(exc)) from None
 
-    if _PEM_CERT_RE.fullmatch(ca_pem) is None:
-        raise ExportError("CA_CRT must contain a single PEM certificate")
-    ca_pem += "\n"
     try:
-        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest()
-    except ValueError:
-        raise ExportError("CA_CRT must be a valid PEM certificate") from None
-    expected_ca = os.environ.get("CA_SHA256", "").replace(":", "").lower()
-    if expected_ca and fingerprint != expected_ca:
-        raise ExportError("Site CA fingerprint does not match the dispatch")
+        ca_pem = normalize_ca_pem(ca_input, label="CA_CRT")
+        validate_ca_fingerprint(ca_pem, os.environ.get("CA_SHA256"), label="CA_CRT")
+    except ValueError as exc:
+        raise ExportError(str(exc)) from None
     return CenterInfo(center_id, urls["edge_ws_url"], urls["edge_enroll_url"], ca_pem)
 
 
@@ -284,18 +267,24 @@ def _render_edge_config(
     info: CenterInfo, *, edge_name: str, platform: str, token: str
 ) -> str:
     settings = _PLATFORM_SETTINGS[platform]
-    payload: dict[str, object] = {
-        "version": 1,
-        "agent": {"name": edge_name, "state_dir": settings["state_dir"]},
-        "center": {
-            "ws_url": info.edge_ws_url,
-            "enroll_url": info.edge_enroll_url,
-            "tls_verify": True,
-            "ca_pem": info.ca_pem,
+    center: dict[str, object] = {
+        "ws_url": info.edge_ws_url,
+        "enroll_url": info.edge_enroll_url,
+        "tls_verify": True,
+    }
+    if info.ca_pem is not None:
+        center["ca_pem"] = info.ca_pem
+    center.update(
+        {
             "reconnect_min_ms": 1000,
             "reconnect_max_ms": 60000,
             "register_timeout_seconds": 60,
-        },
+        }
+    )
+    payload: dict[str, object] = {
+        "version": 1,
+        "agent": {"name": edge_name, "state_dir": settings["state_dir"]},
+        "center": center,
         "tokens": {"edge_token": token},
         "runtime": {
             "fast_lane": 8,
@@ -346,12 +335,12 @@ def build_constant(
     if from_env:
         info = load_site_from_env(center_version)
     elif center_info is None:
-        # Explicit CI-only mode, using the public example address and certificate.
+        # Explicit CI-only mode, using the public example address and the system trust store.
         info = CenterInfo(
             center_id="01ARZ3NDEKTSV4RRFFQ69G5FAV",
             edge_ws_url="wss://center.example.com/ws/v1/edge",
             edge_enroll_url="https://center.example.com/api/v1/edge/enroll",
-            ca_pem=(ROOT / "ops/packaging/certs/coglink-center-ca.crt").read_text(encoding="utf-8"),
+            ca_pem=None,
         )
     else:
         info = _load_center_info(center_info, center_version)

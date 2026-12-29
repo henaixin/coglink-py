@@ -61,6 +61,7 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
         "site",
         "platforms",
         "environment",
+        "ca_sha256",
         "release_tag",
     }
     assert inputs["version"]["required"] is True
@@ -74,12 +75,13 @@ def test_workflow_dispatch_inputs_and_permissions() -> None:
     assert inputs["platforms"]["default"] == "all"
     assert inputs["platforms"]["options"] == ["all", "linux", "windows"]
     assert inputs["environment"] == {
-        "description": "GitHub Environment with CONFIG, CA_CRT and EDGE_ENROLL",
+        "description": "GitHub Environment with CONFIG and EDGE_ENROLL, with optional CA_CRT",
         "required": True,
         "default": "center-delivery",
         "type": "string",
     }
     assert inputs["release_tag"]["required"] is False
+    assert inputs["ca_sha256"]["required"] is False
     assert inputs["release_tag"]["type"] == "string"
     assert "<site>-clients-v<version>-<center_id>" in inputs["release_tag"]["description"]
 
