@@ -54,7 +54,7 @@ on:
         required: false
         type: string
       release_tag:
-        description: Optional client-v<version>-<suffix> tag
+        description: Defaults to client-v<version>-<environment>. Optional tag override
         required: false
         type: string
 
@@ -63,7 +63,7 @@ permissions:
 
 # Serialize the whole draft lifecycle for dispatches targeting the same tag.
 concurrency:
-  group: ${{ github.event_name }}-client-release-${{ inputs.release_tag || (inputs.version && format('client-v{0}', inputs.version)) || github.ref }}
+  group: ${{ github.event_name }}-client-release-${{ inputs.release_tag || (inputs.version && format('client-v{0}-{1}', inputs.version, inputs.environment)) || github.ref }}
   queue: max
 
 env:
@@ -110,6 +110,8 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-22.04
+    env:
+      ENVIRONMENT: ${{ inputs.environment }}
     outputs:
       tag: ${{ steps.inputs.outputs.tag }}
       center_id: ${{ steps.inputs.outputs.center_id }}
@@ -131,9 +133,12 @@ jobs:
           uv run --frozen python tools/verify_v2_packages.py --component client --check-version "$VERSION"
           center_id="${CENTER_ID^^}"
           [[ "$center_id" =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || { echo 'Invalid center_id ULID' >&2; exit 1; }
-          tag="${RELEASE_TAG:-client-v${VERSION}}"
+          tag="${RELEASE_TAG:-client-v${VERSION}-${ENVIRONMENT}}"
           [[ "$tag" == "client-v$VERSION" || "$tag" == "client-v$VERSION-"?* ]]
-          [[ "$tag" != -* ]] && git check-ref-format "refs/tags/$tag" || { echo 'Invalid release tag' >&2; exit 1; }
+          if ! git check-ref-format "refs/tags/$tag"; then
+            echo 'Invalid release tag. Set release_tag explicitly if the environment is not tag-safe.' >&2
+            exit 1
+          fi
           printf 'tag=%s\ncenter_id=%s\n' "$tag" "$center_id" >> "$GITHUB_OUTPUT"
 
       - name: Prepare draft release
@@ -145,11 +150,12 @@ jobs:
         run: |
           set -euo pipefail
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          title="CogLink Client v$VERSION — $ENVIRONMENT — $CENTER_ID"
           create() {
             gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
-              --title "CogLink Client v$VERSION — site-b — $CENTER_ID" --notes "$notes"
+              --title "$title" --notes "$notes"
           }
-          if details=$(gh release view "$RELEASE_TAG" --json isDraft,body,databaseId 2>&1); then
+          if details=$(gh release view "$RELEASE_TAG" --json isDraft,body,databaseId,name 2>&1); then
             is_draft=$(printf '%s' "$details" | jq -r '.isDraft')
             body=$(printf '%s' "$details" | jq -r '.body')
             id=$(printf '%s' "$details" | jq -r '.databaseId')
@@ -161,7 +167,10 @@ jobs:
               exit 1
             fi
             if [[ "$body" != "$notes" ]]; then
-              # A draft left behind by an earlier dispatch would block every retry, so replace it.
+              if [[ $(jq -r '.name' <<<"$details") != "$title" ]]; then
+                echo "Draft title mismatch for $RELEASE_TAG. Choose a different release_tag." >&2
+                exit 1
+              fi
               printf 'Replacing draft release %s (%s), which was left behind by an earlier run.\n' \
                 "$RELEASE_TAG" "$id" >&2
               gh release delete "$RELEASE_TAG" --yes

@@ -60,8 +60,9 @@
 
 ## 版本与产物在哪
 
-产物在 GitHub Releases：`client-v<版本>`、`edge-linux-v<版本>`、`edge-windows-v<版本>`、
-`center-v<版本>`。2.3.0 对应 `client-v2.3.0`、`edge-linux-v2.3.0`、
+在 GitHub Releases 按站点查找 `client-v<版本>-<环境名>`、`edge-linux-v<版本>-<环境名>`、
+`edge-windows-v<版本>-<环境名>` 和 `center-v<版本>-admin-<中心 ID>-<环境名>`。Center 基础包使用
+`center-v<版本>`。历史 2.3.0 包对应 `client-v2.3.0`、`edge-linux-v2.3.0`、
 `edge-windows-v2.3.0`、`center-v2.3.0`。
 
 每个 release 都带 `SHA256SUMS` 和 `BUILD-REPORT.md`；**先校验再解压**，

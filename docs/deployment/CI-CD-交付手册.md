@@ -59,8 +59,10 @@ center，直接执行阶段 C。
 ## 2. 生产环境拓扑与身份边界
 
 生产环境使用独立 center 实例、26 位 ULID、HTTPS 地址、反向代理管理的站点证书和 token 集合。
-center、client、Linux edge 和 Windows edge 分别使用 `center-v<version>`、`client-v<version>`、
-`edge-linux-v<version>` 和 `edge-windows-v<version>`。admin 使用 `center-v<version>-admin-<center_id>`。
+Center 基础包使用 `center-v<version>`。站点包的标题和默认 tag 采用派发时选择的 `environment`。
+Client 使用 `client-v<version>-<environment>`，Linux 和 Windows Edge 分别使用
+`edge-linux-v<version>-<environment>` 和 `edge-windows-v<version>-<environment>`。
+Admin 使用 `center-v<version>-admin-<center_id>-<environment>`。显式指定的合法 `release_tag` 优先。
 历史下游 tag `site-b-clients-v<version>-<center_id>` 用于旧资产对照。
 CA 私钥、部署脚本和站点凭据留在部署机。测试包只用于预发布验证。
 
@@ -269,7 +271,7 @@ gh release download "$tag" \
 
 ```bash
 REPO='<owner>/<repo>'
-tag=client-v2.0.0
+tag=client-v2.0.0-site-b
 mkdir -p "release-$tag"
 
 gh release download "$tag" \
