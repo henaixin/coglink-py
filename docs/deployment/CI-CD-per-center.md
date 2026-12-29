@@ -1,7 +1,7 @@
 # Per-center v2 出包 CI/CD
 
 `client.yml`、`edge-linux.yml`、`edge-windows.yml` 与 `release-center.yml` 的 admin 模式分别发布生产环境的下游包。各入口的仓库可见性要求见第 6 节。
-`client-mcp` 使用一次性登记码初始化，通用包仅绑定目标 center 的地址和 CA。
+`client-mcp` 使用一次性登记码初始化，部署时填写地址。只有提供站点 CA 时，包内配置才包含 `center.ca_pem`。
 Edge 运行配置见[交付与部署手册](交付与部署手册.md#442-edge-单文件的构建与配置)。
 
 ## 1. 输入
@@ -9,40 +9,22 @@ Edge 运行配置见[交付与部署手册](交付与部署手册.md#442-edge-�
 | 输入 | 必填 | 类型 / 默认值 | 说明 |
 |---|---|---|---|
 | `version` | 是 | string | 本组件在 `release.yaml` 中的版本 |
-| `center_version` | 是 | string | 已部署的 center 版本 |
-| `center_id` | 是 | string | 目标站点的 26 字符 ULID |
-| `environment` | 是 | string | 存放站点 secrets 的 GitHub Environment，Edge 默认 `site-b`，Client 和 Admin 默认 `center-delivery` |
-| `ca_sha256` | Admin 必填，Client 和 Edge 可选 | string | 现场 CA 的 SHA-256 指纹。用于固定 Admin 站点模板；Client 或 Edge 传入后在构建和发布时核对 |
+| `center_version` | Edge 必填 | string | 已部署的 Center 版本 |
+| `center_id` | Client 和 Edge 必填 | string | 目标站点的 26 字符 ULID。Admin 默认从 `CONFIG.center_id` 读取 |
+| `environment` | 是 | string | 选择目标站点的 GitHub Environment，默认 `site-b` |
+| `ca_sha256` | 否 | string | 提供 CA 时可用现场 CA 的 SHA-256 指纹核对 Client、Edge 或 Admin 产物。没有 CA 时不能单独提供指纹 |
 | `release_tag` | 否 | string | `client-v<version>`、`edge-linux-v<version>`、`edge-windows-v<version>` 或 `center-v<version>-admin-<center_id>` |
 
 ## 2. GitHub Environment 配置
 
-1. 打开仓库 **Settings → Environments**，创建或选择 `center-delivery`。工作流派发时
-   的 `environment` 输入必须与这里完全一致。若公开站点元数据已保存在
-   `center-site-b`（沿用历史命名），派发时显式传入 `environment=center-site-b`。
-2. 在该 Environment 中新增 **Secret**：
-   - 名称：`CENTER_INFO_PUBLIC_B64`
-   - 值：目标 center 的公开 `center-info` 模板（含 URL、CA、center ID 和版本）的 Base64 单行内容
-3. 可按需配置 Required reviewers、wait timer 或 deployment branch 限制。读取 secret 的 job 遵循所选 Environment 的审批策略。
+在仓库 **Settings → Environments** 选择目标站点。派发时将 `environment` 设为该环境名。
 
-本地写入公开模板的示例（不会把内容写到 stdout）：
-
-```bash
-umask 077
-tmp="$(mktemp)"
-base64 -w0 /secure/center-info-public.yaml > "$tmp"   # macOS: base64 < ... | tr -d '\n'
-gh secret set CENTER_INFO_PUBLIC_B64 --env center-delivery < "$tmp"
-rm -f "$tmp"
-```
-
-Client 与独立 Admin 模板使用 `CENTER_INFO_PUBLIC_B64`，该输入不得包含有效令牌。
-部署时通过外置 `admin.yaml` 的 `credentials.admin_token` 提供有效管理令牌。
-**通用 client-mcp 包不会把 client token 写入包内**。不要粘贴 secret 到工单、聊天、
-CI 日志，也不要提交到仓库。工作流在 job 的临时目录解码，该文件不会被上传到
-artifact 或 Release。
+- 公网证书由终端默认信任时，省略 `CA_CRT` 和 `ca_sha256`。生成的配置保留 `tls_verify: true`。
+- 自定义信任时，环境 Secret `CA_CRT` 填写一张完整的 PEM 证书。可用 `ca_sha256` 核对其 DER 指纹。
+- Admin 和 Edge 需要 `CONFIG.center_id`，Edge 另需 `CONFIG.server.public_url` 和 `EDGE_ENROLL`。
+  部署时通过外置 `admin.yaml` 的 `credentials.admin_token` 提供有效管理令牌。
 
 `CENTER_INFO_B64` 保存含凭据的完整 `center-info.yaml` 快照，用于旧版 Center 站点交付的维护。
-现行 `release-center.yml` 的 Center 架构构建从 `CONFIG` 与 `CA_CRT` 生成随包交付的站点模板。
 维护仍使用完整快照的站点时，从受控文件更新对应 Environment 中的历史配置：
 
 ```bash
@@ -50,7 +32,7 @@ artifact 或 Release。
 base64 -w0 /secure/center-info.yaml | gh secret set CENTER_INFO_B64 --env center-delivery
 ```
 
-Edge 工作流从所选 Environment 的 `CONFIG` 读取 `center_id` 与 `server.public_url`，从
+Edge 工作流从所选 Environment 的 `CONFIG` 读取 `center_id` 与 `server.public_url`，按需从
 `CA_CRT` 读取 PEM 证书，并从 `EDGE_ENROLL` 读取有效登记令牌。Actions 生成临时站点元数据，
 将完整 Edge 配置编码成 Base64 并编入可执行文件。每个 Edge ZIP 解压后只有一个可执行文件。
 冻结版在内存读取配置，现场直接启动或执行 `coglink-edge enroll`。轮换令牌或更换 Center 时重新构建。
@@ -66,18 +48,18 @@ CLIENT_VERSION='2.0.0'
 EDGE_VERSION='2.0.0'
 CENTER_VERSION='2.0.0'
 CENTER_ID='01ARZ3NDEKTSV4RRFFQ69G5FAV'
+SITE='site-b'  # 替换为目标站点的 Environment
 gh workflow run client.yml --ref master -f version="$CLIENT_VERSION" \
-  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment="$SITE"
 gh workflow run edge-linux.yml --ref master -f version="$EDGE_VERSION" \
-  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=site-b
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment="$SITE"
 gh workflow run edge-windows.yml --ref master -f version="$EDGE_VERSION" \
-  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=site-b
-gh workflow run release-center.yml --ref master -f arch=admin -f version="$CLIENT_VERSION" \
-  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment=center-delivery \
-  -f ca_sha256="$CA_SHA256"
+  -f center_version="$CENTER_VERSION" -f center_id="$CENTER_ID" -f environment="$SITE"
+gh workflow run release-center.yml --ref master -f arch=admin -f version="$CENTER_VERSION" \
+  -f center_id="$CENTER_ID" -f environment="$SITE"
 ```
 
-派发 Admin 前，将 `CA_SHA256` 设为目标 Center 公开 CA 的 SHA-256 指纹。
+需要校验证书指纹时，在对应的派发命令中追加 `-f ca_sha256="$CA_SHA256"`。
 
 用 `gh run list --workflow <工作流文件名>` 查询运行。
 同一 tag 的工作流全程排队执行。构建作业直接将 ZIP 上传到此次运行的 Release 草稿。
@@ -156,10 +138,10 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 
 - Admin 令牌轮换后，更新外置 `admin.yaml` 的 `credentials.admin_token`。
   仅轮换管理令牌时，无需重新出包或重新派发工作流。
-- URL、CA 或 center 版本变化时，先更新 `CENTER_INFO_PUBLIC_B64` 中的站点元数据，再按需发布。
+- 站点地址变更时更新 `CONFIG.server.public_url` 和终端地址。自定义 CA 轮换时更新 `CA_CRT` 及已使用的指纹。
 - 通用 client MCP 包不嵌入固定 client token。轮换某个已登记终端的 token 不需要重发
   client 包；需要重置身份时，由管理员签发新 code，在该终端用 `--force` 重新 `init`。
-- URL、CA 或版本变化仍会使旧 client 包失效，必须重新导出两个平台的通用包。
+- 公网证书正常续期且新链仍受默认信任时可继续使用原包。切换信任模式时同步检查旧终端配置中的 `center.ca_pem`。
 - 发布新 Edge 包时，更新对应 Environment 中的站点设置。轮换登记令牌后，更新
   `EDGE_ENROLL` 再派发 Edge 工作流。通用 client 包的终端专属身份由 `init` 写入，后续不要用
   CI 包覆盖该终端的 `config/client.yaml`。
@@ -175,7 +157,7 @@ Windows 可用 Git Bash 执行同样的 `sha256sum -c`；PowerShell 至少应逐
 
 | 现象 | 处理 |
 |---|---|
-| `CENTER_INFO_PUBLIC_B64 missing` | 检查 job 的 `environment` 输入与 Environment secret 名称。 |
+| 缺少 CA 证书，无法核对 `ca_sha256` | 核对所选环境的 `CA_CRT`。使用默认信任时清空指纹输入。 |
 | center-info `version` / `center_id` 不一致 | 更新 Environment secret，或修正派发输入；不要绕过校验。 |
 | `release_tag is not a valid git tag` | 检查显式提供的 `release_tag` 是否为合法 Git tag。 |
 | Windows 找不到 PySide6 | 检查 `uv sync --frozen --extra edge` 是否成功；工作流会按需安装到 `.venv/Scripts/python.exe`。 |

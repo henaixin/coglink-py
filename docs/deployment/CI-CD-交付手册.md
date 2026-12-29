@@ -11,7 +11,7 @@
 >
 > 发布命名：`docs/delivery/发布命名规范.md`。
 >
-> 最后更新：2026-12-14。
+> 最后更新：2026-12-29。
 
 ## 1. 固定两段式模型
 
@@ -22,7 +22,7 @@ A、B、C 三个阶段。阶段边界不能交换：
 |---|---|---|---|---|
 | A | 构建 center 基础包 | `release-center.yml` | `CogLink-Center-<version>-linux-<arch>.zip`、`SHA256SUMS`、`BUILD-REPORT.md` | 包内不含 token、admin 密码或 CA 私钥 |
 | B | 部署 center | 包内 `install.sh` | 运行中的 center | 部署机保存 `data/center.yaml` 和实例凭据 |
-| C | 按 center 导出下游包 | `client.yml`、`edge-linux.yml`、`edge-windows.yml`、`release-center.yml`（`arch=admin`） | 通用 client MCP、client skill、admin、edge 的 GitHub Release | Client 与 Admin 用公开 CA 和占位地址，Edge 用目标站点元数据及登记令牌 |
+| C | 按 center 导出下游包 | `client.yml`、`edge-linux.yml`、`edge-windows.yml`、`release-center.yml`（`arch=admin`） | 通用 client MCP、client skill、admin、edge 的 GitHub Release | Client 与 Admin 用占位地址，Edge 用目标站点元数据及登记令牌。三者均可按需加载站点 CA |
 
 **center 与下游组件独立验收。** 发布 center 时，同一站点的 center Release 必须
 齐备 `release.yaml` 定义的 `center-amd64` 与 `center-arm64` 两套 v2 资产，并按 §4.1
@@ -58,7 +58,7 @@ center，直接执行阶段 C。
 
 ## 2. 生产环境拓扑与身份边界
 
-生产环境使用独立 center 实例、26 位 ULID、HTTPS 地址、Nginx 公开证书和 token 集合。
+生产环境使用独立 center 实例、26 位 ULID、HTTPS 地址、反向代理管理的站点证书和 token 集合。
 center、client、Linux edge 和 Windows edge 分别使用 `center-v<version>`、`client-v<version>`、
 `edge-linux-v<version>` 和 `edge-windows-v<version>`。admin 使用 `center-v<version>-admin-<center_id>`。
 历史下游 tag `site-b-clients-v<version>-<center_id>` 用于旧资产对照。
@@ -79,7 +79,7 @@ tag 构建 `amd64` 和 `arm64`，工作流会聚合两个包的校验和与构�
 | `environment` | 否 | `site-b` | 默认 `site-b`，存放构建期输入的 GitHub Environment |
 | `release_tag` | 否 | `center-v2.0.0` | 默认 `center-v<version>` |
 
-`CA_CRT` 和 `ca_sha256` 仅适用于同一工作流的 Admin 构建与发布。
+`CA_CRT` 和 `ca_sha256` 是可选的站点信任锚输入。提供 CA 时，指纹可用于 Client、Edge 和 Admin 构建校验。
 
 ### 3.2 明确不是构建输入
 
@@ -143,19 +143,19 @@ gh workflow run release-center.yml --ref master \
    会同步 `pyproject.toml`、`uv.lock`、`release.yaml`（顶层 + 10 个组件）。手改 `release.yaml`
    会被两道断言挡住：`tests/unit/test_version.py` 的「三处版本同源」与
    `tests/unit/test_verify_v2_packages.py:407` 的仓库清单版本断言；后者是硬编码的，必须随 bump 一起改。
-2. **Admin 发布需要 `ca_sha256`**。部署机上没有 CA 文件时，不要凭记忆填指纹：
+2. **按站点选择 CA**。使用默认信任库时省略 `CA_CRT` 和 `ca_sha256`。使用自定义 CA 时，可先运行模板检查并核对指纹。
 
    ```bash
    gh workflow run release-center.yml --ref master \
-     -f version=<client-version> -f arch=admin \
-     -f center_id=<center-id> \
+     -f version="$CENTER_VERSION" -f arch=admin \
+     -f environment="$SITE" -f center_id="$CENTER_ID" \
      -f validate_template_only=true
    gh run view <run-id> --log | grep 'Release CA SHA-256'
    ```
 
-   输出末尾那串 64 位十六进制就是 `ca_sha256`；`validate_template_only` 只校验输入并打印指纹，不发布。
-3. **`arch=admin` 还要 `center_id`**。admin 分支在 `prepare-admin` 阶段同时要求 `ca_sha256`
-   与 `center_id` 非空，缺任一个直接 `exit 1`（`CA_SHA256 is required to pin the bundled CA`）。
+   提供 CA 时，输出中的 64 位十六进制值是该证书的 SHA-256 指纹。默认信任模式下指纹为空。
+3. **核对 Admin 的站点身份**。`arch=admin` 从所选环境的 `CONFIG.center_id` 读取站点 ID。
+   如果手动填写 `center_id`，它必须与配置一致。
 4. **堆叠 PR 的分支不能先删**。若 B 的 base 是 A 的分支，`gh pr merge A --delete-branch`
    会让 GitHub 静默 `CLOSED` 掉 B。删除前先把 B 的 base 改成 `master`，或先合 B。
    分支含「已被 squash 合并的上游提交」时，rebase 需要 `git rebase --skip` 跳过这些重复提交，
@@ -211,13 +211,21 @@ center 的 `SHA256SUMS` 覆盖该 tag 下全部 center zip 和 `BUILD-REPORT.md`
 | 产物 | 构建输入 | 凭据来源 |
 |---|---|---|
 | Center 安装 ZIP | 版本、架构、`public_url` | 部署机 `data/center.yaml` |
-| Client MCP | 版本、`CA_CRT`、占位域名、清单用 `center_id` | 编辑地址后首次激活，兑换终端令牌 |
+| Client MCP | 版本、可选 `CA_CRT`、占位域名、清单用 `center_id` | 编辑地址后首次激活，兑换终端令牌 |
 | Client Skill | 版本、清单用 `center_id` | 无凭据 |
-| Edge | 版本，`CONFIG` 中的站点 URL 和 `center_id`，`CA_CRT` 与 `EDGE_ENROLL` | 登记令牌随配置编入可执行文件 |
-| Admin ZIP | 版本、`CA_CRT`、占位域名、清单用 `center_id` 与验收用的 `ca_sha256` | 部署时复制到外置 `admin.yaml`，填入 `center.api_base` 和实际管理令牌 |
+| Edge | 版本、`CONFIG` 中的站点 URL 和 `center_id`、`EDGE_ENROLL`，另可提供 `CA_CRT` | 登记令牌随配置编入可执行文件 |
+| Admin ZIP | 版本、可选 `CA_CRT`、占位域名、清单用 `center_id` 与可选 `ca_sha256` | 部署时复制到外置 `admin.yaml`，填入 `center.api_base` 和实际管理令牌 |
 
-选定 GitHub Environment 后，按上表提供公开 CA 和站点输入。`CENTER_INFO_PUBLIC_B64` 已废弃。
-Edge 构建在内存中从 `CONFIG` 和 `CA_CRT` 派生站点配置。验收 Edge ZIP 内的可执行文件时，用
+派发时将 `environment` 设为目标站点。Client、Edge 和 Admin 的新包都启用 `tls_verify: true`。
+
+| 站点证书 | 环境 Secret `CA_CRT` | 派发输入 `ca_sha256` | 产物 |
+|---|---|---|---|
+| 终端默认信任的公网证书 | 省略或留空 | 留空 | 省略 `center.ca_pem`，由 TLS 库验证证书链和主机名 |
+| 需要额外信任的私有或自签 CA | 一张完整的公开 PEM 证书，保留换行 | 可选，核对该证书的 DER SHA-256 指纹 | 将证书写入 `center.ca_pem` |
+
+切换到默认信任时，检查旧版外置配置和 `COGLINK__CENTER__CA_PEM` 是否仍指定旧 CA。
+已登记终端保留身份与凭据。Edge 首次自动登记要求外置配置的地址及 TLS 设置与内嵌配置一致。
+验收 Edge ZIP 内的可执行文件时，用
 `coglink-edge enroll` 验证首次登记。Edge 的全体单批次轮换见[交付与部署手册](交付与部署手册.md#53-edge-登记令牌轮换全体单批次)。
 
 组合入口 `export-center-bundles.yml` 已弃用，只保留手动派发。Center、Client、Edge 的发布版本一致时可用该入口。
@@ -227,7 +235,7 @@ Admin 仍只由私有仓库中运行的 Linux 组合出包作业导出。
 
 | 入口 | 仓库可见性 |
 |---|---|
-| `client.yml`、`release-center.yml` 的 Center 与 Admin 模板发布 | public 或 private。独立 Admin 模板必须传入 `ca_sha256`。 |
+| `client.yml`、`release-center.yml` 的 Center 与 Admin 模板发布 | public 或 private。 |
 | `edge-linux.yml`、`edge-windows.yml` | public 或 private。 |
 | 已弃用的 `export-center-bundles.yml` | CORE-82 已移除此入口的 private 门禁。公开 Release 资产可匿名下载，组合导出的 Edge ZIP 含登记令牌；组合入口仍只在私有仓库的 `linux` 和 `all` 派发中包含 Admin 模板。 |
 
@@ -322,10 +330,10 @@ coglink-client doctor --config config/client.yaml
 
 | 规则 | 要求 |
 |---|---|
-| 证书边界 | 构建输入只允许公开证书 PEM；CA/Nginx 私钥只留在 Nginx 主机 |
+| 证书边界 | 构建时仅按需提供公开 CA 证书 PEM。站点私钥由反向代理管理，CA 私钥由签发方保管 |
 | 凭据边界 | Client 部署时填写地址并兑换令牌，Edge 构建读取 `EDGE_ENROLL`，Admin 运行时读取外置配置 |
 | Secret 边界 | `EDGE_ENROLL` 通过对应的 GitHub Environment 注入 |
-| 产物边界 | 通用 Client MCP 含占位地址和公开 CA，终端登记后才取得 client token；Edge 在可执行文件中以 Base64 携带配置及登记令牌；Admin 模板使用令牌占位符。各入口的可见性见第 5 节。 |
+| 产物边界 | 通用 Client MCP 含占位地址和可选的站点 CA，终端登记后才取得 client token。Edge 在可执行文件中以 Base64 携带配置及登记令牌。Admin 模板使用令牌占位符。各入口的可见性见第 5 节。 |
 | 站点边界 | 不共享 center、`center_id`、token、CA、Release 或 per-center 包 |
 | 轮换边界 | Edge 令牌轮换后更新 `EDGE_ENROLL` 并重新构建；Admin 轮换更新外置 `admin.yaml`；CA、URL 或版本变化刷新元数据；终端重置使用新 code |
 | admin TTL | admin token 默认 90 天；记录签发和过期时间，在到期前重新签发并更新外置 `admin.yaml` |
@@ -335,8 +343,8 @@ coglink-client doctor --config config/client.yaml
 
 | Environment | 必须提供 | 谁在用 |
 |---|---|---|
-| `site-b` | `CA_CRT`、`CONFIG`、`EDGE_ENROLL` | `release-center.yml`（center 与 `arch=admin`）、`client.yml`、`edge-linux.yml`、`edge-windows.yml` 的默认环境 |
-| `edge` | `EDGE_ENROLL` | 历史环境，缺 `CONFIG`/`CA_CRT`，不能用于 Edge 发版 |
+| `site-b` | `CONFIG`、`EDGE_ENROLL`，`CA_CRT` 可选 | `release-center.yml`（center 与 `arch=admin`）、`client.yml`、`edge-linux.yml`、`edge-windows.yml` 的默认环境 |
+| `edge` | `EDGE_ENROLL` | 历史环境，缺少 Edge 发版所需的 `CONFIG` |
 | `center-delivery` | — | 已弃用：没有任何 secret，也不再是任何工作流的默认值 |
 
 核对某个环境实际有哪些 secret（只列出名字，不显示值）：
@@ -345,9 +353,9 @@ coglink-client doctor --config config/client.yaml
 gh api repos/<owner>/<repo>/environments/site-b/secrets --jq '.secrets[].name'
 ```
 
-四个发版工作流在派发时先跑 `preflight`：所选 Environment 缺任何一项时，30 秒内以
+四个发版工作流在派发时先跑 `preflight`：所选 Environment 缺必需项时，30 秒内以
 `Missing environment secrets` 失败并打印补法（`gh secret set <NAME> --env <env>`），不再等到构建阶段
-才报 `EDGE_ENROLL is required to build Edge` 或 `CA_CRT is required`。
+才报 `EDGE_ENROLL is required to build Edge`，而证书输入会在实际提供或指纹核对时验证。
 
 ## 8. 故障排查
 
@@ -356,15 +364,15 @@ gh api repos/<owner>/<repo>/environments/site-b/secrets --jq '.secrets[].name'
 | `Missing environment secrets` | 派发所选的 Environment 缺 secret（`preflight` 作业） | 按错误信息里的 `gh secret set <NAME> --env <env>` 补齐后重派 |
 | `Replacing draft release … left behind by an earlier run` | 上一次派发失败留下了同名 draft（tag 被占住） | 正常提示：`prepare` 会自动替换陈旧 draft 并继续，无需手工清理；「Re-run failed jobs」也不会被它卡住 |
 | `Release tag … is already used by the published release …` | 同名 release 已经正式发布，不能自动覆盖 | 按错误输出的 `gh api -X DELETE repos/<owner>/<repo>/releases/<id>` 确认后删除，或换一个 tag |
-| `CA_CRT is required` | 所选 Environment 缺少 CA | 在对应 Environment 设置站点公开 CA 的 PEM |
+| 缺少 CA 证书，无法核对 `ca_sha256` | 指定了指纹但缺少 CA | 使用站点 CA 时补充对应的 PEM，使用默认信任库时移除指纹输入 |
 | `EDGE_ENROLL is required to build Edge` | Edge 发布的 Environment 缺少登记令牌 | 在所选 Environment 设置有效的 `EDGE_ENROLL` |
-| `CONFIG and CA_CRT are required` | Edge 发布的 Environment 缺少站点输入 | 确认所选 Environment（默认 `site-b`）已设置 `CONFIG` 和 `CA_CRT` |
+| `CONFIG is required` | Edge 发布的 Environment 缺少站点配置 | 确认所选 Environment（默认 `site-b`）已设置 `CONFIG` |
 | admin API 返回 401 / 令牌已过 TTL | admin token 过期（默认 90 天） | 重新签发 admin token，更新外置 `admin.yaml` |
 | `CONFIG center_id does not match CENTER_ID` | Edge 派发 `center_id` 与站点 `CONFIG` 不一致 | 核对目标站点的 ULID 和派发选用的 Environment |
 | Client 提示 `center.example.invalid` | 客户端仍使用占位地址 | 编辑 `config/client.yaml` 的两个 Center URL，再执行登记或启动 |
 | CA 不一致 / TLS 校验失败 | 使用了错误的 CA、Nginx 证书轮换，或 GitHub Environment 中的 CA 未更新 | 更新该站点 `CA_CRT`，重建受影响的包；不要长期关闭 TLS 校验 |
 | Windows 构建失败或找不到 PySide6 | `uv sync` 失败、Windows runner 环境异常 | 查看 `build-client-windows` 或 `build-edge-windows` job，按需重跑对应工作流 |
-| `CA_SHA256 is required to pin the bundled CA` | 派发时未提供 `ca_sha256` | 从站点公开 CA 证书计算 SHA-256 后重试；该输入与仓库可见性无关 |
+| SHA256 指纹不符 | 提供的 CA 与预期指纹不匹配 | 核对所选站点和该 CA 的 DER SHA-256 指纹 |
 | Release 404 / 下载失败 | private 仓库未认证，或 tag 拼写错误、Release 未创建 | 执行 `gh auth login`（public 仓库可跳过），检查 `gh release list` 与 release tag |
 | `sha256sum -c` 缺文件 | 只下载了部分架构或部分 assets | 重新下载该 Release 全部 zip、`SHA256SUMS` 与 `BUILD-REPORT.md` 后再校验 |
 | 终端 `init` 返回 401 | 登记码已使用、过期，或被复制到第二台终端 | 为每台终端单独签发 code；必要时加 `--force` 重置该终端身份 |
@@ -376,15 +384,13 @@ gh api repos/<owner>/<repo>/environments/site-b/secrets --jq '.secrets[].name'
 ### 首次 center 构建
 
 - [ ] 确认 `version`、`arch`、`public_url` 与站点对应关系
-- [ ] 使用生产环境的公开证书
-- [ ] 所选 Environment 的 `CA_CRT` 与派发的 CA 指纹一致
 - [ ] `release_tag` 使用 `center-v<version>`
 - [ ] 同一站点的 center Release 含 amd64 与 arm64 两个 v2 zip、`SHA256SUMS` 和 `BUILD-REPORT.md`
 - [ ] `sha256sum -c SHA256SUMS` 通过
 
 ### 生产环境
 
-- [ ] center 包使用生产环境的公开证书构建
+- [ ] 反向代理提供与生产域名匹配的证书和完整的中间证书链
 - [ ] center 包下载并校验通过
 - [ ] `data/center.yaml` 的 `server.public_url` 为生产环境的实际 HTTPS 地址
 - [ ] `ADMIN_PASSWORD` 在部署时设置，未进入构建输入
@@ -395,7 +401,8 @@ gh api repos/<owner>/<repo>/environments/site-b/secrets --jq '.secrets[].name'
 
 - [ ] 下游派发的 `center_id` 与目标站点一致，`version` 与本组件清单一致
 - [ ] `environment` 与站点匹配
-- [ ] 独立 Admin 模板派发已填 `ca_sha256`。已准备外置 `admin.yaml` 并填入有效管理令牌
+- [ ] 默认信任模式下省略 CA 和指纹。自定义 CA 模式下核对产物中的 CA，若填写指纹则须匹配
+- [ ] 已准备外置 `admin.yaml` 并填入有效管理令牌
 - [ ] 已记录本次使用的同站点已验收 center 版本
 - [ ] 仓库可见性符合所用发布入口的要求，`release.yaml` 中该组件的平台和资产均齐备
 - [ ] client MCP 包内身份为 `__enroll__`、token 为空，manifest 为

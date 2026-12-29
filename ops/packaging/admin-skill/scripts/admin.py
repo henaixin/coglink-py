@@ -58,7 +58,7 @@ def main() -> int:
         center = config["center"]
         base = urlsplit(center["api_base"])
         version = center["api_version"]
-        ca_pem = center["ca_pem"]
+        ca_pem = center.get("ca_pem")
         if (
             base.scheme != "https"
             or not base.hostname
@@ -68,12 +68,15 @@ def main() -> int:
             or base.path not in {"", "/"}
             or not re.fullmatch(r"v[0-9]+", version)
             or center["tls_verify"] is not True
-            or not isinstance(ca_pem, str)
-            or not ca_pem.strip()
+            or (ca_pem is not None and (not isinstance(ca_pem, str) or not ca_pem.strip()))
         ):
             raise ValueError
         port = base.port
-        context = ssl.create_default_context(cadata=ca_pem)
+        context = (
+            ssl.create_default_context()
+            if ca_pem is None
+            else ssl.create_default_context(cadata=ca_pem)
+        )
     except (AttributeError, KeyError, TypeError, ValueError, ssl.SSLError):
         parser.exit(1, f"Admin 配置中的 HTTPS 地址、API 版本或 CA 无效：{config_path}\n")
 

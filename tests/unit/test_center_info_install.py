@@ -43,10 +43,9 @@ CLIENT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 CLIENT_TOKEN = "client-" + "a" * 32
 EDGE_TOKEN = "edge_enroll-" + "b" * 32
 ADMIN_TOKEN = "admin-" + "c" * 32
-CA_PEM = """-----BEGIN CERTIFICATE-----
-MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAwDQYJKoZIhvcNAQEL
------END CERTIFICATE-----
-"""
+CA_PEM = (ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt").read_text(
+    encoding="utf-8"
+)
 OTHER_CA_PEM = """-----BEGIN CERTIFICATE-----
 MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAxDQYJKoZIhvcNAQEL
 -----END CERTIFICATE-----
