@@ -622,10 +622,10 @@ def test_dispatch_environment_defaults_point_at_a_provisioned_environment():
 @pytest.mark.parametrize(
     ("workflow", "prepare_job", "secrets"),
     [
-        ("client", "prepare", ["CA_CRT"]),
-        ("edge-linux", "prepare", ["CA_CRT", "CONFIG", "EDGE_ENROLL"]),
-        ("edge-windows", "prepare", ["CA_CRT", "CONFIG", "EDGE_ENROLL"]),
-        ("release-center", "prepare-admin", ["CA_CRT"]),
+        ("client", "prepare", []),
+        ("edge-linux", "prepare", ["CONFIG", "EDGE_ENROLL"]),
+        ("edge-windows", "prepare", ["CONFIG", "EDGE_ENROLL"]),
+        ("release-center", "prepare-admin", ["CONFIG"]),
     ],
 )
 def test_dispatch_preflight_checks_environment_secrets(workflow, prepare_job, secrets):
@@ -638,7 +638,8 @@ def test_dispatch_preflight_checks_environment_secrets(workflow, prepare_job, se
     for name in secrets:
         assert f"${{{name}:-}}" in check
         assert f'${{{name}:-}}" ]] || missing+=({name})' in check
-    assert "gh secret set" in check
+    if secrets:
+        assert "gh secret set" in check
     # The check names the missing secrets and never prints their values.
     for name in ("CA_CRT", "CONFIG", "EDGE_ENROLL"):
         assert f'"${name}"' not in check.replace(f"${{{name}:-}}", "")

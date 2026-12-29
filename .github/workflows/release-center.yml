@@ -12,6 +12,7 @@ on:
       - 'tools/build_center_package.py'
       - 'ops/packaging/certs/**'
       - 'tools/export_skills_v2.py'
+      - 'tools/ca.py'
       - 'release.yaml'
       - '.github/workflows/release-center.yml'
       - 'tools/release_matrix_map.yaml'
@@ -27,6 +28,7 @@ on:
       - 'tools/build_center_package.py'
       - 'ops/packaging/certs/**'
       - 'tools/export_skills_v2.py'
+      - 'tools/ca.py'
       - 'release.yaml'
       - '.github/workflows/release-center.yml'
       - 'tools/release_matrix_map.yaml'
@@ -144,30 +146,27 @@ jobs:
         run: |
           set -euo pipefail
           uv run --frozen python - <<'PY'
-          import hashlib
           import os
-          import ssl
           import yaml
 
           from tools.build_center_package import _validate_public_url
+          from tools.ca import ca_sha256, normalize_ca_pem, validate_ca_fingerprint
           from tools.export_client_mcp_v2 import validate_center_id
-          from tools.verify_v2_packages import DEFAULT_RELEASE, _validate_pinned_ca, load_release
+          from tools.verify_v2_packages import DEFAULT_RELEASE, load_release
 
           admin = os.environ["ARCH"] == "admin"
           if admin:
-              pem = os.environ["CA_CRT"].strip()
-              if not pem:
-                  raise SystemExit("CA_CRT is required")
-              fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+              try:
+                  pem = normalize_ca_pem(os.environ.get("CA_CRT", ""), label="CA_CRT")
+                  validate_ca_fingerprint(pem, os.environ.get("CA_SHA256_INPUT"), label="CA_CRT")
+              except ValueError as exc:
+                  raise SystemExit(str(exc)) from None
+              fingerprint = ca_sha256(pem) if pem is not None else ""
               config = yaml.safe_load(os.environ["CONFIG"])
               config_id = config.get("center_id") if isinstance(config, dict) else None
               center_id = os.environ["CENTER_ID_INPUT"].strip() or str(config_id or "")
               if os.environ["CENTER_ID_INPUT"].strip() and center_id.upper() != str(config_id).upper():
                   raise SystemExit("center_id does not match CONFIG.center_id")
-              expected = os.environ["CA_SHA256_INPUT"].replace(":", "").lower() or fingerprint
-              if expected != fingerprint:
-                  raise SystemExit("ca_sha256 does not match CA_CRT")
-              _validate_pinned_ca(pem, True, expected, "Release CA")
               validate_center_id(center_id)
           else:
               _validate_public_url(os.environ["PUBLIC_URL"])
@@ -422,7 +421,6 @@ jobs:
         run: |
           set -euo pipefail
           missing=()
-          [[ -n "${CA_CRT:-}" ]] || missing+=(CA_CRT)
           [[ -n "${CONFIG:-}" ]] || missing+=(CONFIG)
           if (( ${#missing[@]} )); then
             printf '::error title=Missing environment secrets::Environment %s is missing: %s\n' \
@@ -431,7 +429,7 @@ jobs:
               "$ENVIRONMENT" "$GITHUB_REPOSITORY" >&2
             exit 1
           fi
-          printf 'Environment %s provides the required secrets: CA_CRT CONFIG\n' "$ENVIRONMENT"
+          printf 'Environment %s provides CONFIG; CA_CRT is optional.\n' "$ENVIRONMENT"
 
   prepare-admin:
     needs: preflight
@@ -463,25 +461,24 @@ jobs:
         run: |
           set -euo pipefail
           : "${CONFIG:?CONFIG is required to derive the Center ID}"
-          : "${CA_CRT:?CA_CRT is required to derive the CA fingerprint}"
           read -r center_id ca_sha256 < <(uv run --frozen python - <<'PY'
-          import hashlib
           import os
-          import ssl
           import yaml
+          from tools.ca import ca_sha256, normalize_ca_pem, validate_ca_fingerprint
 
           config = yaml.safe_load(os.environ["CONFIG"])
           if not isinstance(config, dict) or not isinstance(config.get("center_id"), str):
               raise SystemExit("CONFIG.center_id is required")
           center_id = config["center_id"].strip().upper()
-          pem = os.environ["CA_CRT"].strip()
-          fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+          try:
+              pem = normalize_ca_pem(os.environ.get("CA_CRT", ""), label="CA_CRT")
+              fingerprint = ca_sha256(pem) if pem is not None else ""
+              validate_ca_fingerprint(pem, os.environ.get("CA_SHA256"), label="CA_CRT")
+          except ValueError as exc:
+              raise SystemExit(str(exc)) from None
           supplied_id = os.environ.get("CENTER_ID_INPUT", "").strip().upper()
-          supplied_sha = os.environ.get("CA_SHA256", "").replace(":", "").lower()
           if supplied_id and supplied_id != center_id:
               raise SystemExit("center_id does not match CONFIG.center_id")
-          if supplied_sha and supplied_sha != fingerprint:
-              raise SystemExit("ca_sha256 does not match CA_CRT")
           print(center_id, fingerprint)
           PY
           )
@@ -560,16 +557,26 @@ jobs:
           CENTER_ID: ${{ needs.prepare-admin.outputs.center_id }}
         run: |
           set -euo pipefail
-          : "${CA_CRT:?CA_CRT is required for Admin packages}"
           umask 077
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          printf '%s\n' "$CA_CRT" > "$tmp/ca.crt"
+          ca_args=()
+          if [[ -n "${CA_CRT//[[:space:]]/}" ]]; then
+            printf '%s\n' "$CA_CRT" > "$tmp/ca.crt"
+            ca_args+=(--ca-file "$tmp/ca.crt")
+          fi
+          if [[ -n "${CA_SHA256//[[:space:]]/}" ]]; then
+            ca_args+=(--ca-sha256 "$CA_SHA256")
+          fi
           unset CA_CRT
           uv run --frozen --no-sync python tools/export_skills_v2.py --step admin \
-            --center-id "$CENTER_ID" --ca-file "$tmp/ca.crt" --version "$VERSION" --out packages
-          uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
-            --packages packages --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
+            "${ca_args[@]}" --center-id "$CENTER_ID" --version "$VERSION" --out packages
+          verify_args=()
+          if [[ -n "${CA_SHA256//[[:space:]]/}" ]]; then
+            verify_args+=(--expect-ca-sha256 "$CA_SHA256")
+          fi
+          uv run --frozen --no-sync python tools/verify_v2_packages.py "${verify_args[@]}" --entry admin \
+            --packages packages --expect-center-id "$CENTER_ID"
       - name: Upload admin ZIP to draft release
         id: admin
         env:
@@ -635,8 +642,12 @@ jobs:
             echo 'Expected exactly 1 admin ZIP asset' >&2
             exit 1
           fi
-          uv run --frozen --no-sync python tools/verify_v2_packages.py --entry admin \
-            --packages "$release_dir" --expect-center-id "$CENTER_ID" --expect-ca-sha256 "$CA_SHA256"
+          verify_args=()
+          if [[ -n "${CA_SHA256//[[:space:]]/}" ]]; then
+            verify_args+=(--expect-ca-sha256 "$CA_SHA256")
+          fi
+          uv run --frozen --no-sync python tools/verify_v2_packages.py "${verify_args[@]}" --entry admin \
+            --packages "$release_dir" --expect-center-id "$CENTER_ID"
 
           (
             cd "$release_dir"
