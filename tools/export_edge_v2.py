@@ -196,7 +196,9 @@ def _load_center_info(path: Path, version: str | None) -> CenterInfo:
         ca_pem = (
             None
             if raw_ca_pem is None
-            else normalize_ca_pem(raw_ca_pem, label="站点元数据.tls.ca_pem")
+            else normalize_ca_pem(
+                raw_ca_pem, label="站点元数据.tls.ca_pem", allow_empty=False
+            )
         )
     except ValueError as exc:
         raise ExportError(str(exc)) from None
