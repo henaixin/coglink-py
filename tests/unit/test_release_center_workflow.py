@@ -379,7 +379,10 @@ def test_embedded_bash_blocks_parse() -> None:
             assert result.returncode == 0, f"{job_id} step {index}: {result.stderr}"
 
 
-def test_admin_dispatch_derives_center_metadata_from_environment(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", ["", "-manual"])
+def test_admin_dispatch_derives_center_metadata_from_environment(
+    tmp_path: Path, suffix: str
+) -> None:
     workflow = _load_workflow()
     step = next(
         step
@@ -387,17 +390,21 @@ def test_admin_dispatch_derives_center_metadata_from_environment(tmp_path: Path)
         if step.get("name") == "Validate dispatch inputs"
     )
     assert "PRIVATE_REPO" not in step["env"]
+    version = load_release(DEFAULT_RELEASE).group_version("center")
+    center_id = "01M8BRG6CXZ1GEE5CCFVXZQ3V8"
+    base_tag = f"center-v{version}-admin-{center_id}"
     result = subprocess.run(
         ["bash", "-c", step["run"]],
         cwd=ROOT,
         env={
             **os.environ,
             "CA_SHA256": "",
-            "VERSION": load_release(DEFAULT_RELEASE).group_version("center"),
+            "VERSION": version,
             "CENTER_ID_INPUT": "",
-            "CONFIG": "center_id: 01M8BRG6CXZ1GEE5CCFVXZQ3V8\n",
+            "CONFIG": f"center_id: {center_id}\n",
+            "ENVIRONMENT": "site-c",
             "CA_CRT": (ROOT / "ops/packaging/certs/coglink-center-ca.crt").read_text(),
-            "RELEASE_TAG": "",
+            "RELEASE_TAG": base_tag + suffix if suffix else "",
             "GITHUB_OUTPUT": str(tmp_path / "github-output"),
         },
         text=True,
@@ -406,7 +413,8 @@ def test_admin_dispatch_derives_center_metadata_from_environment(tmp_path: Path)
     )
     assert result.returncode == 0, result.stdout + result.stderr
     output = (tmp_path / "github-output").read_text()
-    assert "center_id=01M8BRG6CXZ1GEE5CCFVXZQ3V8" in output
+    assert f"tag={base_tag}{suffix or '-site-c'}" in output.splitlines()
+    assert f"center_id={center_id}" in output
     assert "ca_sha256=" in output
 
 

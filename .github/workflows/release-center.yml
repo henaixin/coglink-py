@@ -80,7 +80,7 @@ on:
         required: false
         type: string
       release_tag:
-        description: "Optional center-v<version>-<suffix> or center-v<version>-admin-<center_id>-<suffix>"
+        description: "Defaults to center-v<version> or center-v<version>-admin-<center_id>-<environment>"
         required: false
         type: string
 
@@ -90,8 +90,10 @@ permissions:
 env:
   GH_REPO: ${{ github.repository }}
 
+# Admin can read center_id from CONFIG only after dispatch. Queue that version's
+# Admin runs together so an explicit tag and the same derived tag cannot race.
 concurrency:
-  group: ${{ github.event_name }}-center-release-${{ inputs.release_tag || (inputs.version && format('center-v{0}', inputs.version)) || github.ref }}
+  group: ${{ github.event_name }}-center-release-${{ (inputs.arch == 'admin' && format('admin-v{0}', inputs.version)) || inputs.release_tag || (inputs.version && format('center-v{0}', inputs.version)) || github.ref }}
   queue: max
 
 jobs:
@@ -438,6 +440,8 @@ jobs:
       contents: write
     runs-on: ubuntu-22.04
     environment: ${{ inputs.environment || 'site-b' }}
+    env:
+      ENVIRONMENT: ${{ inputs.environment || 'site-b' }}
     outputs:
       tag: ${{ steps.inputs.outputs.tag }}
       center_id: ${{ steps.inputs.outputs.center_id }}
@@ -483,9 +487,12 @@ jobs:
           PY
           )
           uv run --frozen python tools/verify_v2_packages.py --component center --check-version "$VERSION"
-          tag="${RELEASE_TAG:-center-v${VERSION}-admin-${center_id}}"
+          tag="${RELEASE_TAG:-center-v${VERSION}-admin-${center_id}-${ENVIRONMENT}}"
           [[ "$tag" == "center-v$VERSION-admin-$center_id" || "$tag" == "center-v$VERSION-admin-$center_id-"?* ]]
-          [[ "$tag" != -* ]] && git check-ref-format "refs/tags/$tag" || { echo 'Invalid release tag' >&2; exit 1; }
+          if ! git check-ref-format "refs/tags/$tag"; then
+            echo 'Invalid release tag. Set release_tag explicitly if the environment is not tag-safe.' >&2
+            exit 1
+          fi
           printf 'tag=%s\ncenter_id=%s\nca_sha256=%s\n' "$tag" "$center_id" "$ca_sha256" >> "$GITHUB_OUTPUT"
 
       - name: Prepare draft release
@@ -497,11 +504,12 @@ jobs:
         run: |
           set -euo pipefail
           notes="Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          title="CogLink Admin v$VERSION — $ENVIRONMENT — $CENTER_ID"
           create() {
             gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
-              --title "CogLink Admin v$VERSION — site-b — $CENTER_ID" --notes "$notes"
+              --title "$title" --notes "$notes"
           }
-          if details=$(gh release view "$RELEASE_TAG" --json isDraft,body,databaseId 2>&1); then
+          if details=$(gh release view "$RELEASE_TAG" --json isDraft,body,databaseId,name 2>&1); then
             is_draft=$(printf '%s' "$details" | jq -r '.isDraft')
             body=$(printf '%s' "$details" | jq -r '.body')
             id=$(printf '%s' "$details" | jq -r '.databaseId')
@@ -513,7 +521,10 @@ jobs:
               exit 1
             fi
             if [[ "$body" != "$notes" ]]; then
-              # A draft left behind by an earlier dispatch would block every retry, so replace it.
+              if [[ $(jq -r '.name' <<<"$details") != "$title" ]]; then
+                echo "Draft title mismatch for $RELEASE_TAG. Choose a different release_tag." >&2
+                exit 1
+              fi
               printf 'Replacing draft release %s (%s), which was left behind by an earlier run.\n' \
                 "$RELEASE_TAG" "$id" >&2
               gh release delete "$RELEASE_TAG" --yes
