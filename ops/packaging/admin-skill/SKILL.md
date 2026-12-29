@@ -18,7 +18,7 @@ description: 通过 CogLink center 的 /api/v1/admin 接口做中心端管理：
 |---|---|
 | `center.api_base` | 管理 API 基址，已含 scheme、主机与端口（不含 `/api/...`） |
 | `center.api_version` | 管理 API 版本，例如 `v1` |
-| `center.ca_pem` | center 自签 CA；TLS 校验必须使用它 |
+| `center.ca_pem` | 可选的 center 自签 CA；省略时使用系统默认信任库 |
 | `credentials.admin_token` | `Authorization: Bearer` 管理令牌 |
 
 `admin_token` 是秘密：不要打印、不要写入日志、不要提交到仓库。`ca_pem` 是公开
@@ -27,7 +27,7 @@ description: 通过 CogLink center 的 /api/v1/admin 接口做中心端管理：
 ## 二、认证与 TLS
 
 - 每个请求都带 `Authorization: Bearer <credentials.admin_token>`。
-- 使用 `center.ca_pem` 做 CA 校验；不要关闭 TLS 校验，也不要把 CA 写进 Skill。
+- 提供 `center.ca_pem` 时使用它扩展 CA 校验；省略时使用系统默认信任库。不要关闭 TLS 校验，也不要把 CA 写进 Skill。
 - 不需要用户名/密码登录，也不需要 cookie 或 CSRF 令牌。
 - 不要把令牌放进命令行参数（会出现在进程列表和 shell 历史）；优先用脚本从
   `admin.yaml` 读取后直接发请求。

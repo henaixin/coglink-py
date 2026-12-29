@@ -8,6 +8,7 @@ on:
       - 'src/coglink/common/**'
       - 'tools/build.py'
       - 'tools/export_edge_v2.py'
+      - 'tools/ca.py'
       - 'ops/packaging/edge.example.yaml'
       - 'release.yaml'
       - '.github/workflows/edge-linux.yml'
@@ -20,6 +21,7 @@ on:
       - 'src/coglink/common/**'
       - 'tools/build.py'
       - 'tools/export_edge_v2.py'
+      - 'tools/ca.py'
       - 'ops/packaging/edge.example.yaml'
       - 'release.yaml'
       - '.github/workflows/edge-linux.yml'
@@ -41,7 +43,7 @@ on:
         required: true
         type: string
       environment:
-        description: Environment containing CONFIG, CA_CRT and EDGE_ENROLL
+        description: Environment containing CONFIG and EDGE_ENROLL, with optional CA_CRT
         required: true
         type: string
         default: site-b
@@ -103,7 +105,6 @@ jobs:
         run: |
           set -euo pipefail
           missing=()
-          [[ -n "${CA_CRT:-}" ]] || missing+=(CA_CRT)
           [[ -n "${CONFIG:-}" ]] || missing+=(CONFIG)
           [[ -n "${EDGE_ENROLL:-}" ]] || missing+=(EDGE_ENROLL)
           if (( ${#missing[@]} )); then
@@ -113,7 +114,7 @@ jobs:
               "$ENVIRONMENT" "$GITHUB_REPOSITORY" >&2
             exit 1
           fi
-          printf 'Environment %s provides the required secrets: CA_CRT CONFIG EDGE_ENROLL\n' "$ENVIRONMENT"
+          printf 'Environment %s provides CONFIG and EDGE_ENROLL; CA_CRT is optional.\n' "$ENVIRONMENT"
 
   prepare:
     needs: preflight

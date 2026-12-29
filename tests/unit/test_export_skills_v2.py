@@ -31,10 +31,9 @@ CLIENT_TOKEN = "client-" + "a" * 32
 EDGE_TOKEN = "edge_enroll-" + "b" * 32
 ADMIN_TOKEN = "admin-" + "c" * 32
 PUBLIC_URL = "https://center.example:10083"
-CA_PEM = """-----BEGIN CERTIFICATE-----
-MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAwDQYJKoZIhvcNAQEL
------END CERTIFICATE-----
-"""
+CA_PEM = (ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt").read_text(
+    encoding="utf-8"
+)
 CLIENT_SKILL_SOURCE = ROOT / "ops" / "packaging" / "skills"
 ADMIN_SKILL_SOURCE = ROOT / "ops" / "packaging" / "admin-skill"
 EXPECTED_CLIENT_SKILL_FILES = frozenset(
@@ -99,7 +98,7 @@ def ca_file(tmp_path: Path) -> Path:
 
 
 def _export(
-    exporter: ModuleType, ca_file: Path, out: Path, **overrides: object
+    exporter: ModuleType, ca_file: Path | None, out: Path, **overrides: object
 ) -> tuple[Path, Path]:
     kwargs: dict[str, object] = {
         "ca_file": ca_file,
@@ -287,6 +286,15 @@ def test_admin_exact_zip_tree_and_yaml(
         } == {f"{prefix}admin.yaml": [ADMIN_TOKEN_PLACEHOLDER.encode()]}
 
 
+def test_admin_yaml_omits_ca_when_no_file_is_supplied(
+    exporter: ModuleType, tmp_path: Path
+) -> None:
+    _, archive = _export(exporter, None, tmp_path / "out")
+    config = yaml.safe_load(_zip_read(archive, f"{archive.stem}/admin.yaml"))
+    assert config["center"]["tls_verify"] is True
+    assert "ca_pem" not in config["center"]
+
+
 @pytest.mark.parametrize(("token", "message"), [
     (None, "缺少 Admin 配置"),
     (ADMIN_TOKEN_PLACEHOLDER, "占位符"),
@@ -331,9 +339,13 @@ def test_packaged_admin_rejects_missing_or_invalid_credentials(
     assert "Traceback" not in result.stderr
 
 
-@pytest.mark.parametrize("issued", [False, True], ids=["bootstrap", "center-issued"])
+@pytest.mark.parametrize(
+    ("issued", "with_ca"),
+    [(False, True), (True, True), (False, False)],
+    ids=["bootstrap-ca", "center-issued-ca", "bootstrap-default-trust"],
+)
 async def test_packaged_admin_uses_external_config(
-    exporter, ca_file, tmp_path, monkeypatch, capsys, issued,
+    exporter, ca_file, tmp_path, monkeypatch, capsys, issued, with_ca,
 ):
     _, archive = _export(exporter, ca_file, tmp_path / "out")
     with zipfile.ZipFile(archive) as bundle:
@@ -358,8 +370,11 @@ async def test_packaged_admin_uses_external_config(
             await writer.close()
     config["credentials"]["admin_token"] = token
     config["center"]["api_base"] = PUBLIC_URL
-    site_ca = ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
-    config["center"]["ca_pem"] = site_ca.read_text(encoding="utf-8")
+    if with_ca:
+        site_ca = ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
+        config["center"]["ca_pem"] = site_ca.read_text(encoding="utf-8")
+    else:
+        config["center"].pop("ca_pem", None)
     external.write_text(yaml.safe_dump(config), encoding="utf-8")
 
     class Connection:

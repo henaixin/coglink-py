@@ -32,12 +32,15 @@ from typing import Final
 
 import yaml
 
-from coglink.client.enroll import ENROLL_PLACEHOLDER
-from coglink.common.time import utc_now_rfc3339
-from coglink.protocol.routes import WS_CLIENT_PATH
-
 ROOT: Final = Path(__file__).resolve().parents[1]
-DEFAULT_CA_FILE: Final = ROOT / "ops/packaging/certs/coglink-center-ca.crt"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from coglink.client.enroll import ENROLL_PLACEHOLDER  # noqa: E402
+from coglink.common.time import utc_now_rfc3339  # noqa: E402
+from coglink.protocol.routes import WS_CLIENT_PATH  # noqa: E402
+from tools.ca import normalize_ca_pem, validate_ca_fingerprint  # noqa: E402
+
 CENTER_HOST: Final = "center.example.invalid"
 PACKAGE_SCHEMA: Final = "coglink.package/v2"
 PLATFORM_LINUX: Final = "linux-x86_64"
@@ -46,15 +49,6 @@ PLATFORMS: Final = (PLATFORM_LINUX, PLATFORM_WINDOWS)
 
 _ULID_RE: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
 _VERSION_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
-_PEM_CERT_RE: Final = re.compile(
-    r"-----BEGIN CERTIFICATE-----\s*(?P<body>.+?)\s*-----END CERTIFICATE-----",
-    re.DOTALL,
-)
-_PRIVATE_KEY_MARKERS: Final = (
-    "-----BEGIN PRIVATE KEY-----",
-    "-----BEGIN RSA PRIVATE KEY-----",
-    "-----BEGIN EC PRIVATE KEY-----",
-)
 _SECRET_PATTERN: Final = re.compile(
     rb"edge_enroll-|admin-[0-9a-f]{32}|client(?:_enroll)?-[0-9a-f]{32}|client_token|"
     rb"-----BEGIN [^\r\n]*PRIVATE KEY-----"
@@ -117,13 +111,14 @@ def _validate_version(value: str) -> str:
     return version
 
 
-def load_public_ca(path: Path) -> str:
+def load_public_ca(path: Path | None) -> str | None:
+    if path is None:
+        return None
     value = _read_text(path.expanduser(), "CA 文件")
-    if _PEM_CERT_RE.search(value) is None:
-        raise ExportError("CA 文件缺少 PEM CERTIFICATE 块")
-    if any(marker in value for marker in _PRIVATE_KEY_MARKERS):
-        raise ExportError("CA 文件不得包含私钥")
-    return value.rstrip("\n") + "\n"
+    try:
+        return normalize_ca_pem(value, label="CA 文件", allow_empty=False)
+    except ValueError as exc:
+        raise ExportError(str(exc)) from None
 
 
 def _validate_binary(binary: Path, platform: str) -> None:
@@ -143,20 +138,26 @@ def _validate_binary(binary: Path, platform: str) -> None:
         raise ExportError("windows-x86_64 包需要 PE/MZ 二进制")
 
 
-def _render_client_yaml(ca_pem: str, *, platform: str) -> str:
+def _render_client_yaml(ca_pem: str | None, *, platform: str) -> str:
     paths = _PLATFORM_PATHS[platform]
-    payload: dict[str, object] = {
-        "version": 1,
-        "client": {"id": ENROLL_PLACEHOLDER, "name": ENROLL_PLACEHOLDER},
-        "center": {
-            "ws_url": f"wss://{CENTER_HOST}{WS_CLIENT_PATH}",
-            "api_url": f"https://{CENTER_HOST}/api/v1",
-            "tls_verify": True,
-            "ca_pem": ca_pem,
+    center: dict[str, object] = {
+        "ws_url": f"wss://{CENTER_HOST}{WS_CLIENT_PATH}",
+        "api_url": f"https://{CENTER_HOST}/api/v1",
+        "tls_verify": True,
+    }
+    if ca_pem is not None:
+        center["ca_pem"] = ca_pem
+    center.update(
+        {
             "connect_timeout_ms": 10000,
             "reconnect_min_ms": 1000,
             "reconnect_max_ms": 60000,
-        },
+        }
+    )
+    payload: dict[str, object] = {
+        "version": 1,
+        "client": {"id": ENROLL_PLACEHOLDER, "name": ENROLL_PLACEHOLDER},
+        "center": center,
         "credentials": {"token_store": "inline", "token": ""},
         "knowledge": {
             "node_id": ENROLL_PLACEHOLDER,
@@ -376,7 +377,8 @@ def _zip_package(package: Path, archive: Path, platform: str) -> Path:
 def export_client_mcp(
     *,
     center_id: str,
-    ca_file: Path = DEFAULT_CA_FILE,
+    ca_file: Path | None = None,
+    ca_sha256: str | None = None,
     version: str,
     platform: str,
     binary: Path,
@@ -395,6 +397,10 @@ def export_client_mcp(
         raise ExportError(f"不支持的平台：{platform}")
     center_id = validate_center_id(center_id)
     ca_pem = load_public_ca(ca_file)
+    try:
+        validate_ca_fingerprint(ca_pem, ca_sha256, label="CA 文件")
+    except ValueError as exc:
+        raise ExportError(str(exc)) from None
     _validate_binary(binary, platform)
 
     destination_root = out.expanduser()
@@ -428,7 +434,8 @@ def export_client_mcp(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="导出 v2 Client MCP 包")
     parser.add_argument("--center-id", required=True, help="发布清单的站点 ULID")
-    parser.add_argument("--ca-file", type=Path, default=DEFAULT_CA_FILE)
+    parser.add_argument("--ca-file", type=Path, help="可选的单张站点 CA PEM 文件")
+    parser.add_argument("--ca-sha256", help="可选的站点 CA SHA256 指纹")
     parser.add_argument("--version", required=True)
     parser.add_argument("--platform", choices=PLATFORMS, required=True)
     parser.add_argument("--binary", type=Path, required=True, help="预编译的 client 可执行文件")
@@ -446,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
         archive = export_client_mcp(
             center_id=args.center_id,
             ca_file=args.ca_file,
+            ca_sha256=args.ca_sha256,
             version=args.version,
             platform=args.platform,
             binary=args.binary,
