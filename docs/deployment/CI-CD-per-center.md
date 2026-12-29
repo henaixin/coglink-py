@@ -13,7 +13,11 @@ Edge 运行配置见[交付与部署手册](交付与部署手册.md#442-edge-�
 | `center_id` | Client 和 Edge 必填 | string | 目标站点的 26 字符 ULID。Admin 默认从 `CONFIG.center_id` 读取 |
 | `environment` | 是 | string | 选择目标站点的 GitHub Environment，默认 `site-b` |
 | `ca_sha256` | 否 | string | 提供 CA 时可用现场 CA 的 SHA-256 指纹核对 Client、Edge 或 Admin 产物。没有 CA 时不能单独提供指纹 |
-| `release_tag` | 否 | string | `client-v<version>`、`edge-linux-v<version>`、`edge-windows-v<version>` 或 `center-v<version>-admin-<center_id>` |
+| `release_tag` | 否 | string | 默认 `client-v<version>-<environment>`、`edge-linux-v<version>-<environment>`、`edge-windows-v<version>-<environment>` 或 `center-v<version>-admin-<center_id>-<environment>` |
+
+Release 标题使用所选环境名和中心 ID。选择 `site-c` 并留空 `release_tag` 时，Client 2.3.0 使用
+`client-v2.3.0-site-c`。手填完整 tag 可覆盖默认值，例如 `client-v2.3.0-site-c-r2`。
+环境名含空格时需要手填合法 tag。若手填的 tag 与其他站点的草稿冲突，请换用独立 tag。
 
 ## 2. GitHub Environment 配置
 
@@ -62,7 +66,8 @@ gh workflow run release-center.yml --ref master -f arch=admin -f version="$CENTE
 需要校验证书指纹时，在对应的派发命令中追加 `-f ca_sha256="$CA_SHA256"`。
 
 用 `gh run list --workflow <工作流文件名>` 查询运行。
-同一 tag 的工作流全程排队执行。构建作业直接将 ZIP 上传到此次运行的 Release 草稿。
+Client 和 Edge 按最终 tag 排队执行。Admin 的中心 ID 可由站点配置提供，因此同版本 Admin 派发统一排队。
+构建作业直接将 ZIP 上传到此次运行的 Release 草稿。
 发布作业从草稿下载 ZIP，核对资产集合和包内容，上传并复核 `SHA256SUMS` 和 `BUILD-REPORT.md` 后转为正式 Release。
 
 ## 4. 构建和发布
@@ -70,7 +75,7 @@ gh workflow run release-center.yml --ref master -f arch=admin -f version="$CENTE
 - `client.yml` 构建 Linux x86_64 和 Windows x86_64 client MCP，并导出 `client-skill`。
 - `edge-linux.yml` 分别构建 Linux x86_64 和 Linux ARM64。ARM64 为无 Qt 版本。
 - `edge-windows.yml` 在同一 Windows job 构建 GUI 和 console 版，分别装入两个 ZIP，每个可执行文件内置 PuTTY 和原始许可证。
-- `release-center.yml` 的 `arch=admin` 导出带令牌占位符的目标站点模板，发布到独立的 `center-v<version>-admin-<center_id>`。
+- `release-center.yml` 的 `arch=admin` 导出带令牌占位符的目标站点模板，发布到独立的 `center-v<version>-admin-<center_id>-<environment>`。
 - Linux 二进制在 manylinux_2_28 容器构建，通过 glibc ABI 门禁并执行 `--version`。Windows 原生构建。
 - 发布前按本次组件从 `release.yaml` 选取交付条目，使用 `tools/verify_v2_packages.py` 校验全部 ZIP 和目标 `center_id`。
 
@@ -97,7 +102,7 @@ BUILD-REPORT.md
 下载并校验聚合清单：
 
 ```bash
-tag=client-v2.0.0
+tag=client-v2.0.0-site-b
 gh release download "$tag" --dir "release-$tag"
 (
   cd "release-$tag"
