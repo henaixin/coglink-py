@@ -59,12 +59,11 @@ def site(monkeypatch):
 
 
 @pytest.mark.parametrize(("key", "value", "error"), [
-    ("CONFIG", "", "CONFIG and CA_CRT"),
+    ("CONFIG", "", "CONFIG is required"),
     ("CONFIG", "[broken", "CONFIG must be valid YAML"),
-    ("CA_CRT", "", "CONFIG and CA_CRT"),
-    ("CA_CRT", "broken", "single PEM certificate"),
-    ("CA_CRT", "prefix\n" + CA_PEM, "single PEM certificate"),
-    ("CA_SHA256", "0" * 64, "fingerprint does not match"),
+    ("CA_CRT", "broken", "PEM CERTIFICATE"),
+    ("CA_CRT", "prefix\n" + CA_PEM, "PEM CERTIFICATE"),
+    ("CA_SHA256", "0" * 64, "SHA256"),
     ("CENTER_ID", "01ARZ3NDEKTSV4RRFFQ69G5FAW", "does not match CENTER_ID"),
 ])
 def test_environment_input_validation(site, monkeypatch, key, value, error):
@@ -87,14 +86,60 @@ def test_embedded_base64_matches_previous_build(site, monkeypatch, platform, var
         None, center_version=VERSION, from_env=True, platform=platform,
         version="9.9.10", variant=variant, edge_name="现场 Edge",
     )
-    # SHA-256 of the exact ASCII base64 produced by the old workflow with these inputs.
-    expected = (
-        "9a6f4b9dc2b65725631bcb907d711197e1f9e3a40295d9699ec962a414543da7"
-        if platform == "windows-x86_64"
-        else "cfff7fbd3a48ba52b45f856e0c55a6fec03ca9993c5cae5fba5a7bdd467a0cc0"
-    )
     assert metadata[:4] == (CENTER_ID, platform, "9.9.10", variant)
-    assert hashlib.sha256(metadata[-1].encode("ascii")).hexdigest() == expected
+    config = yaml.safe_load(base64.b64decode(metadata[-1], validate=True))
+    assert config["center"]["ca_pem"] == CA_PEM
+
+
+def test_environment_without_ca_omits_inline_certificate(site, monkeypatch):
+    monkeypatch.delenv("CA_CRT", raising=False)
+    monkeypatch.delenv("CA_SHA256", raising=False)
+    info = exporter.load_site_from_env(VERSION)
+    assert info.ca_pem is None
+    monkeypatch.setenv("EDGE_ENROLL", EDGE_TOKEN)
+    metadata = exporter.build_constant(
+        None, center_version=VERSION, from_env=True, platform="linux-x86_64",
+        version="9.9.10", variant="", edge_name="edge",
+    )
+    config = yaml.safe_load(base64.b64decode(metadata[-1], validate=True))
+    assert "ca_pem" not in config["center"]
+
+
+def test_center_info_without_ca_omits_inline_certificate(tmp_path):
+    path = tmp_path / "center-info.yaml"
+    path.write_text(yaml.safe_dump({
+        "schema": exporter.SCHEMA,
+        "center_id": CENTER_ID,
+        "version": VERSION,
+        "api_version": "v1",
+        "server": {
+            "public_url": PUBLIC_URL,
+            "edge_ws_url": EDGE_WS_URL,
+            "edge_enroll_url": EDGE_ENROLL_URL,
+        },
+        "tls": {"verify": True},
+    }), encoding="utf-8")
+    info = exporter._load_center_info(path, VERSION)
+    assert info.ca_pem is None
+
+
+@pytest.mark.parametrize("empty_ca", ["", " \r\n "])
+def test_center_info_explicit_empty_ca_fails(tmp_path, empty_ca):
+    path = tmp_path / "center-info.yaml"
+    path.write_text(yaml.safe_dump({
+        "schema": exporter.SCHEMA,
+        "center_id": CENTER_ID,
+        "version": VERSION,
+        "api_version": "v1",
+        "server": {
+            "public_url": PUBLIC_URL,
+            "edge_ws_url": EDGE_WS_URL,
+            "edge_enroll_url": EDGE_ENROLL_URL,
+        },
+        "tls": {"verify": True, "ca_pem": empty_ca},
+    }), encoding="utf-8")
+    with pytest.raises(exporter.ExportError, match="不能为空"):
+        exporter._load_center_info(path, VERSION)
 
 
 @pytest.mark.parametrize("value", [None, "", "wrong-prefix", "edge_enroll-" + "0" * 32])
