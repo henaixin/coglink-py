@@ -46,9 +46,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.build_center_info import TEMPLATE_FILENAME  # noqa: E402
+from tools.ca import validate_ca_fingerprint  # noqa: E402
 from tools.export_client_mcp_v2 import (  # noqa: E402
     CENTER_HOST,
-    DEFAULT_CA_FILE,
     load_public_ca,
     validate_center_id,
 )
@@ -390,20 +390,22 @@ def _build_admin(
     center_id: str,
     version: str,
     *,
-    ca_pem: str,
+    ca_pem: str | None,
 ) -> None:
     skill_root = package / "skills" / "coglink-admin"
     skill_root.mkdir(parents=True)
     _copy_tree(source, skill_root, admin_scripts=True)
 
+    center: dict[str, object] = {
+        "api_base": f"https://{CENTER_HOST}",
+        "api_version": "v1",
+        "tls_verify": True,
+    }
+    if ca_pem is not None:
+        center["ca_pem"] = ca_pem
     admin_payload = {
         "version": 1,
-        "center": {
-            "api_base": f"https://{CENTER_HOST}",
-            "api_version": "v1",
-            "tls_verify": True,
-            "ca_pem": ca_pem,
-        },
+        "center": center,
         "credentials": {"admin_token": ADMIN_TOKEN_PLACEHOLDER},
     }
     _write_private(
@@ -478,7 +480,8 @@ def _zip_package(package: Path, archive: Path) -> Path:
 def export_skills(
     *,
     center_id: str,
-    ca_file: Path = DEFAULT_CA_FILE,
+    ca_file: Path | None = None,
+    ca_sha256: str | None = None,
     version: str,
     out: Path,
     client_skills_source: Path = DEFAULT_CLIENT_SKILLS_SOURCE,
@@ -489,6 +492,7 @@ def export_skills(
     archives = _export_selected(
         center_id=center_id,
         ca_file=ca_file,
+        ca_sha256=ca_sha256,
         version=version,
         out=out,
         client_skills_source=client_skills_source,
@@ -502,7 +506,8 @@ def export_skills(
 def _export_selected(
     *,
     center_id: str,
-    ca_file: Path = DEFAULT_CA_FILE,
+    ca_file: Path | None = None,
+    ca_sha256: str | None = None,
     version: str,
     out: Path,
     client_skills_source: Path = DEFAULT_CLIENT_SKILLS_SOURCE,
@@ -514,8 +519,10 @@ def _export_selected(
     version = _validate_version(version)
     try:
         center_id = validate_center_id(center_id)
-        ca_pem = load_public_ca(ca_file) if "admin" in steps else ""
-    except ClientExportError as exc:
+        ca_pem = load_public_ca(ca_file) if "admin" in steps else None
+        if "admin" in steps:
+            validate_ca_fingerprint(ca_pem, ca_sha256, label="CA 文件")
+    except (ClientExportError, ValueError) as exc:
         raise ExportError(str(exc)) from exc
 
     sources = {
@@ -556,7 +563,8 @@ def _export_selected(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="导出 v2 client-skill 与 admin 包")
     parser.add_argument("--center-id", required=True, help="发布清单的站点 ULID")
-    parser.add_argument("--ca-file", type=Path, default=DEFAULT_CA_FILE)
+    parser.add_argument("--ca-file", type=Path, help="可选的单张站点 CA PEM 文件")
+    parser.add_argument("--ca-sha256", help="可选的站点 CA SHA256 指纹")
     parser.add_argument("--version", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
@@ -577,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         archives = _export_selected(
             center_id=args.center_id,
             ca_file=args.ca_file,
+            ca_sha256=args.ca_sha256,
             version=args.version,
             out=args.out,
             client_skills_source=args.client_skills_source,

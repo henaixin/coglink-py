@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import ssl
 import stat
 import sys
 import zipfile
@@ -30,14 +31,11 @@ EDGE_TOKEN = "edge_enroll-" + "b" * 32
 ADMIN_TOKEN = "admin-" + "c" * 32
 CLIENT_WS_URL = "wss://center.example.invalid/ws/v1/client"
 API_URL = "https://center.example.invalid/api/v1"
-CA_PEM = """-----BEGIN CERTIFICATE-----
-MIIBszCCAVmgAwIBAgIUQ2VudGVySW5mb1Rlc3RDQTAwDQYJKoZIhvcNAQEL
------END CERTIFICATE-----
-"""
 PRIVATE_KEY = "-----BEGIN PRIVATE KEY-----"
 REPO_CA_PEM = (
     ROOT / "ops" / "packaging" / "certs" / "coglink-center-ca.crt"
 ).read_text(encoding="utf-8")
+CA_PEM = REPO_CA_PEM
 
 PLATFORM_PATHS = {
     "linux-x86_64": {
@@ -253,6 +251,66 @@ def test_client_yaml_values_and_platform_paths(
         "logging": {"level": "info", "file": paths["log"]},
     }
     assert config["knowledge"]["node_id"] == config["client"]["id"]
+
+
+def test_client_yaml_omits_ca_when_no_file_is_supplied(
+    exporter: ModuleType, tmp_path: Path, elf_binary: Path
+) -> None:
+    archive = _export(
+        exporter, None, tmp_path / "out", platform="linux-x86_64", binary=elf_binary
+    )
+    config = yaml.safe_load(_zip_read(archive, f"{archive.stem}/config/client.yaml"))
+    assert config["center"]["tls_verify"] is True
+    assert "ca_pem" not in config["center"]
+
+
+def test_client_ca_sha256_is_optional_but_validated(
+    exporter: ModuleType, ca_file: Path, tmp_path: Path, elf_binary: Path
+) -> None:
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(CA_PEM)).hexdigest()
+    _export(
+        exporter,
+        ca_file,
+        tmp_path / "valid",
+        platform="linux-x86_64",
+        binary=elf_binary,
+        ca_sha256=fingerprint,
+    )
+    with pytest.raises(exporter.ExportError, match="ca_sha256"):
+        _export(
+            exporter,
+            None,
+            tmp_path / "missing",
+            platform="linux-x86_64",
+            binary=elf_binary,
+            ca_sha256=fingerprint,
+        )
+    with pytest.raises(exporter.ExportError, match="ca_sha256"):
+        _export(
+            exporter,
+            ca_file,
+            tmp_path / "invalid-format",
+            platform="linux-x86_64",
+            binary=elf_binary,
+            ca_sha256=":",
+        )
+
+
+@pytest.mark.parametrize("content", [None, " \r\n "])
+def test_explicit_ca_file_missing_or_empty_fails(
+    exporter: ModuleType, tmp_path: Path, elf_binary: Path, content: str | None
+) -> None:
+    ca_file = tmp_path / "explicit-ca.crt"
+    if content is not None:
+        ca_file.write_text(content, encoding="utf-8")
+    with pytest.raises(exporter.ExportError, match="CA 文件"):
+        _export(
+            exporter,
+            ca_file,
+            tmp_path / "out",
+            platform="linux-x86_64",
+            binary=elf_binary,
+        )
 
 
 @pytest.mark.parametrize("platform", ["linux-x86_64", "windows-x86_64"])
@@ -542,7 +600,7 @@ def test_missing_or_empty_binary_fails(
         )
 
 
-@pytest.mark.parametrize("pem", ["not a certificate", CA_PEM + PRIVATE_KEY])
+@pytest.mark.parametrize("pem", ["not a certificate", CA_PEM + PRIVATE_KEY, CA_PEM + CA_PEM])
 def test_invalid_ca_fails(exporter, tmp_path, elf_binary, pem):
     ca_file = tmp_path / "invalid-ca.crt"
     ca_file.write_text(pem, encoding="utf-8")

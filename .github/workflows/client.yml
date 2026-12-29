@@ -9,6 +9,7 @@ on:
       - 'src/coglink/common/**'
       - 'ops/packaging/skills/**'
       - 'tools/export_client_mcp_v2.py'
+      - 'tools/ca.py'
       - 'tools/export_skills_v2.py'
       - 'release.yaml'
       - '.github/workflows/client.yml'
@@ -22,6 +23,7 @@ on:
       - 'src/coglink/common/**'
       - 'ops/packaging/skills/**'
       - 'tools/export_client_mcp_v2.py'
+      - 'tools/ca.py'
       - 'tools/export_skills_v2.py'
       - 'release.yaml'
       - '.github/workflows/client.yml'
@@ -43,7 +45,7 @@ on:
         required: true
         type: string
       environment:
-        description: Environment containing the CA_CRT public CA in PEM format
+        description: Environment optionally containing CA_CRT in PEM format
         required: true
         type: string
         default: site-b
@@ -100,16 +102,7 @@ jobs:
           CA_CRT: ${{ secrets.CA_CRT }}
         run: |
           set -euo pipefail
-          missing=()
-          [[ -n "${CA_CRT:-}" ]] || missing+=(CA_CRT)
-          if (( ${#missing[@]} )); then
-            printf '::error title=Missing environment secrets::Environment %s is missing: %s\n' \
-              "$ENVIRONMENT" "${missing[*]}" >&2
-            printf 'Add them with: gh secret set <NAME> --env %s --repo %s\n' \
-              "$ENVIRONMENT" "$GITHUB_REPOSITORY" >&2
-            exit 1
-          fi
-          printf 'Environment %s provides the required secrets: CA_CRT\n' "$ENVIRONMENT"
+          printf 'Environment %s selected; CA_CRT is optional.\n' "$ENVIRONMENT"
 
   prepare:
     needs: preflight
@@ -217,16 +210,23 @@ jobs:
         env:
           CENTER_ID: ${{ inputs.center_id }}
           CA_CRT: ${{ secrets.CA_CRT }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
         run: |
           set -euo pipefail
-          : "${CA_CRT:?CA_CRT is required for Client MCP packages}"
           umask 077
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          printf '%s\n' "$CA_CRT" > "$tmp/ca.crt"
-          unset CA_CRT
+          ca_args=()
+          if [[ -n "${CA_CRT//[[:space:]]/}" ]]; then
+            printf '%s\n' "$CA_CRT" > "$tmp/ca.crt"
+            ca_args+=(--ca-file "$tmp/ca.crt")
+          fi
+          if [[ -n "${CA_SHA256//[[:space:]]/}" ]]; then
+            ca_args+=(--ca-sha256 "$CA_SHA256")
+          fi
+          unset CA_CRT CA_SHA256
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
-            --center-id "$CENTER_ID" --ca-file "$tmp/ca.crt" --version "$VERSION" \
+            "${ca_args[@]}" --center-id "$CENTER_ID" --version "$VERSION" \
             --platform "$TARGET" --binary dist/coglink-client --out packages
       - name: Install GitHub CLI in the build container
         run: |
@@ -322,16 +322,23 @@ jobs:
         env:
           CENTER_ID: ${{ inputs.center_id }}
           CA_CRT: ${{ secrets.CA_CRT }}
+          CA_SHA256: ${{ inputs.ca_sha256 }}
         run: |
           set -euo pipefail
-          : "${CA_CRT:?CA_CRT is required for Client MCP packages}"
           umask 077
           tmp=$(mktemp -d "${RUNNER_TEMP//\\//}/coglink.XXXXXX")
           trap 'rm -rf "$tmp"' EXIT
-          printf '%s\n' "$CA_CRT" > "$tmp/ca.crt"
-          unset CA_CRT
+          ca_args=()
+          if [[ -n "${CA_CRT//[[:space:]]/}" ]]; then
+            printf '%s\n' "$CA_CRT" > "$tmp/ca.crt"
+            ca_args+=(--ca-file "$tmp/ca.crt")
+          fi
+          if [[ -n "${CA_SHA256//[[:space:]]/}" ]]; then
+            ca_args+=(--ca-sha256 "$CA_SHA256")
+          fi
+          unset CA_CRT CA_SHA256
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
-            --center-id "$CENTER_ID" --ca-file "$tmp/ca.crt" --version "$VERSION" \
+            "${ca_args[@]}" --center-id "$CENTER_ID" --version "$VERSION" \
             --platform "$TARGET" --binary dist/coglink-client.exe --out packages
       - name: Upload client-mcp ZIP to draft release
         id: client-mcp

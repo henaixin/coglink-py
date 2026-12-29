@@ -26,9 +26,13 @@ on:
           - linux
           - windows
       environment:
-        description: "GitHub Environment with CONFIG, CA_CRT and EDGE_ENROLL"
+        description: "GitHub Environment with CONFIG and EDGE_ENROLL, with optional CA_CRT"
         required: true
         default: center-delivery
+        type: string
+      ca_sha256:
+        description: "Optional site CA SHA256 fingerprint"
+        required: false
         type: string
       release_tag:
         description: "Optional clients release tag; defaults to <site>-clients-v<version>-<center_id>"
@@ -50,6 +54,7 @@ jobs:
       SITE: ${{ inputs.site }}
       PLATFORMS: ${{ inputs.platforms }}
       INCLUDE_ADMIN: ${{ github.event.repository.private }}
+      CA_SHA256: ${{ inputs.ca_sha256 }}
     defaults:
       run:
         shell: bash
@@ -113,12 +118,18 @@ jobs:
           CA_CRT: ${{ secrets.CA_CRT }}
         run: |
           set -euo pipefail
-          : "${CA_CRT:?CA_CRT is required for Client MCP packages}"
           umask 077
-          printf '%s\n' "$CA_CRT" > "$EXPORT_DIR/client-ca.crt"
+          ca_args=()
+          if [[ -n "${CA_CRT//[[:space:]]/}" ]]; then
+            printf '%s\n' "$CA_CRT" > "$EXPORT_DIR/client-ca.crt"
+            ca_args+=(--ca-file "$EXPORT_DIR/client-ca.crt")
+          fi
+          if [[ -n "${CA_SHA256//[[:space:]]/}" ]]; then
+            ca_args+=(--ca-sha256 "$CA_SHA256")
+          fi
           unset CA_CRT
           uv run --frozen --all-extras python tools/export_client_mcp_v2.py \
-            --center-id "$CENTER_ID" --ca-file "$EXPORT_DIR/client-ca.crt" \
+            "${ca_args[@]}" --center-id "$CENTER_ID" \
             --version "$VERSION" \
             --platform linux-x86_64 \
             --binary dist/coglink-client \
@@ -137,8 +148,15 @@ jobs:
         if: ${{ env.INCLUDE_ADMIN == 'true' }}
         run: |
           set -euo pipefail
+          admin_ca_args=()
+          if [[ -s "$EXPORT_DIR/client-ca.crt" ]]; then
+            admin_ca_args+=(--ca-file "$EXPORT_DIR/client-ca.crt")
+          fi
+          if [[ -n "${CA_SHA256//[[:space:]]/}" ]]; then
+            admin_ca_args+=(--ca-sha256 "$CA_SHA256")
+          fi
           uv run --frozen --all-extras python tools/export_skills_v2.py --step admin \
-            --center-id "$CENTER_ID" --ca-file "$EXPORT_DIR/client-ca.crt" \
+            "${admin_ca_args[@]}" --center-id "$CENTER_ID" \
             --version "$VERSION" --out "$EXPORT_DIR/packages"
 
       - name: Verify Linux package subset
@@ -232,6 +250,7 @@ jobs:
       VERSION: ${{ inputs.version }}
       SITE: ${{ inputs.site }}
       PLATFORMS: ${{ inputs.platforms }}
+      CA_SHA256: ${{ inputs.ca_sha256 }}
     defaults:
       run:
         shell: bash
@@ -399,6 +418,7 @@ jobs:
       VERSION: ${{ inputs.version }}
       SITE: ${{ inputs.site }}
       PLATFORMS: ${{ inputs.platforms }}
+      CA_SHA256: ${{ inputs.ca_sha256 }}
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
     defaults:
@@ -497,12 +517,18 @@ jobs:
           CA_CRT: ${{ secrets.CA_CRT }}
         run: |
           set -euo pipefail
-          : "${CA_CRT:?CA_CRT is required for Client MCP packages}"
           umask 077
-          printf '%s\n' "$CA_CRT" > "$EXPORT_DIR/client-ca.crt"
+          ca_args=()
+          if [[ -n "${CA_CRT//[[:space:]]/}" ]]; then
+            printf '%s\n' "$CA_CRT" > "$EXPORT_DIR/client-ca.crt"
+            ca_args+=(--ca-file "$EXPORT_DIR/client-ca.crt")
+          fi
+          if [[ -n "${CA_SHA256//[[:space:]]/}" ]]; then
+            ca_args+=(--ca-sha256 "$CA_SHA256")
+          fi
           unset CA_CRT
           uv run --frozen --no-sync python tools/export_client_mcp_v2.py \
-            --center-id "$CENTER_ID" --ca-file "$EXPORT_DIR/client-ca.crt" \
+            "${ca_args[@]}" --center-id "$CENTER_ID" \
             --version "$VERSION" \
             --platform windows-x86_64 \
             --binary dist/coglink-client.exe \
