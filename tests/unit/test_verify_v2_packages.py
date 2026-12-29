@@ -29,6 +29,8 @@ EDGE_CONFIG_YAML = (
     "agent:\n"
     "  name: edge\n"
     "  state_dir: state\n"
+    "center:\n"
+    "  tls_verify: true\n"
     "tokens:\n"
     f"  edge_token: {EDGE_TOKEN_PLACEHOLDER}\n"
 ).encode()
@@ -147,7 +149,7 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
         }[platform]
         return {
             binary: (magic, 0o755),
-            "config/client.yaml": (b"version: 1\n", 0o600),
+            "config/client.yaml": (b"version: 1\ncenter:\n  tls_verify: true\n", 0o600),
         }
     if component == "client-skill":
         return {
@@ -157,7 +159,8 @@ def _payload(key: str) -> dict[str, tuple[bytes, int]]:
     if component == "admin":
         return {
             "admin.yaml": (
-                b"version: 1\ncredentials:\n  admin_token: admin-" + b"0" * 32 + b"\n",
+                b"version: 1\ncenter:\n  tls_verify: true\ncredentials:\n  admin_token: admin-"
+                + b"0" * 32 + b"\n",
                 0o600,
             ),
             "skills/coglink-admin/SKILL.md": (b"# admin\n", 0o644),
@@ -537,6 +540,32 @@ def test_client_checks_ca_without_site_template(verifier, tmp_path, capsys, vali
         assert "SHA256 指纹不符" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "center",
+    [
+        {"tls_verify": False},
+        {"tls_verify": True, "ca_pem": "not a certificate"},
+    ],
+)
+def test_client_checks_tls_and_ca_without_fingerprint(verifier, tmp_path, capsys, center):
+    key = "client-mcp-linux"
+    payload = _payload(key)
+    payload["config/client.yaml"] = (
+        yaml.safe_dump({"center": center}).encode(),
+        0o600,
+    )
+    packages = tmp_path / "packages"
+    _build_package(packages, key, payload=payload)
+    release = _write_release(tmp_path, [key])
+
+    result = verifier.main([
+        "--release", str(release), "--packages", str(packages),
+        "--expect-center-id", CENTER_ID,
+    ])
+    assert result == 1
+    assert capsys.readouterr().out
+
+
 def test_client_rejects_standalone_ca(verifier, tmp_path, capsys):
     key = "client-mcp-linux"
     payload = _payload(key)
@@ -624,7 +653,7 @@ def test_single_file_edge_passes_by_default(
             "platform": SPECS[key]["platform"], "version": VERSION, "variant": variant,
             "center_id": CENTER_ID, "require_putty": require_putty,
         }
-        return CENTER_ID, {}
+        return CENTER_ID, {"tls_verify": True}
 
     spy = Mock(side_effect=read_embedded_config)
     monkeypatch.setattr(verifier, "read_embedded_config", spy)

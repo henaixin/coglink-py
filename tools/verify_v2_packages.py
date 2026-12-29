@@ -22,7 +22,6 @@ import json
 import os
 import re
 import shutil
-import ssl
 import stat
 import sys
 import tempfile
@@ -52,6 +51,7 @@ from tools.build_center_package import (  # noqa: E402
     PLACEHOLDER_PUBLIC_URL,
     SCRIPT_FILES,
 )
+from tools.ca import normalize_ca_pem, validate_ca_fingerprint  # noqa: E402
 from tools.export_edge_v2 import ExportError, read_embedded_config  # noqa: E402
 from tools.version_bump import GROUPS, SEMVER  # noqa: E402
 
@@ -405,11 +405,10 @@ def _check_edge_payload(
                 raise VerifyError("edge.yaml 缺少 tokens 段")
             if tokens.get("edge_token") != _EDGE_TOKEN_PLACEHOLDER:
                 raise VerifyError("edge.yaml 的 tokens.edge_token 必须是占位符")
-            if ca_sha256 is not None:
-                center = _require_mapping(document.get("center"), "edge.yaml.center")
-                _validate_pinned_ca(
-                    center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "edge.yaml.center"
-                )
+            center = _require_mapping(document.get("center"), "edge.yaml.center")
+            _validate_optional_ca(
+                center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "edge.yaml.center"
+            )
             continue
         if "run --config" not in text:
             raise VerifyError(f"{relative} 缺少启动命令 run --config")
@@ -693,16 +692,26 @@ def _validate_checksums(
         )
 
 
-def _validate_pinned_ca(pem_value: object, verify: object, expected: str, label: str) -> None:
-    pem = _require_text(pem_value, f"{label}.ca_pem")
-    if verify is not True or pem.count("-----BEGIN CERTIFICATE-----") != 1:
-        raise VerifyError(f"{label} 必须启用验证并包含一张 CA 证书")
+def _validate_pinned_ca(
+    pem_value: object, verify: object, expected: str | None, label: str
+) -> None:
+    if verify is not True:
+        raise VerifyError(f"{label} 必须启用 TLS 验证")
     try:
-        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
-    except ValueError:
-        raise VerifyError(f"{label}.ca_pem 不是有效的 PEM 证书") from None
-    if fingerprint != expected:
-        raise VerifyError(f"{label}.ca_pem 的 SHA256 指纹不符")
+        pem = normalize_ca_pem(pem_value, label=f"{label}.ca_pem", allow_empty=False)
+        validate_ca_fingerprint(pem, expected, label=label)
+    except ValueError as exc:
+        raise VerifyError(str(exc)) from None
+
+
+def _validate_optional_ca(
+    pem_value: object, verify: object, expected: str | None, label: str
+) -> None:
+    if verify is not True:
+        raise VerifyError(f"{label} 必须启用 TLS 验证")
+    if pem_value is None and expected is None:
+        return
+    _validate_pinned_ca(pem_value, verify, expected, label)
 
 
 def _validate_release_payload(
@@ -711,14 +720,16 @@ def _validate_release_payload(
     spec: ComponentSpec,
     ca_sha256: str | None,
 ) -> None:
-    if ca_sha256 is not None and spec.component == "client-mcp":
+    if spec.component == "client-mcp":
         try:
             config = yaml.safe_load(_read_entry(bundle, files["config/client.yaml"]))
         except yaml.YAMLError:
             raise VerifyError("client.yaml 必须是有效的 YAML") from None
-        center = _require_mapping(_require_mapping(config, "client.yaml").get("center"),
-                                  "client.yaml.center")
-        _validate_pinned_ca(center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "Client CA")
+        config_mapping = _require_mapping(config, "client.yaml")
+        center = _require_mapping(config_mapping.get("center"), "client.yaml.center")
+        _validate_optional_ca(
+            center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "Client CA"
+        )
     if spec.component in {"client-mcp", "client-skill"}:
         for relative, entry in files.items():
             data = _read_entry(bundle, entry)
@@ -754,11 +765,10 @@ def _validate_admin_payload(
         "admin_token": ADMIN_TOKEN_PLACEHOLDER
     }:
         raise VerifyError("admin.yaml 必须使用 Admin 令牌占位符")
-    if ca_sha256 is not None:
-        center = _require_mapping(admin.get("center"), "admin.yaml.center")
-        _validate_pinned_ca(
-            center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "admin.yaml.center"
-        )
+    center = _require_mapping(admin.get("center"), "admin.yaml.center")
+    _validate_optional_ca(
+        center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "admin.yaml.center"
+    )
 
 
 def _verify_single_edge(
@@ -790,8 +800,7 @@ def _verify_single_edge(
             )
     except (OSError, ExportError, zipfile.BadZipFile) as exc:
         raise VerifyError(str(exc)) from None
-    if ca_sha256 is not None:
-        _validate_pinned_ca(center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "Edge CA")
+    _validate_optional_ca(center.get("ca_pem"), center.get("tls_verify"), ca_sha256, "Edge CA")
     return center_id
 
 
@@ -910,10 +919,10 @@ def verify_package(
             _check_edge_payload(bundle, files, ca_sha256)
         if is_center and expected_center_id is not None:
             raise VerifyError("Center 安装包未绑定站点，不能校验 --expect-center-id")
-        if ca_sha256 is not None:
-            if spec.component == "edge" and not has_edge_config:
-                raise VerifyError("edge 包缺少配置或启动脚本")
+        if spec.component in {"client-mcp", "client-skill"}:
             _validate_release_payload(bundle, files, spec, ca_sha256)
+        if ca_sha256 is not None and spec.component == "edge" and not has_edge_config:
+            raise VerifyError("edge 包缺少配置或启动脚本")
 
         try:
             sums_text = _read_entry(bundle, files["SHA256SUMS"]).decode("utf-8")

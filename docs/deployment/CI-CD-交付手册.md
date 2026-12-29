@@ -79,7 +79,7 @@ tag 构建 `amd64` 和 `arm64`，工作流会聚合两个包的校验和与构�
 | `environment` | 否 | `site-b` | 默认 `site-b`，存放构建期输入的 GitHub Environment |
 | `release_tag` | 否 | `center-v2.0.0` | 默认 `center-v<version>` |
 
-`CA_CRT` 和 `ca_sha256` 仅适用于同一工作流的 Admin 构建与发布。
+`CA_CRT` 和 `ca_sha256` 是可选的站点信任锚输入。提供 CA 时，指纹可用于 Client、Edge 和 Admin 构建校验。
 
 ### 3.2 明确不是构建输入
 
@@ -211,10 +211,10 @@ center 的 `SHA256SUMS` 覆盖该 tag 下全部 center zip 和 `BUILD-REPORT.md`
 | 产物 | 构建输入 | 凭据来源 |
 |---|---|---|
 | Center 安装 ZIP | 版本、架构、`public_url` | 部署机 `data/center.yaml` |
-| Client MCP | 版本、`CA_CRT`、占位域名、清单用 `center_id` | 编辑地址后首次激活，兑换终端令牌 |
+| Client MCP | 版本、可选 `CA_CRT`、占位域名、清单用 `center_id` | 编辑地址后首次激活，兑换终端令牌 |
 | Client Skill | 版本、清单用 `center_id` | 无凭据 |
-| Edge | 版本，`CONFIG` 中的站点 URL 和 `center_id`，`CA_CRT` 与 `EDGE_ENROLL` | 登记令牌随配置编入可执行文件 |
-| Admin ZIP | 版本、`CA_CRT`、占位域名、清单用 `center_id` 与验收用的 `ca_sha256` | 部署时复制到外置 `admin.yaml`，填入 `center.api_base` 和实际管理令牌 |
+| Edge | 版本，`CONFIG` 中的站点 URL 和 `center_id`，可选 `CA_CRT` 与 `EDGE_ENROLL` | 登记令牌随配置编入可执行文件 |
+| Admin ZIP | 版本、可选 `CA_CRT`、占位域名、清单用 `center_id` 与可选 `ca_sha256` | 部署时复制到外置 `admin.yaml`，填入 `center.api_base` 和实际管理令牌 |
 
 选定 GitHub Environment 后，按上表提供公开 CA 和站点输入。`CENTER_INFO_PUBLIC_B64` 已废弃。
 Edge 构建在内存中从 `CONFIG` 和 `CA_CRT` 派生站点配置。验收 Edge ZIP 内的可执行文件时，用
@@ -335,7 +335,7 @@ coglink-client doctor --config config/client.yaml
 
 | Environment | 必须提供 | 谁在用 |
 |---|---|---|
-| `site-b` | `CA_CRT`、`CONFIG`、`EDGE_ENROLL` | `release-center.yml`（center 与 `arch=admin`）、`client.yml`、`edge-linux.yml`、`edge-windows.yml` 的默认环境 |
+| `site-b` | `CONFIG`、`EDGE_ENROLL`，`CA_CRT` 可选 | `release-center.yml`（center 与 `arch=admin`）、`client.yml`、`edge-linux.yml`、`edge-windows.yml` 的默认环境 |
 | `edge` | `EDGE_ENROLL` | 历史环境，缺 `CONFIG`/`CA_CRT`，不能用于 Edge 发版 |
 | `center-delivery` | — | 已弃用：没有任何 secret，也不再是任何工作流的默认值 |
 
@@ -345,9 +345,9 @@ coglink-client doctor --config config/client.yaml
 gh api repos/<owner>/<repo>/environments/site-b/secrets --jq '.secrets[].name'
 ```
 
-四个发版工作流在派发时先跑 `preflight`：所选 Environment 缺任何一项时，30 秒内以
+四个发版工作流在派发时先跑 `preflight`：所选 Environment 缺必需项时，30 秒内以
 `Missing environment secrets` 失败并打印补法（`gh secret set <NAME> --env <env>`），不再等到构建阶段
-才报 `EDGE_ENROLL is required to build Edge` 或 `CA_CRT is required`。
+才报 `EDGE_ENROLL is required to build Edge`，而证书输入会在实际提供或指纹核对时验证。
 
 ## 8. 故障排查
 
@@ -356,9 +356,9 @@ gh api repos/<owner>/<repo>/environments/site-b/secrets --jq '.secrets[].name'
 | `Missing environment secrets` | 派发所选的 Environment 缺 secret（`preflight` 作业） | 按错误信息里的 `gh secret set <NAME> --env <env>` 补齐后重派 |
 | `Replacing draft release … left behind by an earlier run` | 上一次派发失败留下了同名 draft（tag 被占住） | 正常提示：`prepare` 会自动替换陈旧 draft 并继续，无需手工清理；「Re-run failed jobs」也不会被它卡住 |
 | `Release tag … is already used by the published release …` | 同名 release 已经正式发布，不能自动覆盖 | 按错误输出的 `gh api -X DELETE repos/<owner>/<repo>/releases/<id>` 确认后删除，或换一个 tag |
-| `CA_CRT is required` | 所选 Environment 缺少 CA | 在对应 Environment 设置站点公开 CA 的 PEM |
+| `CA_CRT is required` | 指定了 `ca_sha256` 但所选 Environment 缺少 CA | 同时设置站点公开 CA 的 PEM，或移除指纹输入 |
 | `EDGE_ENROLL is required to build Edge` | Edge 发布的 Environment 缺少登记令牌 | 在所选 Environment 设置有效的 `EDGE_ENROLL` |
-| `CONFIG and CA_CRT are required` | Edge 发布的 Environment 缺少站点输入 | 确认所选 Environment（默认 `site-b`）已设置 `CONFIG` 和 `CA_CRT` |
+| `CONFIG is required` | Edge 发布的 Environment 缺少站点配置 | 确认所选 Environment（默认 `site-b`）已设置 `CONFIG` |
 | admin API 返回 401 / 令牌已过 TTL | admin token 过期（默认 90 天） | 重新签发 admin token，更新外置 `admin.yaml` |
 | `CONFIG center_id does not match CENTER_ID` | Edge 派发 `center_id` 与站点 `CONFIG` 不一致 | 核对目标站点的 ULID 和派发选用的 Environment |
 | Client 提示 `center.example.invalid` | 客户端仍使用占位地址 | 编辑 `config/client.yaml` 的两个 Center URL，再执行登记或启动 |

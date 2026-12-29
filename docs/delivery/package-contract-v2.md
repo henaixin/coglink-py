@@ -256,7 +256,7 @@ tokens:
 | `version` | 是 | 已部署 center 的版本；下游导出用 `--center-version` 校验 |
 | `api_version` | 是 | 固定 `v1` |
 | `server.*` | 是 | 均为绝对 URL；client/edge 的 WS 与 enroll 路径必须与 center 一致 |
-| `tls.ca_pem` | 是 | 完整 PEM；必须与站点 HTTPS 证书链及下游包使用的 CA 一致 |
+| `tls.ca_pem` | 否 | 提供时必须是单张完整 PEM，并与下游包使用的 CA 一致；省略时使用系统默认信任库 |
 | `tokens.client_id` | 否 | 旧版兼容字段；v2 已不再由它推导 `client.yaml.client.id` 或 `knowledge.node_id` |
 | `tokens` | 按导出类型 | client 与 client-skill 可整块省略；Admin 与 Edge 的输入要求见 §6.2 |
 
@@ -267,7 +267,7 @@ tokens:
 ### 5.1 client.yaml
 
 `client.yaml` 由 center-info 渲染，导出后允许现场编辑。`version: 1` 沿用现有
-`ClientConfig`；v2 新增 `center.ca_pem`，并要求包内使用 `token_store: inline`。
+`ClientConfig`；v2 支持可选的 `center.ca_pem`，并要求包内使用 `token_store: inline`。
 
 ```yaml
 version: 1
@@ -309,7 +309,7 @@ logging:
   file: "~/.local/state/coglink/logs/client.log"
 ```
 
-不变量：`knowledge.node_id == client.id`；未知字段必须拒绝（`extra=forbid`）；
+不变量：`knowledge.node_id == client.id`；`tls_verify` 始终为 `true`，未知字段必须拒绝（`extra=forbid`）；
 真实 `client.yaml` 权限 `0600` 且不得提交。
 
 构建期 `client.id`、`client.name` 与 `knowledge.node_id` 一律为 `__enroll__` 占位符，
@@ -334,6 +334,8 @@ center:
 credentials:
   admin_token: "<admin- 后接 32 个 0>"
 ```
+
+`center.ca_pem` 可以省略。省略时脚本创建启用主机名校验的系统默认 TLS 信任上下文。
 
 不变量：`admin_token` 是 `Authorization: Bearer` 管理凭据，不得与 `client_token`
 或 edge enroll token 混用。`scripts/admin.py` 按 `--config`、`COGLINK_ADMIN_CONFIG`、
@@ -384,7 +386,7 @@ logging:
   dir: "/var/log/coglink-edge"
 ```
 
-首次登记使用程序内嵌的站点地址、CA 和令牌。配置在启动时解码至内存。站点或令牌变更时更新
+首次登记使用程序内嵌的站点地址、可选 CA 和令牌。配置在启动时解码至内存。站点或令牌变更时更新
 Actions Environment，再重新构建和导出 Edge。
 
 ### 5.4 CA 的落点
@@ -393,10 +395,10 @@ Actions Environment，再重新构建和导出 Edge。
 |---|---|
 | Center 站点 | TLS 由 Nginx 终结，站点 CA 由 PKI 分发 |
 | client MCP | [Client MCP 的 TLS 证书校验](../deployment/交付与部署手册.md#client-mcp-的-tls-证书校验) |
-| admin | `admin.yaml` 的 `center.ca_pem` |
-| edge | 二进制内嵌配置的 `center.ca_pem`；无外部 CA 文件 |
+| admin | `admin.yaml` 的可选 `center.ca_pem`，省略时使用系统默认信任库 |
+| edge | 二进制内嵌配置的可选 `center.ca_pem`，省略时使用系统默认信任库 |
 
-所有 `ca_pem` 必须与 center-info 的 `tls.ca_pem` 逐字节一致。
+所有存在的 `ca_pem` 必须与 center-info 的 `tls.ca_pem` 逐字节一致。省略 CA 时不得回填仓库预置证书，且 `tls_verify` 仍必须为 `true`。
 
 ## 6. Center 导出流程
 
@@ -414,8 +416,8 @@ client-skill 使用 `tools/export_skills_v2.py --step client-skill --require-tok
 Admin 使用同一技能导出器的 `--step admin`。
 Client 与 Admin 导出器通过 `--center-info <path>` 获取站点元数据，`--center-version` 为已部署版本。
 
-Edge 正式工作流默认读取 GitHub Environment `site-b` 的 `CONFIG`、`CA_CRT` 和 `EDGE_ENROLL`。
-前两项生成临时站点元数据。`tools/build.py` 用该元数据和进程环境中的 `EDGE_ENROLL` 构建 onefile，
+Edge 正式工作流默认读取 GitHub Environment `site-b` 的 `CONFIG` 和 `EDGE_ENROLL`，并按需读取 `CA_CRT`。
+这些输入生成临时站点元数据。`tools/build.py` 用该元数据和进程环境中的 `EDGE_ENROLL` 构建 onefile，
 `tools/export_edge_v2.py` 校验并打包已编译的文件。下面是 Linux x86_64 的对应命令。
 `CENTER_INFO` 指向站点模板，`CENTER_VERSION` 是已部署 Center 版本，`EDGE_VERSION` 取自
 `release.yaml`，`CENTER_ID` 是目标站点 ID。运行前在构建进程环境中设置 `EDGE_ENROLL`。

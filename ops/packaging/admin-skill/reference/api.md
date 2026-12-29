@@ -6,7 +6,7 @@
 - `center.api_version`：当前为 `v1`。
 
 下表路径省略 `/api/<api_version>` 前缀；认证头为
-`Authorization: Bearer <credentials.admin_token>`，TLS 使用 `center.ca_pem`。
+`Authorization: Bearer <credentials.admin_token>`。提供 `center.ca_pem` 时使用该 CA，省略时使用系统默认信任库，TLS 始终验证主机名。
 
 ## 身份与令牌
 
