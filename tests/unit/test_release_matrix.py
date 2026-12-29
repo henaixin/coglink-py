@@ -1,6 +1,7 @@
 """Static release contracts and regression tests for their shared checker."""
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -494,7 +495,8 @@ sleep() { :; }
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires Bash")
 @pytest.mark.parametrize("workflow", ["client", "edge-linux", "edge-windows", "release-center"])
-def test_release_preflight_with_public_repository(tmp_path, workflow):
+@pytest.mark.parametrize("site,override", [("site-b", False), ("site-c", False), ("QA Lab", True)])
+def test_release_preflight_with_public_repository(tmp_path, workflow, site, override):
     release = load_yaml(ROOT / "release.yaml")
     components = release["components"]
     group_versions = {
@@ -504,8 +506,11 @@ def test_release_preflight_with_public_repository(tmp_path, workflow):
         "edge-windows": components["edge-windows"]["version"],
     }
     version = group_versions[workflow]
-    jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
+    document = load_yaml(ROOT / f".github/workflows/{workflow}.yml")
+    jobs = document["jobs"]
     if workflow == "release-center":
+        prefix = "center"
+        default_tag = f"center-v{version}"
         step_name = "Resolve release tag"
         steps = next(
             job["steps"]
@@ -513,8 +518,13 @@ def test_release_preflight_with_public_repository(tmp_path, workflow):
             if any(step.get("name") == step_name for step in job["steps"])
         )
     else:
+        prefix = workflow
+        default_tag = f"{workflow}-v{version}-{site}"
+        assert jobs["prepare"]["env"]["ENVIRONMENT"] == "${{ inputs.environment }}"
+        assert "inputs.environment" in document["concurrency"]["group"]
         step_name = "Validate dispatch inputs"
         steps = jobs["prepare"]["steps"]
+    custom_tag = f"{prefix}-v{version}-custom" if override else ""
     step = next(step for step in steps if step.get("name") == step_name)
     assert "PRIVATE_REPO" not in step["env"]
     output = tmp_path / "github-output"
@@ -526,9 +536,10 @@ def test_release_preflight_with_public_repository(tmp_path, workflow):
             **os.environ,
             "CENTER_ID": center_id,
             "GITHUB_OUTPUT": str(output),
-            "INPUT_RELEASE_TAG": "",
+            "ENVIRONMENT": site,
+            "INPUT_RELEASE_TAG": custom_tag,
             "PRIVATE_REPO": "false",
-            "RELEASE_TAG": "",
+            "RELEASE_TAG": custom_tag,
             "TEST_PYTHON": sys.executable,
             "VERSION": version,
         },
@@ -536,8 +547,7 @@ def test_release_preflight_with_public_repository(tmp_path, workflow):
         text=True,
     )
     assert result.returncode == 0, result.stderr
-    prefix = "center" if workflow == "release-center" else workflow
-    expected = [f"tag={prefix}-v{version}"]
+    expected = [f"tag={custom_tag or default_tag}"]
     if workflow != "release-center":
         expected.append(f"center_id={center_id}")
     assert output.read_text(encoding="utf-8").splitlines() == expected
@@ -587,6 +597,7 @@ git() { command git -C "$TEST_REPO" "$@"; }
                 "CENTER_ID_INPUT": "",
                 "CA_CRT": ca_pem,
                 "CONFIG": f"center_id: {center_id}\n",
+                "ENVIRONMENT": "site-b",
                 "CENTER_VERSION": deployed_version or center_version,
                 "GITHUB_OUTPUT": str(tmp_path / "github-output"),
                 "PRIVATE_REPO": "false",
@@ -663,3 +674,72 @@ def test_prepare_replaces_the_stale_draft_of_an_earlier_dispatch(workflow):
     # A published release holding the tag is reported with a copyable command instead.
     assert "already used by the published release" in script
     assert "gh api -X DELETE repos/%s/releases/%s" in script
+
+
+@pytest.mark.skipif(
+    not shutil.which("bash") or not shutil.which("jq"), reason="requires Bash and jq"
+)
+@pytest.mark.parametrize(
+    ("workflow", "component"),
+    [
+        ("client", "Client"),
+        ("edge-linux", "Edge Linux"),
+        ("edge-windows", "Edge Windows"),
+        ("release-center", "Admin"),
+    ],
+)
+def test_draft_title_and_site_isolation(workflow, component):
+    jobs = load_yaml(ROOT / f".github/workflows/{workflow}.yml")["jobs"]
+    prepare = jobs["prepare-admin" if workflow == "release-center" else "prepare"]
+    assert prepare["env"]["ENVIRONMENT"] == jobs["preflight"]["environment"]
+    step = next(s for s in prepare["steps"] if s.get("name") == "Prepare draft release")
+    # Run the actual draft step against a local gh stand-in, recording every mutation.
+    shell = r"""
+gh() {
+  if [[ $2 == view ]]; then
+    if [[ -z $DRAFT ]]; then echo 'release not found' >&2; return 1; fi
+    echo "$DRAFT"
+  else
+    printf '%s\n' "$@"
+  fi
+}
+"""
+    center_id = "01M8BRG6CXZ1GEE5CCFVXZQ3V8"
+    title = f"CogLink {component} v2.3.0 — site-d — {center_id}"
+    env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_SERVER_URL": "https://example.invalid",
+        "GITHUB_REPOSITORY": "demo/repo",
+        "GITHUB_RUN_ID": "42",
+        "GITHUB_SHA": "f" * 40,
+        "CENTER_ID": center_id,
+        "VERSION": "2.3.0",
+        "ENVIRONMENT": "site-d",
+        "RELEASE_TAG": "custom-tag",
+    }
+
+    def run(draft):
+        return subprocess.run(
+            ["bash", "-c", shell + step["run"]],
+            env={**env, "DRAFT": draft},
+            text=True,
+            capture_output=True,
+        )
+
+    created = run("")
+    assert created.returncode == 0, created.stderr
+    args = created.stdout.splitlines()
+    assert args[:3] == ["release", "create", "custom-tag"]
+    assert args[args.index("--title") + 1] == title
+
+    draft = {"isDraft": True, "body": "earlier run", "databaseId": 1, "name": title}
+    retry = run(json.dumps(draft))
+    assert retry.returncode == 0, retry.stderr
+    assert retry.stdout.splitlines()[:4] == ["release", "delete", "custom-tag", "--yes"]
+    assert retry.stdout.endswith(created.stdout)
+
+    draft["name"] = title.replace("site-d", "site-b")
+    conflict = run(json.dumps(draft))
+    assert conflict.returncode != 0
+    assert "Draft title mismatch" in conflict.stderr
+    assert not conflict.stdout
