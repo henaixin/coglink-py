@@ -12,7 +12,7 @@ Edge 运行配置见[交付与部署手册](交付与部署手册.md#442-edge-�
 | `center_version` | 是 | string | 已部署的 center 版本 |
 | `center_id` | 是 | string | 目标站点的 26 字符 ULID |
 | `environment` | 是 | string | 存放站点 secrets 的 GitHub Environment，Edge 默认 `site-b`，Client 和 Admin 默认 `center-delivery` |
-| `ca_sha256` | Admin 必填，Client 和 Edge 可选 | string | 现场 CA 的 SHA-256 指纹。用于固定 Admin 站点模板；Client 或 Edge 传入后在构建和发布时核对 |
+| `ca_sha256` | 否 | string | 提供 CA 时可用现场 CA 的 SHA-256 指纹核对 Client、Edge 或 Admin 产物。没有 CA 时不能单独提供指纹 |
 | `release_tag` | 否 | string | `client-v<version>`、`edge-linux-v<version>`、`edge-windows-v<version>` 或 `center-v<version>-admin-<center_id>` |
 
 ## 2. GitHub Environment 配置
@@ -50,7 +50,7 @@ artifact 或 Release。
 base64 -w0 /secure/center-info.yaml | gh secret set CENTER_INFO_B64 --env center-delivery
 ```
 
-Edge 工作流从所选 Environment 的 `CONFIG` 读取 `center_id` 与 `server.public_url`，从
+Edge 工作流从所选 Environment 的 `CONFIG` 读取 `center_id` 与 `server.public_url`，按需从
 `CA_CRT` 读取 PEM 证书，并从 `EDGE_ENROLL` 读取有效登记令牌。Actions 生成临时站点元数据，
 将完整 Edge 配置编码成 Base64 并编入可执行文件。每个 Edge ZIP 解压后只有一个可执行文件。
 冻结版在内存读取配置，现场直接启动或执行 `coglink-edge enroll`。轮换令牌或更换 Center 时重新构建。
@@ -77,7 +77,7 @@ gh workflow run release-center.yml --ref master -f arch=admin -f version="$CLIEN
   -f ca_sha256="$CA_SHA256"
 ```
 
-派发 Admin 前，将 `CA_SHA256` 设为目标 Center 公开 CA 的 SHA-256 指纹。
+提供站点 CA 时，可将 `CA_SHA256` 设为目标 Center 公开 CA 的 SHA-256 指纹。公网受信任证书场景可以省略 `CA_CRT` 和 `CA_SHA256`。
 
 用 `gh run list --workflow <工作流文件名>` 查询运行。
 同一 tag 的工作流全程排队执行。构建作业直接将 ZIP 上传到此次运行的 Release 草稿。
