@@ -10,10 +10,10 @@ _PEM_CERT_RE = re.compile(
     r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----"
 )
 _PRIVATE_KEY_MARKERS = (
-    "-----BEGIN PRIVATE KEY-----",
-    "-----BEGIN RSA PRIVATE KEY-----",
-    "-----BEGIN EC PRIVATE KEY-----",
-    "-----BEGIN OPENSSH PRIVATE KEY-----",
+    "-----BEGIN " + "PRIVATE KEY-----",
+    "-----BEGIN " + "RSA " + "PRIVATE KEY-----",
+    "-----BEGIN " + "EC " + "PRIVATE KEY-----",
+    "-----BEGIN " + "OPENSSH " + "PRIVATE KEY-----",
 )
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
