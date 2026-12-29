@@ -21,8 +21,9 @@ powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
 
 准备含 `plink.exe`、`pscp.exe`、`puttygen.exe`、`LICENSE.txt` 的 PuTTY 构建目录。
 `tools/build_putty.py` 的默认 Windows 产物目录为 `build/putty/win64`。启动前在当前进程环境设置
-`EDGE_ENROLL`、`CONFIG`（包含站点 `center_id` 和 `server.public_url` 的 YAML）、`CENTER_ID` 与 `CA_CRT`。
-可选设置 `CA_SHA256` 来核对证书指纹。正式 Actions 使用站点 Environment 的 `CONFIG`、`CA_CRT` 和 `EDGE_ENROLL`。
+`EDGE_ENROLL`、`CONFIG`（包含站点 `center_id` 和 `server.public_url` 的 YAML）和 `CENTER_ID`。
+默认信任模式下省略 `CA_CRT` 和 `CA_SHA256`。如需自定义 CA，将单张 PEM 证书写入 `CA_CRT`，
+并可用 `CA_SHA256` 核对该证书的指纹。两种模式均启用 TLS 校验。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File ops\windows\build-windows.ps1 `
