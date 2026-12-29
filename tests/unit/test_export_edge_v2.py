@@ -123,6 +123,25 @@ def test_center_info_without_ca_omits_inline_certificate(tmp_path):
     assert info.ca_pem is None
 
 
+@pytest.mark.parametrize("empty_ca", ["", " \r\n "])
+def test_center_info_explicit_empty_ca_fails(tmp_path, empty_ca):
+    path = tmp_path / "center-info.yaml"
+    path.write_text(yaml.safe_dump({
+        "schema": exporter.SCHEMA,
+        "center_id": CENTER_ID,
+        "version": VERSION,
+        "api_version": "v1",
+        "server": {
+            "public_url": PUBLIC_URL,
+            "edge_ws_url": EDGE_WS_URL,
+            "edge_enroll_url": EDGE_ENROLL_URL,
+        },
+        "tls": {"verify": True, "ca_pem": empty_ca},
+    }), encoding="utf-8")
+    with pytest.raises(exporter.ExportError, match="不能为空"):
+        exporter._load_center_info(path, VERSION)
+
+
 @pytest.mark.parametrize("value", [None, "", "wrong-prefix", "edge_enroll-" + "0" * 32])
 def test_build_constant_rejects_missing_and_invalid_enrollment(site, monkeypatch, value):
     if value is None:
